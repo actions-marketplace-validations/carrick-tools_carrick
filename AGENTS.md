@@ -5,73 +5,18 @@ this file through `CLAUDE.md`, Codex reads it directly. Edit this file, not
 `CLAUDE.md`. This is the **public** Rust scanner for Carrick; the private
 companion `carrick-cloud` holds Lambdas, Terraform and the dashboard.
 
-## Carrick
+## Carrick (this repo)
 
-**If the answer is defined by another service — its endpoints, its real
-request/response types, who consumes it, or any local type, constant, or
-SDK helper that mirrors it — ask Carrick before you rely on anything
-local.** Local copies of another service's contract drift and lie; the
-producing service defines the contract, and if two definitions disagree,
-the producer's definition wins. Load the Carrick tools now so they are ready at that
-moment.
-
-**Read the file you are editing. For anything that lives elsewhere in the
-workspace (a helper, an endpoint, a consumer, a type), ask Carrick first,
-then grep to confirm a location.** Run `search_by_intent` before writing
-any helper, parser, validator, or domain function, even when you are sure
-it is new. Grep can prove a name is absent; it can never prove the
-behaviour is.
-
-Then, before you write new code, state one line naming what you asked and
-what came back:
-
-`Carrick checked: <query> -> <result count>`
-
-The loop for cross-service work: `get_service_graph` (who calls whom) →
-`search_by_intent` (prior art) → `get_endpoint_types` (real contracts) →
-build → `check_compatibility` (each consumer, before changing a response
-shape, removing an endpoint, or renaming a path). Before adding or bumping
-an npm package, `get_service_dependencies` surfaces cross-service version
-conflicts at design time. For audit-shaped work, such as inventorying what
-a service calls outside itself, `list_external_calls` enumerates the
-recorded outbound-call candidates (SDK calls, external domains, env-var URL
-bases) with their file and line.
-
-Carrick indexes every service in the project **scanner-evals**
-(workspace **daveymoores**): every function with an intent
-description, its dependencies, and API endpoints with their real
-request/response types, on each repo's main branch, exported or not. Pass
-`project: "scanner-evals"` (or `repo: "<owner/repo>"` from the git
-remote) on every call. Carrick is read-only; data reflects the most recent
-scan of each repo. The index at main is what production integrates
-against, so build against a sibling's contract from the index and merge —
-your unmerged local state does not need to be visible to Carrick.
-
-The index cannot see the Rust scanner as a service (no HTTP surface), so a
-nil result for scanner-internal behaviour is expected; say so rather than
-skipping the call.
-
-Write correct, idiomatic, explicitly typed code; never contort code so the
-scanner can read it. If Carrick fails to extract something written
-normally, that is a Carrick bug to report, not a constraint to code
-around.
-
-### Connect the agent
-
-```
-claude mcp add --scope user --transport http carrick https://api.carrick.tools/mcp
-codex mcp add carrick --url https://api.carrick.tools/mcp && codex mcp login carrick
-```
-
-One install per harness serves every project in the workspace.
-
+- Project slug if opened alone: `project: "scanner-evals"` (workspace `daveymoores`). The index reads each repo's main, so build against a sibling's contract from the index; unmerged local state need not be visible.
+- The index cannot see the Rust scanner as a service (no HTTP surface), so a nil result for scanner-internal behaviour is expected; say so rather than skipping the call.
+- Write correct, idiomatic, explicitly typed code; never contort code so the scanner can read it. If Carrick fails to extract something written normally, that is a Carrick bug to report, not a constraint to code around.
 
 ## Core Goals (Read First)
 - Build a live, type-aware, intent-aware index of TypeScript services across a GitHub org. The index is the product surface; AI coding agents query it over MCP.
 - The Rust scanner in this repo is the index-population component. Per scanned function it extracts structural facts, request/response types, and intent.
 - The GitHub Action wraps the scanner and runs per repo. PR comments showing cross-repo drift are the demoable proof point of the type analysis, not the headline product.
-- Build framework- and library-agnostic REST extraction for TypeScript services. The structural layer of the index depends on this; correctness in cross-repo matching takes priority over framework-specific heuristics.
-- Remove legacy code paths; backwards compatibility is not required and dead code should not be kept.
+- Build framework- and library-agnostic extraction for TypeScript services, for every protocol in scope: HTTP, GraphQL, sockets, pub/sub and queues, RPC routers. The structural layer of the index depends on this; correctness in cross-repo matching takes priority over framework-specific heuristics.
+- Remove legacy code paths; backwards compatibility is not kept unless the owner rules an exception, and dead code should not be kept.
 
 ## Project Structure & Module Organization
 - `src/` is the main Rust crate (engine, parser, analysis, cloud storage).
@@ -88,11 +33,8 @@ Lambdas, MCP server, AWS infrastructure, and the web dashboard live in the compa
 
 ## Build, Test, and Development Commands
 ```bash
-# Build and run
+# Build (debug only: release builds come from CI, and nothing scans a repo on a developer's machine)
 cargo build
-cargo build --release
-cargo run -- /path/to/repo
-CARRICK_MOCK_ALL=1 cargo run -- examples/express-single
 
 # Tests and checks
 cargo test
@@ -121,16 +63,16 @@ Install hooks once per clone, and again from a checkout of main after `scripts/h
 - Use `CARRICK_MOCK_ALL=1` for tests that should avoid real cloud storage.
 - Sidecar tests are authored in `src/sidecar/test/` and run via `npm test` after `npm run build`.
 - Follow TDD: add/adjust tests first, then implement changes.
-- Tests, formatting, and build steps must pass after each phase of work.
+- Locally, run the new tests, their delete-checks and `cargo fmt`; CI runs the full suite before merge.
 
 ## Commit & Pull Request Guidelines
 - Follow Conventional Commits with optional scopes: `feat(sidecar): ...`, `fix: ...`, `docs: ...`, `refactor(phase4.1): ...`, `chore: ...`, `test: ...`.
 - PRs should include a short summary, rationale, test commands run, and links to relevant issues. Include sample Action output when it changes.
 
 ## Ownership Boundary (who does what)
-Agents own the delivery loop end to end: branch, PR, review of the full diff, reading the real CI check conclusions, squash-merge, and cutting the release by merging the release-please PR. The release PR opens as a draft (`draft-pull-request` in `release-please-config.json`), so cutting a release is `gh pr ready <n>` and then the merge — the draft is the pause in which the deploy-order check happens, since a blob shape the deployed reader drops must not ship before the cloud side of it is live (carrick#840). The same pause holds the release guard (carrick#1734): the release agent replays the candidate over the golden benchmark repos with their stored model answers, offline and at $0, with the private guard kept in the companion cloud repo, and names every change the candidate makes there in advance. A release PR with any guard FAIL is neither marked ready nor merged. The guard runs on the release agent's machine, never in CI. Nothing in that loop waits on the owner. Exactly two actions are the owner's and must be requested, never performed by an agent:
+Agents own the delivery loop end to end: branch, PR, review of the full diff, reading the real CI check conclusions and squash-merge. Releases cut themselves: `auto-release.yml` marks the release-please PR (a draft, per `draft-pull-request` in `release-please-config.json`) ready and queues it once main's check has passed on the replay box and no merged PR carries `release-hold`. A release that touches a seam path (upload client, extraction schema, wire envelope, cache versions) holds until the owner's RC scan passes: a blob shape the deployed reader drops must not ship before the cloud side of it is live (carrick#840). Nothing else in that loop waits on the owner. Exactly two actions are the owner's and must be requested, never performed by an agent:
 - **Cloud deploys**: `terraform apply` and the lambda/app zips it ships, in `carrick-cloud`. Merged is not deployed; say so explicitly when a change needs a deploy before it can be measured.
-- **Paid eval spend**: any run that makes real LLM calls (Tier-A, cross-repo, OSS evals, corpus sweeps, fleet re-scans). State the estimated cost and get an explicit yes on that number before launching.
+- **Paid eval spend**: any run that makes real LLM calls (Tier-A, cross-repo, OSS evals, corpus sweeps, fleet re-scans). State the estimated cost and ask the owner, who launches it. The workspace AGENTS.md names the two small exceptions agents may launch.
 
 ## Estimation Conventions
 - Effort estimates in issues, plans, and design docs use S/M/L defined in agent execution time. Claude agents execute this repo's work, so estimates are not in human developer time.
@@ -151,12 +93,12 @@ Agents own the delivery loop end to end: branch, PR, review of the full diff, re
 - **Never run `terraform` shell commands.** Terraform and the rest of the AWS infrastructure live in `carrick-cloud`, not here. If a task needs infra changes, switch to that repo.
 - **No LLM system instructions in this repo.** Per the public/private split, system-prompt strings live in `carrick-cloud/lambdas/*/system_prompt.txt`. User-message templates that interpolate scan-time data may live in Rust because they need access to the data structures the scanner produces (e.g. `src/agents/file_analyzer_agent.rs`). CI workflow `prompt-leak-guard.yml` enforces this as a ratchet against `.github/prompt-leak-baseline.txt`: counts may shrink but never grow. It scans every `*.rs` file under `src/`, `build.rs`, and `tests/` (excluding `tests/fixtures/`) for the patterns `You are `, `You describe `, `You analyze `, `Extract ONLY`, `responseSchema`, `system_instruction`, `prompt:[[:space:]]*"`, `Identify all frameworks`, and `"frameworks":`.
 - **The READMEs are GTM copy.** `README.md` and `npm/carrick/README.md` are rendered by GitHub, the Marketplace, npm and the MCP directories, and their wording was agreed with the owner line by line. Change them only when a surface, a task skill or an MCP tool is added, removed or renamed, and then only the matching section or table row. Reference detail belongs on docs.carrick.tools. Any other change, including style or accuracy fixes, goes to the owner as a proposal first.
-- **No backwards compatibility / no users.** When refactoring, ship the new shape and delete the old shape in the same commit. No feature flags, no deprecation cycles, no parallel old/new code paths.
+- **No backwards compatibility.** When refactoring, ship the new shape and delete the old shape in the same commit. No feature flags, no deprecation cycles, no parallel old/new code paths, unless the owner rules an exception.
 
 ## Boundary
 
 - Public (this repo): Rust scanner, AST/parser, agent orchestrators (thin), `src/sidecar/`, GitHub Action.
-- Private (`carrick-cloud`): all Lambdas, MCP server + tools, Terraform, prompts, wrapper-rule generation, future web dashboard.
+- Private (`carrick-cloud`): all Lambdas, MCP server + tools, Terraform, prompts, wrapper-rule generation, the web dashboard (`app/`).
 
 MCP is exposed exclusively as an HTTP endpoint at `https://api.carrick.tools/mcp`. Users add Carrick to their AI agent via `claude mcp add --scope user --transport http carrick https://api.carrick.tools/mcp`. There is no local-stdio install — the MCP tool implementations live in `carrick-cloud/lambdas/mcp-server/`.
 
@@ -165,5 +107,3 @@ If you need to touch a Lambda, Terraform, or a prompt, the change goes in `carri
 ## Where things are
 
 Reading or writing documentation, or running evals? Start at `docs/README.md` — the map. It says where everything lives and where new docs go; don't place a doc without it. Otherwise ignore `docs/`.
-
-The Carrick → carrick-cloud split landed in 2026-05. Follow-up work (OAuth dashboard, ELv2 relicense + flip public, etc.) is tracked as GitHub issues.

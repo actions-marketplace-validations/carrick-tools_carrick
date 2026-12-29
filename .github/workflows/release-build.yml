@@ -24,6 +24,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "npm/**"
+      - "scripts/action-tarball.sh"
+      - "scripts/installed-tree.mjs"
+      - ".github/actions/build-engine/**"
   # On demand, so this workflow can be run against a branch before the pull
   # request that would trigger it exists. A trigger only has to exist at the
   # ref being dispatched, not on the default branch.
@@ -36,6 +39,9 @@ permissions:
 # carries the same value.
 env:
   GLIBC_FLOOR: "2.28"
+  # The smoke scans each fixture repo the way the cloud runner does, which
+  # runs only where this is set (src/internal_scan.rs, carrick#5321).
+  CARRICK_INTERNAL_SCAN: "1"
 
 concurrency:
   group: release-build-${{ github.ref }}
@@ -96,34 +102,19 @@ jobs:
       - name: The binary starts on older glibc
         run: bash scripts/glibc-floor-start.sh target/x86_64-unknown-linux-gnu/release/carrick
 
-      - name: Build sidecar
-        run: cd src/sidecar && npm ci && npm run build
+      # The compiler engine, built once for this workflow (L9-4): the archive
+      # and the packed CLI below both carry it.
+      - uses: ./.github/actions/build-engine
+        with:
+          sha: ${{ github.sha }}
 
+      # What the Action unpacks and then runs (L9-7): the scanner and the
+      # engine with its compiler and pnpm installed, so the Action installs
+      # nothing. A tarball missing the engine produces a scan with no type
+      # layer at all, a silent loss rather than a failure (carrick#748): the
+      # script checks its members.
       - name: Create release archive
-        run: |
-          mkdir -p release/sidecar
-          cp target/x86_64-unknown-linux-gnu/release/carrick release/
-          cp -r src/sidecar/dist release/sidecar/dist
-          cp src/sidecar/package.json release/sidecar/
-          cp src/sidecar/package-lock.json release/sidecar/
-          cd release
-          tar -czf carrick-action-linux.tar.gz carrick sidecar
-
-      # What the Action unpacks and then runs. A tarball that builds but is
-      # missing the sidecar entry point produces a scan with no type layer at
-      # all, which is a silent loss rather than a failure (carrick#748).
-      - name: The archive holds what the Action needs
-        run: |
-          set -euo pipefail
-          tar -tzf release/carrick-action-linux.tar.gz > members.txt
-          cat members.txt
-          for member in carrick sidecar/package.json sidecar/package-lock.json \
-            sidecar/dist/src/index.js; do
-            grep -qx "$member" members.txt || {
-              echo "::error::the release archive is missing $member"
-              exit 1
-            }
-          done
+        run: bash scripts/action-tarball.sh target/x86_64-unknown-linux-gnu/release/carrick src/sidecar/dist/engine release
 
       - name: The binary in the archive runs
         run: |
@@ -131,6 +122,21 @@ jobs:
           mkdir -p unpacked
           tar -xzf release/carrick-action-linux.tar.gz -C unpacked
           ./unpacked/carrick --help > /dev/null
+
+      # The archive's engine answers with nothing installed for it, as the
+      # Action runs it (L9-7): unpacked outside the checkout, so no
+      # node_modules above it, and a scan that must start TypeScript 7.
+      - name: The archive scans on its own TypeScript 7
+        env:
+          CARRICK_MOCK_ALL: "true"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/action"
+          tar -xzf release/carrick-action-linux.tar.gz -C "$RUNNER_TEMP/action"
+          out="$RUNNER_TEMP/action-scan.txt"
+          "$RUNNER_TEMP/action/carrick" ./examples/express-single/ > "$out" 2>&1 || { cat "$out"; exit 1; }
+          grep -q "Indexed \*\*3 endpoints\*\*" "$out" || { cat "$out"; echo "::error::the archive's scan did not index 3 endpoints"; exit 1; }
+          grep -q "compiler layer: typescript 7\." "$out" || { cat "$out"; echo "::error::the archive's engine did not start TypeScript 7"; exit 1; }
 
       # The four commands a person runs, end to end, on the release this pull
       # request would cut (carrick#1450).
@@ -146,16 +152,17 @@ jobs:
       #
       # `--omit=optional` installs no platform package: on a release pull
       # request the pinned version is not published yet, so there is nothing to
-      # resolve. That is why `CARRICK_BIN` names the binary below. The type
-      # sidecar is the one `npm pack` bundled, and the CLI resolves it from the
+      # resolve. That is why `CARRICK_BIN` names the binary below. The engine
+      # is the one `npm pack` copied in, and the CLI resolves it from the
       # install itself (`npm/carrick/src/native.ts`), not from a platform
-      # package.
+      # package. Its compiler's platform package is optional too, so it is
+      # added by hand, where the engine finds it.
       - name: Pack the CLI and install it into a temp prefix
         run: |
           set -euo pipefail
           # `npm install`, not `npm ci`, for the reason plugin.yml's `pack` job
-          # gives. `npm pack` runs prepack, which builds the emit and bundles
-          # the sidecar built above.
+          # gives. `npm pack` runs prepack, which builds the emit and copies in
+          # the engine built above.
           (cd npm/carrick && npm install --ignore-scripts --no-audit --no-fund)
           mkdir -p pack
           (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
@@ -164,6 +171,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cli/lib" "$RUNNER_TEMP/cli/bin"
           npm install -g --prefix "$RUNNER_TEMP/cli" --ignore-scripts \
             --omit=optional "./$(ls pack/carrick-*.tgz)"
+          CARRICK_HOME="$RUNNER_TEMP/cli/lib/node_modules/carrick"
+          VERSION=$(node -p "require('$CARRICK_HOME/package.json').dependencies['typescript-native'].split('@').pop()")
+          npm install --prefix "$RUNNER_TEMP/ts7" --ignore-scripts --no-audit --no-fund "@typescript/typescript-linux-x64@$VERSION"
+          mkdir -p "$CARRICK_HOME/node_modules/@typescript"
+          cp -R "$RUNNER_TEMP/ts7/node_modules/@typescript/typescript-linux-x64" "$CARRICK_HOME/node_modules/@typescript/"
+          node scripts/installed-tree.mjs "$RUNNER_TEMP/cli/lib/node_modules"
           "$RUNNER_TEMP/cli/bin/carrick" --version
           echo "$RUNNER_TEMP/cli/bin" >> "$GITHUB_PATH"
 
@@ -192,12 +205,18 @@ jobs:
           printf '{ "repos": ["./catalog-web", "./inventory-svc"] }\n' \
             > "$WS/carrick-workspace.json"
 
-      - name: The CLI answers index, doctor and check inside a budget
+      - name: The CLI answers refresh, doctor and check inside a budget
         working-directory: ${{ runner.temp }}/smoke
         env:
           CARRICK_MOCK_ALL: "true"
           CARRICK_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/release/carrick
           XDG_CONFIG_HOME: ${{ runner.temp }}/config
+          # The hosted index below is a synthetic snapshot under a synthetic
+          # credential, so every request is sent to a refused loopback proxy:
+          # nothing reaches Carrick Cloud.
+          HTTPS_PROXY: http://127.0.0.1:1
+          ALL_PROXY: http://127.0.0.1:1
+          NO_PROXY: ""
           # Which half of `--recheck` runs is decided here rather than by how
           # loaded the runner is; the wall clock below is the cap that counts.
           CARRICK_RECHECK_BUDGET_MS: "600000"
@@ -244,8 +263,83 @@ jobs:
             fi
           }
 
-          budget 240 index zero carrick index --workspace .
-          cat "$RUNNER_TEMP/index.out"
+          # A machine gets its index only as the hosted copy (carrick#5324).
+          # So each repo is scanned the way the cloud runner scans it,
+          # offline into a store of its own, the blobs are served back as a
+          # hosted snapshot under a synthetic credential, and `carrick
+          # refresh` reads them in. Nothing here scans this workspace as a
+          # developer's machine would.
+          TOKEN=synthetic-smoke-reader
+          STORE="$RUNNER_TEMP/store"
+          VERSION=$("$CARRICK_BIN" --version | awk '{print $NF}')
+          for repo in catalog-web inventory-svc; do
+            git -C "$repo" remote add origin "https://github.com/example/$repo.git"
+            mkdir -p "$STORE/$repo"
+            # Without the runner's own CI variables: a scan that sees
+            # GITHUB_SHA and GITHUB_REPOSITORY writes its blob at that commit,
+            # under that name, and refresh reads none of it.
+            CARRICK_NO_MODEL=1 CARRICK_SKIP_INTENTS=1 \
+              CARRICK_LOCAL_STORAGE_DIR="$STORE/$repo" CARRICK_LOCAL_STORAGE_ISOLATE=1 \
+              budget 240 "scan-$repo" zero env \
+                -u GITHUB_REPOSITORY -u GITHUB_REF -u GITHUB_EVENT_NAME -u GITHUB_SHA \
+                -u GITHUB_RUN_ID -u GITHUB_ACTIONS -u GITHUB_WORKSPACE -u GITHUB_EVENT_PATH \
+                -u CI -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+                "$CARRICK_BIN" "./$repo"
+          done
+          mkdir -p "$XDG_CONFIG_HOME/carrick" .carrick/hosted
+          printf '{"api_base":"https://api.carrick.tools","token":"%s","workspace_slug":null,"obtained_at":""}\n' \
+            "$TOKEN" > "$XDG_CONFIG_HOME/carrick/credentials.json"
+          chmod 600 "$XDG_CONFIG_HOME/carrick/credentials.json"
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const crypto = require("crypto");
+            const [store, token, version] = process.argv.slice(1);
+            const blobs = [];
+            for (const repo of fs.readdirSync(store).sort()) {
+              for (const file of fs.readdirSync(path.join(store, repo)).sort()) {
+                if (!file.endsWith(".json")) continue;
+                const blob = JSON.parse(fs.readFileSync(path.join(store, repo, file), "utf8"));
+                if (blob.repo_name) blobs.push(blob);
+              }
+            }
+            const names = ["catalog-web", "inventory-svc"];
+            const at = "2026-12-01T10:00:00Z";
+            const snapshot = {
+              identity: crypto.createHash("sha256").update("https://api.carrick.tools\0" + token).digest("hex"),
+              checked_at: at,
+              resolution: {
+                schema: "carrick.resolve-repos/0",
+                workspace: { slug: "fixture", billing_tier: "free", installed: true },
+                repos: names.map((name) => ({
+                  full_name: `example/${name}`,
+                  connected: true,
+                  project_id: "project-1",
+                  project_slug: "fixture",
+                  services: blobs
+                    .filter((blob) => blob.repo_name === name)
+                    .map((blob) => ({
+                      service: blob.service_name ?? name,
+                      hash: blob.commit_hash,
+                      updated_at: at,
+                      scanner_version: version,
+                    })),
+                })),
+                project_repos: [{ project_slug: "fixture", repos: names.map((name) => `example/${name}`) }],
+              },
+              projects: { "project-1": blobs },
+            };
+            console.log(`hosted snapshot: ${blobs.length} blob(s)`);
+            if (blobs.length === 0) {
+              console.log("::error::the runner scans wrote no blob, so there is no hosted index to read");
+              process.exit(1);
+            }
+            fs.writeFileSync(".carrick/hosted/snapshot.json", JSON.stringify(snapshot));
+          ' "$STORE" "$TOKEN" "$VERSION"
+
+          CARRICK_TOKEN="$TOKEN" budget 240 refresh zero \
+            env -u CARRICK_MOCK_ALL carrick refresh --workspace .
+          cat "$RUNNER_TEMP/refresh.out"
 
           budget 120 status zero carrick status --json
           # The hosted half of what `doctor` reports, read from the same place
@@ -300,9 +394,11 @@ jobs:
           ' "$RUNNER_TEMP/check-producer.out"
 
           # A re-check with something to do. Edited first: on a file the index
-          # already matches, `recheck` answers `ran: none`, and a job asserting
-          # only that the object exists would never run the half it is about.
-          printf '\n// a byte the index has not seen\n' >> inventory-svc/src/client.ts
+          # already matches, or an edit the scan reads the same (a comment),
+          # `recheck` answers `ran: none`, and a job asserting only that the
+          # object exists would never run the half it is about. So the edit is
+          # a statement, which the scan does read.
+          printf '\nexport const carrickSmokeEdit: number = 1;\n' >> inventory-svc/src/client.ts
           budget 240 check-recheck zero \
             carrick check inventory-svc/src/client.ts --recheck --json
           node -e '

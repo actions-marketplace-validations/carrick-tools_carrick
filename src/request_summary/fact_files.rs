@@ -1,9 +1,8 @@
 //! The files the fact layer sends to the file reader (carrick#2613). The
 //! engine builds this from the library store's first answer, before the
-//! reader dispatches. With `CARRICK_FACT_FILES=1` ([`enabled`]) the
-//! orchestrator reads it to choose the reader's files (ticket T3); without,
-//! it only logs how it compares with the files the hand-written signals
-//! select (ticket T1).
+//! reader dispatches. The orchestrator reads it to choose the reader's files
+//! (ticket T3), and logs how it compares with the files the hand-written
+//! signals select (ticket T1).
 //!
 //! A file is a fact file when any of these holds (decisions D1-D2 on
 //! carrick#2440's plan):
@@ -23,21 +22,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::LibrarySites;
-use super::decided_sites::Decided;
+use super::decided_sites::{Decided, SiteLabel};
 use super::discovery::Discovery;
+use super::site_record::label_method;
+use super::stop::Stop;
 use crate::library_store::FirstAnswer;
 use crate::services::type_sidecar::LibraryRole;
-
-/// Whether the fact layer chooses the file reader's files
-/// (`CARRICK_FACT_FILES=1`, decision D6). Off: it only logs them.
-pub fn enabled() -> bool {
-    std::env::var("CARRICK_FACT_FILES").is_ok_and(|value| value == "1")
-}
-
-/// The reason a call is not followed to the end when the walk found no site
-/// and passed a call it could not follow inside
-/// ([`Discovery::missed_inside`]).
-pub const MISSED_INSIDE: &str = "missed_inside";
+use crate::type_manifest::is_http_method;
 
 /// What discovery recorded for one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,10 +36,10 @@ pub enum Followed {
     /// The walk reached a labelled export.
     Site,
     /// The walk entered code and stopped, for this reason.
-    Stopped(String),
+    Stopped(Stop),
     /// The walk entered no code and missed something, for this reason
     /// ([`Discovery::unfollowed`]).
-    Unfollowed(String),
+    Unfollowed(Stop),
     /// The walk ended with nothing missed and no site.
     Finished,
 }
@@ -82,16 +73,16 @@ pub struct FactFiles {
     pub listed: BTreeMap<String, BTreeSet<(u32, u32)>>,
     /// What discovery recorded at each call, by file and SWC span.
     pub calls: BTreeMap<(String, u32, u32), Followed>,
-    /// The lines of the calls made through an export the store labels a
+    /// The span starts of the calls made through an export the store labels a
     /// server framework, or through an instance one built, by file
     /// (carrick#2745). A route registration (`app.get("/x", handler)`) has a
     /// request's shape; the role the store gives the export is what tells
     /// them apart. The orchestrator keeps these calls out of the request
-    /// members it joins to callers.
-    pub server_framework_calls: BTreeMap<String, BTreeSet<u32>>,
-    /// The span starts of the same calls, by file. A summary row stated at
-    /// one of these calls is a registration the store names, not a request,
-    /// and is withdrawn (`RequestSummaryIndex::withdraw_registrations`).
+    /// members it joins to callers, and a summary row stated at one of them
+    /// is a registration the store names, not a request, and is withdrawn
+    /// (`RequestSummaryIndex::withdraw_registrations`). The key is the start,
+    /// never the line: a decorator site sits on its method's name line, and a
+    /// registration broken across lines starts above its member name.
     pub server_framework_starts: BTreeMap<String, BTreeSet<u32>>,
     /// The spans of the calls whose labelled export is a GraphQL client and
     /// which carry no listed end, by file (carrick#2763). A hook that hands a document to a client executes
@@ -99,6 +90,15 @@ pub struct FactFiles {
     /// reader states there is not a request the call makes. The site selects
     /// its file and lists nothing.
     pub graphql_client_calls: BTreeMap<String, BTreeSet<(u32, u32)>>,
+    /// The method the store's label states for each labelled HTTP-client
+    /// call, by file and span start (carrick#4373): only where the label
+    /// alone decides it for every caller, the one method the member always
+    /// sends or a default with no slot to read
+    /// ([`super::site_record::label_method`]). A request summary row whose
+    /// request is one of these calls states that method
+    /// (`RequestSummaryIndex::take_label_methods`). A label that reads the
+    /// method from a slot is not listed: the method there is each caller's.
+    pub label_methods: BTreeMap<String, BTreeMap<u32, String>>,
     /// Packages the first answer left without exports.
     pub unanswered_packages: usize,
     /// The ask got no answer at all.
@@ -131,11 +131,22 @@ impl FactFiles {
         for site in &discovery.sites {
             let followed = match (&site.end, &site.stop) {
                 (Some(_), _) => Followed::Site,
-                (None, Some(stop)) => Followed::Stopped(stop.clone()),
+                (None, Some(stop)) => Followed::Stopped(*stop),
                 (None, None) => continue,
             };
             facts.record(&site.file, (site.span_start, site.span_end), followed);
             if let Some(end) = &site.end {
+                // The labelled call a walk ended at is a server-framework
+                // call whatever led there (carrick#4077): a route registered
+                // on a typed parameter in a helper the caller entered. Only
+                // the end: the caller's own call is no registration.
+                if end.role == LibraryRole::ServerFramework {
+                    facts
+                        .server_framework_starts
+                        .entry(end.file.clone())
+                        .or_default()
+                        .insert(end.span_start);
+                }
                 if end.role == LibraryRole::GraphqlClient {
                     facts
                         .graphql_client_calls
@@ -151,7 +162,9 @@ impl FactFiles {
             }
         }
         for site in &discovery.unfollowed {
-            let reason = site.stop.clone().unwrap_or_default();
+            let Some(reason) = site.stop else {
+                continue;
+            };
             facts.record(
                 &site.file,
                 (site.span_start, site.span_end),
@@ -162,7 +175,7 @@ impl FactFiles {
             facts.record(
                 file,
                 (*start, *end),
-                Followed::Unfollowed(MISSED_INSIDE.to_string()),
+                Followed::Unfollowed(Stop::MissedInside),
             );
         }
         for (file, start, end) in &discovery.finished {
@@ -204,11 +217,6 @@ impl FactFiles {
                         && claim.export == site.export
                 }) {
                     facts
-                        .server_framework_calls
-                        .entry(file.clone())
-                        .or_default()
-                        .insert(site.line);
-                    facts
                         .server_framework_starts
                         .entry(file.clone())
                         .or_default()
@@ -241,9 +249,66 @@ impl FactFiles {
         self.files.retain(|file, _| owns(file));
         self.listed.retain(|file, _| owns(file));
         self.calls.retain(|(file, _, _), _| owns(file));
-        self.server_framework_calls.retain(|file, _| owns(file));
         self.server_framework_starts.retain(|file, _| owns(file));
+        self.label_methods.retain(|file, _| owns(file));
         self
+    }
+
+    /// These fact files with the method the store's `labels` state at each
+    /// labelled HTTP-client call `decided` reaches, sites and leads alike
+    /// ([`Self::label_methods`]). A procedure call's method is its adapter's
+    /// wire method, not the label's word, and is not listed. Two labels that
+    /// state different methods at one call list neither.
+    pub fn with_label_methods(mut self, decided: &Decided, labels: &[SiteLabel]) -> Self {
+        let ends = decided
+            .sites
+            .iter()
+            .filter(|site| site.procedure.is_none())
+            .map(|site| &site.end)
+            .chain(decided.leads.iter().map(|lead| &lead.end));
+        let mut stated: BTreeMap<(String, u32), BTreeSet<String>> = BTreeMap::new();
+        for end in ends {
+            if end.role != "http_client" || end.procedure.is_some() {
+                continue;
+            }
+            let Some(method) = SiteLabel::find(labels, end)
+                .and_then(|label| label.method.as_ref())
+                .and_then(|method| label_method(method, None))
+                .map(|method| method.to_ascii_uppercase())
+                .filter(|method| is_http_method(method))
+            else {
+                continue;
+            };
+            stated
+                .entry((end.file.clone(), end.span_start))
+                .or_default()
+                .insert(method);
+        }
+        for ((file, start), methods) in stated {
+            if methods.len() != 1 {
+                continue;
+            }
+            if let Some(method) = methods.into_iter().next() {
+                self.label_methods
+                    .entry(file)
+                    .or_default()
+                    .insert(start, method);
+            }
+        }
+        self
+    }
+
+    /// The method the store's label states at each listed call, as
+    /// repo-relative file, call span start and method.
+    pub fn label_method_starts(&self) -> Vec<(String, u32, String)> {
+        self.label_methods
+            .iter()
+            .flat_map(|(file, starts)| {
+                starts
+                    .iter()
+                    .map(|(start, method)| (file.clone(), *start, method.clone()))
+            })
+            .collect()
     }
 
     /// Record what discovery found at one call. A site wins over anything
@@ -289,14 +354,15 @@ impl FactFiles {
             .collect()
     }
 
-    /// Whether the call on `line` of `module` is made through a server
-    /// framework export or an instance one built (carrick#2745). `module` is
-    /// compared component-wise by its tail, so a canonical path still matches
-    /// the repo-relative key.
-    pub fn server_framework_call(&self, module: &Path, line: u32) -> bool {
-        self.server_framework_calls
+    /// Whether the call starting at `start` (file-local, from
+    /// `SWC_SPAN_BASE`) in `module` is made through a server framework export
+    /// or an instance one built (carrick#2745). `module` is compared
+    /// component-wise by its tail, so a canonical path still matches the
+    /// repo-relative key.
+    pub fn server_framework_call(&self, module: &Path, start: u32) -> bool {
+        self.server_framework_starts
             .iter()
-            .any(|(file, lines)| module.ends_with(Path::new(file)) && lines.contains(&line))
+            .any(|(file, starts)| module.ends_with(Path::new(file)) && starts.contains(&start))
     }
 
     /// Whether the call at `span` in `module` reaches an export the store
@@ -315,6 +381,21 @@ impl FactFiles {
         self.calls.get(&(file.to_string(), span.0, span.1))
     }
 
+    /// Whether discovery saved a call in `file` as a networked package's call
+    /// that matched no label ([`Stop::PackageUnmatched`]), whether or not
+    /// the walk entered code first. Discovery with the receiver trace on may
+    /// list more of `file` than this discovery did (carrick#4077 R4).
+    pub fn stops_unmatched_in(&self, file: &str) -> bool {
+        self.calls.iter().any(|((at, _, _), followed)| {
+            at == file
+                && matches!(
+                    followed,
+                    Followed::Stopped(Stop::PackageUnmatched)
+                        | Followed::Unfollowed(Stop::PackageUnmatched)
+                )
+        })
+    }
+
     /// The spans `file` lists for the reader, none when it lists nothing.
     pub fn listed_in(&self, file: &str) -> BTreeSet<(u32, u32)> {
         self.listed.get(file).cloned().unwrap_or_default()
@@ -330,7 +411,7 @@ mod tests {
         file: &str,
         span: (u32, u32),
         end: Option<SiteEnd>,
-        stop: Option<&str>,
+        stop: Option<Stop>,
     ) -> DiscoverySite {
         DiscoverySite {
             file: file.to_string(),
@@ -340,9 +421,11 @@ mod tests {
             callee: "send".to_string(),
             end,
             chain: Vec::new(),
-            stop: stop.map(str::to_string),
+            stop,
+            also: Vec::new(),
             receiver: None,
             reached: None,
+            bound: Vec::new(),
         }
     }
 
@@ -359,7 +442,35 @@ mod tests {
             span_end: 9,
             new: false,
             scope: None,
+            procedure: None,
         }
+    }
+
+    /// carrick#4077: a walk from a helper's caller that ends at a
+    /// server-framework call in another file (the route registered on a
+    /// typed parameter) makes that call a server-framework call, as a
+    /// direct library site would: a request member declared there is a
+    /// registration. The caller's own call is not one.
+    #[test]
+    fn a_walk_s_server_framework_end_is_a_server_framework_call() {
+        let discovery = Discovery {
+            sites: vec![site(
+                "app.ts",
+                (1, 4),
+                Some(end("typed.ts", LibraryRole::ServerFramework)),
+                None,
+            )],
+            ..Discovery::default()
+        };
+        let facts = FactFiles::of(
+            &discovery,
+            &Decided::default(),
+            None,
+            &FirstAnswer::default(),
+            Path::new("/repo"),
+        );
+        assert!(facts.server_framework_call(Path::new("/repo/typed.ts"), 5));
+        assert!(!facts.server_framework_call(Path::new("/repo/app.ts"), 1));
     }
 
     /// A call with a GraphQL-client end and an HTTP-client end at the same
@@ -414,8 +525,8 @@ mod tests {
                     Some(end("b.ts", LibraryRole::HttpClient)),
                     None,
                 ),
-                site("c.ts", (1, 4), None, Some("no_body")),
-                site("d.ts", (1, 4), None, Some("no_body")),
+                site("c.ts", (1, 4), None, Some(Stop::NoBody)),
+                site("d.ts", (1, 4), None, Some(Stop::NoBody)),
                 site("d.ts", (1, 4), Some(end("e.ts", LibraryRole::Broker)), None),
             ],
             ..Discovery::default()
@@ -431,7 +542,7 @@ mod tests {
         assert_eq!(files, ["a.ts", "b.ts", "d.ts", "e.ts"]);
         assert_eq!(
             facts.followed("c.ts", (1, 4)),
-            Some(&Followed::Stopped("no_body".to_string()))
+            Some(&Followed::Stopped(Stop::NoBody))
         );
         assert_eq!(facts.followed("d.ts", (1, 4)), Some(&Followed::Site));
         assert_eq!(facts.followed("a.ts", (9, 9)), None);
@@ -475,10 +586,10 @@ mod tests {
 
     /// carrick#2725: a route registered on a framework instance handed in as
     /// a parameter, in a module that imports the framework as a type only,
-    /// is no finished walk: the service asked the store nothing about the
-    /// framework, so its first answer holds no export of it and does not
-    /// name it answered, and the call is `unanswered_package`, which D4
-    /// keeps. Counting it answered while its exports are dropped (what the
+    /// is no finished walk while the service's first answer holds no export
+    /// of the framework and does not name it answered (the store has not
+    /// answered it yet; since carrick#2588 the service asks about it): the
+    /// call is `unanswered_package`, which D4 keeps. Counting it answered while its exports are dropped (what the
     /// first answer did with a store answer that holds more than was asked)
     /// made both walks finished. The fixture's README says more.
     #[test]
@@ -514,7 +625,7 @@ mod tests {
             .collect();
         assert_eq!(spans.len(), 2);
         let read = |first: &FirstAnswer| {
-            let labels = Labels::of_answered(&first.exports, &first.answered);
+            let labels = Labels::of(&first.exports).answered(&first.answered);
             let discovery = discover(&on.inputs, &labels, &on.repo);
             FactFiles::of(&discovery, &Decided::default(), None, first, &on.repo)
         };
@@ -524,7 +635,7 @@ mod tests {
         for span in &spans {
             assert_eq!(
                 facts.followed("services/api/src/routes.ts", *span),
-                Some(&Followed::Unfollowed("unanswered_package".to_string())),
+                Some(&Followed::Unfollowed(Stop::UnansweredPackage)),
                 "{span:?}"
             );
         }
@@ -555,7 +666,7 @@ mod tests {
             ..FirstAnswer::default()
         };
         let discovery = Discovery {
-            sites: vec![site("a.ts", (1, 4), None, Some("several_values"))],
+            sites: vec![site("a.ts", (1, 4), None, Some(Stop::SeveralValues))],
             missed_inside: vec![("b.ts".to_string(), 2, 6)],
             finished: vec![("c.ts".to_string(), 3, 8)],
             unanswered_at: BTreeMap::from([
@@ -601,7 +712,7 @@ mod tests {
     #[test]
     fn unfollowed_and_finished_calls_are_recorded_and_select_nothing() {
         let discovery = Discovery {
-            unfollowed: vec![site("f.ts", (1, 4), None, Some("value_callee"))],
+            unfollowed: vec![site("f.ts", (1, 4), None, Some(Stop::ValueCallee))],
             finished: vec![("f.ts".to_string(), 1, 4), ("g.ts".to_string(), 2, 6)],
             ..Discovery::default()
         };
@@ -615,7 +726,7 @@ mod tests {
         assert!(facts.files.is_empty());
         assert_eq!(
             facts.followed("f.ts", (1, 4)),
-            Some(&Followed::Unfollowed("value_callee".to_string()))
+            Some(&Followed::Unfollowed(Stop::ValueCallee))
         );
         assert_eq!(facts.followed("g.ts", (2, 6)), Some(&Followed::Finished));
         assert!(facts.followed("f.ts", (1, 4)).unwrap().short());
@@ -625,7 +736,7 @@ mod tests {
     /// carrick#2745: a route registration and a client call have the same
     /// shape; the store's role for the export is what separates them.
     #[test]
-    fn a_call_through_a_server_framework_export_is_recorded_by_line() {
+    fn a_call_through_a_server_framework_export_is_recorded_by_span_start() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical root");
         std::fs::write(
@@ -680,9 +791,9 @@ mod tests {
             &first,
             &root,
         );
-        assert!(facts.server_framework_call(&root.join("src/app.ts"), 5));
         let registered = files[0].1.find("srv.get").expect("the call") as u32 + 1;
         let sent = files[1].1.find("http.get").expect("the call") as u32 + 1;
+        assert!(facts.server_framework_call(&root.join("src/app.ts"), registered));
         assert!(
             facts
                 .server_framework_start_pairs()
@@ -694,7 +805,7 @@ mod tests {
                 .iter()
                 .all(|(_, start)| *start != sent)
         );
-        assert!(!facts.server_framework_call(&root.join("src/status.ts"), 4));
-        assert!(!facts.server_framework_call(&root.join("src/other/app.ts"), 5));
+        assert!(!facts.server_framework_call(&root.join("src/status.ts"), sent));
+        assert!(!facts.server_framework_call(&root.join("src/other/app.ts"), registered));
     }
 }

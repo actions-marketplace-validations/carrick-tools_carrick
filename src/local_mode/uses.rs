@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::cloud_storage::{CloudRepoData, ManifestRole, ManifestTypeKind};
+use crate::cloud_storage::{CloudRepoData, ManifestRole, ManifestTypeKind, TypeHomeKind};
 
 use super::index::service_id;
 use super::read_model::{
@@ -150,8 +150,9 @@ fn type_uses(
         .map(|(file, items)| (normalize(file), items))
         .collect();
 
-    // Declaring file -> (line, symbol) -> the operations that read it.
-    let mut found: BTreeMap<String, BTreeMap<(u32, String), BTreeSet<IndexedTypeOperation>>> =
+    // Declaring file -> (line, symbol, kind) -> the operations that read it.
+    type Declared = (u32, String, Option<TypeHomeKind>);
+    let mut found: BTreeMap<String, BTreeMap<Declared, BTreeSet<IndexedTypeOperation>>> =
         BTreeMap::new();
     for blob in blobs {
         let service = service_id(blob);
@@ -185,7 +186,7 @@ fn type_uses(
             found
                 .entry(declared)
                 .or_default()
-                .entry((home.line_number, home.symbol.clone()))
+                .entry((home.line_number, home.symbol.clone(), home.kind))
                 .or_default()
                 .insert(IndexedTypeOperation {
                     kind,
@@ -200,6 +201,7 @@ fn type_uses(
                     path: row.path.clone(),
                     file: site,
                     line: entry.line_number,
+                    stated: entry.read_at_model_place(),
                 });
         }
     }
@@ -209,9 +211,10 @@ fn type_uses(
         .map(|(file, types)| {
             let types = types
                 .into_iter()
-                .map(|((line, symbol), operations)| IndexedTypeUse {
+                .map(|((line, symbol, kind), operations)| IndexedTypeUse {
                     symbol,
                     line,
+                    kind,
                     operations: operations.into_iter().collect(),
                 })
                 .collect();
@@ -471,5 +474,52 @@ mod tests {
                 "{home:?} at row line {row_line}"
             );
         }
+    }
+
+    /// Model-built index T3: an operation whose type was read at a place a
+    /// model found is listed as stated, and every other one as before.
+    #[test]
+    fn a_type_read_at_a_model_place_is_listed_as_stated() {
+        let entry = |alias: &str, line: u32, placed: bool| {
+            let mut entry = json!({
+                "protocol": "http", "method": "POST", "path": "/audit",
+                "role": "producer", "type_kind": "request", "type_alias": alias,
+                "file_path": "src/routes.ts", "line_number": line, "is_explicit": false,
+                "type_state": "implicit",
+                "evidence": {
+                    "file_path": "src/routes.ts", "span_start": null, "span_end": null,
+                    "line_number": line, "infer_kind": "expression", "is_explicit": false,
+                    "type_state": "implicit"
+                },
+                "defined_in": { "file_path": "src/types.ts", "line_number": 1, "symbol": "Audit" }
+            });
+            if placed {
+                entry["anchor_origin"] = json!("model_place");
+            }
+            entry
+        };
+        let b = blob(
+            "api",
+            json!({}),
+            json!([entry("P_one", 3, true), entry("P_two", 9, false)]),
+        );
+        let row = |line: u32| -> IndexedItem {
+            serde_json::from_value(json!({
+                "kind": "route", "service": "api", "key": "http|POST|/audit",
+                "method": "POST", "path": "/audit", "line": line, "col": null,
+                "source": "fact", "resolution_source": null, "evidence": null,
+                "counterparts": [], "verdict": null
+            }))
+            .expect("a row")
+        };
+        let files: BTreeMap<String, Vec<IndexedItem>> =
+            [("src/routes.ts".to_string(), vec![row(3), row(9)])].into();
+        let uses = fold(&[&b], &files);
+        let operations = &uses["src/types.ts"].types[0].operations;
+        let stated: Vec<(u32, bool)> = operations.iter().map(|op| (op.line, op.stated)).collect();
+        assert_eq!(stated, vec![(3, true), (9, false)]);
+        let wire = serde_json::to_value(operations).unwrap();
+        assert_eq!(wire[0]["stated"], true);
+        assert!(wire[1].get("stated").is_none());
     }
 }

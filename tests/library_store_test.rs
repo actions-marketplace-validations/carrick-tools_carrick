@@ -170,7 +170,8 @@ fn mock_env(cassette: &Path) {
 
 /// The real type sidecar, built from `src/sidecar`, initialised on `repo`.
 fn real_sidecar(repo: &Path) -> TypeSidecar {
-    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let entry =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         entry.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"
@@ -254,6 +255,7 @@ fn row(key: &str, at: &str, source: Option<ResolutionSource>, claims: &[&str]) -
 }
 
 const FACT: Option<ResolutionSource> = Some(ResolutionSource::LibraryClaim);
+const SOCKET_CALL: Option<ResolutionSource> = Some(ResolutionSource::SocketCall);
 const MAKE: &str = "@fixture/live@1:Socket:make:new:()";
 const EMIT: &str = "@fixture/live@1:Socket:op:send:emit:on:instance";
 const ON: &str = "@fixture/live@1:Socket:op:receive:on:on:instance";
@@ -279,7 +281,12 @@ fn rows_with_claims() -> (Vec<Row>, Vec<Row>) {
                 FACT,
                 &[MAKE, ON],
             ),
-            row("socket|UNKNOWN|presence", "src/presence.ts:5", None, &[]),
+            row(
+                "socket|UNKNOWN|presence",
+                "src/presence.ts:5",
+                SOCKET_CALL,
+                &[],
+            ),
         ],
         vec![
             row("pubsub|orders.created", "src/orders.ts:4", FACT, &[PUBLISH]),
@@ -300,18 +307,23 @@ fn rows_with_claims() -> (Vec<Row>, Vec<Row>) {
 }
 
 /// What the scan states with no claims: the socket pass's rows, each of
-/// unknown direction, and the in-process bus pass's subscriber, which the
+/// unknown direction, and the subscriber the model reported and the scanner backfilled (no source), which the
 /// library row folds when there is one.
 fn rows_without_claims() -> (Vec<Row>, Vec<Row>) {
     (
         vec![
             row("pubsub|orders.created", "src/emails.ts:3", None, &[]),
-            row("socket|UNKNOWN|chat", "src/live.ts:5", None, &[]),
-            row("socket|UNKNOWN|presence", "src/presence.ts:5", None, &[]),
+            row("socket|UNKNOWN|chat", "src/live.ts:5", SOCKET_CALL, &[]),
+            row(
+                "socket|UNKNOWN|presence",
+                "src/presence.ts:5",
+                SOCKET_CALL,
+                &[],
+            ),
         ],
         vec![
-            row("socket|UNKNOWN|join", "src/live.ts:14", None, &[]),
-            row("socket|UNKNOWN|typing", "src/live.ts:10", None, &[]),
+            row("socket|UNKNOWN|join", "src/live.ts:14", SOCKET_CALL, &[]),
+            row("socket|UNKNOWN|typing", "src/live.ts:10", SOCKET_CALL, &[]),
         ],
     )
 }
@@ -327,6 +339,17 @@ fn socket_anchors(data: &CloudRepoData) -> Vec<(String, u32)> {
         .collect();
     anchors.sort();
     anchors
+}
+
+/// The anchors the stated socket rows hold: each library row's own entry
+/// (carrick#3255), and the row the pass states alone.
+fn stated_socket_anchors() -> Vec<(String, u32)> {
+    vec![
+        ("src/live.ts".to_string(), 5),
+        ("src/live.ts".to_string(), 10),
+        ("src/live.ts".to_string(), 14),
+        ("src/presence.ts".to_string(), 5),
+    ]
 }
 
 /// Every producer and call of the blob, of every protocol, as JSON: what a
@@ -357,13 +380,11 @@ async fn the_store_s_claims_state_library_rows_and_fold_the_socket_pass_rows() {
     let data = scan(&repo, Some(&sidecar)).await;
     assert_eq!(store_requests() - before, 1, "one ask, nothing pending");
     assert_eq!(message_rows(&data, &repo), rows_with_claims());
-    // The folded rows' anchors went with their keys; the row that stands
-    // keeps its own. The typed emit's payload is resolved only while an
-    // operation has its key.
-    assert_eq!(
-        socket_anchors(&data),
-        vec![("src/presence.ts".to_string(), 5)]
-    );
+    // The folded rows' symbol anchors went with their keys, and a stated
+    // global row has its own entry whether or not the pass read its site
+    // (carrick#3255); the row that stands keeps its own. The typed emit's
+    // payload is resolved only while an operation has its key.
+    assert_eq!(socket_anchors(&data), stated_socket_anchors());
     let (without, typing) = typed_emit_without_claims(&repo, &sidecar).await;
     assert!(bundled(&without).contains(&typing), "{}", bundled(&without));
     assert!(!bundled(&data).contains(&typing), "{}", bundled(&data));
@@ -388,11 +409,14 @@ async fn a_deno_install_asks_the_store_about_its_public_packages() {
 }
 
 /// With `NPM_CONFIG_REGISTRY` naming another host, the Deno install proves
-/// no package public: the store is asked nothing, and the rows are those of
-/// no claims.
+/// no package public: the store is asked once, about the language's and the
+/// runtime's own libraries alone (`lib:` and `node:` keys, which no registry
+/// serves: `Asked::with_default_library` asks them with no package beside
+/// them), and the
+/// rows are those of no claims.
 #[tokio::test]
 #[serial]
-async fn a_deno_install_set_to_another_registry_asks_the_store_nothing() {
+async fn a_deno_install_set_to_another_registry_asks_the_store_about_no_package() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, cassette) = deno_fixture_copy(tmp.path());
     mock_env(&cassette);
@@ -403,7 +427,11 @@ async fn a_deno_install_set_to_another_registry_asks_the_store_nothing() {
     let data = scan(&repo, Some(&sidecar)).await;
     // SAFETY: as above.
     unsafe { std::env::remove_var("NPM_CONFIG_REGISTRY") };
-    assert_eq!(store_requests() - before, 0, "nothing qualifies");
+    assert_eq!(
+        store_requests() - before,
+        1,
+        "the language's own library, no registry package"
+    );
     assert_eq!(message_rows(&data, &repo), rows_without_claims());
 }
 
@@ -487,11 +515,13 @@ async fn a_pending_package_is_asked_again_and_its_answer_read() {
     assert_eq!(message_rows(&data, &repo), rows_with_claims());
 }
 
-/// A run with no model asks the cloud nothing, and neither does a scan with
-/// no sidecar to verify an answer with.
+/// A scan with no sidecar to verify an answer with asks the store nothing. A
+/// run with no model asks it once, read-only (carrick#2907): a package the
+/// store has not built, or is building, is never waited on, and what the
+/// store has answered is read.
 #[tokio::test]
 #[serial]
-async fn no_model_or_no_sidecar_asks_the_store_nothing() {
+async fn no_sidecar_asks_nothing_and_no_model_reads_the_store_once() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, cassette) = fixture_copy(tmp.path());
     mock_env(&cassette);
@@ -506,17 +536,48 @@ async fn no_model_or_no_sidecar_asks_the_store_nothing() {
             .all(|row| row.2 != FACT)
     );
     let sidecar = real_sidecar(&repo);
+    // Matched only by the read-only body: an ask in the form that can start
+    // a build would get the fixture's answered claims instead.
+    carrick::agent_service::inject_mock_answer(
+        ROUTE,
+        r#"{"read_only":{"#,
+        1,
+        r#"{"library_claims":[
+            {"package":"@fixture/live","version":"1.2.0","status":"pending","reason":"in_flight"},
+            {"package":"@fixture/queue","version":"2.4.1","status":"pending","reason":"not_built"}
+        ]}"#,
+    );
     // SAFETY: every test in this binary is `#[serial]`.
     unsafe { std::env::set_var("CARRICK_NO_MODEL", "1") };
-    let local = scan(&repo, Some(&sidecar)).await;
+    let unbuilt = scan(&repo, Some(&sidecar)).await;
+    let asked = store_requests();
+    let read = scan(&repo, Some(&sidecar)).await;
     unsafe { std::env::remove_var("CARRICK_NO_MODEL") };
-    assert_eq!(store_requests() - before, 0, "no model");
+    assert_eq!(
+        asked - before,
+        1,
+        "one read-only ask, a build in flight never polled"
+    );
     assert!(
-        message_rows(&local, &repo)
+        message_rows(&unbuilt, &repo)
             .0
             .iter()
-            .chain(&message_rows(&local, &repo).1)
-            .all(|row| row.2 != FACT)
+            .chain(&message_rows(&unbuilt, &repo).1)
+            .all(|row| row.2 != FACT),
+        "a package with no label stays unknown"
+    );
+    assert_eq!(store_requests() - asked, 1);
+    // The library rows are the ones a model-asking scan states. The socket
+    // pass's own row for the package the store skipped needs the detection a
+    // no-model pass does not ask for, so it is compared on neither side.
+    let library = |(endpoints, calls): (Vec<Row>, Vec<Row>)| {
+        let keep =
+            |rows: Vec<Row>| -> Vec<Row> { rows.into_iter().filter(|row| row.2 == FACT).collect() };
+        (keep(endpoints), keep(calls))
+    };
+    assert_eq!(
+        library(message_rows(&read, &repo)),
+        library(rows_with_claims())
     );
 }
 
@@ -550,10 +611,7 @@ async fn an_incremental_scan_asks_again_and_states_the_same_rows() {
         "the store is asked on every scan"
     );
     assert_eq!(message_rows(&data, &repo), rows_with_claims());
-    assert_eq!(
-        socket_anchors(&data),
-        vec![("src/presence.ts".to_string(), 5)]
-    );
+    assert_eq!(socket_anchors(&data), stated_socket_anchors());
     let (_, typing) = typed_emit_without_claims(&repo, &sidecar).await;
     assert!(!bundled(&data).contains(&typing), "{}", bundled(&data));
 }

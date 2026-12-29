@@ -83,6 +83,14 @@ const PinnedDependencySnapshotSchema = z.record(z.string());
 // Symbol Request Schema
 // ============================================================================
 
+/** The lines of the handler a route request is for (stale-position T2). */
+const HandlerLinesSchema = z
+  .object({
+    start_line: z.number().int().positive(),
+    end_line: z.number().int().positive(),
+  })
+  .strict();
+
 export const SymbolRequestSchema = z.object({
   symbol_name: z.string().min(1, 'Symbol name cannot be empty'),
   source_file: z.string().min(1, 'Source file cannot be empty'),
@@ -128,6 +136,29 @@ export const InferRequestItemSchema = z.object({
   member: z.string().optional(),
   // The library store's label for the call's result (carrick#2818).
   result: ResultLabelSchema.optional(),
+  // The route row's own path, sent where its line serves several (carrick#1029).
+  route_path: z.string().min(1).optional(),
+  // The call that reaches the function the expression is in (carrick#4128).
+  through_call: z
+    .object({
+      file_path: z.string().min(1),
+      span_start: z.number().int().nonnegative(),
+      span_end: z.number().int().nonnegative(),
+    })
+    .strict()
+    .optional(),
+  // The handler's lines: a node found by text or line outside them is refused.
+  handler_lines: HandlerLinesSchema.optional(),
+  // A place a model found for one operation side (model-built index T3).
+  place: z
+    .object({
+      kind: z.enum(['expression', 'annotation', 'type_argument', 'schema']),
+      role: z.enum(['producer', 'consumer']),
+      part: z.enum(['request', 'response']),
+      site_line: z.number().int().nonnegative().optional(),
+    })
+    .strict()
+    .optional(),
 });
 
 /**
@@ -185,6 +216,7 @@ export const InitRequestSchema = BaseRequestSchema.extend({
   scan_root: z.string().min(1).optional(),
   tsconfig_snapshot: TsconfigSnapshotSchema.optional(),
   pinned_dependencies: PinnedDependencySnapshotSchema.optional(),
+  workspace_source: z.boolean().optional(),
 });
 
 export const BundleRequestSchema = BaseRequestSchema.extend({
@@ -198,6 +230,8 @@ const AnchorOriginSchema = z.enum([
   'deterministic-infer',
   'anchor-backfill',
   'manifest-placeholder',
+  'graphql-schema',
+  'model-place',
 ]);
 
 const CaptureAnchorRequestSchema = z.discriminatedUnion('kind', [
@@ -233,6 +267,8 @@ const CaptureAnchorRequestSchema = z.discriminatedUnion('kind', [
     param_name: z.string().optional(),
     unwrap: z.enum(['awaited', 'none']).optional(),
     result: ResultLabelSchema.optional(),
+    infer_kind: InferKindSchema.optional(),
+    handler_lines: HandlerLinesSchema.optional(),
   }),
   z.object({
     kind: z.literal('literal'),
@@ -251,6 +287,11 @@ const CaptureAnchorRequestSchema = z.discriminatedUnion('kind', [
       .optional(),
     raw_text_read: z.literal(true).optional(),
     absent_body_tolerated: z.literal(true).optional(),
+    // Any word; the capture refuses one that is not a key of
+    // `capture/type-reasons.json`, the one list of reasons. This file is
+    // vendored alone by the cloud (see `validators-compiles-alone.test.ts`),
+    // so it cannot import that list.
+    unread_cause: z.string().min(1).optional(),
   }),
 ]);
 
@@ -262,11 +303,48 @@ export const CaptureV2RequestSchema = BaseRequestSchema.extend({
   out_dir: z.string().min(1, 'Output dir cannot be empty'),
   tsconfig_path: z.string().optional(),
   scan_root: z.string().min(1).optional(),
+  backfill_texts: z.record(z.string()).optional(),
+  backfill_out_dir: z.string().min(1).optional(),
 });
+
+export const WarmCaptureRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('warm_capture'),
+  repo_root: z.string().min(1, 'Repo root cannot be empty'),
+  tsconfig_path: z.string().optional(),
+  scan_root: z.string().min(1).optional(),
+  files: z.array(z.string().min(1)),
+});
+
+/** carrick#4403: an SDL field's output type (`GraphqlLeaf`). */
+type GraphqlLeafInput =
+  | { scalar: string }
+  | { enum: string }
+  | { list: GraphqlLeafInput }
+  | { non_null: GraphqlLeafInput }
+  | { type: string };
+const GraphqlLeafSchema: z.ZodType<GraphqlLeafInput> = z.lazy(() =>
+  z.union([
+    z.object({ scalar: z.string().min(1) }).strict(),
+    z.object({ enum: z.string().min(1) }).strict(),
+    z.object({ list: GraphqlLeafSchema }).strict(),
+    z.object({ non_null: GraphqlLeafSchema }).strict(),
+    z.object({ type: z.string().min(1) }).strict(),
+  ])
+);
+/** carrick#4403: a service's SDL output types by name (`GraphqlTypes`). */
+const GraphqlTypesSchema = z.record(
+  z.union([
+    z.object({ fields: z.record(GraphqlLeafSchema) }).strict(),
+    z.object({ members: z.array(z.string().min(1)) }).strict(),
+  ])
+);
+/** carrick#4403: the root field a GraphQL producer response answers. */
+const GraphqlRootSchema = z.object({ type: z.string().min(1), field: z.string().min(1) });
 
 const CheckStubInputSchema = z.object({
   service_name: z.string().min(1),
   stub_dir: z.string().min(1),
+  graphql_types: GraphqlTypesSchema.optional(),
 });
 
 const CheckPairEndpointSchema = z.object({
@@ -282,6 +360,8 @@ const CheckPairSpecSchema = z
     producer: CheckPairEndpointSchema,
     consumer: CheckPairEndpointSchema,
     topic: z.string().min(1).optional(),
+    procedure: z.literal(true).optional(),
+    graphql_root: GraphqlRootSchema.optional(),
   })
   .superRefine((spec, ctx) => {
     // carrick#1979: the topic is the pub/sub operation's own key. It is
@@ -317,6 +397,8 @@ export const InferRequestSchema = BaseRequestSchema.extend({
     .optional(),
   // Declared below with the library claims; read lazily (carrick#2674).
   server_claims: z.lazy(() => ServerClaimsSchema).optional(),
+  // Blueprint row N8: the packages the store labels a server framework.
+  framework_packages: z.array(z.string().min(1)).optional(),
 });
 
 export const HealthRequestSchema = BaseRequestSchema.extend({
@@ -331,14 +413,76 @@ export const ListProgramFilesRequestSchema = BaseRequestSchema.extend({
   action: z.literal('list_program_files'),
 });
 
+export const WriteShadowRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('write_shadow'),
+  out_dir: z.string().min(1),
+  graphql: z.object({ types: GraphqlTypesSchema, roots: z.array(GraphqlRootSchema) }).optional(),
+});
+
+export const FindSiteRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('find_site'),
+  file: z.string().min(1),
+  oldText: z.string(),
+  newText: z.string(),
+  start: z.number().int().nonnegative(),
+  end: z.number().int().nonnegative(),
+});
+
+export const ReachGraphRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('reach_graph'),
+});
+
+/** The shape `serialiseGraph` writes; an index outside the string table is refused when the graph is read. */
+const SerialGraphSchema = z.object({
+  version: z.literal(1),
+  strings: z.array(z.string()),
+  files: z.array(
+    z.object({
+      p: z.number().int(),
+      g: z.union([z.literal(0), z.literal(1)]),
+      d: z.array(z.number().int()),
+      r: z.array(z.array(z.number().int())),
+      l: z.array(z.array(z.number().int())),
+      e: z.array(z.number().int()),
+      t: z.array(z.array(z.number().int())),
+      b: z.array(z.tuple([z.number().int(), z.number().int(), z.array(z.number().int())])),
+      w: z.array(z.number().int()),
+      s: z.array(z.tuple([z.number().int(), z.array(z.number().int()), z.array(z.number().int())])),
+    })
+  ),
+});
+
+export const ReachRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('reach'),
+  graph: SerialGraphSchema,
+  changes: z.array(
+    z.object({
+      file: z.string().min(1, 'File path cannot be empty'),
+      before: z.string(),
+      after: z.string(),
+    })
+  ),
+});
+
 export const AddProgramFilesRequestSchema = BaseRequestSchema.extend({
   action: z.literal('add_program_files'),
   files: z.array(z.string().min(1, 'File path cannot be empty')),
 });
 
+export const ApplyChangedFilesRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('apply_changed_files'),
+  files: z.array(
+    z.object({
+      path: z.string().min(1, 'File path cannot be empty'),
+      change: z.enum(['modified', 'added', 'deleted', 'renamed']),
+    })
+  ),
+});
+
 export const PositionRowsRequestSchema = BaseRequestSchema.extend({
   action: z.literal('position_rows'),
   files: z.array(z.string().min(1, 'File path cannot be empty')),
+  program_files: z.array(z.string().min(1, 'File path cannot be empty')).optional(),
   scan_root: z.string().min(1, 'Scan root cannot be empty'),
   out_path: z.string().min(1, 'Out path cannot be empty'),
   service: z.string(),
@@ -359,10 +503,22 @@ export const ImplementationsRequestSchema = BaseRequestSchema.extend({
 export const ResolveDefinitionsRequestSchema = BaseRequestSchema.extend({
   action: z.literal('resolve_definitions'),
   stub_dir: z.string().min(1, 'Stub dir cannot be empty'),
-  aliases: z.array(z.string().min(1)).min(1, 'At least one alias is required'),
+  graphql_types: GraphqlTypesSchema.optional(),
+  aliases: z
+    .array(
+      z.object({
+        alias: z.string().min(1),
+        protocol: z.enum(['http', 'graphql', 'socket', 'pubsub']),
+        type_kind: z.enum(['request', 'response']),
+        side: z.enum(['producer', 'consumer']),
+        procedure: z.boolean(),
+        graphql_root: GraphqlRootSchema.optional(),
+      })
+    )
+    .min(1, 'At least one alias is required'),
 });
 
-const RetypeItemSchema = z.object({
+const RetypeLocatorItemSchema = z.object({
   item_id: z.string().min(1),
   file_path: z.string().min(1),
   line_number: z.number().int().positive(),
@@ -370,9 +526,18 @@ const RetypeItemSchema = z.object({
   span_end: z.number().int().nonnegative().optional(),
   expression_text: z.string().optional(),
   expression_line: z.number().int().positive().optional(),
+});
+
+export const RetypePrescreenRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('retype_prescreen'),
+  items: z.array(RetypeLocatorItemSchema).min(1, 'At least one item is required'),
+});
+
+const RetypeItemSchema = RetypeLocatorItemSchema.extend({
   producer_type: z.string().min(1),
   producer_unwidened_type: z.string().min(1).optional(),
   wire: z.boolean(),
+  procedure_path: z.string().min(1).optional(),
 });
 
 export const RetypeCheckRequestSchema = BaseRequestSchema.extend({
@@ -433,15 +598,62 @@ export const VerifyClientSemanticsRequestSchema = BaseRequestSchema.extend({
   budget_ms: z.number().int().nonnegative().optional(),
 });
 
-/** Where one part of a library call sits (carrick#1616). */
+/**
+ * Where one part of a library call sits (carrick#1616). Amendment 7 of
+ * carrick#2434 adds `at`, a member path walked from the value there (`[]`
+ * steps into an array element), and `each`, a rest slot every element of
+ * which is read.
+ */
 const ClaimSlotSchema = z
   .object({
     arg: z.number().int().nonnegative(),
     key: z.string().min(1).optional(),
+    at: z.array(z.string().min(1)).optional(),
+    each: z.boolean().optional(),
+    // K1a: on a scope's `mounts` only (else `claim_invalid`, judged by the verifier).
+    handle: z.boolean().optional(),
+    // QW-1: on a `handler` slot only (else `claim_invalid`, judged by the verifier).
+    or_file: z.boolean().optional(),
   })
   .strict();
 
-const BoundNameSchema = z.object({ bound: z.enum(['maker', 'scope', 'key']) }).strict();
+/** A slot that holds a name: also read as a GraphQL document, or as the name of a function or class (amendment 7). */
+const NameSlotSchema = ClaimSlotSchema.extend({
+  document: z.literal('graphql').optional(),
+  ref: z.enum(['function', 'class']).optional(),
+}).strict();
+
+/** The shapes a name takes beside a slot (amendment 7): two or three slots joined, or a name the library fixes. */
+const NamePartsSchema = z
+  .object({ parts: z.array(ClaimSlotSchema).min(2).max(3), join: z.string().optional() })
+  .strict();
+const NameLiteralSchema = z.object({ literal: z.string().min(1) }).strict();
+
+const BoundNameSchema = z
+  .object({
+    bound: z.enum(['maker', 'scope', 'key', 'path', 'export', 'subscribed', 'decorated']),
+    join: z.string().min(1).optional(),
+    param: z.number().int().nonnegative().optional(),
+    at: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+
+/**
+ * Amendment 8: the first entry the call fills names the op, read in order. An
+ * entry is a plain slot or the decorated method's name. How many entries,
+ * their order and duplicates are the verifier's verdict, since one element
+ * this schema refuses fails the whole request.
+ */
+const NameFirstSchema = z
+  .object({
+    first: z.array(
+      z.union([
+        z.object({ arg: z.number().int().nonnegative(), key: z.string().min(1).optional() }).strict(),
+        z.object({ bound: z.literal('decorated') }).strict(),
+      ])
+    ),
+  })
+  .strict();
 
 /** Procedure routers (#2474 R6a): where a router member takes its procedures, and how nested keys join. */
 const CollectsSchema = z
@@ -469,6 +681,7 @@ const YieldsSchema = z
     param: z.number().int().nonnegative(),
     export: z.string().min(1),
     side: z.string().min(1),
+    package: z.string().min(1).optional(),
   })
   .strict();
 
@@ -510,9 +723,12 @@ const LibraryClaimSchema = z.discriminatedUnion('kind', [
       kind: z.literal('make'),
       form: z.enum(['call', 'new']),
       member: z.string().min(1).nullable(),
+      // Amendment 12: the verifier judges it (`claim_invalid`), not this schema.
+      of: z.string().min(1).optional(),
       base: ClaimSlotSchema.optional(),
       prefix: ClaimSlotSchema.optional(),
-      name: ClaimSlotSchema.optional(),
+      protocol: z.enum(['http', 'graphql', 'rpc', 'socket', 'message']).optional(),
+      name: NameSlotSchema.optional(),
       handler: ClaimSlotSchema.optional(),
       runs: ClaimSlotSchema.optional(),
       key_labels: KeyLabelsSchema.optional(),
@@ -525,8 +741,10 @@ const LibraryClaimSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('scope'),
       member: z.string().min(1),
-      // Exactly one of `name` and `collects`: the verifier's verdict (#2474 R6a).
-      name: ClaimSlotSchema.optional(),
+      form: z.enum(['call', 'decorate']).optional(),
+      // Exactly one of `name`, `collects`, `merges` and `passes`, or none on a
+      // scope that binds: the verifier's verdict (#2474 R6a, K1a).
+      name: NameSlotSchema.optional(),
       path: MemberPathSchema.optional(),
       on: ClaimOnSchema.optional(),
       of: z.string().min(1).optional(),
@@ -537,6 +755,10 @@ const LibraryClaimSchema = z.discriminatedUnion('kind', [
       yields: YieldsSchema.optional(),
       mounts: ClaimSlotSchema.optional(),
       collects: CollectsSchema.optional(),
+      // Amendment 9: a rest slot of collections; the verifier's verdict pairs it.
+      merges: ClaimSlotSchema.optional(),
+      // K1a: the member's value is its receiver, served at the receiver's address.
+      passes: z.boolean().optional(),
     })
     .strict(),
   z
@@ -547,7 +769,14 @@ const LibraryClaimSchema = z.discriminatedUnion('kind', [
       path: MemberPathSchema.optional(),
       on: ClaimOnSchema.optional(),
       of: z.string().min(1).optional(),
-      name: z.union([BoundNameSchema, ClaimSlotSchema]).optional(),
+      form: z.enum(['call', 'new', 'set', 'override', 'decorate']).optional(),
+      protocol: z.enum(['http', 'graphql', 'rpc', 'socket', 'message']).optional(),
+      when: z
+        .object({ arg: z.number().int().nonnegative(), key: z.string().min(1).optional(), literal: z.string().min(1) })
+        .strict()
+        .optional(),
+      returns: z.object({ result: ResultShapeSchema.optional() }).strict().optional(),
+      name: z.union([BoundNameSchema, NamePartsSchema, NameLiteralSchema, NameFirstSchema, NameSlotSchema]).optional(),
       payload: ClaimSlotSchema.optional(),
       handler: ClaimSlotSchema.optional(),
       ack: ClaimSlotSchema.optional(),
@@ -602,6 +831,7 @@ const LibraryCheckSchema = z
       'in_process_bus',
       'socket',
       'server_framework',
+      'invoke_client',
       'none',
     ]),
     // Any other receiver answers `unchecked` (`receiver_invalid`) on its own.
@@ -647,6 +877,7 @@ export const VerifyLibraryClaimsRequestSchema = BaseRequestSchema.extend({
   checks: z.array(LibraryCheckSchema),
   // The contract's sample sends `null` for "no budget of the request's own".
   budget_ms: z.number().int().nonnegative().nullable().optional(),
+  tsconfig_path: z.string().min(1).optional(),
 });
 
 export const ListLibrarySurfaceRequestSchema = BaseRequestSchema.extend({
@@ -656,8 +887,10 @@ export const ListLibrarySurfaceRequestSchema = BaseRequestSchema.extend({
   max_entries: z.number().int().positive().optional(),
   exports: z.record(z.string(), z.array(z.string().min(1))).optional(),
   handlers: z.boolean().optional(),
+  types: z.boolean().optional(),
   result_candidates: z.boolean().optional(),
   max_handler_members: z.number().int().positive().optional(),
+  foreign_maker_budget: z.number().int().positive().optional(),
 });
 
 // ============================================================================
@@ -671,17 +904,24 @@ export const SidecarRequestSchema = z.discriminatedUnion('action', [
   InitRequestSchema,
   BundleRequestSchema,
   CaptureV2RequestSchema,
+  WarmCaptureRequestSchema,
   CheckV2RequestSchema,
   InferRequestSchema,
   ResolveDefinitionsRequestSchema,
   RetypeCheckRequestSchema,
+  RetypePrescreenRequestSchema,
   VerifyClientSemanticsRequestSchema,
   VerifyLibraryClaimsRequestSchema,
   ListLibrarySurfaceRequestSchema,
   HealthRequestSchema,
   ShutdownRequestSchema,
   ListProgramFilesRequestSchema,
+  WriteShadowRequestSchema,
+  FindSiteRequestSchema,
+  ReachGraphRequestSchema,
+  ReachRequestSchema,
   AddProgramFilesRequestSchema,
+  ApplyChangedFilesRequestSchema,
   PositionRowsRequestSchema,
   ImplementationsRequestSchema,
 ]);
@@ -725,28 +965,8 @@ export function parseRequest(json: unknown): ParseResult {
   };
 }
 
-/**
- * Validates and parses incoming JSON, throwing on error
- *
- * @param json - The raw JSON value to parse
- * @returns The typed SidecarRequest
- * @throws Error if validation fails
- */
-export function parseRequestOrThrow(json: unknown): SidecarRequest {
-  const result = parseRequest(json);
-  if (!result.success) {
-    throw new Error(result.error);
-  }
-  return result.request;
-}
-
 // ============================================================================
 // Type exports (inferred from schemas)
 // ============================================================================
 
-export type ValidatedInitRequest = z.infer<typeof InitRequestSchema>;
-export type ValidatedBundleRequest = z.infer<typeof BundleRequestSchema>;
-export type ValidatedInferRequest = z.infer<typeof InferRequestSchema>;
-export type ValidatedHealthRequest = z.infer<typeof HealthRequestSchema>;
-export type ValidatedShutdownRequest = z.infer<typeof ShutdownRequestSchema>;
 export type ValidatedSidecarRequest = z.infer<typeof SidecarRequestSchema>;

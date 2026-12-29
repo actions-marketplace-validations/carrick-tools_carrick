@@ -59,7 +59,8 @@ fn fixture(root: &Path) {
 }
 
 fn real_sidecar(repo: &Path) -> TypeSidecar {
-    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let entry =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         entry.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"
@@ -73,7 +74,7 @@ fn real_sidecar(repo: &Path) -> TypeSidecar {
 }
 
 fn slot(arg: u32) -> ClaimSlot {
-    ClaimSlot { arg, key: None }
+    ClaimSlot::at_arg(arg)
 }
 
 /// A key of the options object at argument 0.
@@ -81,6 +82,7 @@ fn keyed(key: &str) -> ClaimSlot {
     ClaimSlot {
         arg: 0,
         key: Some(key.into()),
+        ..ClaimSlot::default()
     }
 }
 
@@ -102,6 +104,7 @@ fn job(labels: &[(&str, KeyLabel)]) -> LibraryClaim {
         member: Some("job".into()),
         base: None,
         prefix: None,
+        protocol: None,
         name: Some(keyed("id")),
         handler: Some(keyed("run")),
         runs: None,
@@ -136,12 +139,16 @@ fn placed(place: Place) -> (Option<ClaimOn>, Option<String>) {
 fn send(member: &str, path: &[&str], place: Place, name: OpName, payload: u32) -> LibraryClaim {
     let (on, of) = placed(place);
     LibraryClaim::Op {
+        form: None,
+        protocol: None,
+        when: None,
+        returns: None,
         op: LibraryOp::Send,
         member: Some(member.into()),
         path: path.iter().map(|hop| hop.to_string()).collect(),
         on,
         of,
-        name: Some(name),
+        name: Some(Box::new(name)),
         payload: Some(slot(payload)),
         handler: None,
         ack: None,
@@ -185,7 +192,7 @@ fn the_scanner_structs_round_trip_through_the_real_sidecar() {
     fixture(&repo);
     let sidecar = real_sidecar(&repo);
 
-    let bound = |bound| OpName::Bound { bound };
+    let bound = OpName::bound;
     let checks = vec![
         check(
             "job",
@@ -218,6 +225,7 @@ fn the_scanner_structs_round_trip_through_the_real_sidecar() {
             "channel",
             "export",
             LibraryClaim::Scope {
+                form: None,
                 member: "channel".into(),
                 name: Some(slot(0)),
                 path: vec![],
@@ -230,6 +238,8 @@ fn the_scanner_structs_round_trip_through_the_real_sidecar() {
                 yields: None,
                 mounts: None,
                 collects: None,
+                merges: None,
+                passes: false,
             },
         ),
         check(
@@ -272,12 +282,16 @@ fn the_scanner_structs_round_trip_through_the_real_sidecar() {
             "both",
             "export",
             LibraryClaim::Op {
+                form: None,
+                protocol: None,
+                when: None,
+                returns: None,
                 op: LibraryOp::Send,
                 member: Some("trigger".into()),
                 path: vec!["tasks".into()],
                 on: Some(ClaimOn::Both),
                 of: Some("instance:job".into()),
-                name: Some(OpName::Slot(slot(0))),
+                name: Some(Box::new(OpName::Slot(slot(0)))),
                 payload: Some(slot(1)),
                 handler: None,
                 ack: None,
@@ -297,7 +311,7 @@ fn the_scanner_structs_round_trip_through_the_real_sidecar() {
         ),
     ];
     let answer = sidecar
-        .verify_library_claims(&repo, &checks)
+        .verify_library_claims(&repo, None, &checks)
         .expect("the sidecar answers");
     assert_eq!(
         verdicts(&answer.verdicts),
@@ -324,7 +338,7 @@ fn the_scanner_structs_round_trip_through_the_real_sidecar() {
     // name ambiguous, so the maker builds no instance its sends can be read on.
     let unlabelled = vec![check("job", "export", job(&[])), checks[1].clone()];
     let answer = sidecar
-        .verify_library_claims(&repo, &unlabelled)
+        .verify_library_claims(&repo, None, &unlabelled)
         .expect("the sidecar answers");
     assert_eq!(
         verdicts(&answer.verdicts),

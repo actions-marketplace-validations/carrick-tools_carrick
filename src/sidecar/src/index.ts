@@ -17,6 +17,8 @@
  *   `progress` frames as it finishes units of work (writeProgress).
  */
 
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { parseRequest } from './validators.js';
@@ -25,8 +27,17 @@ import { TypeBundler } from './bundler.js';
 import { TypeInferrer } from './type-inferrer.js';
 import { DefinitionResolver } from './definition-resolver.js';
 import {
+  answerThroughStops,
+  answerThroughStopsAsync,
+  COMPILER_STOPPED,
+  CompilerStoppedError,
+  compilerStopped,
+} from './compiler-process.js';
+import {
   captureStub,
+  warmCapture,
   findDisqualifyingTopTypes,
+  forgetInstalledPackageExports,
   jsonWireDeclarations,
   runCheck,
 } from './capture/index.js';
@@ -36,6 +47,9 @@ import { readServerLabels } from './server-labels.js';
 import { PROGRESS_INTERVAL_MS, atMostEvery } from './progress.js';
 import { mergeInferTimings } from './infer-timing.js';
 import { addProgramFiles, listProgramFiles } from './program-files.js';
+import { changedFileRefusals, setChangedTexts } from './changed-files.js';
+import { writeShadow } from './held-shadow.js';
+import { findSite } from './site-find.js';
 import {
   type AnswerKey,
   type KeptAnswer,
@@ -44,13 +58,13 @@ import {
   keepable,
   programDifference,
   programRecord,
-  rebuildProgram,
   readEntry,
   requestDigest,
   writeEntry,
 } from './infer-cache.js';
 import { writePositionRows } from './position-rows.js';
 import { findImplementations } from './implementations.js';
+import { importGraphOf, mergeGraphs, reach, serialiseGraph } from './affected-set.js';
 import type {
   BundleResult,
   RetypeOutcome,
@@ -59,18 +73,28 @@ import type {
   InitResponse,
   BundleResponse,
   CaptureV2Response,
+  WarmCaptureResponse,
   CheckV2Response,
   InferResponse,
   ResolveDefinitionsResponse,
   RetypeCheckResponse,
+  RetypePrescreen,
+  RetypePrescreenResponse,
   VerifyClientSemanticsResponse,
   VerifyLibraryClaimsResponse,
   ListLibrarySurfaceResponse,
   HealthResponse,
   ShutdownResponse,
   ListProgramFilesResponse,
+  WriteShadowResponse,
+  FindSiteResponse,
+  ReachGraphResponse,
+  ReachResponse,
   AddProgramFilesResponse,
+  ApplyChangedFilesResponse,
   PositionRowsResponse,
+  ImplementationsAnswer,
+  ImplementationsQuery,
   ImplementationsResponse,
   ErrorResponse,
   ServerClaims,
@@ -109,6 +133,17 @@ interface ProjectComponents {
  * the service's files (carrick#1604).
  */
 let components = new Map<string, ProjectComponents>();
+
+/** The `add_program_files` requests since `init`: what the program holds that no tsconfig names. */
+let addedFiles: (SidecarRequest & { action: 'add_program_files' })[] = [];
+
+/** Drop every program of a compiler that is gone, and put back the files earlier requests added. */
+function rebuildPrograms(): void {
+  projectLoader?.releaseAllProjects();
+  components = new Map();
+  forgetInstalledPackageExports();
+  for (const request of addedFiles) handleAddProgramFiles(request);
+}
 
 /**
  * Reads a capture stub's own declaration tree and nothing of the init'd
@@ -247,6 +282,7 @@ function handleInit(request: SidecarRequest & { action: 'init' }): InitResponse 
       scanRoot: request.scan_root,
       tsconfigSnapshot: request.tsconfig_snapshot,
       pinnedDependencies: request.pinned_dependencies,
+      workspaceSource: request.workspace_source,
     });
 
     const result = projectLoader.load();
@@ -357,6 +393,8 @@ function handleCaptureV2(request: SidecarRequest & { action: 'capture_v2' }): Ca
       outDir: request.out_dir,
       tsconfigPath: request.tsconfig_path,
       scanRoot: request.scan_root,
+      backfillTexts: request.backfill_texts,
+      backfillOutDir: request.backfill_out_dir,
       onProgress: (phase, message) => {
         if (phase === stage) return withinStage(phase, message);
         stage = phase;
@@ -381,6 +419,32 @@ function handleCaptureV2(request: SidecarRequest & { action: 'capture_v2' }): Ca
 }
 
 /**
+ * Handle the 'warm_capture' action: read the files a capture of this service
+ * will be built from, so the `capture_v2` asked next of this process does not.
+ */
+function handleWarmCapture(request: SidecarRequest & { action: 'warm_capture' }): WarmCaptureResponse {
+  try {
+    const startTime = performance.now();
+    const warmed = warmCapture({
+      repoRoot: request.repo_root,
+      tsconfigPath: request.tsconfig_path,
+      scanRoot: request.scan_root,
+      files: request.files,
+    });
+    log(
+      `warm_capture kept ${warmed.kept} file(s) in ${Math.round(performance.now() - startTime)}ms` +
+        (warmed.skipped ? ` (${warmed.skipped})` : '')
+    );
+    return { request_id: request.request_id, status: 'success', ...warmed };
+  } catch (err) {
+    // Nothing depends on it: the capture reads its own files.
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`warm_capture failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
  * Handle the 'check_v2' action - v2 "tsc as judge" compatibility check.
  *
  * Async by necessity: the vendored pnpm install can exceed the Rust client's
@@ -399,17 +463,25 @@ async function handleCheckV2Async(
   keepalive.unref();
   try {
     log(`check_v2: ${request.stubs.length} stub(s), ${request.pairs.length} pair(s)`);
-    const result = await runCheck(
-      {
-        stubs: request.stubs,
-        pairs: request.pairs,
-        workspaceRoot: request.workspace_root,
-        cleanup: request.keep_workspace !== true,
+    const result = await answerThroughStopsAsync({
+      answer: () =>
+        runCheck(
+          {
+            stubs: request.stubs,
+            pairs: request.pairs,
+            workspaceRoot: request.workspace_root,
+            cleanup: request.keep_workspace !== true,
+          },
+          (p) => {
+            phase = p;
+          }
+        ),
+      rebuild: rebuildPrograms,
+      failed: (reason) => {
+        throw new CompilerStoppedError(reason);
       },
-      (p) => {
-        phase = p;
-      }
-    );
+      log: logError,
+    });
     clearInterval(keepalive);
     const response: CheckV2Response = {
       request_id: request.request_id,
@@ -426,6 +498,7 @@ async function handleCheckV2Async(
       request_id: request.request_id,
       status: 'error',
       errors: [error],
+      ...(err instanceof CompilerStoppedError ? { code: COMPILER_STOPPED } : {}),
     });
   }
 }
@@ -459,8 +532,10 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
           : `${done} of ${request.requests.length}, unwidened reading step ${readingSteps}`
       )
     );
-    const results = [...groups].map(
-      ([key, items]) => {
+    const inferAll = () => {
+      done = 0;
+      readingSteps = 0;
+      return [...groups].map(([key, items]) => {
         const built = projectComponents(key);
         return built.typeInferrer.infer(
           items,
@@ -474,10 +549,12 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
           () => {
             readingSteps += 1;
             report();
-          }
+          },
+          request.framework_packages
         );
-      }
-    );
+      });
+    };
+    const results = inferAll();
     const result =
       results.length === 1
         ? results[0]
@@ -548,11 +625,10 @@ function inferAnswerKey(
 /**
  * carrick#2843: the kept answer for `key` when every program it was read in
  * is, built again now, the same program. Each is built from its tsconfig and
- * given the roots the kept one had, in order, and rebuilt once more when the
- * kept one had been, so a match leaves the program the inference would have
- * left. A program that does not match is dropped
- * again, so the inference that follows builds it as it would have with no
- * cache.
+ * given the roots the kept one had, in order. A rebuild does not change a
+ * program's roots (carrick#3146), so a match leaves the program the inference
+ * would have left. A program that does not match is dropped again, so the
+ * inference that follows builds it as it would have with no cache.
  */
 function servedAnswer(key: AnswerKey): KeptAnswer | undefined {
   const entry = readEntry(key);
@@ -576,14 +652,7 @@ function servedAnswer(key: AnswerKey): KeptAnswer | undefined {
       same = false;
     });
     if (!same) break;
-    let now = programRecord(kept.key, project);
-    if (now.roots.length < kept.roots.length) {
-      // The inference's own rewrites rebuilt the program after its first
-      // build, and a rebuild names every file the first one reached as a
-      // root. Rebuilt once more here, it names the same.
-      rebuildProgram(project);
-      now = programRecord(kept.key, project);
-    }
+    const now = programRecord(kept.key, project);
     const difference = programDifference(kept, now);
     if (difference) {
       same = false;
@@ -599,7 +668,7 @@ function servedAnswer(key: AnswerKey): KeptAnswer | undefined {
 
 /** carrick#2843: keep `answer` for `key`, with the programs it was read in as they stand. */
 function keepAnswer(key: AnswerKey, programKeys: string[], answer: KeptAnswer): void {
-  if (!keepable(answer)) return;
+  if (!keepable(answer) || compilerStopped()) return;
   try {
     const loader = initializedLoader();
     writeEntry(
@@ -709,6 +778,42 @@ function handleRetypeCheck(
 }
 
 /**
+ * Handle the 'retype_prescreen' action - say, per consumer call, the reason
+ * the retype abstains for before any rewrite, read in the program the scan
+ * analysed (carrick#3132)
+ */
+function handleRetypePrescreen(
+  request: SidecarRequest & { action: 'retype_prescreen' }
+): RetypePrescreenResponse {
+  try {
+    const groups = byProject(
+      request.items.map((item, index) => ({ item, index })),
+      ({ item }) => item.file_path
+    );
+    const answers = new Array<Omit<RetypePrescreen, 'item_id'>>(request.items.length);
+    for (const [key, entries] of groups) {
+      projectComponents(key)
+        .retyper.prescreen(entries.map(({ item }) => item))
+        .forEach((answer, position) => {
+          answers[entries[position].index] = answer;
+        });
+    }
+    return {
+      request_id: request.request_id,
+      status: 'success',
+      prescreens: request.items.map((item, index) => ({
+        item_id: item.item_id,
+        ...answers[index],
+      })),
+    };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`Retype prescreen failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
  * How long one verify_client_semantics or verify_library_claims request may
  * spend before the checks it has not reached come back `unchecked` with reason
  * `budget`. The first request on a service may pay the program build, which
@@ -749,6 +854,25 @@ function handleVerifyClientSemantics(
 }
 
 /**
+ * A verifier over a program built from another service's tsconfig: its
+ * compiler options, none of its files (the `scripts` build kind), so the probe
+ * file is the only root. Nothing keeps the program; it is garbage once the
+ * request that asked for it has answered. Module resolution still goes through
+ * this process's loader, as the default program's does.
+ *
+ * @throws if the tsconfig cannot be read
+ */
+function probeOnlyVerifier(tsconfigPath: string): LibraryClaimsVerifier {
+  const loader = initializedLoader();
+  const configPath = path.resolve(loader.getRepoRoot(), tsconfigPath);
+  if (!fs.existsSync(configPath)) throw new Error(`tsconfig_path ${configPath} does not exist`);
+  return new LibraryClaimsVerifier(loader.scriptProjectFor(configPath), {
+    packageDirectoryOf: (file) => loader.packageDirectoryOf(file),
+    resolveModule: (name, from, options) => loader.resolveThroughGraph(name, from, options),
+  });
+}
+
+/**
  * Handle the 'verify_library_claims' action - check library claims of every
  * role against each package's own declarations (carrick#1616). One verdict
  * per check, in request order.
@@ -758,7 +882,11 @@ function handleVerifyLibraryClaims(
 ): VerifyLibraryClaimsResponse {
   const started = performance.now();
   try {
-    const { claimsVerifier } = projectComponents();
+    // A named tsconfig is judged in a probe-only program of its own options,
+    // built for this request and dropped with it (carrick#4472); the service's
+    // own program is not built for it.
+    const claimsVerifier =
+      request.tsconfig_path === undefined ? projectComponents().claimsVerifier : probeOnlyVerifier(request.tsconfig_path);
     // The verifier's budget starts now, and so does the scanner's wait.
     writeProgress(request.request_id, 'verify_library_claims', 'program ready');
     const fromDir = path.resolve(projectLoader!.getRepoRoot(), request.from_dir);
@@ -803,7 +931,7 @@ function handleListLibrarySurface(
       request.packages,
       request.max_entries ?? SURFACE_MAX_ENTRIES,
       request.exports ?? {},
-      { handlers: request.handlers, resultCandidates: request.result_candidates, maxHandlerMembers: request.max_handler_members }
+      { handlers: request.handlers, types: request.types, resultCandidates: request.result_candidates, maxHandlerMembers: request.max_handler_members, foreignMakerBudget: request.foreign_maker_budget }
     );
     return { request_id: request.request_id, status: 'success', surfaces, surface_sha256 };
   } catch (err) {
@@ -824,7 +952,11 @@ function handleResolveDefinitions(
   try {
     log(`Resolving ${request.aliases.length} type alias(es) from ${request.stub_dir}`);
 
-    const results = definitionResolver.resolveFromStub(request.stub_dir, request.aliases);
+    const results = definitionResolver.resolveFromStub(
+      request.stub_dir,
+      request.aliases,
+      request.graphql_types,
+    );
 
     return {
       request_id: request.request_id,
@@ -872,6 +1004,79 @@ function handleListProgramFiles(
 }
 
 /**
+ * Handle the 'write_shadow' action: write the service's program as the shadow
+ * tree a held-open compiler reads (held-shadow.ts). Builds the default
+ * project if the process has not, reads it, and changes nothing in the
+ * checkout.
+ */
+function handleWriteShadow(request: SidecarRequest & { action: 'write_shadow' }): WriteShadowResponse {
+  try {
+    const loader = initializedLoader();
+    const startTime = performance.now();
+    const result = writeShadow(loader, request.out_dir, request.graphql);
+    log(`Wrote the shadow of ${result.own_files.length} own file(s) in ${Math.round(performance.now() - startTime)}ms`);
+    return { request_id: request.request_id, status: 'success', ...result };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`Writing the shadow failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
+ * Handle the 'find_site' action: the capture's own site finder over the
+ * caller's two texts (site-find.ts). Reads no program and no disk.
+ */
+function handleFindSite(request: SidecarRequest & { action: 'find_site' }): FindSiteResponse {
+  try {
+    return { request_id: request.request_id, status: 'success', ...findSite(request) };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`Finding the site failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
+ * Handle the 'reach_graph' action - the import graph of every program the
+ * process has built, the default one and each owning project's (carrick#3100).
+ * A process that has built none builds the default one, so a replay can ask
+ * after `init` alone. Paths are relative to the scan root.
+ */
+function handleReachGraph(request: SidecarRequest & { action: 'reach_graph' }): ReachGraphResponse {
+  try {
+    const loader = initializedLoader();
+    const startTime = performance.now();
+    if (loader.builtProjects().length === 0) loader.getProject();
+    const root = loader.getScanRoot();
+    const graph = serialiseGraph(
+      mergeGraphs(loader.builtProjects().map((project) => importGraphOf(project.getProgram().compilerObject, root)))
+    );
+    log(`Read the import graph of ${graph.files.length} file(s) in ${Math.round(performance.now() - startTime)}ms`);
+    return { request_id: request.request_id, status: 'success', version: 1, graph };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`Reading the import graph failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
+ * Handle the 'reach' action - the files a set of edits can reach in a graph
+ * `reach_graph` wrote (carrick#3100). Reads no program.
+ */
+function handleReach(request: SidecarRequest & { action: 'reach' }): ReachResponse {
+  try {
+    const answer = reach(request.graph, request.changes);
+    return { request_id: request.request_id, status: 'success', ...answer };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`Reach failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
  * Handle the 'add_program_files' action - add the given files to the default
  * project's program in the given order, rebuilding it at most once
  * (carrick#2027). A file a referenced project owns is skipped, as an `infer`
@@ -901,6 +1106,50 @@ function handleAddProgramFiles(
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     logError(`Adding program files failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
+ * Handle the 'apply_changed_files' action - set a diff's changed files, which
+ * the caller has put on disk, in every program this process has built
+ * (changed-files.ts), so later requests answer as a process started on the
+ * changed tree would. A diff a text edit cannot express is refused whole and
+ * changes nothing; the caller then answers it with a cold process.
+ */
+function handleApplyChangedFiles(
+  request: SidecarRequest & { action: 'apply_changed_files' }
+): ApplyChangedFilesResponse {
+  try {
+    const loader = initializedLoader();
+    const refused = changedFileRefusals(request.files, loader.getRepoRoot(), loader.resolvesThroughModuleGraph());
+    if (refused.length > 0) {
+      log(`Changed files refused: ${refused.map((r) => `${r.path} (${r.reason})`).join(', ')}`);
+      return { request_id: request.request_id, status: 'success', applied: false, refused };
+    }
+    const files = request.files.map((file) => path.resolve(loader.getRepoRoot(), file.path));
+    const result = setChangedTexts(loader.builtProjects(), files);
+    // Everything built over the old programs is built again over the new ones,
+    // as a cold process builds it.
+    components = new Map();
+    forgetInstalledPackageExports();
+    log(`program rebuilt in ${result.rebuiltMs} ms after ${result.files} files`);
+    return {
+      request_id: request.request_id,
+      status: 'success',
+      applied: true,
+      files: result.files,
+      programs: result.programs,
+      rebuilt_ms: result.rebuiltMs,
+    };
+  } catch (err) {
+    // A file read or set failed part way: no built program can be trusted.
+    // Drop them all, so the next request builds each from disk as a cold
+    // process would.
+    projectLoader?.releaseAllProjects();
+    components = new Map();
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`Applying changed files failed: ${error}`);
     return { request_id: request.request_id, status: 'error', errors: [error] };
   }
 }
@@ -948,6 +1197,13 @@ function handlePositionRows(
 ): PositionRowsResponse {
   try {
     const loader = initializedLoader();
+    if (request.program_files) {
+      const programFiles = new Set(request.program_files);
+      const outside = request.files.find((file) => !programFiles.has(file));
+      if (outside !== undefined) {
+        throw new Error(`program_files does not list the walked file ${outside}`);
+      }
+    }
     // Built over programs the walk releases; nothing may read them after it.
     components = new Map();
     let done = 0;
@@ -957,6 +1213,8 @@ function handlePositionRows(
     const result = writePositionRows({
       loader,
       files: request.files,
+      programFiles: request.program_files,
+      onProgramFileSkipped: (file, reason) => logWarn(`position_rows program_files: skipped ${file}: ${reason}`),
       scanRoot: request.scan_root,
       outPath: request.out_path,
       service: request.service,
@@ -967,7 +1225,8 @@ function handlePositionRows(
     });
     log(
       `Position rows: ${result.rows} row(s) over ${result.files} file(s), ` +
-        `${result.bytes} byte(s), load ${result.load_ms}ms, walk ${result.walk_ms}ms`
+        `${result.bytes} byte(s), load ${result.load_ms}ms, walk ${result.walk_ms}ms` +
+        (result.program_files_skipped > 0 ? `, ${result.program_files_skipped} program file(s) skipped` : '')
     );
     return { request_id: request.request_id, status: 'success', result };
   } catch (err) {
@@ -999,7 +1258,7 @@ function handleShutdown(request: SidecarRequest & { action: 'shutdown' }): Shutd
   // Schedule exit after response is sent
   setImmediate(() => {
     log('Exiting');
-    process.exit(0);
+    exitAfterDrain(0);
   });
 
   return {
@@ -1023,12 +1282,16 @@ function handleRequest(request: SidecarRequest): SidecarResponse {
       return handleBundle(request);
     case 'capture_v2':
       return handleCaptureV2(request);
+    case 'warm_capture':
+      return handleWarmCapture(request);
     case 'infer':
       return handleInfer(request);
     case 'resolve_definitions':
       return handleResolveDefinitions(request);
     case 'retype_check':
       return handleRetypeCheck(request);
+    case 'retype_prescreen':
+      return handleRetypePrescreen(request);
     case 'verify_client_semantics':
       return handleVerifyClientSemantics(request);
     case 'verify_library_claims':
@@ -1037,6 +1300,16 @@ function handleRequest(request: SidecarRequest): SidecarResponse {
       return handleListLibrarySurface(request);
     case 'list_program_files':
       return handleListProgramFiles(request);
+    case 'write_shadow':
+      return handleWriteShadow(request);
+    case 'find_site':
+      return handleFindSite(request);
+    case 'reach_graph':
+      return handleReachGraph(request);
+    case 'reach':
+      return handleReach(request);
+    case 'apply_changed_files':
+      return handleApplyChangedFiles(request);
     case 'add_program_files':
       return handleAddProgramFiles(request);
     case 'position_rows':
@@ -1055,6 +1328,23 @@ function handleRequest(request: SidecarRequest): SidecarResponse {
         errors: [`Unknown action: ${(request as { action: string }).action}`],
       } as ErrorResponse;
   }
+}
+
+/**
+ * Exit once every byte already written to stdout has left this process.
+ * `process.exit` drops what a pipe has not taken yet, and a pipe takes 64 KiB
+ * at a time, so an answer larger than that was cut mid-frame. An empty write
+ * is queued behind every earlier one; its callback runs when they are done
+ * (or failed, when the reader is gone). The timer bounds the wait on a reader
+ * that is alive but never reads.
+ */
+const DRAIN_LIMIT_MS = 10000;
+let exiting = false;
+function exitAfterDrain(code: number): void {
+  if (exiting) return;
+  exiting = true;
+  setTimeout(() => process.exit(code), DRAIN_LIMIT_MS).unref();
+  process.stdout.write('', () => process.exit(code));
 }
 
 // ===========================================================================
@@ -1106,6 +1396,10 @@ function log(message: string): void {
   console.error(`[sidecar] ${message}`);
 }
 
+function logWarn(message: string): void {
+  console.error(`[sidecar:warn] ${message}`);
+}
+
 function logError(message: string): void {
   console.error(`[sidecar:error] ${message}`);
 }
@@ -1150,9 +1444,17 @@ function processLine(line: string): void {
     return;
   }
 
-  // Handle request
-  const response = handleRequest(parseResult.request);
-  writeResponse(response);
+  const request = parseResult.request;
+  if (request.action === 'init') addedFiles = [];
+  writeResponse(
+    answerThroughStops<SidecarResponse>({
+      answer: () => handleRequest(request),
+      rebuild: rebuildPrograms,
+      failed: (reason) => ({ request_id: request.request_id, status: 'error', errors: [reason], code: COMPILER_STOPPED }),
+      log: logError,
+    })
+  );
+  if (request.action === 'add_program_files') addedFiles.push(request);
 }
 
 /** How often the sidecar looks for the process that started it. */
@@ -1176,7 +1478,7 @@ function exitWhenParentIsGone(): void {
   setInterval(() => {
     if (process.ppid !== startedBy) {
       log(`parent ${startedBy} is gone, exiting`);
-      process.exit(0);
+      exitAfterDrain(0);
     }
   }, PARENT_CHECK_MS).unref();
 }
@@ -1197,7 +1499,7 @@ function main(): void {
 
   rl.on('close', () => {
     log('stdin closed, exiting');
-    process.exit(0);
+    exitAfterDrain(0);
   });
 
   exitWhenParentIsGone();
@@ -1205,12 +1507,12 @@ function main(): void {
   // Handle process signals
   process.on('SIGINT', () => {
     log('SIGINT received, exiting');
-    process.exit(0);
+    exitAfterDrain(0);
   });
 
   process.on('SIGTERM', () => {
     log('SIGTERM received, exiting');
-    process.exit(0);
+    exitAfterDrain(0);
   });
 
   // Fail fast on uncaught errors. Continuing after one means serving later
@@ -1221,7 +1523,7 @@ function main(): void {
   process.on('uncaughtException', (err) => {
     logError(`Uncaught exception (exiting): ${err.message}`);
     logError(err.stack || '');
-    process.exit(1);
+    exitAfterDrain(1);
   });
 
   process.on('unhandledRejection', (reason) => {
@@ -1238,7 +1540,7 @@ function main(): void {
       }
     }
     logError(`Unhandled rejection (exiting): ${detail}`);
-    process.exit(1);
+    exitAfterDrain(1);
   });
 }
 

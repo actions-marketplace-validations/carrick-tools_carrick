@@ -18,8 +18,7 @@
 // ahead?", and deletes nothing until it has a typed answer: the folder's name
 // for `remove`, the word `uninstall` for `uninstall`, as the dashboard's
 // project delete asks for the slug. Without a terminal the answer is
-// `--confirm <answer>`, never `--yes`: to `init`, `--yes` means "take the
-// proposal", and an agent adds it by reflex.
+// `--confirm <answer>`, never `--yes`: an agent adds `--yes` by reflex.
 //
 // Every step here is the inverse of a writer in this folder, and each pair
 // lives in one file so the two cannot drift: `mergeCarrickHooks` /
@@ -27,7 +26,7 @@
 // `removeTaskSkills` in `task-skills.ts`, `mergeServerEntry` /
 // `removeServerEntry` and `connectMcpClients` / `disconnectMcpClients` in
 // `mcp.ts`, `ensureInstallId` / `removeInstallId` in `install-id.ts`,
-// `writeProposal` / the `.carrick` removal below, `saveCredential` /
+// `ensureIndexDir` / the `.carrick` removal below, `saveCredential` /
 // `removeCredential` in `../auth/credentials.ts`. The list each command prints
 // is made by the read half of the same pairs (`recordedRepoCopy`,
 // `inspectTaskSkills`, `withoutOurExclusions`, `inspectMcpClients`), and the
@@ -52,13 +51,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { removeCredential, credentialPath } from "../auth/credentials.ts";
+import { singleQuoted } from "../fs-util.ts";
 import { installIdPath, removeInstallId } from "./install-id.ts";
+import { telemetryPath } from "../hook/usage.ts";
 import { removeSessions, sessionRecords, sessionsDir } from "../hook/reuse.ts";
 import { disconnectMcpClients, inspectMcpClients, type McpRemoval } from "./mcp.ts";
 import { repoRoots } from "./repos.ts";
 import { removeCarrickHooks, SETTINGS_FILES } from "./settings.ts";
+import { removeLauncher } from "./launcher.ts";
 import { CODEX_HOOKS_FILE, isEmptyHooksDocument, readHooksFile, uninstallCodexHooks } from "./codex.ts";
-import { AGENTS_FILE, hasAgentsSection, removeAgentsSection } from "./agents-section.ts";
+import { AGENTS_FILE, CLAUDE_FILE, hasAgentsSection, hasClaudeSection, removeAgentsSection, removeClaudeSection } from "./agents-section.ts";
 import { inspectTaskSkills, removeTaskSkills, SKILL_ROOTS, skillRootLink } from "./task-skills.ts";
 import { noticeFile, removeNotice } from "./outdated.ts";
 import { readWorkspaceFile, removeSelection, withoutOurExclusions, WORKSPACE_FILE } from "./workspace-file.ts";
@@ -287,8 +289,8 @@ export function folderName(workspace: string): string {
 }
 
 /** A word as it would be typed in a shell, quoted only where it has to be. */
-function typed(word: string): string {
-  return /^[\w.@%+=:,/-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
+export function typed(word: string): string {
+  return /^[\w.@%+=:,/-]+$/.test(word) ? word : singleQuoted(word);
 }
 
 /**
@@ -311,6 +313,8 @@ export type FolderPlan = {
   skills: string[];
   /** Our "Carrick check" section in AGENTS.md is there (carrick#2828). */
   agents: boolean;
+  /** Our block is in the folder's CLAUDE.md too; the file is the team's and stays (carrick#3515). */
+  claude: boolean;
   /** The names init added to the exclude list; `file` where they are all it holds. */
   selection: { names: string[]; file: boolean } | null;
   carrick: boolean;
@@ -326,6 +330,7 @@ export function folderPlan(workspace: string): FolderPlan {
     codex: null,
     skills: [],
     agents: false,
+    claude: false,
     selection: null,
     carrick: false,
     leaves: [],
@@ -388,6 +393,7 @@ export function folderPlan(workspace: string): FolderPlan {
   }
 
   plan.agents = hasAgentsSection(workspace);
+  plan.claude = hasClaudeSection(workspace);
 
   // The repo selection, which is the one thing init writes into a file a user
   // can also write to (carrick#1344). Only the names init put in the exclude
@@ -417,6 +423,7 @@ export function folderLines(plan: FolderPlan): string[] {
   if (plan.codex === "entries") lines.push(`Carrick's hook entries in ${CODEX_HOOKS_FILE}`);
   if (plan.skills.length > 0) lines.push(`${plan.skills.length} task skill file(s) in ${SKILL_ROOTS.join(" and ")}`);
   if (plan.agents) lines.push(`The "Carrick check" section in ${AGENTS_FILE}`);
+  if (plan.claude) lines.push(`The "Carrick check" section in ${CLAUDE_FILE}`);
   if (plan.selection !== null) {
     lines.push(
       plan.selection.file
@@ -424,7 +431,7 @@ export function folderLines(plan: FolderPlan): string[] {
         : `${plan.selection.names.join(", ")} from the exclude list in ${WORKSPACE_FILE}`,
     );
   }
-  if (plan.carrick) lines.push(".carrick, with the proposal and the index in it");
+  if (plan.carrick) lines.push(".carrick, with the index in it");
   return lines;
 }
 
@@ -466,6 +473,8 @@ function removeFolder(plan: FolderPlan, out: InitOutput): void {
       out.refuse(`Could not read ${relative}: ${(error as Error).message}. Remove the carrick hook entries there by hand.`);
     }
   }
+  // The launcher those entries called goes with them (carrick#4759).
+  if (plan.settings.length > 0) removeLauncher(path.join(workspace, ".claude"));
 
   // Codex's half of the same pair. Unlike a settings file, this one exists
   // because init wrote it, so a file left holding no hooks at all goes with the
@@ -513,6 +522,16 @@ function removeFolder(plan: FolderPlan, out: InitOutput): void {
     }
   }
 
+  if (plan.claude) {
+    try {
+      if (removeClaudeSection(workspace) !== null) {
+        out.done(`The "Carrick check" section removed from ${CLAUDE_FILE}; the file is yours and was left`);
+      }
+    } catch (error) {
+      out.refuse(`Could not edit ${CLAUDE_FILE}: ${(error as Error).message}. Remove the "Carrick check" section there by hand.`);
+    }
+  }
+
   if (plan.selection !== null) {
     try {
       const selection = removeSelection(workspace);
@@ -532,7 +551,7 @@ function removeFolder(plan: FolderPlan, out: InitOutput): void {
     const carrick = path.join(workspace, ".carrick");
     try {
       fs.rmSync(carrick, { recursive: true, force: true });
-      out.done(".carrick removed, with the proposal and the index in it");
+      out.done(".carrick removed, with the index in it");
     } catch (error) {
       out.refuse(`Could not remove ${carrick}: ${(error as Error).message}`);
     }
@@ -549,6 +568,8 @@ export type MachinePlan = {
   sessions: number;
   notice: boolean;
   installId: boolean;
+  /** The usage counts setting, `~/.carrick/telemetry`. */
+  telemetry: boolean;
   /** The credential file, where this run deletes it. */
   credential: string | null;
   /** What stays, and why. */
@@ -561,6 +582,7 @@ export function machinePlan(keepLogin: boolean): MachinePlan {
     sessions: sessionRecords(),
     notice: fs.existsSync(noticeFile()),
     installId: fs.existsSync(installIdPath()),
+    telemetry: fs.existsSync(telemetryPath()),
     credential: null,
     leaves: [],
   };
@@ -591,6 +613,7 @@ export function machineLines(plan: MachinePlan): string[] {
   if (plan.sessions > 0) lines.push(`${plan.sessions} session record(s) in ${tilde(sessionsDir())}`);
   if (plan.notice) lines.push(`The refresh notice's last-shown date, in ${tilde(noticeFile())}`);
   if (plan.installId) lines.push(`This machine's install id, in ${tilde(installIdPath())}`);
+  if (plan.telemetry) lines.push(`This machine's usage counts setting, in ${tilde(telemetryPath())}`);
   if (plan.credential !== null) {
     lines.push(`The saved credential, in ${tilde(plan.credential)}, which signs this machine out`);
   }
@@ -605,9 +628,9 @@ function removeMachine(plan: MachinePlan, out: InitOutput): void {
     for (const line of warn) out.warn(line);
   }
 
-  // Before the install id, so the directory both live in can go with it: what
-  // the Stop hook speaks from is a scratch record of conversations that have
-  // ended, and it is no more use than the hook entry that fed it
+  // Before the install id, so the directory both live in can go with it: the
+  // hooks' session records are scratch records of conversations that have
+  // ended, and they are no more use than the hook entries that fed them
   // (carrick#1330).
   if (plan.sessions > 0) {
     const sessions = removeSessions();
@@ -627,6 +650,16 @@ function removeMachine(plan: MachinePlan, out: InitOutput): void {
       if (removeInstallId()) out.done("This machine's install id removed");
     } catch (error) {
       out.refuse(`${(error as Error).message}. Delete ${installIdPath()} by hand.`);
+    }
+  }
+
+  // Beside the id it was counted under, and for the same reason.
+  if (plan.telemetry) {
+    try {
+      fs.rmSync(telemetryPath(), { force: true });
+      out.done("The usage counts setting removed");
+    } catch (error) {
+      out.refuse(`${(error as Error).message}. Delete ${telemetryPath()} by hand.`);
     }
   }
 

@@ -7,13 +7,15 @@
 // no postinstall, no download — which is why `npm install --ignore-scripts`
 // still produces a working `carrick`.
 //
-// The sidecar goes the other way round: it is TypeScript, it is the same on
-// every platform, and it needs `ts-morph` and `zod` resolvable from where it
-// sits. So it ships in THIS package, beside `node_modules/`, and the binary is
-// told where it is with CARRICK_SIDECAR_DIR (src/main.rs reads it first).
+// The compiler engine goes the other way round: it is one JavaScript bundle,
+// the same on every platform, and it needs only TypeScript 7 (`typescript-native`,
+// with this platform's executable) and `pnpm` resolvable from where it sits. So
+// it ships in THIS package as `sidecar/`, beside `node_modules/`, and the
+// binary is told where it is with CARRICK_SIDECAR_DIR (src/main.rs reads it
+// first).
 
 import { spawnSync } from "node:child_process";
-import fs from "node:fs";
+import { defaultExists } from "./fs-util.ts";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -67,14 +69,6 @@ function defaultResolveManifest(specifier: string): string {
   // Resolved from this file, so the lookup follows the install that owns this
   // copy of the package rather than the caller's cwd.
   return createRequire(import.meta.url).resolve(specifier);
-}
-
-function defaultExists(target: string): boolean {
-  try {
-    return fs.existsSync(target);
-  } catch {
-    return false;
-  }
 }
 
 /** The one variable that points this package at a scanner binary of your own. */

@@ -1,13 +1,16 @@
 /** Deno owns module resolution; both compiler frontends consume its graph. */
 import ts from 'typescript';
 import * as fs from 'node:fs';
+import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { sidecarCompilerOptions } from './compiler-options.js';
 import { rewriteSpecifiers } from './specifiers.js';
 import { WriteGuard } from './guarded-fs.js';
+import { toolEnv } from './tool-env.js';
+import { realOf, sidecarInstallDir, untrustedTree, type ReadBound } from './checkout.js';
 
 interface Config {
   workspace?: string[];
@@ -66,6 +69,46 @@ function jsrPackageName(specifier: string): string | undefined {
   return `${scope}/${name.split('@')[0]}`;
 }
 
+/**
+ * Each bare name in `compilerOptions.types` as Deno resolves it from the
+ * service folder: its import map and the workspace's, a root `scopes` entry for
+ * the folder, its package.json, the longest `prefix/` key. Deno is asked once,
+ * from the service folder with its config, and nothing is written there. A
+ * name Deno cannot resolve is kept as written, so the graph reports it.
+ */
+function resolveTypeRoots(types: string[], configPath: string, serviceRoot: string): string[] {
+  const bare = types.filter(spec => !/^[a-z][a-z0-9+.-]*:/i.test(spec));
+  if (!bare.length) return types;
+  let resolved: Record<string, string | null> = {};
+  try {
+    // Deno runs from the folder's real path, so the config is named by its
+    // real path too, or a tree reached through a link finds no import map; the
+    // answer is put back under the path the engine was given.
+    const out = runDeno(['eval', '--config', realpathSync(configPath), '--node-modules-dir=none',
+      'const r = {}; for (const s of JSON.parse(Deno.args[0])) { try { r[s] = import.meta.resolve(s); } catch { r[s] = null; } } console.log(JSON.stringify(r));',
+      '--', JSON.stringify(bare)], realpathSync(serviceRoot));
+    resolved = JSON.parse(out.trim().split('\n').pop() ?? '{}') as Record<string, string | null>;
+  } catch { /* each name stays as written */ }
+  const link = linkPrefix(serviceRoot);
+  return types.map(spec => {
+    const url = resolved[spec];
+    if (!url) return spec;
+    if (!link || !url.startsWith('file:')) return url;
+    const file = fileURLToPath(url);
+    return file.startsWith(link.real + path.sep) ? pathToFileURL(link.given + file.slice(link.real.length)).href : url;
+  });
+}
+
+/** Where a folder reached through a link differs from its real path: the leading parts that differ, as given and as real. */
+function linkPrefix(folder: string): { given: string; real: string } | undefined {
+  const given = path.resolve(folder).split(path.sep);
+  const real = realpathSync(folder).split(path.sep);
+  let tail = 0;
+  while (tail < given.length && tail < real.length && given[given.length - 1 - tail] === real[real.length - 1 - tail]) tail++;
+  const base = (parts: string[]) => parts.slice(0, parts.length - tail).join(path.sep);
+  return base(given) === base(real) ? undefined : { given: base(given), real: base(real) };
+}
+
 /** Explicit TS configs keep their existing behaviour, including mixed repos. */
 export function findDenoConfig(repoRoot: string, explicit?: string): DenoConfig | undefined {
   if (explicit && !/^deno\.jsonc?$/.test(path.basename(explicit))) return undefined;
@@ -105,15 +148,55 @@ export function findDenoConfig(repoRoot: string, explicit?: string): DenoConfig 
   };
 }
 
+/**
+ * `--frozen` when a `deno.lock` covers the project (the workspace root's, which
+ * members share, or the service folder's own): the scan reads it and never
+ * rewrites it. With none, `--frozen` refuses to create one and `deno info`
+ * fails on any `npm:` import, so the graph is read with `--no-lock`: no
+ * lockfile is read or written. The install step makes the same choice
+ * (scripts/install-scanned-deps.sh, deno_has_lockfile).
+ */
+export function denoLockFlag(workspaceRoot: string, serviceRoot: string): '--frozen' | '--no-lock' {
+  for (const dir of [workspaceRoot, serviceRoot]) {
+    if (fs.existsSync(path.join(dir, 'deno.lock'))) return '--frozen';
+  }
+  return '--no-lock';
+}
+
 function runDeno(args: string[], cwd: string): string {
   try {
     return execFileSync('deno', args, {
       cwd, encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, DENO_NO_UPDATE_CHECK: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'], env: toolEnv({ DENO_NO_UPDATE_CHECK: '1' }),
     });
   } catch (err) {
     const detail = err as { stderr?: string; message?: string };
     throw new Error(`Deno type preparation failed. Install Deno on PATH and prepare the project's dependencies without lifecycle scripts before scanning. ${detail.stderr || detail.message}`);
+  }
+}
+
+/**
+ * The npm package directories an untrusted scan may read (carrick#4076): the
+ * real path of each package's `localPath`, kept only when strictly beneath the
+ * real npm cache. No cache, no roots; a package that resolves anywhere else
+ * (the cache itself, a link out of it) is dropped.
+ */
+export function npmReadRoots(packages: Record<string, { localPath?: string }>, npmCache: string | undefined): string[] {
+  if (!npmCache) return [];
+  const cache = realOf(npmCache);
+  const prefix = cache.endsWith(path.sep) ? cache : cache + path.sep;
+  const roots = Object.values(packages).flatMap(pkg => pkg.localPath ? [realOf(pkg.localPath)] : []);
+  return [...new Set(roots.filter(root => root.startsWith(prefix) && root !== cache))];
+}
+
+/** The npm cache Deno itself uses, asked from the engine's install directory
+ * with no configuration, so nothing in the scanned tree can move it. */
+function denoNpmCache(): string | undefined {
+  try {
+    const info = JSON.parse(runDeno(['info', '--json', '--no-config'], sidecarInstallDir())) as { npmCache?: unknown };
+    return typeof info.npmCache === 'string' && info.npmCache !== '' ? info.npmCache : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -130,18 +213,53 @@ export class DenoProject {
   private readonly edges = new Map<string, Map<string, Resolution>>();
   private readonly redirects: Record<string, string>;
   private readonly npmPackages: Record<string, NpmPackage>;
+  /** The package table indexed once (it never changes after construction), in
+   * `Object.values` order: every package, those of one name, and the first
+   * package at each cache directory with its place in that order. Host calls
+   * run per file lookup of every program build, so none scans the table. */
+  private readonly allPackages: NpmPackage[];
+  private readonly packagesByName = new Map<string, NpmPackage[]>();
+  private readonly packagesByDirectory = new Map<string, { pkg: NpmPackage; order: number }>();
   private readonly externalNames = new Map<string, string>();
+  /** Under CARRICK_UNTRUSTED_TREE, the npm package directories this graph
+   * resolved (`npmReadRoots`); empty otherwise. */
+  readonly readRoots: string[];
+  private bound: ReadBound | undefined;
+  /** Positive answers of the recorded-edge and npm branches, kept for the
+   * project's life (resolver-cache): every program rebuild asks again for each
+   * import of each file, and the answers depend only on the key. Misses are
+   * not kept, so a file added later still resolves, and the read bound is
+   * applied after the lookup, so it is never cached. */
+  private readonly answers = new Map<string, ts.ResolvedModule>();
+  private readonly optionKeys = new WeakMap<ts.CompilerOptions, string>();
 
   constructor(readonly config: DenoConfig, readonly repoRoot: string) {
-    const cache = path.join(config.workspaceRoot, '.carrick', 'deno', createHash('sha256').update(path.resolve(repoRoot)).digest('hex').slice(0, 16));
+    // Named from where the service sits in its workspace, never from the
+    // checkout's absolute path: the name reaches the relocated declarations,
+    // so the same tree at two paths must name its folder alike (cloud#2928).
+    const place = path.relative(config.workspaceRoot, path.resolve(repoRoot)).split(path.sep).join('/') || '.';
+    const cache = path.join(config.workspaceRoot, '.carrick', 'deno', createHash('sha256').update(place).digest('hex').slice(0, 16));
     this.cacheDir = cache;
-    // The graph root lives within the service so compilerOptions.types uses
-    // that member's import-map scope, just like the real source files do.
-    const entry = path.join(repoRoot, '.carrick', 'deno', 'graph.ts');
+    // The graph root sits in the cache, beside the files Deno reads and the
+    // workspace's own `.carrick/`, never inside the service: a file there
+    // shows in `git status` while it exists, and the folder it leaves makes
+    // the checkout look like a workspace of its own. It is written, read by
+    // `deno info` and removed.
+    // Each construction names its own root. Processes reading one service at
+    // once share this folder; with one shared `graph.ts`, one process removed
+    // it while another's `deno info` was about to read it, and that one got a
+    // graph of the root alone (one module, its error), resolved most imports
+    // by name and silently lost types (carrick#5441).
+    const entry = path.join(cache, `graph.${process.pid}.${randomBytes(6).toString('hex')}.ts`);
+    // A `.carrick/` that Carrick makes here, in a checkout it has not indexed
+    // (a git worktree under another checkout, say), ignores itself the way an
+    // indexed one does, so git sees nothing of it.
+    const selfIgnore = path.join(config.workspaceRoot, '.carrick', '.gitignore');
     // Its cache and its graph root are the only places a Deno project writes,
     // both inside `.carrick/deno` (carrick#1748).
-    const guard = WriteGuard.of({ dirs: [cache, path.dirname(entry)], protect: [repoRoot, config.workspaceRoot] });
+    const guard = WriteGuard.of({ dirs: [cache], files: [selfIgnore], protect: [repoRoot, config.workspaceRoot] });
     guard.mkdir(cache);
+    if (!fs.existsSync(selfIgnore)) guard.writeFile(selfIgnore, '# Written by Carrick. Everything here is derived from your source.\n*\n');
     const raw = { ...config.compilerOptions };
     const libs = Array.isArray(raw.lib) ? raw.lib as string[] : ['deno.window'];
     const denoLibs = libs.filter(l => l.startsWith('deno.'));
@@ -177,17 +295,21 @@ export class DenoProject {
         ).map(s => s.getFullText(source)).join('\n');
       }
       const globalPath = path.join(cache, 'runtime.d.ts');
-      guard.writeFile(globalPath, text);
+      guard.replaceFile(globalPath, text);
       this.globals.push(globalPath);
     }
-    guard.mkdir(path.dirname(entry));
     const roots = this.parsed.fileNames.map(f => pathToFileURL(f).href);
-    const extraTypes = config.compilerOptions.types;
-    if (Array.isArray(extraTypes)) roots.push(...extraTypes.filter((t): t is string => typeof t === 'string'));
+    // The graph root sits outside the service, so a bare name is resolved
+    // here by Deno from the service folder, not by the entry's own scope.
+    const declared = config.compilerOptions.types;
+    const extraTypes = Array.isArray(declared)
+      ? resolveTypeRoots(declared.filter((t): t is string => typeof t === 'string'), config.configPath, repoRoot)
+      : undefined;
+    if (extraTypes) roots.push(...extraTypes);
     guard.writeFile(entry, roots.map(s => `import ${JSON.stringify(s)};`).join('\n'));
     let graph: Graph;
     try {
-      graph = JSON.parse(runDeno(['info', '--json', '--frozen', '--node-modules-dir=none', '--config', config.configPath, entry], repoRoot)) as Graph;
+      graph = JSON.parse(runDeno(['info', '--json', denoLockFlag(config.workspaceRoot, repoRoot), '--allow-import', '--node-modules-dir=none', '--config', config.configPath, entry], repoRoot)) as Graph;
     } finally { guard.remove(entry); }
     if (!Array.isArray(graph.modules)) throw new Error('Unsupported deno info JSON: missing modules array');
     this.redirects = graph.redirects ?? {};
@@ -197,18 +319,25 @@ export class DenoProject {
         throw new Error(`Deno npm graph lacks localPath for ${id}. Use Deno 2.9.4 and run deno install --frozen --node-modules-dir=none before scanning.`);
       }
     }
+    this.allPackages = Object.values(this.npmPackages);
+    this.allPackages.forEach((pkg, order) => {
+      const named = this.packagesByName.get(pkg.name);
+      if (named) named.push(pkg); else this.packagesByName.set(pkg.name, [pkg]);
+      if (pkg.localPath && !this.packagesByDirectory.has(pkg.localPath)) this.packagesByDirectory.set(pkg.localPath, { pkg, order });
+    });
+    this.readRoots = untrustedTree() ? npmReadRoots(this.npmPackages, denoNpmCache()) : [];
     for (const module of graph.modules) {
       this.modules.set(module.specifier, module);
       if (module.error) this.diagnostics.push(`${module.specifier}: ${module.error}`);
       if (!module.local) continue;
       let local = module.local;
       if (!module.specifier.startsWith('file:')) {
-        const extensions: Record<string, string> = { TypeScript: '.ts', Tsx: '.tsx', JavaScript: '.js', Jsx: '.jsx', Dts: '.d.ts', Json: '.json', Mts: '.mts', Cts: '.cts' };
+        const extensions: Record<string, string> = { TypeScript: '.ts', Tsx: '.tsx', JavaScript: '.js', Mjs: '.js', Jsx: '.jsx', Dts: '.d.ts', Json: '.json', Mts: '.mts', Cts: '.cts' };
         const extension = extensions[module.mediaType ?? ''];
         if (!extension) { this.diagnostics.push(`${module.specifier}: unsupported media type ${module.mediaType}`); continue; }
         local = path.join(cache, 'remote', createHash('sha256').update(module.specifier).digest('hex') + extension);
         guard.mkdir(path.dirname(local));
-        guard.copyFile(module.local, local);
+        guard.replaceWithCopy(module.local, local);
       }
       this.localPaths.set(module.specifier, path.resolve(local));
       this.specifiersByPath.set(path.resolve(local), module.specifier);
@@ -227,12 +356,12 @@ export class DenoProject {
     // Deno's extra type roots must participate in both compiler programs.
     const entryModule = this.modules.get(pathToFileURL(entry).href);
     for (const dep of entryModule?.dependencies ?? []) {
-      if (Array.isArray(extraTypes) && extraTypes.includes(dep.specifier)) {
+      if (extraTypes?.includes(dep.specifier)) {
         const local = this.targetPath(dep.type ?? dep.code);
         if (local) this.globals.push(local);
       }
     }
-    guard.writeFile(path.join(cache, 'resolution-diagnostics.json'), JSON.stringify(this.diagnostics, null, 2));
+    guard.replaceFile(path.join(cache, 'resolution-diagnostics.json'), JSON.stringify(this.diagnostics, null, 2));
     this.parsed.fileNames.push(...this.globals);
   }
 
@@ -260,23 +389,72 @@ export class DenoProject {
     return this.localPaths.get(spec) ?? (spec.startsWith('file:') ? fileURLToPath(spec) : undefined);
   }
 
+  /** The read bound of whoever owns the compiler this graph resolves for (the
+   * loader's, or a capture's with its stub dirs), so `resolve` never hands it
+   * a file it would refuse (carrick#4076). */
+  bindReadBound(bound: ReadBound | undefined): void {
+    this.bound = bound;
+  }
+
+  get readBound(): ReadBound | undefined {
+    return this.bound;
+  }
+
+  /** A file the bound refuses resolves to nothing, so the import reads as
+   * missing (`any`) instead of failing the whole program. */
   resolve(spec: string, from: string, options: ts.CompilerOptions, host: ts.ModuleResolutionHost = ts.sys): ts.ResolvedModule | undefined {
+    const resolved = this.resolveUnbounded(spec, from, options, host);
+    return resolved && this.bound && !this.bound.allows(resolved.resolvedFileName) ? undefined : resolved;
+  }
+
+  private resolveUnbounded(spec: string, from: string, options: ts.CompilerOptions, host: ts.ModuleResolutionHost): ts.ResolvedModule | undefined {
+    const key = `${this.optionsKey(options)}\0${from}\0${spec}`;
+    const kept = this.answers.get(key);
+    if (kept) return kept;
     const edge = this.edges.get(path.resolve(from))?.get(spec);
     if (edge) {
       const target = this.targetPath(edge, from);
       if (!target || !fs.existsSync(target)) return undefined;
       if (!/\.(?:[cm]?tsx?|jsx?|json)$/i.test(target)) return undefined;
-      return { resolvedFileName: target, isExternalLibraryImport: this.isNpmFile(target) };
+      const answer = { resolvedFileName: target, isExternalLibraryImport: this.isNpmFile(target) };
+      this.answers.set(key, answer);
+      return answer;
     }
     // Generated capture imports and the internals of installed npm packages
     // use TypeScript resolution. Recorded failed Deno edges never fall back.
-    return this.resolveNpm(spec, from, options) ?? ts.resolveModuleName(spec, from, options, host).resolvedModule;
+    const npm = this.resolveNpm(spec, from, options);
+    if (npm) {
+      this.answers.set(key, npm);
+      return npm;
+    }
+    return ts.resolveModuleName(spec, from, options, host).resolvedModule;
+  }
+
+  /** Each rebuild passes a new options object, so the key is the options'
+   * resolution-relevant values (TypeScript's own key for its resolution
+   * caches), read once per object. Both names are exported but untyped. */
+  private optionsKey(options: ts.CompilerOptions): string {
+    let key = this.optionKeys.get(options);
+    if (key === undefined) {
+      const api = ts as unknown as { getKeyForCompilerOptions(o: ts.CompilerOptions, d: readonly unknown[]): string; moduleResolutionOptionDeclarations: readonly unknown[] };
+      key = api.getKeyForCompilerOptions(options, api.moduleResolutionOptionDeclarations);
+      this.optionKeys.set(options, key);
+    }
+    return key;
   }
 
   private npmOwner(file: string): NpmPackage | undefined {
     const target = path.normalize(file);
-    return Object.values(this.npmPackages).find(pkg => pkg.localPath &&
-      (target === pkg.localPath || target.startsWith(pkg.localPath + path.sep)));
+    // The first package in table order whose directory is the file or one of
+    // its ancestors; directories nest only in odd graphs, but the order rule
+    // is kept.
+    let best = this.packagesByDirectory.get(target);
+    for (let dir = path.dirname(target); ; dir = path.dirname(dir)) {
+      const hit = this.packagesByDirectory.get(dir);
+      if (hit && (!best || hit.order < best.order)) best = hit;
+      if (path.dirname(dir) === dir) break;
+    }
+    return best?.pkg;
   }
 
   /** Which registry package a resolved file belongs to (carrick#1260).
@@ -317,8 +495,8 @@ export class DenoProject {
     const owner = this.npmOwner(from);
     const candidates = exact ? [exact] : owner
       ? [owner, ...owner.dependencies.map(id => this.npmPackages[id]).filter((pkg): pkg is NpmPackage => !!pkg)]
-      : Object.values(this.npmPackages);
-    const matches = candidates.filter(pkg => pkg.name === name);
+      : this.allPackages;
+    const matches = candidates === this.allPackages ? this.packagesByName.get(name) ?? [] : candidates.filter(pkg => pkg.name === name);
     // Never select an arbitrary version outside a recorded graph edge.
     const pkg = matches.length === 1 ? matches[0] : matches.find(p => p.version === this.pinned[name]);
     if (!pkg?.localPath) return undefined;
@@ -338,7 +516,7 @@ export class DenoProject {
       if (!file.startsWith(virtualModules + path.sep)) return file;
       const relative = file.slice(virtualModules.length + 1).split(path.sep);
       const packageName = relative.slice(0, relative[0].startsWith('@') ? 2 : 1).join('/');
-      const alternatives = Object.values(this.npmPackages).filter(p => p.name === packageName);
+      const alternatives = this.packagesByName.get(packageName) ?? [];
       const selected = packageName === name ? pkg : scopedTypes.find(p => p.name === packageName)
         ?? (owner ? candidates.find(p => p.name === packageName) : undefined)
         ?? alternatives.find(p => p.version === this.pinned[packageName])

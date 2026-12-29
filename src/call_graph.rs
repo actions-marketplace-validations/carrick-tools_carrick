@@ -434,6 +434,7 @@ pub fn resolve_call_edges(
                     line_number: target.line,
                     call_site_line: callee.line,
                     call_count: 1,
+                    possible_through: None,
                 });
             }
 
@@ -472,6 +473,24 @@ pub fn resolve_call_edges(
         };
         let wanted = &bindings_wanted[canonical];
         for local in &wanted.locals {
+            if let Some(symbol) = index.imports.get(local) {
+                bindings
+                    .sources
+                    .entry(index.path.clone())
+                    .or_default()
+                    .insert(local.clone(), symbol.source.clone());
+            }
+            if index.imports.get(local).is_some_and(|symbol| {
+                resolver
+                    .workspace
+                    .names_only_a_package(&index.path, &symbol.source)
+            }) {
+                bindings
+                    .packages
+                    .entry(index.path.clone())
+                    .or_default()
+                    .insert(local.clone());
+            }
             if let Some(binding) = resolver.imported_binding(index, local) {
                 bindings
                     .by_file
@@ -508,28 +527,40 @@ pub fn resolve_call_edges(
 }
 
 /// The edges the compiler's `call` rows state where resolution by name
-/// stated none: a member call on a `const` receiver a call initialised
-/// (`const client = make(id); client.list()`), whatever declares what that
-/// call returns (carrick#2615). The type of `make` may be an inline function
-/// type, an alias, an inferred return or a parameter's declared type; the
-/// row's declaration names the member the compiler resolved, joined to the
-/// definition that opens at its file and line ([`crate::request_summary`]'s
-/// `RowCalls`).
+/// stated none: every call site the resolver left without a target. A
+/// member-shaped call (`obj.m()`, `this.m()`, `this.f.m()`, `make().m()`,
+/// `a.b.m()`) whatever declares the receiver's type: a `const` a call
+/// initialised, a destructured or union-typed binding, a property chain
+/// (carrick#2615, carrick#813). A bare call (`foo()`) whose binding only the
+/// compiler can follow, such as a require of a path that names no file, cast
+/// to `typeof import(...)` of the module that holds the function
+/// (carrick#3446). The row's declaration names the function the compiler
+/// resolved, joined to the definition that opens at its file and line
+/// ([`crate::request_summary`]'s `RowCalls`).
 ///
 /// `row_target` is what the rows say the call spanning `lo..hi` in a file
 /// reaches; it is only consulted where [`CallSiteTargets`] holds nothing for
 /// the site, so every edge resolution stated is unchanged. A target the
 /// merged definitions do not hold (a file outside the service) adds nothing,
 /// and neither does a call at module scope whose row the resolver dropped for
-/// want of an edge. Returns how many edges were added.
+/// want of an edge. Returns how many edges were added (and how many of them
+/// at bare calls), and the member calls that took none: where the rows name
+/// no target, `row_unfollowed` says why the call is left unfollowed, if it is
+/// ([`crate::unfollowed_calls`]). A bare call is never one of them; that list
+/// is member calls only. A call the rows do name a target for, whose edge the
+/// filters above drop (a recursive call, a definition outside the service),
+/// is not one of them either.
 pub fn add_row_edges(
     function_definitions: &mut HashMap<String, FunctionDefinition>,
     per_file: &HashMap<PathBuf, FileCallIndex>,
     keys: &RekeyIndex,
     sites: &CallSiteTargets,
     row_target: impl Fn(&Path, u32, u32) -> Option<(PathBuf, String)>,
-) -> usize {
+    row_unfollowed: impl Fn(&Path, u32, u32) -> Option<crate::request_summary::Unfollowed>,
+) -> RowEdges {
     let mut added = 0;
+    let mut added_bare = 0;
+    let mut unfollowed: Vec<crate::unfollowed_calls::UnfollowedMemberCall> = Vec::new();
     let mut files: Vec<&PathBuf> = per_file.keys().collect();
     files.sort();
     for canonical in files {
@@ -538,57 +569,361 @@ pub fn add_row_edges(
         callers.sort();
         for caller_key in callers {
             let mut edges: Vec<FunctionCallRef> = Vec::new();
+            let mut bare_edges = 0;
             for callee in &index.callees[caller_key] {
-                let compiler_only = match callee.shape {
-                    CalleeShape::Member(_) => callee.receiver.call_bound,
-                    CalleeShape::CallResult => true,
-                    _ => false,
-                };
-                if !compiler_only
-                    || callee.span.is_dummy()
+                // Every call the resolver left without a target asks the
+                // compiler, bare or member-shaped.
+                if callee.span.is_dummy()
                     || sites
                         .target_at(&index.path, callee.span.lo.0, callee.span.hi.0)
                         .is_some()
                 {
                     continue;
                 }
+                let bare = matches!(callee.shape, CalleeShape::Bare);
                 let Some((file, key)) = row_target(&index.path, callee.span.lo.0, callee.span.hi.0)
                 else {
+                    if bare {
+                        continue;
+                    }
+                    if let Some(why) =
+                        row_unfollowed(&index.path, callee.span.lo.0, callee.span.hi.0)
+                    {
+                        unfollowed.push(crate::unfollowed_calls::UnfollowedMemberCall {
+                            file: index.path.to_string_lossy().to_string(),
+                            line: callee.line,
+                            caller: caller_key.clone(),
+                            member: callee.name.clone(),
+                            receiver: callee.receiver_text.clone(),
+                            reason: why.reason,
+                            declared_at: why
+                                .declared_at
+                                .map(|(file, line)| format!("{}:{line}", file.to_string_lossy())),
+                        });
+                    }
                     continue;
                 };
-                if file == index.path && key == *caller_key {
+                let Some(edge) = edge_to(
+                    function_definitions,
+                    keys,
+                    (index, caller_key.as_str(), callee),
+                    &file,
+                    key,
+                ) else {
                     continue;
+                };
+                edges.push(edge);
+                if bare {
+                    bare_edges += 1;
                 }
-                let Some(definition) = function_definitions
-                    .get(keys.merged_key(&key, &file))
-                    .filter(|definition| definition.file_path == file)
-                else {
-                    continue;
-                };
-                edges.push(FunctionCallRef {
-                    name: key,
-                    file_path: file.to_string_lossy().to_string(),
-                    line_number: definition.line_number,
-                    call_site_line: callee.line,
-                    call_count: 1,
-                });
             }
             if edges.is_empty() {
                 continue;
             }
-            let caller_row = keys.merged_key(caller_key, &index.path);
-            let Some(def) = function_definitions
-                .get_mut(caller_row)
-                .filter(|def| def.file_path == index.path)
+            let Some(def) = caller_row(function_definitions, keys, index, caller_key)
+                .and_then(|row| function_definitions.get_mut(&row))
             else {
                 continue;
             };
             added += edges.len();
+            added_bare += bare_edges;
             def.calls.append(&mut edges);
             dedupe_edges(&mut def.calls);
         }
     }
-    added
+    RowEdges {
+        added,
+        added_bare,
+        unfollowed,
+    }
+}
+
+/// What [`add_row_edges`] produced.
+#[derive(Debug, Default)]
+pub struct RowEdges {
+    /// Edges written into the definitions.
+    pub added: usize,
+    /// Of those, the edges at bare calls (`foo()`) (carrick#3446).
+    pub added_bare: usize,
+    /// Member calls that took no edge and say why, paths as walked.
+    pub unfollowed: Vec<crate::unfollowed_calls::UnfollowedMemberCall>,
+}
+
+/// The edge the call `callee`, written in `caller_key` of `index`, takes to
+/// the function `key` of `file`: none to the caller itself (recursion), and
+/// none to a function the merged definitions do not hold in that file (one
+/// outside the service).
+fn edge_to(
+    function_definitions: &HashMap<String, FunctionDefinition>,
+    keys: &RekeyIndex,
+    (index, caller_key, callee): (&FileCallIndex, &str, &CalleeRef),
+    file: &Path,
+    key: String,
+) -> Option<FunctionCallRef> {
+    if file == index.path && key == caller_key {
+        return None;
+    }
+    let definition = function_definitions
+        .get(keys.merged_key(&key, file))
+        .filter(|definition| definition.file_path == file)?;
+    Some(FunctionCallRef {
+        name: key,
+        file_path: file.to_string_lossy().to_string(),
+        line_number: definition.line_number,
+        call_site_line: callee.line,
+        call_count: 1,
+        possible_through: None,
+    })
+}
+
+/// The merged key of the definition `caller_key` of `index`, where the
+/// merged definitions hold it in that file.
+fn caller_row(
+    function_definitions: &HashMap<String, FunctionDefinition>,
+    keys: &RekeyIndex,
+    index: &FileCallIndex,
+    caller_key: &str,
+) -> Option<String> {
+    let row = keys.merged_key(caller_key, &index.path);
+    function_definitions
+        .get(row)
+        .filter(|def| def.file_path == index.path)
+        .map(|_| row.to_string())
+}
+
+/// What a scan keeps of discovery to write the edges its walk entered
+/// ([`plan_edges`]) once the intents are in: the per-file call sites and the
+/// merged keys, as [`add_row_edges`] read them.
+#[derive(Debug, Default)]
+pub struct CallIndex {
+    pub per_file: HashMap<PathBuf, FileCallIndex>,
+    pub keys: RekeyIndex,
+}
+
+/// The edges discovery's walk entered where neither resolution by name nor
+/// the rows state one ([`plan_edges`]), not yet written.
+#[derive(Debug, Default)]
+pub struct PlannedEdges {
+    /// Each edge, by the merged key of the caller it is written into.
+    pub edges: Vec<(String, FunctionCallRef)>,
+    /// The member calls that took one, as their unfollowed row would name
+    /// them: (file as walked, line, caller key, member).
+    pub took: HashSet<(String, u32, String, String)>,
+    /// Calls that took at least one edge.
+    pub calls: usize,
+    /// Edges by how the walk entered the function.
+    pub by_kind: BTreeMap<&'static str, usize>,
+    /// Functions entered that no definition holds (a constructor, a function
+    /// no definition opens at, one outside the service): no edge.
+    pub dropped: usize,
+    /// Calls whose callee may hold more functions than the walk follows:
+    /// no edge.
+    pub over_cap: usize,
+    /// Edges to a function a value callee may hold that the walk did not
+    /// prove it is ([`crate::request_summary::discovery::Entered::value_proven`]):
+    /// written as possible callers ([`FunctionCallRef::possible_through`]).
+    pub possible: usize,
+}
+
+impl PlannedEdges {
+    /// The edges with each callee's file as `relative` writes it: the payload
+    /// they are written into is repo-relative by then.
+    pub fn relativized(mut self, relative: impl Fn(&str) -> String) -> Self {
+        for (_, edge) in &mut self.edges {
+            edge.file_path = relative(&edge.file_path);
+        }
+        self
+    }
+
+    /// Write the edges into `function_definitions`, each only where its
+    /// caller holds no edge to that callee already: every edge written
+    /// before is kept as it was, its first call line included. Returns how
+    /// many were written.
+    pub fn write(&self, function_definitions: &mut HashMap<String, FunctionDefinition>) -> usize {
+        let mut written = 0;
+        let mut touched: BTreeSet<&str> = BTreeSet::new();
+        // The edges each caller held before: a callee one of them names
+        // takes nothing more.
+        let callers: BTreeSet<&str> = self
+            .edges
+            .iter()
+            .map(|(caller, _)| caller.as_str())
+            .collect();
+        let held: HashSet<(&str, String, String)> = callers
+            .into_iter()
+            .filter_map(|caller| Some((caller, function_definitions.get(caller)?)))
+            .flat_map(|(caller, def)| {
+                def.calls
+                    .iter()
+                    .map(move |kept| (caller, kept.file_path.clone(), kept.name.clone()))
+            })
+            .collect();
+        for (caller, edge) in &self.edges {
+            if held.contains(&(caller.as_str(), edge.file_path.clone(), edge.name.clone())) {
+                continue;
+            }
+            let Some(def) = function_definitions.get_mut(caller) else {
+                continue;
+            };
+            def.calls.push(edge.clone());
+            touched.insert(caller);
+            written += 1;
+        }
+        for caller in touched {
+            if let Some(def) = function_definitions.get_mut(caller) {
+                dedupe_edges(&mut def.calls);
+            }
+        }
+        written
+    }
+}
+
+/// A file's definition keys by the line each opens on; `None` where two do.
+type OpeningLines<'a> = HashMap<u32, Option<&'a String>>;
+
+/// The edges each call takes to the functions of the repository
+/// discovery's walk entered from it (`entered`, [`crate::request_summary`]'s
+/// `Discovery::entered`), where neither resolution by name (`sites`) nor
+/// the compiler's rows (`stated`) give the call a target: one edge per
+/// definition entered, so an interface member two classes implement takes
+/// both. A call through a value (a parameter, a local, a key) takes a proven
+/// edge only where the walk proved the value is the one function it entered
+/// ([`crate::request_summary::discovery::Entered::value_proven`],
+/// carrick-cloud#4322); a value that may hold two functions, or one function
+/// and something the walk could not read, takes a possible edge to each
+/// function it entered ([`FunctionCallRef::possible_through`]). A call whose
+/// callee may hold more than `cap` functions takes none
+/// (`docs/reference/module-resolution.md`, "Proven and possible callers"). A
+/// function written as a value takes the edge of the definition that opens
+/// at its line, when exactly one does. The same filters as
+/// [`add_row_edges`]: no edge to the caller itself, none to a function
+/// outside the service.
+pub fn plan_edges(
+    function_definitions: &HashMap<String, FunctionDefinition>,
+    index: &CallIndex,
+    sites: &CallSiteTargets,
+    stated: impl Fn(&Path, u32, u32) -> bool,
+    entered: &[crate::request_summary::discovery::Entered],
+    cap: usize,
+) -> PlannedEdges {
+    use crate::request_summary::discovery::{EnteredFunction, EnteredKind};
+    let mut planned = PlannedEdges::default();
+    if entered.is_empty() {
+        return planned;
+    }
+    let at: HashMap<(&Path, u32, u32), &crate::request_summary::discovery::Entered> = entered
+        .iter()
+        .map(|call| ((call.file.as_path(), call.lo, call.hi), call))
+        .collect();
+    // Each file's definitions by the line they open on; a line two open on
+    // names neither.
+    let mut opening: HashMap<&Path, OpeningLines<'_>> = HashMap::new();
+    for file in index.per_file.values() {
+        let lines = opening.entry(file.path.as_path()).or_default();
+        for (key, line) in &file.definitions {
+            lines
+                .entry(*line)
+                .and_modify(|held| *held = None)
+                .or_insert(Some(key));
+        }
+    }
+    let mut files: Vec<&PathBuf> = index.per_file.keys().collect();
+    files.sort();
+    for canonical in files {
+        let file_index = &index.per_file[canonical];
+        let mut callers: Vec<&String> = file_index.callees.keys().collect();
+        callers.sort();
+        for caller_key in callers {
+            let Some(caller) =
+                caller_row(function_definitions, &index.keys, file_index, caller_key)
+            else {
+                continue;
+            };
+            for callee in &file_index.callees[caller_key] {
+                let (lo, hi) = (callee.span.lo.0, callee.span.hi.0);
+                if callee.span.is_dummy()
+                    || sites.target_at(&file_index.path, lo, hi).is_some()
+                    || stated(&file_index.path, lo, hi)
+                {
+                    continue;
+                }
+                let Some(call) = at.get(&(file_index.path.as_path(), lo, hi)) else {
+                    continue;
+                };
+                let functions: BTreeSet<(&PathBuf, &EnteredFunction)> = call
+                    .targets
+                    .iter()
+                    .map(|target| (&target.file, &target.function))
+                    .collect();
+                if functions.len() > cap {
+                    planned.over_cap += 1;
+                    continue;
+                }
+                let mut took = 0;
+                let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+                // A value the walk did not prove is the function it entered
+                // takes a possible edge, named by the callee as written.
+                let possible = (!call.value_proven).then(|| {
+                    if callee.receiver_text.is_empty() {
+                        callee.name.clone()
+                    } else {
+                        format!("{}.{}", callee.receiver_text, callee.name)
+                    }
+                });
+                for target in &call.targets {
+                    let key = match &target.function {
+                        EnteredFunction::Keyed(key) => Some(key.clone()),
+                        EnteredFunction::Written { line } => opening
+                            .get(target.file.as_path())
+                            .and_then(|lines| lines.get(line).copied().flatten())
+                            .cloned(),
+                    };
+                    let edge = key.and_then(|key| {
+                        edge_to(
+                            function_definitions,
+                            &index.keys,
+                            (file_index, caller_key.as_str(), callee),
+                            &target.file,
+                            key,
+                        )
+                    });
+                    let Some(mut edge) = edge else {
+                        planned.dropped += 1;
+                        continue;
+                    };
+                    if target.kind == EnteredKind::Value && possible.is_some() {
+                        edge.possible_through = possible.clone();
+                        planned.possible += 1;
+                    }
+                    // One function reached two ways (a value and the
+                    // implementation it is) is one edge.
+                    if !seen.insert((edge.file_path.clone(), edge.name.clone())) {
+                        continue;
+                    }
+                    let kind = match target.kind {
+                        EnteredKind::Named => "named",
+                        EnteredKind::Constructor => "constructor",
+                        EnteredKind::Implementation => "implementation",
+                        EnteredKind::Value => "value",
+                        EnteredKind::Handed => "handed",
+                    };
+                    *planned.by_kind.entry(kind).or_default() += 1;
+                    planned.edges.push((caller.clone(), edge));
+                    took += 1;
+                }
+                if took > 0 {
+                    planned.calls += 1;
+                    planned.took.insert((
+                        file_index.path.to_string_lossy().to_string(),
+                        callee.line,
+                        caller_key.clone(),
+                        callee.name.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    planned
 }
 
 /// What [`resolve_call_edges`] produces besides the edges it writes into the
@@ -661,13 +996,41 @@ pub struct ImportedBindings {
     by_file: HashMap<PathBuf, HashMap<String, ImportedBinding>>,
     loads: HashMap<PathBuf, HashMap<String, ImportedBinding>>,
     unresolved: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// The locals each file imports from a specifier that names only a
+    /// package ([`WorkspaceIndex::names_only_a_package`]).
+    packages: HashMap<PathBuf, BTreeSet<String>>,
+    /// The specifier each wanted local was imported from, kept so a debug
+    /// line can name the import that holds an object open.
+    sources: HashMap<PathBuf, BTreeMap<String, String>>,
 }
 
 impl ImportedBindings {
+    /// Whether `local`, imported by `importer`, comes from a specifier that
+    /// names only a package: it cannot reach a module of the repo.
+    pub fn names_only_a_package(&self, importer: &Path, local: &str) -> bool {
+        self.packages
+            .get(importer)
+            .is_some_and(|locals| locals.contains(local))
+    }
+
+    /// The specifier `local` was imported from in `importer`, for logs only.
+    pub fn source_of(&self, importer: &Path, local: &str) -> Option<&str> {
+        self.sources.get(importer)?.get(local).map(String::as_str)
+    }
+
     /// What `local`, imported by `importer`, names, when resolution reached a
     /// module of the service.
     pub fn get(&self, importer: &Path, local: &str) -> Option<&ImportedBinding> {
         self.by_file.get(importer)?.get(local)
+    }
+
+    /// The file and name `local`, imported by `importer`, is declared under,
+    /// when it is one module-scope binding (as walked, like [`Self::get`]).
+    pub fn declaration(&self, importer: &Path, local: &str) -> Option<(&Path, &str)> {
+        match self.get(importer, local)? {
+            ImportedBinding::Binding { file, name } => Some((file.as_path(), name.as_str())),
+            _ => None,
+        }
     }
 
     /// What the module `importer` loads by `specifier` publishes, when it
@@ -898,6 +1261,10 @@ fn dedupe_edges(edges: &mut Vec<FunctionCallRef>) {
         match folded.last_mut() {
             Some(kept) if kept.file_path == edge.file_path && kept.name == edge.name => {
                 kept.call_count += edge.call_count;
+                // One proven call makes the caller a proven caller.
+                if edge.possible_through.is_none() {
+                    kept.possible_through = None;
+                }
             }
             _ => folded.push(edge),
         }
@@ -1088,6 +1455,9 @@ impl<'a> CallResolver<'a> {
             CalleeShape::Member(_) => self.resolve_member(index, callee),
             // What the inner call returns is the compiler's to say.
             CalleeShape::CallResult => None,
+            // A member chain needs the value of its inner member, which the
+            // file does not state; only the compiler's row can.
+            CalleeShape::Chain => None,
         }
     }
 
@@ -2620,6 +2990,7 @@ mod tests {
             line_number: 1,
             call_site_line: 6,
             call_count: 3,
+            possible_through: None,
         };
         let json = serde_json::to_value(&folded).unwrap();
         assert_eq!(json["call_count"], 3);
@@ -2639,6 +3010,34 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(old.call_count, 1);
+        assert_eq!(old.possible_through, None);
+        assert!(!text.contains("possible_through"), "got: {text}");
+    }
+
+    /// A caller with a proven call and a possible call (through a value) to
+    /// one function folds into one proven edge counting both
+    /// (carrick-cloud#4322); possible calls alone stay possible.
+    #[test]
+    fn a_proven_call_makes_a_folded_edge_proven() {
+        let call = |line: u32, through: Option<&str>| FunctionCallRef {
+            name: "helper".to_string(),
+            file_path: "src/app.ts".to_string(),
+            line_number: 1,
+            call_site_line: line,
+            call_count: 1,
+            possible_through: through.map(str::to_string),
+        };
+        let mut edges = vec![call(4, Some("fn")), call(9, None)];
+        dedupe_edges(&mut edges);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].call_count, 2);
+        assert_eq!(edges[0].possible_through, None);
+
+        let mut edges = vec![call(4, Some("fn")), call(9, Some("fn"))];
+        dedupe_edges(&mut edges);
+        assert_eq!(edges[0].possible_through.as_deref(), Some("fn"));
+        let json = serde_json::to_value(&edges[0]).unwrap();
+        assert_eq!(json["possible_through"], "fn");
     }
 
     #[test]

@@ -14,6 +14,19 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
+/// A `resolve_definitions` alias for the receiving side of an http request
+/// body, which the compiler engine prints as declared (carrick-cloud#3503).
+fn received(alias: &str) -> carrick::services::type_sidecar::DefinitionAlias {
+    carrick::services::type_sidecar::DefinitionAlias {
+        graphql_root: None,
+        alias: alias.to_string(),
+        protocol: carrick::services::type_sidecar::ProbeProtocol::Http,
+        type_kind: carrick::cloud_storage::ManifestTypeKind::Request,
+        side: carrick::cloud_storage::ManifestRole::Producer,
+        procedure: false,
+    }
+}
+
 // ============================================================================
 // Test Fixtures
 // ============================================================================
@@ -706,7 +719,7 @@ fn test_multiline_call_result_bundles_array_definition() {
         return;
     }
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !sidecar_path.exists() {
         eprintln!("Skipping test: Sidecar not built (run: cd src/sidecar && npm run build)");
         return;
@@ -816,6 +829,12 @@ export async function getOrderCount(): Promise<number> {
         infer_kind: InferKind::CallResult,
         alias: Some(alias.to_string()),
         param_name: None,
+        route_path: None,
+        at_registration: false,
+        result_unanswered: false,
+        through_call: None,
+        handler_lines: None,
+        place: None,
     }];
     let config = ExtractionConfig {
         rules: vec![ExtractionRule {
@@ -858,7 +877,7 @@ export async function getOrderCount(): Promise<number> {
     // expanded_definition) must resolve to the same array form.
     let stub = stub_dir_for(&dts);
     let definitions = sidecar
-        .resolve_definitions(&stub.to_string_lossy(), &[alias.to_string()])
+        .resolve_definitions(&stub.to_string_lossy(), &[received(alias)], None)
         .expect("resolve_definitions failed");
     let def = definitions
         .iter()
@@ -902,7 +921,7 @@ fn test_swc_span_call_result_bundles_array_definition() {
         return;
     }
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !sidecar_path.exists() {
         eprintln!("Skipping test: Sidecar not built (run: cd src/sidecar && npm run build)");
         return;
@@ -1021,6 +1040,12 @@ notificationRouter.get('/status', async () => {
         infer_kind: InferKind::CallResult,
         alias: Some(alias.to_string()),
         param_name: None,
+        route_path: None,
+        at_registration: false,
+        result_unanswered: false,
+        through_call: None,
+        handler_lines: None,
+        place: None,
     }];
     let config = ExtractionConfig {
         rules: vec![ExtractionRule {
@@ -1058,7 +1083,7 @@ notificationRouter.get('/status', async () => {
 
     let stub = stub_dir_for(&dts);
     let definitions = sidecar
-        .resolve_definitions(&stub.to_string_lossy(), &[alias.to_string()])
+        .resolve_definitions(&stub.to_string_lossy(), &[received(alias)], None)
         .expect("resolve_definitions failed");
     let def = definitions
         .iter()
@@ -1102,7 +1127,7 @@ fn test_untyped_client_call_result_bundles_array_definition() {
         return;
     }
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !sidecar_path.exists() {
         eprintln!("Skipping test: Sidecar not built (run: cd src/sidecar && npm run build)");
         return;
@@ -1199,6 +1224,12 @@ notificationRouter.get('/status', async () => {
         infer_kind: InferKind::CallResult,
         alias: Some(alias.to_string()),
         param_name: None,
+        route_path: None,
+        at_registration: false,
+        result_unanswered: false,
+        through_call: None,
+        handler_lines: None,
+        place: None,
     }];
     // Rules are present (the cloud generates them either way) but inert: they
     // cannot match a wrapper on an `any` call type, exactly as in CI.
@@ -1238,7 +1269,7 @@ notificationRouter.get('/status', async () => {
 
     let stub = stub_dir_for(&dts);
     let definitions = sidecar
-        .resolve_definitions(&stub.to_string_lossy(), &[alias.to_string()])
+        .resolve_definitions(&stub.to_string_lossy(), &[received(alias)], None)
         .expect("resolve_definitions failed");
     let def = definitions
         .iter()
@@ -1330,7 +1361,7 @@ fn test_pubsub_witnessed_borrow_demotes_to_inferred_payload_type() {
         return;
     }
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !sidecar_path.exists() {
         eprintln!("Skipping test: Sidecar not built (run: cd src/sidecar && npm run build)");
         return;
@@ -1432,6 +1463,12 @@ export function onOrderPlaced(evt: OrderPlaced): void {
         infer_kind: InferKind::FunctionParam,
         alias: Some(alias.to_string()),
         param_name: Some("evt".to_string()),
+        route_path: None,
+        at_registration: false,
+        result_unanswered: false,
+        through_call: None,
+        handler_lines: None,
+        place: None,
     };
     let infer = vec![infer_item(demoted_alias), infer_item(kept_alias)];
 
@@ -1448,11 +1485,11 @@ export function onOrderPlaced(evt: OrderPlaced): void {
         .expect("expected an inference for the demoted alias");
     assert_eq!(inf.primary_type_symbol.as_deref(), Some("OrderPlaced"));
     assert!(
-        inf.primary_type_symbol_source
-            .as_deref()
-            .is_some_and(|s| s.ends_with("types.ts")),
-        "anchor source must be the declaration file, got {:?}",
-        inf.primary_type_symbol_source
+        inf.type_home
+            .as_ref()
+            .is_some_and(|home| home.file_path.ends_with("types.ts")),
+        "anchor home must be the declaration file, got {:?}",
+        inf.type_home
     );
 
     // Witnessed borrow: the alias is bundled from the tsc-witnessed payload
@@ -1567,7 +1604,7 @@ fn test_signature_pass_logs_where_its_time_went() {
     use std::time::Duration;
 
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         sidecar_path.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"

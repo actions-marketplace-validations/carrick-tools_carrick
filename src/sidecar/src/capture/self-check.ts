@@ -33,20 +33,24 @@
  */
 
 import ts from 'typescript';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { declaresAugmentation, findAugmentationFiles } from './augmentations.js';
 import { sidecarCompilerOptions } from './compiler-options.js';
 import type { CaptureAliasRecord, CaptureAnchorRequest, SelfCheckOutcome } from './api.js';
 import type { ResolvedAnchor } from './anchors.js';
 import {
-  collectSpecifiers,
   declarationCandidates,
-  isDeclarationFileName,
+  declarationFilesUnder,
   isRelative,
   packageNameOf,
+  stubFileReferences,
 } from './specifiers.js';
 import { repairDanglingImports, type RepairedFile } from './repair-dangling.js';
+import { RESOLUTION_FILE } from './resolution-edges.js';
 import type { WriteGuard } from './guarded-fs.js';
+import { linkInstalledPackages, stubResolutionHost } from './stub-resolution.js';
 import {
   findDisqualifyingTopTypes,
   findUnresolvedPlaceholders,
@@ -57,18 +61,61 @@ import {
   type DeepTopType,
 } from './deep-walk.js';
 
+/** One surface entry of the tree and the anchors its aliases came from. */
+export interface SelfCheckSurface {
+  surfaceAbsPath: string;
+  resolved: ResolvedAnchor[];
+}
+
 export interface SelfCheckArgs {
   /** Writes are held to the stub (carrick#1748). */
   guard: WriteGuard;
   stubDir: string;
-  surfaceAbsPath: string;
-  resolved: ResolvedAnchor[];
+  /**
+   * The surfaces checked over the tree, each with records of its own. Two when
+   * a capture's literal backfill holds the same tree as its first surface
+   * (carrick#2041): the second sits beside the first, a module nothing
+   * imports, so neither changes what the other's aliases read.
+   */
+  surfaces: SelfCheckSurface[];
   pinned: Record<string, string>;
   bareCheckout: boolean;
-  /** Producer repo root; its node_modules (if any) backs resolution. */
-  repoRoot: string;
+  /** The producer's installed packages (its nearest `node_modules`), if any. */
+  nodeModules: string | undefined;
   compilerHost?: (options: ts.CompilerOptions) => ts.CompilerHost;
+  /**
+   * Absolute stub path of each declaration emitted for a source outside the
+   * service's rootDir -> that source's own path. A bare specifier such a
+   * declaration names that the stub's links do not reach is resolved from the
+   * source's place in the checkout, as the compiler resolved it at emit.
+   */
+  outsideSources?: Readonly<Record<string, string>>;
+  /**
+   * Called once with how much of the tree the first surface reaches, from the
+   * pass whose records are returned. Counts only: nothing is stored.
+   */
+  onReach?: (reach: SurfaceReach) => void;
 }
+
+/** How much of a stub tree one surface reaches: the files `surface_hash` reads. */
+export interface SurfaceReach {
+  /** Files the surface reaches, itself and the global-scope files included. */
+  files: number;
+  /** Declaration files of the tree, the joint backfill surface not counted. */
+  tree_files: number;
+  /** UTF-8 bytes of the reached files. */
+  bytes: number;
+  /** UTF-8 bytes of the counted tree. */
+  tree_bytes: number;
+}
+
+/**
+ * The name the backfilled surface is checked under, beside the first, when
+ * both stubs hold the same tree. No emitted declaration is named so: an
+ * emitted name keeps its source's extension stem, and this one has two dots
+ * no source file name would end with. Not part of the stub.
+ */
+export const JOINT_SURFACE = 'surface.carrick-backfill.d.ts';
 
 interface FileFailures {
   externalPinned: Set<string>;
@@ -79,29 +126,17 @@ interface FileFailures {
   unfoundNames: Set<string>;
 }
 
-export function selfCheckStub(args: SelfCheckArgs): CaptureAliasRecord[] {
+/** The records of each surface, in `args.surfaces` order. */
+export function selfCheckStub(args: SelfCheckArgs): CaptureAliasRecord[][] {
   const typesDir = path.join(args.stubDir, 'types');
-  const treeFiles: string[] = [];
-  const walk = (dir: string) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(p);
-      else if (isDeclarationFileName(entry.name)) treeFiles.push(p);
-    }
-  };
-  walk(typesDir);
+  const treeFiles = declarationFilesUnder(typesDir);
 
   // Point resolution at the producer repo's installed deps when present.
-  const repoNodeModules = path.join(args.repoRoot, 'node_modules');
-  const linkPath = path.join(args.stubDir, 'node_modules');
-  let linked = false;
-  if (!args.bareCheckout && fs.existsSync(repoNodeModules) && !fs.existsSync(linkPath)) {
-    args.guard.symlink(repoNodeModules, linkPath, 'dir');
-    linked = true;
-  }
+  const unlink = linkInstalledPackages(args);
 
   try {
     const first = runSelfCheck(args, treeFiles);
+    let final = first;
     // carrick#1397: an emitted declaration that imports a module the checkout
     // does not have makes every alias reaching that file unpublishable, however
     // much of it resolved. Repair the file — drop the import, write `unknown`
@@ -110,24 +145,26 @@ export function selfCheckStub(args: SelfCheckArgs): CaptureAliasRecord[] {
     // reach comes back as a `Cannot find name` diagnostic that
     // `repairedNameFailures` folds back into the same dangling specifier.
     const repaired = repairDanglingImports(first.internalFailuresByFile, args.guard.narrow(typesDir));
-    if (repaired.size === 0) return first.records;
-    return runSelfCheck(args, treeFiles, repaired).records;
+    if (repaired.size > 0) final = runSelfCheck(args, treeFiles, repaired);
+    args.onReach?.(final.reach);
+    return final.records;
   } finally {
-    // unlinkSync, not rmSync: the link target is a directory and rmSync
-    // refuses symlinks-to-directories with EISDIR.
-    if (linked) args.guard.unlink(linkPath);
+    unlink();
   }
 }
 
 /** One self-check pass: its records, and what each file could not resolve. */
 interface SelfCheckPass {
-  records: CaptureAliasRecord[];
+  /** Per surface, in `args.surfaces` order. */
+  records: CaptureAliasRecord[][];
   /**
    * Absolute file -> internal specifiers that failed in it, for the repair
-   * pass. The surface file is excluded: its failures are the pasted text of a
-   * literal anchor (carrick#1361), not a declaration to repair.
+   * pass. The surface files are excluded: their failures are the pasted text
+   * of a literal anchor (carrick#1361), not a declaration to repair.
    */
   internalFailuresByFile: Map<string, Set<string>>;
+  /** What the first surface reaches of this pass's tree. */
+  reach: SurfaceReach;
 }
 
 /**
@@ -157,27 +194,59 @@ export const SELF_CHECK_OPTIONS: Readonly<ts.CompilerOptions> = sidecarCompilerO
   types: [],
 });
 
+/**
+ * The diagnostics a self-check pass reads: the program's config, options and
+ * global diagnostics, plus the syntactic and semantic diagnostics of each file
+ * of the stub tree. Not `ts.getPreEmitDiagnostics`, which semantic-checks every
+ * file the program loaded, the installed packages' declaration files among
+ * them. The reader attributes a diagnostic through the tree and the repair
+ * writes only inside it (`tree.allowsWrite`), so a diagnostic on a file outside
+ * the tree reaches no record.
+ */
+export function stubTreeDiagnostics(program: ts.Program, treeFiles: readonly string[]): ts.Diagnostic[] {
+  const diagnostics: ts.Diagnostic[] = [
+    ...program.getConfigFileParsingDiagnostics(),
+    ...program.getOptionsDiagnostics(),
+    ...program.getGlobalDiagnostics(),
+  ];
+  for (const file of treeFiles) {
+    const source = program.getSourceFile(file);
+    if (!source) continue;
+    diagnostics.push(...program.getSyntacticDiagnostics(source), ...program.getSemanticDiagnostics(source));
+  }
+  return diagnostics;
+}
+
 function runSelfCheck(
   args: SelfCheckArgs,
   treeFiles: string[],
   repaired?: Map<string, RepairedFile>
 ): SelfCheckPass {
-  const program = ts.createProgram(treeFiles, SELF_CHECK_OPTIONS, args.compilerHost?.(SELF_CHECK_OPTIONS));
+  const program = ts.createProgram(treeFiles, SELF_CHECK_OPTIONS, stubResolutionHost(args, SELF_CHECK_OPTIONS));
   const checker = program.getTypeChecker();
-  const diagnostics = ts.getPreEmitDiagnostics(program);
+  const diagnostics = stubTreeDiagnostics(program, treeFiles);
 
-  const surfaceAbs = path.resolve(args.surfaceAbsPath);
-  const surfaceSource = program.getSourceFile(surfaceAbs);
-  // The surface holds EVERY alias, and every alias's closure starts there, so
+  // A surface holds EVERY alias, and every alias's closure starts there, so
   // a file-granular failure bucket on it blames the whole service for one
   // alias's dangling specifier (cloud#1184). Attribute by `export type`
   // statement span, exactly as check-poison.ts contains poison.
-  const aliasAtSurfacePosition = buildSurfaceSpanIndex(surfaceSource);
+  const surfaces = args.surfaces.map((surface) => {
+    const surfaceAbs = path.resolve(surface.surfaceAbsPath);
+    const surfaceSource = program.getSourceFile(surfaceAbs);
+    return {
+      surfaceAbs,
+      surfaceSource,
+      resolved: surface.resolved,
+      aliasAtSurfacePosition: buildSurfaceSpanIndex(surfaceSource),
+      // Failed module specifiers on the surface, per ALIAS.
+      surfaceFailuresByAlias: new Map<string, FileFailures>(),
+    };
+  });
+  const surfaceAt = new Map(surfaces.map((surface) => [surface.surfaceAbs, surface]));
 
   // Failed module specifiers, split external-pinned vs internal, per FILE —
-  // except on the surface, where they are per ALIAS.
+  // except on a surface, where they are per ALIAS.
   const failuresByFile = new Map<string, FileFailures>();
-  const surfaceFailuresByAlias = new Map<string, FileFailures>();
   const emptyFailures = (): FileFailures => ({
     externalPinned: new Set(),
     internal: new Set(),
@@ -196,8 +265,9 @@ function runSelfCheck(
   // service-wide file bucket: soundness over precision, the same fallback
   // check-poison.ts makes.
   const bucketFor = (abs: string, start: number | undefined): FileFailures => {
-    const owner = abs === surfaceAbs ? aliasAtSurfacePosition(start) : undefined;
-    return owner ? bucketIn(surfaceFailuresByAlias, owner) : bucketIn(failuresByFile, abs);
+    const surface = surfaceAt.get(abs);
+    const owner = surface?.aliasAtSurfacePosition(start);
+    return surface && owner ? bucketIn(surface.surfaceFailuresByAlias, owner) : bucketIn(failuresByFile, abs);
   };
   for (const d of diagnostics) {
     if (!d.file) continue;
@@ -230,51 +300,103 @@ function runSelfCheck(
 
   // Per-file relative-import adjacency for closure walks.
   const adjacency = new Map<string, string[]>();
+  const textOf = new Map<string, string>();
+  const hashAdjacency = new Map<string, string[]>();
   const treeSet = new Set(treeFiles.map((f) => path.resolve(f)));
   for (const file of treeFiles) {
     const abs = path.resolve(file);
     const text = fs.readFileSync(abs, 'utf8');
+    textOf.set(abs, text);
     const neighbors: string[] = [];
-    for (const spec of collectSpecifiers(text)) {
+    const references = stubFileReferences(text);
+    for (const spec of references.specifiers) {
       const resolved = resolveTreeSpecifier(abs, spec, treeSet);
       if (resolved) neighbors.push(resolved);
     }
     adjacency.set(abs, neighbors);
+    // The hash's closure (carrick#3135) also follows what `collectSpecifiers`
+    // does not read: `import x = require("./y")` and reference paths. It
+    // must hold every file the judge loads for the alias.
+    const more: string[] = [];
+    for (const spec of [...references.requires, ...references.referencePaths]) {
+      const resolved =
+        resolveTreeSpecifier(abs, spec, treeSet) ??
+        (treeSet.has(path.resolve(path.dirname(abs), spec)) ? path.resolve(path.dirname(abs), spec) : undefined);
+      if (resolved) more.push(resolved);
+    }
+    hashAdjacency.set(abs, [...neighbors, ...more]);
   }
+  const judgeInputs = stubJudgeInputs(args, program, textOf, [...surfaceAt.keys()]);
 
-  const records: CaptureAliasRecord[] = [];
-  for (const anchor of args.resolved) {
-    // Demotions (failureReason present) never reached the surface with a
-    // real type; everything else — including successful literal anchors,
-    // which sit at the structural_fallback TIER but did produce text — is
-    // classified by the real self-check.
-    records.push(
+  // Demotions (failureReason present) never reached the surface with a real
+  // type; everything else — including successful literal anchors, which sit
+  // at the structural_fallback TIER but did produce text — is classified by
+  // the real self-check.
+  const records = surfaces.map((surface) =>
+    surface.resolved.map((anchor) =>
       anchor.failureReason !== undefined
         ? demotedRecord(anchor)
         : checkedRecord(anchor, {
             args,
             program,
             checker,
-            surfaceAbs,
-            surfaceSource,
+            surfaceAbs: surface.surfaceAbs,
+            surfaceSource: surface.surfaceSource,
             adjacency,
             failuresByFile,
-            surfaceFailuresByAlias,
+            surfaceFailuresByAlias: surface.surfaceFailuresByAlias,
+            textOf,
+            hashAdjacency,
+            judgeInputs,
           })
-    );
-  }
+    )
+  );
 
   const internalFailuresByFile = new Map<string, Set<string>>();
   for (const [file, failures] of failuresByFile) {
-    // The surface's own failures are a literal anchor's pasted text
+    // A surface's own failures are a literal anchor's pasted text
     // (carrick#1361), not a declaration with an import to drop.
-    if (file === surfaceAbs || failures.internal.size === 0) continue;
+    if (surfaceAt.has(file) || failures.internal.size === 0) continue;
     // A file already repaired has had its turn: repairing it again would chase
     // its own leftover diagnostics.
     if (repaired?.has(file)) continue;
     internalFailuresByFile.set(file, failures.internal);
   }
-  return { records, internalFailuresByFile };
+  return { records, internalFailuresByFile, reach: surfaceReach(args, treeFiles, textOf, hashAdjacency, judgeInputs) };
+}
+
+/**
+ * The files and bytes the first surface reaches: the walk `surface_hash` uses
+ * (`hashAdjacency`) from the surface, plus every global-scope file the judge
+ * loads beside it. Reads the hash's own inputs; adds no walk of its own.
+ */
+function surfaceReach(
+  args: SelfCheckArgs,
+  treeFiles: string[],
+  textOf: Map<string, string>,
+  hashAdjacency: Map<string, string[]>,
+  judgeInputs: StubJudgeInputs
+): SurfaceReach {
+  const counted = treeFiles.map((f) => path.resolve(f)).filter((f) => path.basename(f) !== JOINT_SURFACE);
+  const bytesOf = (file: string) => Buffer.byteLength(textOf.get(file) ?? '', 'utf8');
+  const surface = args.surfaces[0] ? path.resolve(args.surfaces[0].surfaceAbsPath) : undefined;
+  const reached = new Set<string>(surface ? [surface] : []);
+  for (const [rel] of judgeInputs.globals) reached.add(path.resolve(args.stubDir, rel));
+  const queue = [...reached];
+  while (queue.length > 0) {
+    for (const next of hashAdjacency.get(queue.pop()!) ?? []) {
+      if (reached.has(next)) continue;
+      reached.add(next);
+      queue.push(next);
+    }
+  }
+  const inTree = counted.filter((f) => reached.has(f));
+  return {
+    files: inTree.length,
+    tree_files: counted.length,
+    bytes: inTree.reduce((sum, f) => sum + bytesOf(f), 0),
+    tree_bytes: counted.reduce((sum, f) => sum + bytesOf(f), 0),
+  };
 }
 
 /**
@@ -356,6 +478,20 @@ function literalMarks(
   };
 }
 
+/**
+ * Why an untyped alias is untyped (carrick#3995), which only the index reads:
+ * never a verdict input, never in `surface_hash`. The driver's cause on a
+ * literal it sent as a placeholder wins: it knows no value was located, which
+ * a demotion of that placeholder does not undo. Otherwise the cause the
+ * capture decided at the anchor, of any kind.
+ */
+function unreadCause(anchor: ResolvedAnchor): Pick<CaptureAliasRecord, 'unread_cause'> {
+  const cause =
+    (anchor.request.kind === 'literal' ? anchor.request.unread_cause : undefined) ??
+    anchor.unreadCause;
+  return cause ? { unread_cause: cause } : {};
+}
+
 /** An alias that never reached a capture-native tier: the failure reason was
  * recorded at demotion time; the surface line is `unknown` by construction. */
 function demotedRecord(anchor: ResolvedAnchor): CaptureAliasRecord {
@@ -377,6 +513,7 @@ function demotedRecord(anchor: ResolvedAnchor): CaptureAliasRecord {
       ? { unresolved_in_tree: [unemittedModuleProvenance()] }
       : {}),
     ...literalMarks(anchor.request),
+    ...unreadCause(anchor),
   };
 }
 
@@ -391,6 +528,9 @@ function checkedRecord(
     adjacency: Map<string, string[]>;
     failuresByFile: Map<string, FileFailures>;
     surfaceFailuresByAlias: Map<string, FileFailures>;
+    textOf: Map<string, string>;
+    hashAdjacency: Map<string, string[]>;
+    judgeInputs: StubJudgeInputs;
   }
 ): CaptureAliasRecord {
   const alias = anchor.request.alias;
@@ -401,11 +541,15 @@ function checkedRecord(
   // placeholder out because the check heals a pinned external; what the index
   // publishes is this tree, so the record says where it does not resolve.
   let unresolvedPaths: string[] = [];
+  // The alias's own type is a genuine `any`/`unknown` (carrick#4046).
+  let rootStatesTopType = false;
   const seeds: string[] = [];
+  let statementText: string | undefined;
 
   if (ctx.surfaceSource) {
     for (const stmt of ctx.surfaceSource.statements) {
       if (!ts.isTypeAliasDeclaration(stmt) || stmt.name.text !== alias) continue;
+      statementText = stmt.getText(ctx.surfaceSource);
       const type = ctx.checker.getTypeAtLocation(stmt.name);
       topType =
         (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0;
@@ -416,9 +560,13 @@ function checkedRecord(
           ctx.checker,
           stmt.name
         );
-        unresolvedPaths = findUnresolvedPlaceholders(type, ctx.program, ctx.checker, stmt.name);
+        unresolvedPaths = findUnresolvedPlaceholders(type, ctx.program, ctx.checker, stmt.name).paths;
       } else if (isErrorPlaceholder(type)) {
         unresolvedPaths = [''];
+      } else if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
+        // A genuine root `any`/`unknown`, not TypeScript's unresolved-reference
+        // placeholder and not `never` (carrick#4046).
+        rootStatesTopType = true;
       }
       // Seed the closure with the alias's own import-type targets.
       const visit = (node: ts.Node) => {
@@ -488,6 +636,9 @@ function checkedRecord(
   // phase must pre-gate exactly these: its probe gates are whole-type only and
   // cannot see a member-level any.
   let unexplainedDeep: DeepTopType[] = [];
+  // Located, and the type is itself a bare `any`/`unknown` nothing explains
+  // away: the declaration states it (carrick#4046).
+  let declaredTop = false;
   const deep = deepFindings[0];
   if (internalFailure) {
     outcome = 'decayed_internal';
@@ -521,6 +672,7 @@ function checkedRecord(
       }
     } else {
       // Root top type with no external explanation.
+      declaredTop = rootStatesTopType;
       outcome = 'decayed_internal';
       detail = 'alias resolved to a top type with no allowlisted external failure';
     }
@@ -538,7 +690,7 @@ function checkedRecord(
     }
   }
 
-  return {
+  const record: CaptureAliasRecord = {
     alias,
     anchor_kind: anchor.request.kind,
     symbol_name: 'symbol_name' in anchor.request ? anchor.request.symbol_name : undefined,
@@ -572,7 +724,171 @@ function checkedRecord(
         }
       : {}),
     ...literalMarks(anchor.request),
+    // An abstain keeps its own reason (stated, or none): its `unknown` is
+    // this layer's wording, not a type the source declares. So does a literal
+    // whose text is the driver's `unknown` placeholder.
+    ...(declaredTop &&
+    !anchor.abstainReason &&
+    !(anchor.request.kind === 'literal' && anchor.request.type_text.trim() === 'unknown') &&
+    !unreadCause(anchor).unread_cause
+      ? {
+          // The anchor's source program read this top type through a
+          // reference that did not resolve (carrick#3995): the root twin of
+          // `provenanceOf`.
+          unread_cause: anchor.unresolved?.paths.includes('')
+            ? ('unresolved_import' as const)
+            : ('declared' as const),
+        }
+      : {}),
+    ...unreadCause(anchor),
   };
+  return statementText === undefined
+    ? record
+    : {
+        ...record,
+        surface_hash: surfaceHash(record, statementText, closure, ctx),
+      };
+}
+
+/**
+ * What every alias of one stub hashes beside its own closure (carrick#3135):
+ * the surface's statements that declare no alias, the tree files in global
+ * scope, and the stub's pinned externals and recorded dependency edges.
+ */
+interface StubJudgeInputs {
+  /** Per surface: the text of its statements that are not type aliases. */
+  surfaceRest: Map<string, string[]>;
+  /** Stub-relative path and text of each global-scope tree file, sorted. */
+  globals: Array<[string, string]>;
+  pinned: Array<[string, string]>;
+  resolution: string | null;
+  bareCheckout: boolean;
+}
+
+/**
+ * Whether a stub tree file declares into global scope, so that a program
+ * loading it beside another stub changes what that stub's names mean
+ * (carrick#1047 J-R5): a script (no import or export), or a module that
+ * declares a global or module augmentation.
+ */
+export function isGlobalScopeFile(source: ts.SourceFile): boolean {
+  return !ts.isExternalModule(source) || declaresAugmentation(source);
+}
+
+/**
+ * A tree file in global scope reaches every alias the judge loads beside
+ * it, closure or not: a script (no import or export), a file that declares
+ * a global or module augmentation, and a file with a reference directive.
+ */
+function stubJudgeInputs(
+  args: SelfCheckArgs,
+  program: ts.Program,
+  textOf: Map<string, string>,
+  surfaces: string[]
+): StubJudgeInputs {
+  const augmenting = new Set(findAugmentationFiles([...textOf.keys()]).map((f) => path.resolve(f)));
+  const globals: Array<[string, string]> = [];
+  for (const [abs, text] of textOf) {
+    if (surfaces.includes(abs)) continue;
+    const source = program.getSourceFile(abs);
+    const global =
+      augmenting.has(abs) ||
+      /^\s*\/\/\/\s*<reference\b/m.test(text) ||
+      (source !== undefined && !ts.isExternalModule(source));
+    if (global) globals.push([stubRelative(args.stubDir, abs), text]);
+  }
+  globals.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const surfaceRest = new Map<string, string[]>();
+  for (const surface of surfaces) {
+    const source = program.getSourceFile(surface);
+    surfaceRest.set(
+      surface,
+      [
+        ...(source?.statements ?? [])
+          .filter((stmt) => !ts.isTypeAliasDeclaration(stmt))
+          .map((stmt) => stmt.getText(source)),
+        ...(source?.referencedFiles ?? []).map((ref) => `path:${ref.fileName}`),
+        ...(source?.typeReferenceDirectives ?? []).map((ref) => `types:${ref.fileName}`),
+        ...(source?.libReferenceDirectives ?? []).map((ref) => `lib:${ref.fileName}`),
+      ]
+    );
+  }
+  let resolution: string | null = null;
+  try {
+    resolution = fs.readFileSync(path.join(args.stubDir, RESOLUTION_FILE), 'utf8');
+  } catch {
+    // No recorded edges: the check resolves every transitive from the registry.
+  }
+  return {
+    surfaceRest,
+    globals,
+    pinned: Object.entries(args.pinned).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    resolution,
+    bareCheckout: args.bareCheckout,
+  };
+}
+
+function stubRelative(stubDir: string, abs: string): string {
+  return path.relative(stubDir, abs).split(path.sep).join('/');
+}
+
+/**
+ * carrick#3135: the hash of everything the judge reads for one alias from its
+ * stub. No machine path enters it, so two scans of one tree at different
+ * checkout paths hash alike. File-granular: the closure's files are hashed
+ * whole, so an unrelated declaration in a reached file moves the hash (fails
+ * toward judging). A closure file that imports the surface itself reaches
+ * every alias, so the whole surface is hashed then.
+ */
+function surfaceHash(
+  record: CaptureAliasRecord,
+  statementText: string,
+  closure: Set<string>,
+  ctx: {
+    args: SelfCheckArgs;
+    surfaceAbs: string;
+    textOf: Map<string, string>;
+    hashAdjacency: Map<string, string[]>;
+    judgeInputs: StubJudgeInputs;
+  }
+): string {
+  const reached = new Set(closure);
+  const queue = [...closure].filter((file) => file !== ctx.surfaceAbs);
+  while (queue.length > 0) {
+    for (const next of ctx.hashAdjacency.get(queue.pop()!) ?? []) {
+      if (reached.has(next)) continue;
+      reached.add(next);
+      queue.push(next);
+    }
+  }
+  const files: Array<[string, string]> = [];
+  let surfaceReached = false;
+  for (const file of reached) {
+    if (file === ctx.surfaceAbs) continue;
+    if ((ctx.hashAdjacency.get(file) ?? []).includes(ctx.surfaceAbs)) surfaceReached = true;
+    files.push([stubRelative(ctx.args.stubDir, file), ctx.textOf.get(file) ?? '']);
+  }
+  files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const inputs = ctx.judgeInputs;
+  const preimage = {
+    statement: statementText,
+    surface_rest: inputs.surfaceRest.get(ctx.surfaceAbs) ?? [],
+    whole_surface: surfaceReached ? (ctx.textOf.get(ctx.surfaceAbs) ?? '') : null,
+    files,
+    globals: inputs.globals,
+    pinned: inputs.pinned,
+    resolution: inputs.resolution,
+    bare_checkout: inputs.bareCheckout,
+    // The record fields the check reads (`check.ts`): the pre-gate's
+    // findings, and the two marks a probe is built from.
+    any_provenance: (record.any_provenance ?? []).map((p) => [p.path, p.kind, p.reason]),
+    raw_text_read: record.raw_text_read === true,
+    absent_body_tolerated: record.absent_body_tolerated === true,
+  };
+  return createHash('sha256')
+    .update('carrick-surface/1\n')
+    .update(JSON.stringify(preimage))
+    .digest('hex');
 }
 
 /** Resolve a relative specifier from `fromAbs` to a tree file, if present. */

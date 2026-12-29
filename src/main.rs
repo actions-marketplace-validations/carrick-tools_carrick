@@ -5,11 +5,12 @@
 
 use carrick::cloud_storage::{self, AwsStorage, LocalDirStorage, MockStorage};
 use carrick::engine::{self, run_analysis_engine_with_sidecar};
+use carrick::engine_stamp::{self, EngineOrigin, StampVerdict};
 use carrick::services::TypeSidecar;
 use carrick::services::type_sidecar;
 use carrick::{
-    analysis_channel, config, credentials, deno_support, help, keep_awake, local_mode, logging,
-    panic_report, preflight, progress, scan_health, scan_stage, service_derivation, shutdown,
+    config, credentials, deno_support, help, keep_awake, local_mode, logging, panic_report,
+    preflight, progress, scan_health, scan_stage, service_derivation, shutdown,
 };
 use carrick::{errln, outln};
 use std::env;
@@ -159,6 +160,18 @@ async fn main() {
     if argv.first().map(String::as_str) == Some(carrick::untrusted_yarn::COMMAND) {
         std::process::exit(carrick::untrusted_yarn::run(&argv[1..]));
     }
+    // Internal: the compiler engine's pass over the pairs a model placed
+    // after the scan, run by the cloud runner and the offline harness.
+    if argv.first().map(String::as_str) == Some(carrick::matched_pass::COMMAND) {
+        let sidecar = discover_sidecar_path().map(|(path, _)| path);
+        std::process::exit(carrick::matched_pass::run(&argv[1..], sidecar.as_deref()));
+    }
+    // Internal: the compiler tools a model reads source with, served by the
+    // engine's own project loader.
+    if argv.first().map(String::as_str) == Some(carrick::tsq::COMMAND) {
+        let sidecar = discover_sidecar_path().map(|(path, _)| path);
+        std::process::exit(carrick::tsq::run(&argv[1..], sidecar.as_deref()));
+    }
     if let Some(parsed) = local_mode::cli::parse(&argv) {
         match parsed {
             Ok(command) => {
@@ -191,6 +204,13 @@ async fn main() {
     }
 
     let args = CliArgs::parse();
+    // `carrick <path>` scans the repository: only where Carrick builds the
+    // index (carrick#5321). After the parse, so `--help` and `--version`
+    // still answer, and before the log, the runner flags or anything else.
+    if !carrick::internal_scan::allowed() {
+        errln!("carrick: {}", carrick::internal_scan::REFUSAL);
+        std::process::exit(2);
+    }
     // Before anything reads a repository name or decides to upload, so every
     // reader sees one answer for the whole run (carrick#2207). A usage error,
     // exit 2: `docs/reference/runner.md`.
@@ -376,15 +396,12 @@ fn remote_disagrees(declared: &str, remote: Option<&str>) -> Option<String> {
     ))
 }
 
-/// `index` and `refresh`, raced against a signal.
+/// `refresh`, raced against a signal.
 ///
-/// A build records the scan it runs, and a Ctrl-C used to end it with that
-/// record still saying `running` — which `carrick status` could only call
-/// "stopped without finishing" (carrick#1132). The build is synchronous, so it
-/// runs on a blocking thread while this one listens; the listener is installed
-/// before the build starts, for the reason the scan path gives. The scans the
-/// build drives share its process group and hear the same Ctrl-C, and each
-/// reports its own interruption to the cloud.
+/// The build is synchronous, so it runs on a blocking thread while this one
+/// listens; the listener is installed before the build starts, for the reason
+/// the scan path gives. The join the build drives shares its process group
+/// and hears the same Ctrl-C.
 async fn run_build(command: local_mode::cli::LocalCommand) -> i32 {
     let mut shutdown = shutdown::watch();
     let mut build = tokio::task::spawn_blocking(move || local_mode::cli::run(command));
@@ -393,13 +410,8 @@ async fn run_build(command: local_mode::cli::LocalCommand) -> i32 {
         signal = shutdown.recv() => signal,
         code = &mut build => return code.unwrap_or(1),
     };
-    local_mode::cli::interrupted(signal.name());
-    // The build is a parent: the scan it is waiting on is a process of its
-    // own, and a signal sent to this pid alone never reached it. Without the
-    // forward the two disagree for as long as the child runs — `carrick
-    // status` says the scan was interrupted while a scan of that repo is
-    // still writing an index, and a second `carrick index` is refused by a
-    // slot whose run the user was told had stopped (carrick#1379).
+    // The build is a parent: the join it is waiting on is a process of its
+    // own, and a signal sent to this pid alone never reached it (carrick#1379).
     //
     // Waited on afterwards, because the forward is what asks the child for its
     // own bounded report and leaving at once would take that back. A child
@@ -440,8 +452,8 @@ async fn run_read(command: local_mode::cli::LocalCommand) -> i32 {
     signal.exit_code()
 }
 
-/// Tell the cloud about a laptop run that died before `start-scan` opened a
-/// scan (carrick#1096), and nothing else.
+/// Tell the cloud about a run that died before `start-scan` opened a scan
+/// (carrick#1096), and nothing else.
 ///
 /// A run that opened one has already sent `scan-failed` from the engine, so
 /// the process-global slot `start-scan` sets is what keeps the two events
@@ -454,7 +466,6 @@ async fn run_read(command: local_mode::cli::LocalCommand) -> i32 {
 async fn report_failure_before_scan(repo_path: &str, error: &dyn std::error::Error) {
     let reaches_cloud = run_reaches_cloud(
         env::var(cloud_storage::CACHE_DIR_ENV).is_ok(),
-        cloud_storage::laptop_scan_requested(),
         env::var("CARRICK_MOCK_ALL").is_ok(),
     );
     if !should_report_preflight(credentials::scan_id().is_some(), reaches_cloud) {
@@ -493,7 +504,6 @@ fn interruption_report(scan_opened: bool, reaches_cloud: bool) -> InterruptionRe
 async fn report_interruption(repo_path: &str) {
     let reaches_cloud = run_reaches_cloud(
         env::var(cloud_storage::CACHE_DIR_ENV).is_ok(),
-        cloud_storage::laptop_scan_requested(),
         env::var("CARRICK_MOCK_ALL").is_ok(),
     );
     let scan_id = credentials::scan_id();
@@ -555,10 +565,10 @@ async fn report_interruption_to<T: cloud_storage::CloudStorage + Sync>(
 
 /// Whether a run with these settings talks to Carrick Cloud: the same
 /// precedence the storage selection in [`run_analysis`] applies, where
-/// `CARRICK_MOCK_ALL` beats everything and an offline cache directory is the
-/// cloud only when a laptop scan was asked for.
-fn run_reaches_cloud(use_local_dir: bool, laptop_scan: bool, use_mock: bool) -> bool {
-    !use_mock && (!use_local_dir || laptop_scan)
+/// `CARRICK_MOCK_ALL` beats everything and an offline cache directory is
+/// never the cloud.
+fn run_reaches_cloud(use_local_dir: bool, use_mock: bool) -> bool {
+    !use_mock && !use_local_dir
 }
 
 /// A pre-scan failure event is sent only by a run that reaches the cloud and
@@ -611,10 +621,14 @@ fn unknown_command(argv: &[String]) -> Option<String> {
         ));
     }
     Some(format!(
-        "`{word}` is not a carrick command. Commands: {}, and {} from the npm package. To \
-         scan a repository, pass a path that exists (`carrick .`). `carrick --help` lists \
-         them all.",
-        local_mode::cli::LOCAL_COMMANDS.join(", "),
+        "`{word}` is not a carrick command. Commands: {}, and {} from the npm package. \
+         `carrick --help` lists them all.",
+        local_mode::cli::LOCAL_COMMANDS
+            .iter()
+            .filter(|command| !help::UNLISTED_COMMANDS.contains(command))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", "),
         help::PACKAGE_COMMANDS.join(", ")
     ))
 }
@@ -636,18 +650,19 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    let services = service_derivation::resolve_for_scan(Path::new(&args.repo_path))?;
-    deno_support::require_runtime(Path::new(&args.repo_path), &services)?;
+    let service_derivation::ScanServices {
+        services, declared, ..
+    } = service_derivation::scan_services(Path::new(&args.repo_path))?;
+    deno_support::require_runtime(Path::new(&args.repo_path), &services, declared)?;
     // Before the sidecar, before the first model call, and before anything is
     // charged for: a tree that is not prepared indexes `any` where a package
     // or a generated module should be, and the user is told nothing
     // (carrick#1254).
     preflight::allow(args.allow_unprepared);
     // Only a run that is going to ask the model about this tree: the join and
-    // the re-check pass over blobs that a scan already wrote, and a `resume`
-    // collects answers the model has already given for it — refusing either
-    // would strand work rather than save any.
-    if !local_mode::no_model() && env::var_os(analysis_channel::ANSWERS_ENV).is_none() {
+    // the re-check pass over blobs that a scan already wrote, and refusing
+    // either would strand work rather than save any.
+    if !local_mode::no_model() {
         preflight::require_prepared(Path::new(&args.repo_path), &services)?;
     }
     // From here the run is going to happen, and its first wait is the
@@ -663,10 +678,25 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     // STEP 1: Discover and spawn sidecar (non-blocking)
     // The sidecar is bundled with the tool - auto-discover its location
     // =======================================================================
-    let sp = logging::spinner("Initializing sidecar...");
+    let sp = logging::spinner("Starting compiler engine...");
     let mut sidecar_found = false;
     let sidecar = match discover_sidecar_path() {
-        Some(sidecar_path) => {
+        Some((sidecar_path, origin)) => {
+            // carrick#4133: log the engine's stamp, and refuse a stale
+            // engine found in a source checkout (src/sidecar/README.md, "Build stamp").
+            let stamp_started = std::time::Instant::now();
+            match engine_stamp::check_once(&sidecar_path, origin) {
+                StampVerdict::Ok { stamp } => info!(
+                    "Compiler engine stamp: {stamp} (checked in {} ms)",
+                    stamp_started.elapsed().as_millis()
+                ),
+                StampVerdict::Warn(message) => warn!("{message}"),
+                StampVerdict::Refuse(message) => {
+                    logging::finish_spinner_warn(&sp, "Compiler engine is stale");
+                    logging::annotate(logging::Annotation::Error, message);
+                    return Err(message.clone().into());
+                }
+            }
             sidecar_found = true;
             debug!("Found sidecar at: {}", sidecar_path.display());
             match spawn_sidecar(&sidecar_path, &args.repo_path, &initial_service) {
@@ -695,7 +725,12 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         debug!("Waiting for sidecar to be ready...");
         match sidecar.wait_ready(budget) {
             Ok(()) => {
-                logging::finish_spinner(&sp, "Sidecar ready");
+                logging::finish_spinner(
+                    &sp, // Left as "Sidecar ready": the runner image smoke test greps the scan
+                    // log for this exact line (carrick-cloud runner/image/smoke.sh). Reword
+                    // it together with that check (carrick#4221).
+                    "Sidecar ready",
+                );
                 true
             }
             Err(e) => {
@@ -704,7 +739,7 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 // stopped for rather than for a readiness budget it never
                 // served (carrick#1387).
                 shutdown::check()?;
-                logging::finish_spinner_warn(&sp, "Sidecar unavailable");
+                logging::finish_spinner_warn(&sp, "Compiler engine unavailable");
                 // Without the sidecar every endpoint this run indexes carries
                 // no request or response type. The scan can still produce a
                 // route surface, so nothing downstream fails and the run
@@ -713,37 +748,40 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 // rows noticed (carrick#748). Stop here instead: before the
                 // analysis, so the LLM spend is not paid for a typeless
                 // result, and before the upload, so the typed index already
-                // in the cloud survives.
+                // in the cloud survives. A sidecar that dies later, at
+                // resolution, is decided per service by
+                // `engine::durability::holds_back_for_types` (carrick#3992).
                 if scan_health::should_fail_on_missing_types(
                     e.is_environmental(),
                     scan_health::allow_missing_types_from_env(),
                 ) {
-                    let message = format!(
-                        "The type sidecar was not ready within {}s ({}), so this scan \
-                         would index every endpoint with no request or response types. \
-                         Aborting before the analysis so the existing index keeps its \
-                         types. Raise the budget with {}, or set {}=1 to scan without \
-                         types anyway.",
+                    let message = scan_health::engine_not_ready_message(
                         budget.as_secs(),
-                        e,
+                        &e.to_string(),
                         type_sidecar::READY_TIMEOUT_ENV,
                         scan_health::ALLOW_MISSING_TYPES_ENV,
                     );
                     logging::annotate(logging::Annotation::Error, &message);
                     return Err(message.into());
                 }
-                warn!("Sidecar failed to initialize: {}", e);
+                warn!("Compiler engine failed to initialize: {}", e);
                 scan_health::record_types_unavailable(scan_health::WHOLE_SCAN, &e.to_string());
                 false
             }
         }
     } else if sidecar_found {
-        logging::finish_spinner_warn(&sp, "Sidecar failed to start");
-        scan_health::record_types_unavailable(scan_health::WHOLE_SCAN, "sidecar failed to start");
+        logging::finish_spinner_warn(&sp, "Compiler engine failed to start");
+        scan_health::record_types_unavailable(
+            scan_health::WHOLE_SCAN,
+            scan_health::ENGINE_FAILED_TO_START_REASON,
+        );
         false
     } else {
-        logging::finish_spinner_warn(&sp, "Sidecar not found");
-        scan_health::record_types_unavailable(scan_health::WHOLE_SCAN, "sidecar not found");
+        logging::finish_spinner_warn(&sp, "Compiler engine not found");
+        scan_health::record_types_unavailable(
+            scan_health::WHOLE_SCAN,
+            scan_health::ENGINE_NOT_FOUND_REASON,
+        );
         false
     };
 
@@ -771,20 +809,7 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // `CARRICK_MOCK_ALL` beats the laptop branch: the variable means "use mock
-    // storage instead of Carrick Cloud" (`--help`), and a laptop scan is the
-    // one path that would have reached the cloud with it set. Without this,
-    // no test could drive `carrick index` — which since carrick#1008 always
-    // infers — without real credentials and real spend.
-    if use_local_dir && cloud_storage::laptop_scan_requested() && !use_mock {
-        // A laptop scan: the model answers through the cloud, the index is
-        // uploaded, and the same payload is written to the cache directory so
-        // the local read model is built from the run that produced it rather
-        // than from a later download (carrick#956 §8.3).
-        info!("Using TeeStorage (laptop scan: cloud upload + local cache)");
-        let storage = cloud_storage::TeeStorage::from_env(args.no_cache)?;
-        run_analysis_engine_with_sidecar(storage, &args.repo_path, sidecar_ref, args.no_cache).await
-    } else if use_local_dir {
+    if use_local_dir {
         info!("Using LocalDirStorage (offline eval harness)");
         let storage = LocalDirStorage::from_env()?;
         run_analysis_engine_with_sidecar(storage, &args.repo_path, sidecar_ref, args.no_cache).await
@@ -803,64 +828,9 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     // Sidecar will be automatically shut down when it goes out of scope (Drop impl)
 }
 
-/// Discover the sidecar path by checking known locations
-fn discover_sidecar_path() -> Option<PathBuf> {
-    // The sidecar entry point after building (TypeScript compiles to dist/src/)
-    let sidecar_entry = "dist/src/index.js";
-
-    // List of locations to check, in order of priority
-    let mut candidates: Vec<PathBuf> = vec![];
-
-    // 0. Told where it is. The npm package (carrick#710) is the case that
-    //    needs this: the binary ships in a per-platform package and the
-    //    sidecar ships in the main one, beside the `node_modules/` its
-    //    dependencies resolve through, so nothing relative to the executable
-    //    can reach it.
-    if let Ok(configured) = env::var("CARRICK_SIDECAR_DIR")
-        && !configured.trim().is_empty()
-    {
-        candidates.push(PathBuf::from(configured));
-    }
-
-    candidates.extend([
-        // 1. Relative to executable (for packaged distribution)
-        get_executable_relative_path("sidecar"),
-        get_executable_relative_path("../sidecar"),
-        get_executable_relative_path("../lib/sidecar"),
-    ]);
-
-    // 2. For development builds, use CARGO_MANIFEST_DIR (set at compile time)
-    //    This ensures we find the sidecar regardless of the current working directory
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        candidates.push(PathBuf::from(manifest_dir).join("src/sidecar"));
-    }
-
-    // 3. Fallback to relative paths (in case running from project root)
-    candidates.extend([
-        PathBuf::from("src/sidecar"),
-        PathBuf::from("./src/sidecar"),
-        PathBuf::from("sidecar"),
-    ]);
-
-    for candidate in candidates {
-        let full_path = candidate.join(sidecar_entry);
-        if full_path.exists() {
-            debug!("Checking sidecar candidate: {:?}", full_path);
-            return Some(full_path);
-        }
-    }
-
-    None
-}
-
-/// Get a path relative to the executable location
-fn get_executable_relative_path(relative: &str) -> PathBuf {
-    if let Ok(exe_path) = env::current_exe()
-        && let Some(exe_dir) = exe_path.parent()
-    {
-        return exe_dir.join(relative);
-    }
-    PathBuf::from(relative)
+/// Discover the sidecar path by checking known locations.
+fn discover_sidecar_path() -> Option<(PathBuf, EngineOrigin)> {
+    engine_stamp::discover_sidecar_path()
 }
 
 /// Spawn the type sidecar and start initialization
@@ -1083,18 +1053,11 @@ mod tests {
     /// a test that expects a bad path to fail cannot post to production.
     #[test]
     fn only_a_run_that_reaches_the_cloud_reports_a_pre_scan_failure() {
-        // (local cache dir, laptop scan, mock) -> reaches the cloud
-        assert!(run_reaches_cloud(false, false, false), "plain `carrick .`");
-        assert!(
-            run_reaches_cloud(true, true, false),
-            "`carrick index` child"
-        );
-        assert!(!run_reaches_cloud(true, false, false), "offline harness");
-        assert!(!run_reaches_cloud(false, false, true), "mock");
-        assert!(
-            !run_reaches_cloud(true, true, true),
-            "mock beats the laptop scan"
-        );
+        // (local cache dir, mock) -> reaches the cloud
+        assert!(run_reaches_cloud(false, false), "plain `carrick .`");
+        assert!(!run_reaches_cloud(true, false), "offline harness");
+        assert!(!run_reaches_cloud(false, true), "mock");
+        assert!(!run_reaches_cloud(true, true), "mock and offline");
     }
 
     /// A run whose `start-scan` succeeded posts no pre-scan event: the engine
@@ -1134,8 +1097,13 @@ mod tests {
     fn a_bare_word_that_is_not_a_command_is_not_read_as_a_repository() {
         let problem = unknown_command(&args(&["whoami"])).expect("an unknown command");
         assert!(problem.contains("not a carrick command"), "{problem}");
+        // Only the commands --help offers are listed to a person.
+        for hidden in help::UNLISTED_COMMANDS {
+            assert!(!problem.contains(hidden), "{problem}");
+        }
         assert!(problem.contains("status"), "{problem}");
-        assert!(problem.contains("pass a path that exists"), "{problem}");
+        assert!(!problem.contains("path"), "{problem}");
+        assert!(!problem.contains("carrick ."), "{problem}");
     }
 
     /// The package's own commands are named, not denied: the binary cannot run

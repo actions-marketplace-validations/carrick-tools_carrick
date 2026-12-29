@@ -15,25 +15,22 @@ import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CLAUDE_LAUNCHER_CALL, writeLauncher } from "../src/init/launcher.ts";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
+  checkCompilerCoverage,
   checkDeclaredPaths,
   checkHooks,
   checkIndex,
   checkMcp,
   checkPathVersion,
   checkTaskSkills,
-  checkWorkflow,
   configuredRepos,
   declaredServices,
   findingCount,
-  functionalLines,
   parseArgs,
-  pinnedActionRef,
-  templateDrift,
-  workflowVariables,
   type GitReader,
   type HookMachine,
   type Line,
@@ -47,12 +44,15 @@ import {
   writeTaskSkills,
 } from "../src/init/task-skills.ts";
 import { recordCliVersion } from "../src/init/outdated.ts";
-import { renderTemplate, TEMPLATE_PATHS } from "../src/templates.ts";
 import { statusFixture } from "./helpers.ts";
+import { placedPath } from "../src/held/paths.ts";
+import { writeState } from "../src/held/state.ts";
 import type { StatusResult } from "../src/contract.ts";
 
 const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const workflowPath = TEMPLATE_PATHS.workflow;
+// A Carrick workflow left in a repo: doctor says nothing about it.
+const workflowPath = ".github/workflows/carrick.yml";
+const leftoverWorkflow = "name: Carrick\n";
 
 /** A throwaway workspace, one repo, with whatever files a test names. */
 function workspace(files: Record<string, string>): string {
@@ -145,7 +145,7 @@ test("a declared GraphQL schema is found through its glob, even under a build fo
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("a missing service directory, a config that is not JSON, and a workspace with no config at all", () => {
+test("a missing service directory, and a config that is not JSON", () => {
   const gone = workspace({ "carrick.json": JSON.stringify({ serviceName: "api", directory: "api" }) });
   assert.match(checkDeclaredPaths(configuredRepos(gone))[0]!.text, /declares directory "api"/);
 
@@ -156,15 +156,27 @@ test("a missing service directory, a config that is not JSON, and a workspace wi
   assert.equal(brokenLines[0]!.level, "refuse");
   assert.match(brokenLines[0]!.text, /not valid JSON/);
 
-  const bare = workspace({ "src/index.ts": "export {};\n" });
-  const bareLines = checkDeclaredPaths(configuredRepos(bare));
-  assert.equal(findingCount(bareLines), 1);
-  assert.match(bareLines.at(-1)!.text, /No carrick.json anywhere in this workspace/);
-
-  for (const root of [gone, broken, bare]) fs.rmSync(root, { recursive: true, force: true });
+  for (const root of [gone, broken]) fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("a sibling repo with no carrick.json is reported as a fact, not as a finding", () => {
+// carrick#3361: the config comes from Carrick, so a workspace with no
+// carrick.json is the ordinary one, and doctor says where the config is
+// rather than sending anyone to write one.
+test("a workspace with no carrick.json is no finding, and the line names the config Carrick holds", () => {
+  const root = workspace({ ".git/HEAD": "ref: refs/heads/main\n", "src/index.ts": "export {};\n" });
+  const lines = checkDeclaredPaths(configuredRepos(root));
+  assert.equal(findingCount(lines), 0, texts(lines).join("\n"));
+  assert.deepEqual(texts(lines), ["done: Service config: Carrick holds it for this project, so no repo here needs a carrick.json."]);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("doctor's help names no template to match and no config to write", () => {
+  const help = parseArgs(["--help"]);
+  assert.equal(typeof help, "string");
+  assert.doesNotMatch(String(help), /current template|derives one|for your agent to write|workflow/);
+});
+
+test("a sibling repo with no carrick.json is no line at all: its config is Carrick's", () => {
   const root = workspace({
     "carrick.json": JSON.stringify({ serviceName: "api" }),
     "notes/.git": "gitdir: elsewhere\n",
@@ -172,7 +184,7 @@ test("a sibling repo with no carrick.json is reported as a fact, not as a findin
   });
   const lines = checkDeclaredPaths(configuredRepos(root));
   assert.equal(findingCount(lines), 0, texts(lines).join("\n"));
-  assert.ok(lines.some((line) => line.level === "say" && line.text.includes("notes has no carrick.json")));
+  assert.ok(!texts(lines).some((line) => line.includes("notes")), texts(lines).join("\n"));
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -228,156 +240,49 @@ test("the services a config declares, flat and as an array", () => {
   assert.deepEqual(declaredServices({ internalEnvVars: ["API_URL"] }), [{ name: "service 1", include: [], graphqlSchemas: [] }]);
 });
 
-test("comments and blank lines are not drift", () => {
-  const template = renderTemplate("workflow");
-  const stripped = template
-    .split("\n")
-    .filter((line) => line.trim() !== "" && !line.trim().startsWith("#"))
-    .join("\n");
-  const drift = templateDrift(stripped, template);
-  assert.deepEqual(drift.missing, []);
-  assert.deepEqual(drift.added, []);
-  assert.ok(functionalLines(template).every((line) => !line.trim().startsWith("#")));
-});
-
-test("a diff names the template lines that are gone and the lines that are yours", () => {
-  const template = renderTemplate("workflow");
-  const withoutDispatch = template
-    .split("\n")
-    .filter((line) => !line.includes("repository_dispatch"))
-    .join("\n");
-  const missing = templateDrift(withoutDispatch, template);
-  assert.deepEqual(missing.missing, ["  repository_dispatch:"]);
-  assert.ok(missing.diff.includes("-   repository_dispatch:"));
-
-  const withStep = `${template}\n      - run: ./deploy.sh\n`;
-  const added = templateDrift(withStep, template);
-  assert.deepEqual(added.missing, []);
-  assert.deepEqual(added.added, ["      - run: ./deploy.sh"]);
-});
-
-test("a workflow's own action ref and branch are read back, so neither is drift", () => {
-  const pinned = renderTemplate("workflow", { ACTION_REF: "carrick-tools/carrick@v1.4.2", DEFAULT_BRANCH: "trunk" });
-  assert.deepEqual(workflowVariables(pinned), {
-    variables: { ACTION_REF: "carrick-tools/carrick@v1.4.2", DEFAULT_BRANCH: "trunk" },
-    unread: [],
-  });
-  const root = workspace({
-    "carrick.json": JSON.stringify({ serviceName: "api" }),
-    [workflowPath]: `${pinned}      - run: ./deploy.sh\n`,
-  });
-  const lines = checkWorkflow(configuredRepos(root));
-  // Filling the template's variables in is not drift, and a line of your own is
-  // not drift. A ref that cannot move IS a finding, and a separate one: the
-  // Action resolves the scanner from the Cargo.toml beside it in the action
-  // checkout, so a pinned ref freezes the scanner this repo indexes with.
-  assert.equal(findingCount(lines), 1, texts(lines).join("\n"));
-  assert.ok(texts(lines).some((text) => text.includes("pins `carrick-tools/carrick@v1.4.2`")));
-  assert.ok(lines.some((line) => line.text.includes("plus 1 line(s) of your own")));
-  fs.rmSync(root, { recursive: true, force: true });
-
-  // A branch list written as a YAML sequence cannot be read, and the line says so.
-  const sequence = renderTemplate("workflow").replace(/branches: \[main\]/g, "branches:\n      - main");
-  assert.deepEqual(workflowVariables(sequence).unread, ["DEFAULT_BRANCH"]);
-});
-
-test("only @v1 keeps a workflow on the current scanner", () => {
-  assert.equal(pinnedActionRef("carrick-tools/carrick@v1"), null);
-  assert.equal(pinnedActionRef(undefined), null, "no carrick step at all is the workflow check's own finding");
-  for (const ref of [
-    "carrick-tools/carrick@v1.4.2",
-    "carrick-tools/carrick@main",
-    "carrick-tools/carrick@9632e686e6bc5f9786b750a22450240460f2bded",
-  ]) {
-    const line = pinnedActionRef(ref);
-    assert.ok(line, ref);
-    assert.match(line, /never a newer one/);
-    assert.ok(line.includes("carrick-tools/carrick@v1`"), line);
-  }
-});
-
-test("a repo with no workflow, and one the current template has grown past", () => {
-  const none = workspace({ "carrick.json": JSON.stringify({ serviceName: "api" }) });
-  const noneLines = checkWorkflow(configuredRepos(none));
-  assert.equal(findingCount(noneLines), 1);
-  assert.match(noneLines[0]!.text, /no \.github\/workflows\/carrick\.yml/);
-
-  const behind = workspace({
-    "carrick.json": JSON.stringify({ serviceName: "api" }),
-    [workflowPath]: renderTemplate("workflow")
-      .split("\n")
-      .filter((line) => !line.includes("repository_dispatch") && !line.includes("carrick-sibling-updated"))
-      .join("\n"),
-  });
-  const behindLines = checkWorkflow(configuredRepos(behind));
-  assert.equal(findingCount(behindLines), 1);
-  assert.match(behindLines[0]!.text, /missing 2 line\(s\) of the current template/);
-  assert.match(behindLines[0]!.text, /- {3}repository_dispatch:/);
-
-  // A repo Carrick does not index is not asked for a workflow.
-  const unconfigured = workspace({ "src/index.ts": "export {};\n" });
-  assert.deepEqual(checkWorkflow(configuredRepos(unconfigured)), []);
-
-  for (const root of [none, behind, unconfigured]) fs.rmSync(root, { recursive: true, force: true });
-});
 
 /** A machine where `carrick` is wherever the test says it is. */
 function hookMachine(overrides: Partial<HookMachine> = {}): HookMachine {
   return {
-    resolveOnPath: () => null,
-    realpath: (target) => target,
-    entryPoint: "/usr/lib/node_modules/carrick/bin/carrick.mjs",
+    onPath: () => null,
+    where: () => null,
+    node: "26.0.0",
     ...overrides,
   };
 }
 
-function withHooks(command: string | null): string {
+/** A workspace holding the entries this version writes, and the launcher they call. */
+function withHooks(command: string | null, launcher = true): string {
   const root = workspace({});
   if (command !== null) {
     fs.mkdirSync(path.join(root, ".claude"), { recursive: true });
     fs.writeFileSync(path.join(root, ".claude", "settings.json"), mergeCarrickHooks(null, command).body);
+    if (launcher) writeLauncher(path.join(root, ".claude"));
   }
   return root;
 }
 
-test("hooks that are installed, current, and run this package", () => {
-  const root = withHooks("carrick");
+test("hooks that are installed and current, with carrick on PATH", () => {
+  const root = withHooks(CLAUDE_LAUNCHER_CALL);
   const lines = checkHooks(
     root,
-    hookMachine({ resolveOnPath: () => "/usr/lib/node_modules/carrick/bin/carrick.mjs" }),
+    hookMachine({ onPath: () => "/usr/bin/carrick", where: () => "/usr/bin/carrick" }),
   );
   assert.equal(findingCount(lines), 0, texts(lines).join("\n"));
-  assert.match(lines[0]!.text, /^Agent hooks are installed here and run this package/);
+  assert.match(lines[0]!.text, /^Agent hooks are installed here and run `carrick` on PATH/);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("an install PATH reaches through a shim, and a doctor run under npx, prove resolution and stop", () => {
-  // A pnpm global install and every Windows install put a shim on PATH, and a
-  // shim does not realpath to an entry point. Comparing it to this package's
-  // would report two installs on a machine that has one, and the command exits
-  // non-zero on any finding, so that is every run for those users.
-  const shim = withHooks("carrick");
-  const shimLines = checkHooks(
-    shim,
-    hookMachine({ resolveOnPath: () => "/home/dev/.local/share/pnpm/carrick" }),
+test("an install under another Node than this shell's is named, and the hooks still run it", () => {
+  const root = withHooks(CLAUDE_LAUNCHER_CALL);
+  const lines = checkHooks(
+    root,
+    hookMachine({ where: () => "/home/dev/.nvm/versions/node/v24.9.0/bin/carrick", node: "26.1.0" }),
   );
-  assert.equal(findingCount(shimLines), 0, texts(shimLines).join("\n"));
-  assert.match(shimLines[0]!.text, /resolves to \/home\/dev\/\.local\/share\/pnpm\/carrick\.$/);
-
-  // `npx carrick doctor` makes the transient copy the one asking. The hooks
-  // are pointing at the real install; blaming them for it inverts the finding.
-  const underNpx = withHooks("carrick");
-  const npxLines = checkHooks(
-    underNpx,
-    hookMachine({
-      resolveOnPath: () => "/usr/lib/node_modules/carrick/bin/carrick.mjs",
-      entryPoint: "/home/dev/.npm/_npx/abc123/node_modules/carrick/bin/carrick.mjs",
-    }),
-  );
-  assert.equal(findingCount(npxLines), 0, texts(npxLines).join("\n"));
-  assert.match(npxLines[0]!.text, /cannot say whether that is the same one/);
-
-  for (const root of [shim, underNpx]) fs.rmSync(root, { recursive: true, force: true });
+  assert.equal(lines[0]!.level, "warn");
+  assert.match(lines[0]!.text, /installed under Node 24\.9\.0 .*this shell runs Node 26\.1\.0/);
+  assert.match(lines[0]!.text, /Agent hooks still work/);
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 test("the ways a hook entry stops working, each named", () => {
@@ -387,35 +292,31 @@ test("the ways a hook entry stops working, each named", () => {
   const empty = workspace({ ".claude/settings.json": '{ "permissions": { "allow": [] } }' });
   assert.match(checkHooks(empty, hookMachine())[0]!.text, /No Carrick hook entries/);
 
-  // Written when `carrick` was on PATH, run on a machine where it is not.
-  const gone = withHooks("carrick");
+  // Installed nowhere: the launcher finds nothing.
+  const gone = withHooks(CLAUDE_LAUNCHER_CALL);
   const goneLines = checkHooks(gone, hookMachine());
   assert.equal(goneLines[0]!.level, "refuse");
-  assert.match(goneLines[0]!.text, /does not resolve on PATH, so every edit fails silently/);
+  assert.match(goneLines[0]!.text, /not installed for this shell or under any Node version manager/);
 
-  // An npx install resolves for the length of one command and never again.
-  const transient = withHooks("carrick");
-  const npx = path.join("/home", "dev", ".npm", "_npx", "abc123", "node_modules", "carrick", "bin", "carrick.mjs");
-  const npxLines = checkHooks(transient, hookMachine({ resolveOnPath: () => npx }));
-  assert.equal(npxLines[0]!.level, "warn");
-  assert.match(npxLines[0]!.text, /temporary npx install/);
+  // Entries an older version wrote: a bare command, and an absolute path.
+  for (const old of ["carrick", "/opt/old/carrick/bin/carrick.mjs"]) {
+    const stale = withHooks(old);
+    const staleLines = checkHooks(stale, hookMachine({ onPath: () => "/usr/bin/carrick" }));
+    assert.equal(staleLines[0]!.level, "warn");
+    assert.match(staleLines[0]!.text, /not the ones this version installs.*Re-run `carrick init`/);
+    fs.rmSync(stale, { recursive: true, force: true });
+  }
 
-  // A second install answers for the machine and the hooks use the other one.
-  const other = withHooks("carrick");
-  const otherLines = checkHooks(other, hookMachine({ resolveOnPath: () => "/opt/old/carrick/bin/carrick.mjs" }));
-  assert.equal(otherLines[0]!.level, "warn");
-  assert.match(otherLines[0]!.text, /Two installs answer for one machine/);
-
-  // An absolute entry whose file has been uninstalled.
-  const stale = withHooks("/opt/old/carrick/bin/carrick.mjs");
-  const staleLines = checkHooks(stale, hookMachine({ realpath: () => null }));
-  assert.equal(staleLines[0]!.level, "refuse");
-  assert.match(staleLines[0]!.text, /is not a file on this machine/);
+  // The entries are current and the file they call is gone.
+  const noLauncher = withHooks(CLAUDE_LAUNCHER_CALL, false);
+  const noLauncherLines = checkHooks(noLauncher, hookMachine({ where: () => "/usr/bin/carrick" }));
+  assert.equal(noLauncherLines[0]!.level, "warn");
+  assert.match(noLauncherLines[0]!.text, /carrick-hook\.sh is missing/);
 
   const broken = workspace({ ".claude/settings.json": "{ oops" });
   assert.equal(checkHooks(broken, hookMachine())[0]!.level, "refuse");
 
-  for (const root of [missing, empty, gone, transient, other, stale, broken]) {
+  for (const root of [missing, empty, gone, noLauncher, broken]) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -435,25 +336,25 @@ test("a settings file holding last version's entries is a finding, not a pass", 
       null,
       2,
     );
-  const onPath = hookMachine({ resolveOnPath: () => "/usr/lib/node_modules/carrick/bin/carrick.mjs" });
+  const onPath = hookMachine({ onPath: () => "/usr/bin/carrick", where: () => "/usr/bin/carrick" });
 
   const noSessionStart = workspace({ ".claude/settings.json": settings("Write|Edit|MultiEdit") });
   const lines = checkHooks(noSessionStart, onPath);
   assert.equal(findingCount(lines), 1, texts(lines).join("\n"));
   // Both of the entries that settings file lacks are named, so a check that
-  // learns a new entry (the Stop nudge, carrick#1330) reports it without a
+  // learns a new entry (the Stop hook, carrick#1330) reports it without a
   // line of its own here.
   // The Read hook (carrick#2069) is missing from this file too, and named first.
-  assert.match(lines[0]!.text, /not the ones this version installs: PostToolUse `carrick hook post-read`/);
-  assert.match(lines[0]!.text, /SessionStart `carrick hook session-start`/);
-  assert.match(lines[0]!.text, /Stop `carrick hook stop`/);
+  assert.match(lines[0]!.text, /not the ones this version installs: PostToolUse `.*hook post-read`/);
+  assert.match(lines[0]!.text, /SessionStart `.*hook session-start`/);
+  assert.match(lines[0]!.text, /Stop `.*hook stop`/);
 
   // A matcher that no longer covers every editing tool is the same failure:
   // the entry is ours, it runs, and it never fires on a MultiEdit.
   const oldMatcher = workspace({ ".claude/settings.json": settings("Write|Edit") });
   const matcherLines = checkHooks(oldMatcher, onPath);
   assert.equal(findingCount(matcherLines), 1);
-  assert.match(matcherLines[0]!.text, /PostToolUse .+ \(matcher Write\|Edit\|MultiEdit\)/);
+  assert.match(matcherLines[0]!.text, /PostToolUse .+ \(matcher Write\|Edit\|MultiEdit\|write\|edit\|apply_patch\)/);
 
   for (const root of [noSessionStart, oldMatcher]) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -485,7 +386,7 @@ test("missing skills, skills an older version wrote, and skills edited here", ()
     // Missing and outdated are faults; an edited file is a note, because a
     // team that changed a skill meant to and doctor exits non-zero on faults.
     assert.equal(findingCount(lines), 2, all);
-    assert.match(all, /1 of the 8 task skill file\(s\) are missing here/);
+    assert.match(all, /1 of the 10 task skill file\(s\) are missing here/);
     assert.match(all, /1 task skill file\(s\) here were written by an older version of carrick/);
     // One file is named as one, not as the first of several (carrick#1574).
     assert.match(all, /carrick-census\/SKILL\.md\), so your agent/);
@@ -695,7 +596,6 @@ test("the whole command, on a workspace with exactly three findings", () => {
   // Claude Code already connected, and an index whose hosted half never arrived. Three
   // findings, exit 1, and everything else a line that costs nothing.
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-doctor-home-")));
-  const entry = path.join(packageRoot, "bin", "carrick.mjs");
   const root = workspace({
     "carrick.json": JSON.stringify(
       { serviceName: "api", directory: "api", include: ["packages/shared"] },
@@ -703,9 +603,10 @@ test("the whole command, on a workspace with exactly three findings", () => {
       2,
     ),
     "api/index.ts": "export {};\n",
-    [workflowPath]: renderTemplate("workflow"),
-    ".claude/settings.json": mergeCarrickHooks(null, entry).body,
+    [workflowPath]: leftoverWorkflow,
+    ".claude/settings.json": mergeCarrickHooks(null).body,
   });
+  writeLauncher(path.join(root, ".claude"));
   const fixture = path.join(root, "status.json");
   fs.writeFileSync(
     fixture,
@@ -721,7 +622,7 @@ test("the whole command, on a workspace with exactly three findings", () => {
           calls: 1,
           changed_since_index: 0,
           hosted_state: "no_index_yet",
-          boundary_note: "api is connected and has no hosted index yet. Run `carrick index` once to classify them.",
+          boundary_note: "api is connected and has no hosted index yet. Carrick builds it in the cloud, and `carrick refresh` downloads it once it is ready.",
         },
       ],
     }),
@@ -737,15 +638,23 @@ test("the whole command, on a workspace with exactly three findings", () => {
     `#!/bin/sh\nif [ "$1 $2 $3" = "mcp get carrick" ]; then echo "carrick:"; echo "  URL: https://api.carrick.tools/mcp"; exit 0; fi\nexit 1\n`,
   );
   fs.chmodSync(path.join(bin, "claude"), 0o755);
+  // A `carrick` of the test's own on PATH, so what the hooks find does not depend on this machine.
+  fs.writeFileSync(path.join(bin, "carrick"), "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(path.join(bin, "carrick"), 0o755);
+  // The fake scanner's interpreter, by itself: no other command of this
+  // machine's is on PATH, so a `codex` here does not make this a Codex machine.
+  fs.symlinkSync(process.execPath, path.join(bin, "node"));
   const run = spawnSync(process.execPath, [path.join(packageRoot, "bin", "carrick.mjs"), "doctor", root], {
     encoding: "utf8",
     env: {
       ...process.env,
-      PATH: `${bin}${path.delimiter}${process.env["PATH"] ?? ""}`,
+      PATH: [bin, "/usr/bin", "/bin"].join(path.delimiter),
       HOME: home,
       USERPROFILE: home,
       XDG_CONFIG_HOME: path.join(home, ".config"),
       CLAUDE_CONFIG_DIR: path.join(home, ".claude-config"),
+      // No Codex settings folder either: this machine uses Claude Code only.
+      CODEX_HOME: path.join(home, ".codex"),
       APPDATA: path.join(home, "AppData"),
       CARRICK_BIN: path.join(packageRoot, "test", "fake-carrick.mjs"),
       CARRICK_FAKE_FIXTURE: fixture,
@@ -753,6 +662,8 @@ test("the whole command, on a workspace with exactly three findings", () => {
       // this test asserts the exact set of lines. Its own coverage is in
       // test/update.test.ts, with an injected fetch.
       CARRICK_NO_UPDATE_CHECK: "1",
+      // The compiler check is the one switch that changes this exact set of lines (T7): off here.
+      CARRICK_COMPILER_LINES: "0",
     },
   });
 
@@ -760,12 +671,12 @@ test("the whole command, on a workspace with exactly three findings", () => {
   const lines = run.stdout.trimEnd().split("\n");
   assert.deepEqual(lines, [
     `■ ${path.basename(root)}: service "api" includes "packages/shared", which is not a directory in this repo.`,
-    `◇ CI workflow matches the current template in 1 repo(s).`,
-    `◇ Agent hooks are installed here and run this package (${entry}).`,
-    "▲ 8 of the 8 task skill file(s) are missing here (.claude/skills/carrick-impact/SKILL.md and others), so your agent has no Carrick task to follow. `carrick init` writes them.",
+    `◇ Agent hooks are installed here and run \`carrick\` on PATH (${path.join(bin, "carrick")}).`,
+    // Claude Code only: `.agents/skills` is Codex's, and holds nothing of ours.
+    "▲ 5 of the 5 task skill file(s) are missing here (.claude/skills/carrick-impact/SKILL.md and others), so your agent has no Carrick task to follow. `carrick init` writes them.",
     // Found with no ~/.claude at all: the command is the detection.
     "◇ MCP server connected for Claude Code.",
-    "▲ api: api is connected and has no hosted index yet. Run `carrick index` once to classify them. (hosted state: no_index_yet)",
+    "▲ api: api is connected and has no hosted index yet. Carrick builds it in the cloud, and `carrick refresh` downloads it once it is ready. (hosted state: no_index_yet)",
     "",
     "3 finding(s) above, marked ▲ or ■. Nothing here was changed; `carrick doctor` exits non-zero while any of them stand.",
   ]);
@@ -773,4 +684,212 @@ test("the whole command, on a workspace with exactly three findings", () => {
   assert.deepEqual(fs.readdirSync(root).sort(), [".claude", ".github", "api", "carrick.json", "status.json"]);
 
   for (const target of [root, home]) fs.rmSync(target, { recursive: true, force: true });
+});
+
+// T7 (#4654): what the compiler check does not check, per service, from the
+// records the daemon keeps beside each service's placed file.
+
+function heldFixture(): { root: string; home: string; repos: ReturnType<typeof configuredRepos> } {
+  const root = workspace({
+    "carrick.json": JSON.stringify({ services: [{ name: "api" }, { name: "web" }, { name: "empty" }, { name: "worker" }] }),
+  });
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-doctor-home-")));
+  const row = (label: string) => ({ label, protocol: "http", file: "src/a.ts", group: 0, position: 0 });
+  const placed = (service: string, armed: number, unarmed: Array<[string, number]>) => {
+    const file = placedPath(root, service, home);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        at: "2026-11-19T10:00:00Z",
+        service,
+        armed: Array.from({ length: armed }, (_, i) => row(`GET /a${i}`)),
+        unarmed: unarmed.flatMap(([reason, n]) => Array.from({ length: n }, (_, i) => ({ ...row(`GET /u${i}`), reason }))),
+      }),
+    );
+  };
+  placed("api", 4, [["no_values", 2], ["clean_check_fails:TS2322", 1], ["field_resolver_unread", 1]]);
+  placed("empty", 0, []);
+  writeState(root, "api", { at: "2026-11-19T10:00:00Z", service: "api", state: "ready", start_ms: 41_000 }, home);
+  writeState(root, "web", { at: "2026-11-19T10:01:00Z", service: "web", state: "capped", budget_mb: 4096, holders: 2 }, home);
+  return { root, home, repos: configuredRepos(root) };
+}
+
+test("doctor lists, per service, the rows checked at edit time and the rest by reason; the counts add up", () => {
+  const { root, home, repos } = heldFixture();
+  const lines = checkCompilerCoverage(root, repos, home, { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" }).map((l) => l.text);
+  const api = lines.find((l) => l.includes('service "api"')) ?? "";
+  assert.match(api, /4 of 8 rows are checked after an edit/, api);
+  assert.match(api, /2 rows with no stored send position/, api);
+  assert.match(api, /1 row already reporting TS2322/, api);
+  assert.ok(api.includes("1 row whose edited value reaches the caller through a field resolver, which Carrick does not read"), api);
+  assert.match(api, /The compiler engine is ready \(started in 41 s\)/, api);
+  assert.equal(4 + 2 + 1 + 1, 8);
+});
+
+test("doctor says why an engine holds no check: capped, no placed file, no route with a stored send position", () => {
+  const { root, home, repos } = heldFixture();
+  const lines = checkCompilerCoverage(root, repos, home, { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" }).map((l) => l.text);
+  assert.match(lines.find((l) => l.includes('service "web"')) ?? "", /4096 MB memory budget is held by 2 other engines/);
+  assert.match(lines.find((l) => l.includes('service "empty"')) ?? "", /no route with a stored send position/);
+  assert.match(lines.find((l) => l.includes('service "worker"')) ?? "", /not started yet/);
+  assert.ok(lines.every((l) => !/sidecar/i.test(l)), lines.join("\n"));
+  // None of it is a finding: the check is quiet by design.
+  assert.equal(findingCount(checkCompilerCoverage(root, repos, home, { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" })), 0);
+});
+
+const ON = { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
+
+test("doctor tells the three 'nothing checked' cases apart: starts on first edit, no typed route, options differ", () => {
+  const { root, home, repos } = heldFixture();
+  const file = placedPath(root, "web", home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const off = { strictNullChecks: false, strictFunctionTypes: false, exactOptionalPropertyTypes: false };
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      service: "web",
+      armed: [],
+      unarmed: [{ label: "GET /a", protocol: "http", file: "a.ts", group: 0, position: null, reason: "options_differ" }],
+      options: { service: off, judge: { ...off, strictNullChecks: true, strictFunctionTypes: true } },
+      tsconfig: "web/tsconfig.json",
+    }),
+  );
+  // "worker" holds a typed row and has not started; "empty" holds none.
+  const lines = checkCompilerCoverage(root, repos, home, ON, new Set(["api", "web", "worker"])).map((l) => l.text);
+  const of = (name: string) => lines.find((l) => l.includes(`service "${name}"`)) ?? "";
+  assert.match(of("worker"), /not started yet/);
+  assert.match(of("web"), /0 of 1 rows are checked/);
+  assert.match(of("web"), /strictNullChecks is off in this service and on in Carrick's check/);
+  assert.match(of("web"), /strictFunctionTypes is off in this service and on in Carrick's check/);
+  assert.ok(!of("web").includes("exactOptionalPropertyTypes"), of("web"));
+  assert.match(of("web"), /values come from web\/tsconfig\.json/);
+  // "empty" has a placed file with no rows (existing line); a never-started service with no row is the new line.
+  const lone = checkCompilerCoverage(root, repos, home, ON, new Set(["api", "web"])).map((l) => l.text);
+  assert.match(lone.find((l) => l.includes('service "worker"')) ?? "", /no route here has a known reply type, so nothing will be checked\./);
+  assert.ok(!lone.some((l) => l.includes('service "worker"') && l.includes("not started yet")), lone.join("\n"));
+  // None of the three is a finding.
+  assert.equal(findingCount(checkCompilerCoverage(root, repos, home, ON, new Set(["api"]))), 0);
+  // The fact file unreadable: nothing is said about "no typed route".
+  const unknown = checkCompilerCoverage(root, repos, home, ON, null).map((l) => l.text);
+  assert.ok(!unknown.some((l) => l.includes("known reply type")), unknown.join("\n"));
+});
+
+test("doctor rolls up more than five services with no typed route into one line with a count", () => {
+  const names = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
+  const root = workspace({ "carrick.json": JSON.stringify({ services: names.map((name) => ({ name })) }) });
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-doctor-home-")));
+  const few = checkCompilerCoverage(root, configuredRepos(root), home, ON, new Set(["s6", "s7"])).map((l) => l.text);
+  assert.equal(few.filter((l) => l.includes("no route here has a known reply type")).length, 5, few.join("\n"));
+  assert.ok(!few.some((l) => l.includes("services (")), few.join("\n"));
+  const lines = checkCompilerCoverage(root, configuredRepos(root), home, ON, new Set(["s7"])).map((l) => l.text);
+  assert.equal(lines.length, 2, lines.join("\n"));
+  const roll = lines.find((l) => l.includes("6 services")) ?? "";
+  assert.match(roll, /6 services have no route with a known reply type \(s1, s2, s3 and 3 more\), so nothing will be checked there\./);
+  assert.match(lines.find((l) => l.includes('service "s7"')) ?? "", /not started yet/);
+});
+
+test("doctor prints nothing about the compiler check when it is off and has never run", () => {
+  const root = workspace({ "carrick.json": JSON.stringify({ services: [{ name: "api" }] }) });
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-doctor-home-")));
+  assert.deepEqual(checkCompilerCoverage(root, configuredRepos(root), home, { CARRICK_COMPILER_LINES: "0" }), []);
+});
+
+test("a workspace of two repos: the records sit under the workspace root and each service reads under its own repo", () => {
+  const root = workspace({
+    "shop/.git/HEAD": "ref: refs/heads/main\n",
+    "shop/carrick.json": JSON.stringify({ services: [{ name: "orders" }] }),
+    "ledger/.git/HEAD": "ref: refs/heads/main\n",
+    "ledger/carrick.json": JSON.stringify({ services: [{ name: "books" }] }),
+  });
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-doctor-home-")));
+  const row = (reason?: string) => ({ label: "GET /a", protocol: "http", file: "a.ts", group: 0, position: 0, ...(reason ? { reason } : {}) });
+  for (const [service, repo, armed, unarmed] of [["orders", "shop", 3, 1], ["books", "ledger", 1, 0]] as const) {
+    const file = placedPath(root, service, home);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ service, armed: Array.from({ length: armed }, () => row()), unarmed: Array.from({ length: unarmed }, () => row("no_values")) }));
+    writeState(root, service, { at: "2026-11-19T10:00:00Z", service, repo, state: "ready", start_ms: 9_000 }, home);
+  }
+  // A record with no repo is the workspace's own.
+  writeState(root, "loose", { at: "2026-11-19T10:00:00Z", service: "loose", state: "starting" }, home);
+  const lines = checkCompilerCoverage(root, configuredRepos(root), home, { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" }).map((l) => l.text);
+  assert.match(lines.find((l) => l.startsWith("shop:")) ?? "", /service "orders": 3 of 4 rows are checked after an edit/);
+  assert.match(lines.find((l) => l.startsWith("ledger:")) ?? "", /service "books": 1 of 1 rows are checked after an edit/);
+  assert.ok(lines.every((l) => !l.includes("not started yet")), lines.join("\n"));
+  assert.match(lines.find((l) => l.includes('service "loose"')) ?? "", new RegExp(`^${path.basename(root)}: .*starting`));
+});
+
+// T2a H6: doctor checks an agent's files where the agent is used on this
+// machine, or where its files of ours are here. The machine is stated.
+
+const CLAUDE_MACHINE = { claudeCode: true, codex: false, guessed: false };
+const CODEX_MACHINE = { claudeCode: false, codex: true, guessed: false };
+
+test("doctor says nothing about an agent this developer does not use, and names Codex's missing hooks where it is used", async () => {
+  const { checkCodexHooks } = await import("../src/init/doctor.ts");
+  const { writeCodexHooks, CODEX_HOOKS_FILE } = await import("../src/init/codex.ts");
+
+  // Claude Code only: no Codex line, and `.agents/skills` is not counted as missing.
+  const claude = workspace({ ".claude/settings.local.json": mergeCarrickHooks(null).body });
+  writeLauncher(path.join(claude, ".claude"));
+  writeTaskSkills(claude, { slug: "shop" }, [SKILL_ROOTS[0]!]);
+  assert.deepEqual(checkCodexHooks(claude, CLAUDE_MACHINE), []);
+  const skills = checkTaskSkills(inspectTaskSkills(claude), CLAUDE_MACHINE);
+  assert.equal(findingCount(skills), 0, texts(skills).join("\n"));
+  assert.doesNotMatch(texts(skills).join("\n"), /missing/);
+
+  // Codex only: no line about .claude settings.
+  const codex = workspace({});
+  writeCodexHooks(codex);
+  writeTaskSkills(codex, { slug: "shop" }, [SKILL_ROOTS[1]!]);
+  assert.deepEqual(checkHooks(codex, hookMachine(), false), []);
+  assert.equal(findingCount(checkTaskSkills(inspectTaskSkills(codex), CODEX_MACHINE)), 0);
+
+  // Codex used here, and no .codex/ in this workspace.
+  assert.deepEqual(texts(checkCodexHooks(claude, { claudeCode: true, codex: true, guessed: false })), [
+    `warn: Codex is installed on this machine, but ${CODEX_HOOKS_FILE} is missing, so Carrick's hooks do not run under Codex here. \`carrick init\` adds them.`,
+  ]);
+  // Neither found, so both guessed: no machine said Codex is installed.
+  assert.deepEqual(checkCodexHooks(claude, { claudeCode: true, codex: true, guessed: true }), []);
+
+  // A team's .codex/ without our entries, on a machine with no Codex: theirs, not this developer's.
+  const team = workspace({ [CODEX_HOOKS_FILE]: `${JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "npm run lint" }] }] } })}\n` });
+  assert.deepEqual(checkCodexHooks(team, CLAUDE_MACHINE), []);
+
+  for (const dir of [claude, codex, team]) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("checkFacts: a tie is one warn, a picked project beside another's repo one say, one project nothing", async () => {
+  const { checkFacts } = await import("../src/init/doctor.ts");
+  const make = (repos: Array<[string, string]>) => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-doctor-facts-")));
+    fs.mkdirSync(path.join(dir, ".carrick", "hosted"), { recursive: true });
+    const rows = repos.map(([full_name, project_slug]) => ({ full_name, connected: true, project_slug }));
+    fs.writeFileSync(path.join(dir, ".carrick", "hosted", "snapshot.json"), JSON.stringify({ resolution: { repos: rows } }));
+    return dir;
+  };
+  const tie = make([["o/a", "x"], ["o/b", "y"]]);
+  const partial = make([["o/a", "x"], ["o/c", "x"], ["o/b", "y"]]);
+  const whole = make([["o/a", "x"], ["o/c", "x"]]);
+  try {
+    assert.deepEqual(checkFacts(tie, {}).map((line) => line.level), ["warn"]);
+    assert.deepEqual(checkFacts(partial, {}).map((line) => line.level), ["say"]);
+    assert.deepEqual(checkFacts(whole, {}), []);
+    assert.deepEqual(checkFacts(tie, { CARRICK_FACT_LINES: "0" }), []);
+  } finally {
+    for (const dir of [tie, partial, whole]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("carrick#4721: the doctor adds one clause when armed rows leave properties out, and none when no row does", () => {
+  const { root, home, repos } = heldFixture();
+  const env = { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
+  const api = (): string => checkCompilerCoverage(root, repos, home, env).map((l) => l.text).find((l) => l.includes('service "api"')) ?? "";
+  assert.doesNotMatch(api(), /already differ/);
+  const file = placedPath(root, "api", home);
+  const placed = JSON.parse(fs.readFileSync(file, "utf8")) as { armed: Array<Record<string, unknown>> };
+  placed.armed[0]!.narrowed = ["id"];
+  placed.armed[1]!.narrowed = ["name"];
+  fs.writeFileSync(file, JSON.stringify(placed));
+  assert.match(api(), /4 of 8 rows are checked after an edit\. 2 of them are checked without the properties that already differ from the caller's type\. Not checked: /, api());
 });

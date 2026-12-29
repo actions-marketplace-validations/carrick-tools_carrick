@@ -1,0 +1,9 @@
+{
+  "name": "discovered-edges",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "fixture-runner": "^1.0.0"
+  }
+}

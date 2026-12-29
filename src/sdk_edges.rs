@@ -716,6 +716,9 @@ mod tests {
 
     fn blob(repo_name: &str) -> CloudRepoData {
         CloudRepoData {
+            implementation_answers: None,
+            library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo_name.to_string(),
             service_name: None,
             endpoints: vec![],
@@ -742,6 +745,12 @@ mod tests {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -751,10 +760,26 @@ mod tests {
             scanner_build: None,
             boundary: None,
             dispatch_tables: None,
+            graphql_types: None,
             possible_calls: None,
             possible_calls_omitted: None,
+            unread_sites: None,
+            unread_sites_total: None,
+            unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
+            unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
+            memory_peaks: None,
+            unfollowed_member_calls: Vec::new(),
+            unfollowed_member_calls_total: 0,
+            type_reach: None,
+            position_rows: None,
+            pair_outcomes: None,
         }
     }
 
@@ -790,6 +815,7 @@ mod tests {
         }]);
         let mut graph = MountGraph::new();
         graph.data_calls = vec![DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "/v1/payments".to_string(),
             canonical_path: "/v1/payments".to_string(),
@@ -808,6 +834,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         }];
         data.mount_graph = Some(graph);
         data
@@ -935,6 +963,7 @@ mod tests {
         sdk.sdk_surface = Some(surface);
         let mut graph = MountGraph::new();
         graph.data_calls = vec![DataFetchingCall {
+            procedure: None,
             method: "GET".to_string(),
             target_url: "/v1/vaults".to_string(),
             canonical_path: "/v1/vaults".to_string(),
@@ -953,6 +982,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         }];
         sdk.mount_graph = Some(graph);
 
@@ -998,6 +1029,7 @@ mod tests {
         }]);
         let mut graph = MountGraph::new();
         graph.data_calls = vec![DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "/v1/payments".to_string(),
             canonical_path: "/v1/payments".to_string(),
@@ -1016,6 +1048,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         }];
         data.mount_graph = Some(graph);
         data
@@ -1382,6 +1416,7 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         }
     }
 
@@ -1506,6 +1541,13 @@ mod tests {
             unresolved_reason: reason.map(str::to_string),
             notes: Vec::new(),
             consumer_reads: Vec::new(),
+            spec_hash: String::new(),
+            judged: true,
+            producer_surface_hash: None,
+            consumer_surface_hash: None,
+            left_to_consumer: false,
+            decided_by_pr_diff: false,
+            judgement: None,
         }
     }
 
@@ -1590,6 +1632,7 @@ mod tests {
             ),
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         });
 
         let joined = run(

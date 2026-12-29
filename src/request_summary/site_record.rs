@@ -42,6 +42,7 @@
 //!
 //! Record-only: nothing in a scan reads it yet.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -52,8 +53,11 @@ use swc_ecma_visit::{Visit, VisitWith};
 
 use super::RequestSummaryInputs;
 use super::decided_sites::{
-    Decided, DecidedSite, HandlerAt, MethodValue, PayloadBinding, SiteLabel, SlotBinding,
+    Decided, DecidedSite, HandlerAt, MethodLabel, MethodValue, PayloadBinding, SiteLabel,
+    SlotBinding,
 };
+use super::resolve::{ArgTexts, Resolver, TextValue, per_element};
+use super::stop::Stop;
 use crate::position_rows::{Kind, PositionIndex};
 use crate::site_questions::{
     Place, PlaceFrom, Point, SiteCall, SiteState, Slot, Stated, StatedValue,
@@ -255,9 +259,11 @@ pub struct HandlerAnchor {
 /// capture prints its type there. A call's request is its body argument and
 /// its response is its own result; a handler's request is the parameter it
 /// is run with. A slot is filled only where the site's own call or handler
-/// states it, in the same function: a payload a call below builds, a value
-/// a caller hands in, and a route handler's body read and response value
-/// (which need the label fields carrick#2474 lists) are left empty.
+/// states it, in the same function, or where the wrapper it calls builds it
+/// ([`PayloadBinding::BuiltInside`], carrick#4128: the value the building
+/// call is given, read in the wrapper's file). A value a caller hands in, and
+/// a route handler's body read and response value (which need the label
+/// fields carrick#2474 lists) are left empty.
 ///
 /// Scanner-side only, like the anchors, and outside [`SiteState`], so no
 /// site's sha and no cache key moves.
@@ -284,6 +290,10 @@ pub enum PayloadAt {
     /// `request_config` question, which confirms there is no spread, computed
     /// key or method in it; its null answer never anchors a body.
     Unwritten { at: AnchorAt, key: String },
+    /// No call from the labelled one up to the call at `at` writes the
+    /// payload argument (carrick#4165): the call sends no body. The scanner
+    /// answers it; nothing is read there.
+    Absent { at: AnchorAt },
 }
 
 impl PayloadAt {
@@ -292,16 +302,27 @@ impl PayloadAt {
             PayloadAt::Value(at)
             | PayloadAt::Result(at)
             | PayloadAt::Param { at, .. }
-            | PayloadAt::Unwritten { at, .. } => at,
+            | PayloadAt::Unwritten { at, .. }
+            | PayloadAt::Absent { at } => at,
         }
     }
 }
 
 /// The payload slots a site's own call or handler fills ([`PayloadSlots`]):
 /// a send's body at the argument its label names (`payload_at`), a call's
-/// result at the call, a receive's parameter at its handler.
+/// result at `result`, a receive's parameter at its handler.
+///
+/// `result` is the one statement of where a site's response is read, and
+/// both askers read it: the payload slots ([`crate::site_payloads`]) and the
+/// fold's own rows ([`crate::site_rows::SiteRow::response_at`]). It is the
+/// deciding call where that call hands back the labelled call's body, or is
+/// the labelled call, and the labelled call where the deciding call hands
+/// back anything else: a field, a flag, an envelope, the function a maker
+/// makes ([`DecidedSite::hands_back`], carrick#4371, carrick#4319). A
+/// wrapper's own value is never its response. Why and how it is decided:
+/// READY-4371's R-table, in carrick#4371.
 fn payload_slots(
-    call: &AnchorAt,
+    result: &AnchorAt,
     payload_at: Option<&AnchorAt>,
     carried: Option<PayloadAt>,
     handler: Option<&HandlerAnchor>,
@@ -321,7 +342,7 @@ fn payload_slots(
             // rest) takes over from the locator where it names a place; the
             // locator's slot stands wherever it filled one.
             request: carried.or_else(|| payload_at.cloned().map(PayloadAt::Value)),
-            response: Some(PayloadAt::Result(call.clone())),
+            response: Some(PayloadAt::Result(result.clone())),
         },
     }
 }
@@ -364,9 +385,21 @@ pub struct SiteRecord {
     /// What each forced slot rests on (carrick#2520). Scanner-side only,
     /// like the anchors: off the wire, so no cache key moves.
     pub basis: BTreeMap<Slot, Basis>,
+    /// Every name the code states, where it states several whole values
+    /// (`flag ? '/a' : '/b'`, a `let` written again): the name is neither
+    /// forced nor asked, and each is a row (carrick#3504 S2b-8). Empty
+    /// otherwise. Off the wire, like the payloads: `forced` stays one text
+    /// per slot.
+    #[serde(skip)]
+    pub names: Vec<String>,
     pub bucket: Bucket,
     /// Why a lead is one.
     pub lead: Option<&'static str>,
+    /// Why a lead's name is none the code states, where the resolver said
+    /// (carrick#3688 U2): the first hole it met reading the name. Off the
+    /// wire: no site's sha moves.
+    #[serde(skip)]
+    pub unread: Option<Stop>,
     /// The binding the labelled call is made on (carrick#2474 R1), with the
     /// receiver trace on. Scanner-side only, off the wire like the anchors:
     /// no site's sha moves.
@@ -461,36 +494,144 @@ fn one_line(text: &str) -> String {
 }
 
 /// Every whole value `expr` may take, as the code states it: a string or a
-/// plain template literal, a name whose type is a literal or a union of
-/// literals (`literals`), or a choice between such values. `None` when any
-/// value it may take is not stated whole (a concatenation with a value the
-/// code does not state, a call, a member read).
-fn whole_values(expr: &Expr, literals: &dyn Fn(&str) -> Vec<String>) -> Option<BTreeSet<String>> {
+/// plain template literal, or a name whose type is a literal or a union of
+/// literals (`literals`). A choice (`?:`, `??`, `||`) is read by
+/// [`Choices`]. `None` when it is not stated whole (a concatenation with a
+/// value the code does not state, a call, a member read).
+fn whole_values(expr: &Expr, literals: &dyn Fn(&str) -> Vec<String>) -> Option<Whole> {
     match super::unwrap_value(expr) {
-        Expr::Lit(Lit::Str(lit)) => lit.value.as_str().map(|text| BTreeSet::from([text.into()])),
+        Expr::Lit(Lit::Str(lit)) => lit.value.as_str().map(|text| Whole::one(text.into())),
         Expr::Tpl(tpl) if tpl.exprs.is_empty() => match tpl.quasis.as_slice() {
             [quasi] => quasi
                 .cooked
                 .as_ref()
                 .and_then(|cooked| cooked.as_str())
-                .map(|text| BTreeSet::from([text.to_string()])),
+                .map(|text| Whole::one(text.to_string())),
             _ => None,
         },
-        Expr::Cond(cond) => {
-            let mut values = whole_values(&cond.cons, literals)?;
-            values.extend(whole_values(&cond.alt, literals)?);
-            Some(values)
-        }
-        Expr::Bin(bin) if matches!(bin.op, BinaryOp::LogicalOr | BinaryOp::NullishCoalescing) => {
-            let mut values = whole_values(&bin.left, literals)?;
-            values.extend(whole_values(&bin.right, literals)?);
-            Some(values)
-        }
         Expr::Ident(ident) => {
             let values: BTreeSet<String> = literals(ident.sym.as_ref()).into_iter().collect();
-            (!values.is_empty()).then_some(values)
+            // Several literals for one name are its type's union: the fold
+            // reads one text at most.
+            let from_type = values.len() > 1;
+            (!values.is_empty()).then_some(Whole { values, from_type })
         }
         _ => None,
+    }
+}
+
+/// Every whole value a slot may take, as the code states it, and whether
+/// the compiler's type, not the code, states the choice among them (a name
+/// typed as a union of literals, record rule 2.3.6): such a set stays
+/// asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Whole {
+    values: BTreeSet<String>,
+    from_type: bool,
+}
+
+impl Whole {
+    fn one(text: String) -> Self {
+        Whole {
+            values: BTreeSet::from([text]),
+            from_type: false,
+        }
+    }
+}
+
+/// Reads a choice written in place (`c ? a : b`, `a ?? b`, `a || b`)
+/// through the value resolver (carrick#3504 S2b-1): each branch it states
+/// is a value.
+struct Choices<'a, 'r> {
+    resolver: &'a Resolver<'r>,
+    root: &'a Path,
+    file: &'a str,
+    /// Whether the argument is read as the choice itself (a name), not
+    /// through the summaries' pieces (a request method). Either way a branch
+    /// the code does not state refuses the whole choice: stating the other
+    /// side alone is the initialiser-alone error (carrick#3504 Q1).
+    in_place: bool,
+    /// The first hole a branch met, why the choice is unread (carrick#3688
+    /// U2).
+    hole: &'a Cell<Option<Stop>>,
+}
+
+impl Choices<'_, '_> {
+    fn is_choice(expr: &Expr) -> bool {
+        match super::unwrap_value(expr) {
+            Expr::Cond(_) => true,
+            Expr::Bin(bin) => matches!(bin.op, BinaryOp::LogicalOr | BinaryOp::NullishCoalescing),
+            _ => false,
+        }
+    }
+
+    /// The texts the branches state. An empty text names nothing and drops
+    /// out. `None` when no branch states one, or when any branch is unread:
+    /// the choice stays asked.
+    fn values(&self, expr: &Expr) -> Option<Whole> {
+        whole_of(
+            self.resolver.text_set(self.root, self.file, expr),
+            self.hole,
+        )
+    }
+
+    /// The names `expr` holds when it is a loop variable over a stated list:
+    /// one name per element, each stated by the code ([`per_element`], the
+    /// one answer the library reader asks too), never a choice and never the
+    /// compiler's union of the elements. `None` for anything else.
+    fn per_element(&self, expr: &Expr) -> Option<Whole> {
+        let set = self.resolver.text_set(self.root, self.file, expr);
+        let held: Vec<&TextValue> = set.iter().collect();
+        (held.len() >= 2 && per_element(&held)).then(|| whole_of(set, self.hole))?
+    }
+}
+
+/// The texts a choice's branches state ([`Choices::values`]), noting in
+/// `hole` why a branch is unread. A text a caller decides (one read through
+/// callers, carrick#3504 B10-1b) is no text the choice always states: it is
+/// refused as unread.
+fn whole_of(set: Vec<TextValue>, hole: &Cell<Option<Stop>>) -> Option<Whole> {
+    let mut values = BTreeSet::new();
+    let mut from_type = false;
+    for value in set {
+        match value {
+            TextValue::Text { callers, .. } if !callers.is_empty() => {
+                note_hole(hole, Stop::UnreadExpression);
+                return None;
+            }
+            TextValue::Text {
+                text,
+                from_type: typed,
+                ..
+            } if !text.is_empty() => {
+                values.insert(text);
+                from_type |= typed;
+            }
+            TextValue::Text { .. } => {}
+            TextValue::Hole { reason, .. } => {
+                note_hole(hole, Stop::from(reason));
+                return None;
+            }
+            // A name read as parts is no whole text (carrick#3504 B10-2a2,
+            // Q5): its first hole's reason, else a text a caller decides.
+            TextValue::Pieced(pieced) => {
+                note_hole(
+                    hole,
+                    pieced
+                        .first_hole()
+                        .map_or(Stop::UnreadExpression, Stop::from),
+                );
+                return None;
+            }
+        }
+    }
+    (!values.is_empty()).then_some(Whole { values, from_type })
+}
+
+/// Notes `reason` as why a name is unread, unless one is noted already.
+fn note_hole(hole: &Cell<Option<Stop>>, reason: Stop) {
+    if hole.get().is_none() {
+        hole.set(Some(reason));
     }
 }
 
@@ -526,21 +667,599 @@ fn expr_written_as(parsed: &Parsed, exprs: &[&Expr], text: &str) -> Option<Expr>
 
 /// The whole values a slot's composed value (`pieces`) states: its text
 /// when every piece is literal, or when it is one value this pass does not
-/// read, the values of the expression the call writes for it among `exprs`.
+/// read, the values of the expression the call writes for it among `exprs`:
+/// one name per element where it is a loop variable over a stated list
+/// ([`Choices::per_element`]).
+/// With `env_bases`, a text an environment read starts or joins is stated
+/// by name ([`env_based_text`]).
 fn stated_whole(
     parsed: Option<&Parsed>,
     pieces: &[super::Piece],
     exprs: &[&Expr],
     literals: &dyn Fn(&str) -> Vec<String>,
-) -> Option<BTreeSet<String>> {
-    if let Some(text) = literal_text(pieces).or_else(|| env_based_text(pieces)) {
-        return Some(BTreeSet::from([text]));
+    choices: &Choices<'_, '_>,
+    env_bases: bool,
+) -> Option<Whole> {
+    if let Some(text) =
+        literal_text(pieces).or_else(|| env_bases.then(|| env_based_text(pieces)).flatten())
+    {
+        return Some(Whole::one(text));
+    }
+    // A name written as one choice: the summaries' pieces keep one side of
+    // a `??`, so the choice is read from the expression itself. Only when
+    // the name is that one value: a callee that writes text around the
+    // choice (`app.${kind}`, carrick#4365) leaves the pieces more than one,
+    // and the caller's choice is then not the whole name.
+    if choices.in_place
+        && pieces.len() <= 1
+        && let [expr] = exprs
+        && Choices::is_choice(expr)
+    {
+        return choices.values(expr);
     }
     match pieces {
         [super::Piece::Opaque { text, .. }] => {
-            whole_values(&expr_written_as(parsed?, exprs, text)?, literals)
+            let expr = expr_written_as(parsed?, exprs, text)?;
+            if Choices::is_choice(&expr) {
+                return choices.values(&expr);
+            }
+            // A loop variable over a stated list is one name per element,
+            // read before the compiler's type: over an `as const` list that
+            // type is the union of the elements, a choice the model would be
+            // asked to name (carrick#4245).
+            if choices.in_place
+                && let Some(whole) = choices.per_element(&expr)
+            {
+                return Some(whole);
+            }
+            // A name the resolver reads as several texts (a `let` written
+            // again, carrick#3504 S2b-8, D6). One text is the fold's, read
+            // after this.
+            whole_values(&expr, literals).or_else(|| {
+                choices
+                    .in_place
+                    .then(|| choices.values(&expr))
+                    .flatten()
+                    .filter(|whole| whole.values.len() > 1)
+            })
         }
         _ => None,
+    }
+}
+
+/// The text of `pieces` with each value the code names read as the one
+/// string the compiler types it as (carrick#3213): `${LOGIN_PATH}/:id`
+/// where `LOGIN_PATH` is a constant built as `${AUTH_BASE}/login`, in this
+/// package or another. The compiler folds the constant's template through
+/// every package it reaches, so the type is the whole text. `None` unless
+/// at least one piece is such a value and every other piece is literal: a
+/// parameter, a value typed `string` or a union, or anything else the code
+/// does not state as one string leaves the text unstated.
+fn folded_text(pieces: &[super::Piece], literals: &dyn Fn(&str) -> Vec<String>) -> Option<String> {
+    let mut folded = false;
+    let text: String = pieces
+        .iter()
+        .map(|piece| match piece {
+            super::Piece::Lit(text) => Some(text.clone()),
+            super::Piece::Opaque { text, .. } => match literals(text).as_slice() {
+                [one] => {
+                    folded = true;
+                    Some(one.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Option<String>>()?;
+    (folded && !text.is_empty()).then_some(text)
+}
+
+/// The literals the compiler's type for the name written as `ident` among
+/// `names` stands for: one, or each of a union's.
+fn name_literals(names: &[CompilerName], ident: &str) -> Vec<String> {
+    names
+        .iter()
+        .find(|name| name.text == ident)
+        .and_then(|name| name.type_text.as_deref())
+        .map(literals_of_type)
+        .unwrap_or_default()
+}
+
+/// Each value a name's pieces fold to, by the value's text: the one text and
+/// the file it came from ([`folded_values`]).
+type FoldedValues = HashMap<String, (String, Option<String>)>;
+
+/// The one text each value `pieces` names always is, by the value's text
+/// ([`Resolver::text_read`], carrick#3479, carrick#3504 S2): a `let` never
+/// assigned again, an enum member, an entry of a constant object, a built-in
+/// over such parts. The value is read at the expression the call writes for
+/// it among `exprs` (the site's name arguments, in `file`). A value that
+/// does not fold is left out; the first one's reason is returned beside the
+/// values (carrick#3688 U2).
+fn folded_values(
+    sources: &mut Sources<'_>,
+    resolver: &Resolver<'_>,
+    positions: Option<&PositionIndex>,
+    root: &Path,
+    file: &str,
+    pieces: &[super::Piece],
+    exprs: &[&Expr],
+) -> (FoldedValues, Option<Stop>) {
+    let mut values = HashMap::new();
+    let hole: Cell<Option<Stop>> = Cell::new(None);
+    if positions.is_none() {
+        return (values, None);
+    }
+    for piece in pieces {
+        let super::Piece::Opaque { text, .. } = piece else {
+            continue;
+        };
+        if values.contains_key(text) {
+            continue;
+        }
+        let Some(expr) = sources
+            .get(file)
+            .and_then(|parsed| expr_written_as(parsed, exprs, text))
+        else {
+            continue;
+        };
+        match resolver.text_read(root, file, &expr) {
+            Ok((value, read_from)) => {
+                // The one file every declaration the value read lives in:
+                // where it came from. `None` where it read none, or several.
+                let origin = match read_from.as_slice() {
+                    [one] => Some(one.clone()),
+                    _ => None,
+                };
+                values.insert(text.clone(), (value, origin));
+            }
+            Err(reason) => note_hole(&hole, reason),
+        }
+    }
+    (values, hole.get())
+}
+
+/// Why a lead's name is unread where nothing at this call reads it
+/// (carrick#4500): the last fallback of the lead's word, run only where
+/// no other reading noted one. A name position the call writes no argument
+/// at (at or after a spread, or past its last argument) is
+/// `caller_arg_missing`, as the resolver's caller rule says
+/// (`text_reader` `param_texts`); the position arm needs the discovery fill's
+/// own verdict that nothing was passed, a `Piece::Unknown`. Else the hole
+/// discovery met reading a piece no expression here writes.
+fn unread_below(
+    pieces: &[super::Piece],
+    parts: &CallParts,
+    name_args: &BTreeSet<usize>,
+    folded: &FoldedValues,
+) -> Option<Stop> {
+    if pieces
+        .iter()
+        .any(|piece| matches!(piece, super::Piece::Unknown))
+    {
+        let written = parts.spread_from.unwrap_or(parts.arg_exprs.len());
+        if name_args.iter().any(|index| *index >= written) {
+            return Some(Stop::CallerArgMissing);
+        }
+    }
+    pieces.iter().find_map(|piece| match piece {
+        super::Piece::Opaque {
+            text,
+            end: super::Root::Hole(reason),
+            ..
+        } if !folded.contains_key(text) => Some(Stop::from(*reason)),
+        _ => None,
+    })
+}
+
+/// The literals for the value written as `text`: the compiler's literal
+/// type for a name among `names`, else the one text it folds to
+/// ([`folded_values`]).
+fn piece_literals(
+    names: &[CompilerName],
+    folded: &HashMap<String, (String, Option<String>)>,
+    text: &str,
+) -> Vec<String> {
+    let typed = name_literals(names, text);
+    if !typed.is_empty() {
+        return typed;
+    }
+    folded
+        .get(text)
+        .map(|(value, _)| value.clone())
+        .into_iter()
+        .collect()
+}
+
+/// A route site's own path read through the compiler ([`folded_text`],
+/// carrick#3213), for the trace to compose its full path from before any
+/// record is written. Each file is parsed once.
+pub(super) struct NameFold<'r> {
+    sources: Sources<'r>,
+    positions: Option<&'r PositionIndex>,
+    resolver: Resolver<'r>,
+}
+
+impl<'r> NameFold<'r> {
+    pub(super) fn new(
+        inputs: &'r RequestSummaryInputs,
+        siblings: &'r [&'r RequestSummaryInputs],
+        root: &'r Path,
+    ) -> Self {
+        NameFold {
+            sources: Sources {
+                root,
+                files: HashMap::new(),
+            },
+            positions: inputs.positions.as_ref(),
+            resolver: Resolver::new(inputs, siblings),
+        }
+    }
+
+    /// `site`'s name, folded, with its pieces as an address part states them
+    /// (`docs/reference/address-chain.md`): each value the compiler typed as
+    /// one string is `folded` from the file that declares it. `None` where
+    /// it names no value or one the compiler does not type as one string.
+    pub(super) fn own_path(
+        &mut self,
+        site: &DecidedSite,
+    ) -> Option<(String, Vec<crate::address::Piece>)> {
+        let positions = self.positions?;
+        if !site
+            .name
+            .iter()
+            .any(|piece| matches!(piece, super::Piece::Opaque { .. }))
+        {
+            return None;
+        }
+        let parts = {
+            let parsed = self.sources.get(&site.file)?;
+            let mut finder = CallFinder {
+                parsed,
+                target: (site.span_start, site.span_end),
+                handing: Vec::new(),
+                found: None,
+            };
+            parsed.module.visit_with(&mut finder);
+            finder.found?
+        };
+        let idents: Vec<(String, Span)> = site
+            .name_args
+            .iter()
+            .filter_map(|index| parts.in_args.get(*index))
+            .flat_map(|written| written.idents.iter().cloned())
+            .collect();
+        let root = self.sources.root;
+        let names = compiler_names(
+            &mut self.sources,
+            Some(positions),
+            root,
+            &site.file,
+            &idents,
+        );
+        let exprs: Vec<&Expr> = site
+            .name_args
+            .iter()
+            .filter_map(|index| parts.arg_exprs.get(*index))
+            .collect();
+        let (folded, _) = folded_values(
+            &mut self.sources,
+            &self.resolver,
+            Some(positions),
+            root,
+            &site.file,
+            &site.name,
+            &exprs,
+        );
+        let text = folded_text(&site.name, &|text| piece_literals(&names, &folded, text))?;
+        // `folded_text` read every piece as a literal, a name the compiler
+        // types as one string, or a value that folds to one text.
+        let pieces = site
+            .name
+            .iter()
+            .map(|piece| match piece {
+                super::Piece::Lit(text) => Some(crate::address::Piece::Lit { text: text.clone() }),
+                super::Piece::Opaque { text, .. } => {
+                    let [one] = piece_literals(&names, &folded, text).try_into().ok()?;
+                    let declared = names
+                        .iter()
+                        .find(|name| &name.text == text)
+                        .and_then(|name| name.declaration.as_deref())
+                        .map(|declaration| declaration_file(declaration).to_string())
+                        // A value read off a declaration the compiler names
+                        // for no ident of its own (an enum or object entry)
+                        // names the file the fold read it in.
+                        .or_else(|| folded.get(text).and_then(|(_, origin)| origin.clone()));
+                    Some(match declared {
+                        Some(from) => crate::address::Piece::Folded { text: one, from },
+                        None => crate::address::Piece::Lit { text: one },
+                    })
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((text, pieces))
+    }
+
+    /// The pieces of a route's own part when the code states its whole path
+    /// as text and reads some of it off a declaration (`app.get(ROUTES.things)`,
+    /// `app.get(P)` over `const P`, a template over such names): each value
+    /// read that way is `folded` from the file that declares it, the rest
+    /// `lit` (`docs/reference/address-chain.md`). `own` is the path the site
+    /// already states; `None` unless the pieces join to exactly that text.
+    /// A keyed slot (`{ path: ROUTES.things }`) and a path written wholly
+    /// in place are not read here.
+    pub(super) fn declared_pieces(
+        &mut self,
+        site: &DecidedSite,
+        own: &str,
+    ) -> Option<Vec<crate::address::Piece>> {
+        let [index] = site
+            .name_args
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .try_into()
+            .ok()?;
+        if site.key.is_some() {
+            return None;
+        }
+        let expr = {
+            let parsed = self.sources.get(&site.file)?;
+            let mut finder = CallFinder {
+                parsed,
+                target: (site.span_start, site.span_end),
+                handing: Vec::new(),
+                found: None,
+            };
+            parsed.module.visit_with(&mut finder);
+            finder.found?.arg_exprs.get(index)?.clone()
+        };
+        if matches!(super::unwrap_value(&expr), Expr::Lit(Lit::Str(_))) {
+            return None;
+        }
+        let parts = self
+            .resolver
+            .text_parts(self.sources.root, &site.file, &expr)?;
+        let text: String = parts.iter().map(|(text, _)| text.as_str()).collect();
+        if text != own || parts.iter().all(|(_, from)| from.is_none()) {
+            return None;
+        }
+        Some(
+            parts
+                .into_iter()
+                .map(|(text, from)| match from {
+                    Some(from) => crate::address::Piece::Folded { text, from },
+                    None => crate::address::Piece::Lit { text },
+                })
+                .collect(),
+        )
+    }
+
+    /// The one text the argument `arg` of the call at `span` in `file`
+    /// (repo-relative) always is, read by the resolver as a site's name is
+    /// ([`Resolver::text_read`]): where a name decided at one call is
+    /// stated at another (a maker-bound name, carrick#3527). `None` where it
+    /// reads no one text.
+    pub(super) fn arg_text(&mut self, file: &str, span: (u32, u32), arg: usize) -> Option<String> {
+        let expr = {
+            let parsed = self.sources.get(file)?;
+            let mut finder = CallFinder {
+                parsed,
+                target: span,
+                handing: Vec::new(),
+                found: None,
+            };
+            parsed.module.visit_with(&mut finder);
+            finder.found?.arg_exprs.get(arg)?.clone()
+        };
+        self.resolver
+            .text_read(self.sources.root, file, &expr)
+            .ok()
+            .map(|(text, _)| text)
+    }
+
+    /// Every text the argument `arg` of the call at `span` in `file`
+    /// (repo-relative) may be, or its entry `key` where it is an object
+    /// (carrick#3504 S5a): the set-valued, keyed sibling of
+    /// [`Self::arg_text`], never collapsed. An empty set says the argument
+    /// states no such key. `None` where the call is not found, or the
+    /// argument is an object the resolver does not read at all (a parameter,
+    /// a call result): the caller keeps its own reading.
+    ///
+    /// An object literal written in the argument gives its last entry with
+    /// the key; a spread (or a computed key) after that entry, or with no
+    /// such entry, may put the key there, so it is a hole.
+    pub(super) fn arg_texts(
+        &mut self,
+        file: &str,
+        span: (u32, u32),
+        arg: usize,
+        key: Option<&str>,
+    ) -> Option<ArgTexts> {
+        use super::guards::HoleReason;
+        let root = self.sources.root;
+        let hole = |reason| ArgTexts::Values(vec![TextValue::hole(reason)]);
+        Some(match self.arg_written(file, span, arg, key)? {
+            ArgWritten::Whole(expr) => {
+                let set = self.resolver.text_set(root, file, &expr);
+                return (!set.is_empty()).then_some(ArgTexts::Values(set));
+            }
+            ArgWritten::Named(expr) => {
+                return self
+                    .resolver
+                    .keyed_text_set(root, file, &expr, key?, span.0);
+            }
+            ArgWritten::Entry(value) => {
+                let set = self.resolver.text_set(root, file, &value);
+                if set.is_empty() {
+                    hole(HoleReason::OutsideService)
+                } else {
+                    ArgTexts::Values(set)
+                }
+            }
+            ArgWritten::NoKey => ArgTexts::Values(Vec::new()),
+            ArgWritten::Unstated => hole(HoleReason::UnreadExpression),
+            // A spread of an object that writes no such key adds none.
+            ArgWritten::Spread(objects) => {
+                let key = key?;
+                let adds_none = |object: &Expr| {
+                    matches!(
+                        self.resolver.keyed_text_set(root, file, object, key, span.0),
+                        Some(ArgTexts::Values(values)) if values.is_empty()
+                    )
+                };
+                if objects.iter().all(adds_none) {
+                    ArgTexts::Values(Vec::new())
+                } else {
+                    ArgTexts::Unread(Stop::UnreadExpression)
+                }
+            }
+        })
+    }
+
+    /// The term the argument [`Self::arg_texts`] reads is written as, with
+    /// the file it is written in, for a reader of its pieces
+    /// ([`Resolver::pieces_through_callers`]). `None` where no one term is
+    /// written there.
+    pub(super) fn arg_term(
+        &mut self,
+        file: &str,
+        span: (u32, u32),
+        arg: usize,
+        key: Option<&str>,
+    ) -> Option<(&'r Path, super::resolve::ValueAt)> {
+        let written = self.arg_written(file, span, arg, key)?;
+        let absolute = self.sources.root.join(file);
+        let (path, ir) = self
+            .resolver
+            .inputs_for(&absolute)
+            .files
+            .get_key_value(&absolute)?;
+        let term = |expr: &Expr| super::resolve::text_of(expr, &|lo| ir.discovery_start(lo));
+        let term = match written {
+            ArgWritten::Whole(expr) | ArgWritten::Entry(expr) => term(&expr),
+            ArgWritten::Named(expr) => super::resolve::handed(&term(&expr), &[key?.to_string()])?,
+            ArgWritten::NoKey | ArgWritten::Unstated | ArgWritten::Spread(_) => return None,
+        };
+        Some((path, term))
+    }
+
+    /// The resolver the fold reads through.
+    pub(super) fn resolver(&self) -> &Resolver<'r> {
+        &self.resolver
+    }
+
+    /// How the argument `arg` of the call at `span` in `file` writes its
+    /// entry `key`, or itself where `key` is `None`. `None` where the call
+    /// or the argument is not found.
+    fn arg_written(
+        &mut self,
+        file: &str,
+        span: (u32, u32),
+        arg: usize,
+        key: Option<&str>,
+    ) -> Option<ArgWritten> {
+        let expr = {
+            let parsed = self.sources.get(file)?;
+            let mut finder = CallFinder {
+                parsed,
+                target: span,
+                handing: Vec::new(),
+                found: None,
+            };
+            parsed.module.visit_with(&mut finder);
+            finder.found?.arg_exprs.get(arg)?.clone()
+        };
+        let Some(key) = key else {
+            return Some(ArgWritten::Whole(expr));
+        };
+        let Expr::Object(object) = super::unwrap_value(&expr) else {
+            return Some(ArgWritten::Named(expr));
+        };
+        // `Some(None)`: the key is written with a value no reader states.
+        let mut last: Option<Option<Expr>> = None;
+        let mut may_overwrite = false;
+        // A computed key may be the key; a spread may carry it.
+        let mut computed = false;
+        let mut spreads = Vec::new();
+        for prop in &object.props {
+            let prop = match prop {
+                PropOrSpread::Prop(prop) => prop,
+                PropOrSpread::Spread(spread) => {
+                    spreads.push((*spread.expr).clone());
+                    may_overwrite = true;
+                    continue;
+                }
+            };
+            let named = |name: &PropName| match name {
+                PropName::Computed(_) => None,
+                other => Some(super::prop_name(other).is_some_and(|name| name == key)),
+            };
+            let (hit, found) = match &**prop {
+                Prop::KeyValue(entry) => (named(&entry.key), Some((*entry.value).clone())),
+                Prop::Shorthand(ident) => {
+                    (Some(ident.sym == *key), Some(Expr::Ident(ident.clone())))
+                }
+                Prop::Getter(getter) => (named(&getter.key), None),
+                Prop::Setter(setter) => (named(&setter.key), None),
+                Prop::Method(method) => (named(&method.key), None),
+                Prop::Assign(_) => (Some(false), None),
+            };
+            match hit {
+                // A computed key may be this one.
+                None => {
+                    may_overwrite = true;
+                    computed = true;
+                }
+                Some(true) => {
+                    last = Some(found);
+                    may_overwrite = false;
+                }
+                Some(false) => {}
+            }
+        }
+        // Only spreads and no entry with the key: one of them may write it. A
+        // key written before a spread stays a hole.
+        if may_overwrite && last.is_none() && !computed {
+            return Some(ArgWritten::Spread(spreads));
+        }
+        if may_overwrite {
+            return Some(ArgWritten::Unstated);
+        }
+        Some(match last {
+            None => ArgWritten::NoKey,
+            Some(None) => ArgWritten::Unstated,
+            Some(Some(value)) => ArgWritten::Entry(value),
+        })
+    }
+}
+
+/// How a call writes one argument, or one entry of it
+/// ([`NameFold::arg_written`]).
+enum ArgWritten {
+    /// The argument itself: no entry was asked for.
+    Whole(Expr),
+    /// The argument is no object literal (a name, a call): the entry is
+    /// read off what it holds.
+    Named(Expr),
+    /// The object literal's last entry with the key.
+    Entry(Expr),
+    /// The object literal writes no such key, and nothing in it may.
+    NoKey,
+    /// The key is written with a value no reader states, or something after
+    /// it may overwrite it.
+    Unstated,
+    /// Only one of these spread objects may write the key.
+    Spread(Vec<Expr>),
+}
+
+/// The file of a compiler row's declaration (`file:line`, or the file
+/// alone).
+fn declaration_file(declaration: &str) -> &str {
+    match declaration.rsplit_once(':') {
+        Some((file, line)) if !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()) => file,
+        _ => declaration,
     }
 }
 
@@ -579,10 +1298,23 @@ fn env_based_text(pieces: &[super::Piece]) -> Option<String> {
     (reads > 0).then_some(text)
 }
 
+/// Whether any piece of a name is an environment read.
+pub(super) fn reads_env(pieces: &[super::Piece]) -> bool {
+    pieces.iter().any(|piece| {
+        matches!(
+            piece,
+            super::Piece::Opaque {
+                end: super::Root::Env { .. },
+                ..
+            }
+        )
+    })
+}
+
 /// A declaration file as the record names it: an installed package outside
 /// the repo (`pkg:<name>/<path>` in the rows) under `node_modules/`, as an
 /// installed package inside it is.
-fn declaration_path(decl_file: &str) -> String {
+pub(super) fn declaration_path(decl_file: &str) -> String {
     match decl_file.strip_prefix("pkg:") {
         Some(rest) => format!("node_modules/{rest}"),
         None => decl_file.to_string(),
@@ -602,6 +1334,20 @@ impl Sources<'_> {
             .entry(file.to_string())
             .or_insert_with(|| Parsed::read(&root.join(file)))
             .as_ref()
+    }
+
+    /// The call or construction of `file` at `span`, as written (the one
+    /// lookup behind [`built_payload`] and the unwritten slot).
+    fn call_at(&mut self, file: &str, span: (u32, u32)) -> Option<CallParts> {
+        let parsed = self.get(file)?;
+        let mut finder = CallFinder {
+            parsed,
+            target: span,
+            handing: Vec::new(),
+            found: None,
+        };
+        parsed.module.visit_with(&mut finder);
+        finder.found
     }
 }
 
@@ -624,6 +1370,8 @@ struct CallParts {
     enclosing: Option<(String, u32)>,
     /// The arguments as written.
     arg_exprs: Vec<Expr>,
+    /// The position of the first spread argument (carrick#4500).
+    spread_from: Option<usize>,
     /// The call's span.
     span: Span,
 }
@@ -899,6 +1647,7 @@ impl CallFinder<'_> {
         }
         self.found = Some(CallParts {
             arg_exprs: args.iter().map(|arg| (*arg.expr).clone()).collect(),
+            spread_from: super::library_sites::spread_from(args),
             span,
             text: self.parsed.text_of(span),
             callee: callee
@@ -951,6 +1700,23 @@ impl Visit for CallFinder<'_> {
             .unwrap_or_default();
         let line = self.parsed.line(call.span.lo.0);
         self.walk_args(text, line, &call.args);
+    }
+
+    /// An optional call (`x?.m(..)`) is the call its plain twin is: the site
+    /// is the whole chain or its call part, and takes the same record.
+    fn visit_opt_chain_expr(&mut self, chain: &OptChainExpr) {
+        if let OptChainBase::Call(call) = &*chain.base {
+            let whole = (chain.span.lo.0, chain.span.hi.0) == self.target;
+            if whole || (call.span.lo.0, call.span.hi.0) == self.target {
+                self.take(call.span, Some(&call.callee), &call.args, false);
+            }
+            call.callee.visit_with(self);
+            let text = self.parsed.text_of(call.callee.span());
+            let line = self.parsed.line(call.span.lo.0);
+            self.walk_args(text, line, &call.args);
+        } else {
+            chain.visit_children_with(self);
+        }
     }
 
     fn visit_new_expr(&mut self, new: &NewExpr) {
@@ -1080,7 +1846,7 @@ fn literal_of_type(type_text: &str) -> Option<String> {
 /// Every text a string literal type or a union of string literal types
 /// stands for (`"a" | "b"` gives `a` and `b`); none when any member is not
 /// a string literal.
-fn literals_of_type(type_text: &str) -> Vec<String> {
+pub(super) fn literals_of_type(type_text: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut rest = type_text.trim();
     while !rest.is_empty() {
@@ -1117,7 +1883,7 @@ fn literals_of_type(type_text: &str) -> Vec<String> {
 
 /// Whether a row's declaration file is a file of the repo, whose text the
 /// scanner may slice (not the default library, not a package).
-fn in_repo(decl_file: &str) -> bool {
+pub(super) fn in_repo(decl_file: &str) -> bool {
     !(decl_file.starts_with("lib:")
         || decl_file.starts_with("pkg:")
         || decl_file.split('/').any(|part| part == "node_modules"))
@@ -1232,6 +1998,73 @@ impl StatedBuilder {
     }
 }
 
+/// A procedure call's method label in the wire method the library's HTTP
+/// adapter serves it on (carrick#3186): the server's procedure rows are HTTP
+/// rows on that method (query GET, mutation POST), so the client row states
+/// it too. The label's own word is read first (`QUERY`, `MUTATE` or an HTTP
+/// method word); where the label states none, the member's name decides
+/// (`useMutation` and `mutationOptions` are POST, `useQuery` and
+/// `queryOptions` GET). A slot the code writes (`from`) is left alone.
+///
+/// A subscription kind word, or a subscription member where the label states
+/// no word, implies no HTTP method: it states one only where the label
+/// itself states an HTTP method word (`GET` for an SSE adapter). Otherwise
+/// no method is stated and the stop says why (carrick#4048).
+fn procedure_wire_label(
+    mut label: MethodLabel,
+    member: Option<&str>,
+) -> (MethodLabel, Option<Stop>) {
+    let is_subscription = |word: &str| word.to_ascii_lowercase().contains("subscri");
+    let stated = label.literal.as_deref().or(label.default.as_deref());
+    let subscription = match (stated, label.from.is_some()) {
+        (Some(word), _) => is_subscription(word),
+        (None, false) => member.is_some_and(is_subscription),
+        (None, true) => false,
+    };
+    if subscription {
+        label.literal = None;
+        label.default = None;
+        return (label, Some(Stop::ProcedureSubscriptionNotHttp));
+    }
+    let wire = |word: &str| -> String {
+        let word = word.to_ascii_lowercase();
+        if word.contains("mutat") {
+            "POST".to_string()
+        } else if word.contains("query") {
+            "GET".to_string()
+        } else {
+            word.to_ascii_uppercase()
+        }
+    };
+    label.literal = label.literal.as_deref().map(wire);
+    label.default = label.default.as_deref().map(wire);
+    if label.literal.is_none() && label.default.is_none() && label.from.is_none() {
+        label.default = member.map(wire).filter(|word| is_http_method(word));
+    }
+    (label, None)
+}
+
+/// The method an HTTP label states for a call, as the label alone decides it
+/// (carrick#4373): the one method the member always sends, or its default
+/// where the call writes nothing at the label's method slot (`site_method`
+/// is [`MethodValue::Unwritten`]) or the label names no slot. `None` where
+/// the code writes the slot, or where nothing says what the slot holds: that
+/// method is the code's, read by the record's own `stated_whole`. The one
+/// answer the site record's Method slot and the request summaries'
+/// correction ([`super::fact_files::FactFiles::label_methods`]) both read.
+pub fn label_method(
+    method_label: &MethodLabel,
+    site_method: Option<&MethodValue>,
+) -> Option<String> {
+    match (&method_label.literal, &method_label.from, site_method) {
+        (Some(literal), _, _) => Some(literal.clone()),
+        (None, Some(_), Some(MethodValue::Unwritten)) | (None, None, _) => {
+            method_label.default.clone()
+        }
+        (None, Some(_), _) => None,
+    }
+}
+
 fn place(from: PlaceFrom, at: &str) -> Place {
     Place {
         from,
@@ -1244,7 +2077,10 @@ fn place(from: PlaceFrom, at: &str) -> Place {
 }
 
 /// The kind and role a label's role and op force, where they force one.
-pub(super) fn kind_and_role(
+/// The library reader reads the same kind rule (carrick#3504 B10-3,
+/// Q-B3e): where it forces none, a name the reader did not read before
+/// waits on the site path's kind question.
+pub(crate) fn kind_and_role(
     role: &str,
     op: Option<&str>,
 ) -> (Option<&'static str>, Option<&'static str>) {
@@ -1283,39 +2119,108 @@ fn roles_by_file(decided: &Decided) -> BTreeMap<String, BTreeSet<String>> {
     roles
 }
 
+/// The value a call below builds as a site's payload
+/// ([`PayloadBinding::BuiltInside`]): the building call's argument `arg`
+/// (one option key of it when `key` is set), in the file that call is in.
+/// `None` where the call is not found or its argument has no such value.
+fn built_payload(payload: &Option<PayloadBinding>, sources: &mut Sources<'_>) -> Option<PayloadAt> {
+    let Some(PayloadBinding::BuiltInside {
+        built_inside,
+        span_start,
+        span_end,
+        arg,
+        key,
+    }) = payload
+    else {
+        return None;
+    };
+    let (file, _) = built_inside.rsplit_once(':')?;
+    let expr = sources
+        .call_at(file, (*span_start, *span_end))?
+        .arg_exprs
+        .get(*arg)?
+        .clone();
+    let parsed = sources.get(file)?;
+    let span = payload_expr(&expr, key.as_deref())?;
+    Some(PayloadAt::Value(AnchorAt {
+        file: file.to_string(),
+        line: parsed.line(span.lo.0),
+        span_start: span.lo.0,
+        span_end: span.hi.0,
+    }))
+}
+
 /// A record for every decided site, read with the store's `labels`. Files
 /// are named relative to `root`, the scanned repo's root; the compiler's
 /// rows are `inputs.positions`, when the run walked them.
 pub fn site_records(
     inputs: &RequestSummaryInputs,
+    siblings: &[&RequestSummaryInputs],
     root: &Path,
     decided: &Decided,
     labels: &[SiteLabel],
 ) -> Vec<SiteRecord> {
+    records_of(inputs, siblings, root, decided, &decided.sites, labels)
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect()
+}
+
+/// The records of the HTTP sites that yielded to the request summaries
+/// ([`Decided::yield_to_summaries`]), read the way a decided site's is
+/// (carrick#4260). They give the payload slots that type the rows a site
+/// yielded to, and are read by nothing else: never the fold, the site
+/// questions or the sites' ids. `decided` supplies the roles of the sites
+/// that stand.
+pub fn yielded_records(
+    inputs: &RequestSummaryInputs,
+    siblings: &[&RequestSummaryInputs],
+    root: &Path,
+    decided: &Decided,
+    yielded: &[super::decided_sites::Yielded],
+    labels: &[SiteLabel],
+) -> Vec<(usize, SiteRecord)> {
+    let sites: Vec<DecidedSite> = yielded.iter().map(|y| y.site.clone()).collect();
+    records_of(inputs, siblings, root, decided, &sites, labels)
+}
+
+/// Each record with the index of the site in `sites` it reads.
+fn records_of(
+    inputs: &RequestSummaryInputs,
+    siblings: &[&RequestSummaryInputs],
+    root: &Path,
+    decided: &Decided,
+    sites: &[DecidedSite],
+    labels: &[SiteLabel],
+) -> Vec<(usize, SiteRecord)> {
     let mut sources = Sources {
         root,
         files: HashMap::new(),
     };
     let roles = roles_by_file(decided);
-    decided
-        .sites
+    let resolver = Resolver::new(inputs, siblings);
+    sites
         .iter()
-        .filter_map(|site| {
+        .enumerate()
+        .filter_map(|(index, site)| {
             let label = SiteLabel::find(labels, &site.end)?;
             record(
                 &mut sources,
+                &resolver,
                 inputs.positions.as_ref(),
                 root,
                 site,
                 (label, labels),
                 &roles,
             )
+            .map(|record| (index, record))
         })
         .collect()
 }
 
 fn record(
     sources: &mut Sources<'_>,
+    resolver: &Resolver<'_>,
     positions: Option<&PositionIndex>,
     root: &Path,
     site: &DecidedSite,
@@ -1329,17 +2234,7 @@ fn record(
     };
     let at = format!("{file}:{}", site.line);
     let call_at = format!("{file}:{call_line}");
-    let parts = {
-        let parsed = sources.get(file)?;
-        let mut finder = CallFinder {
-            parsed,
-            target: (site.span_start, site.span_end),
-            handing: Vec::new(),
-            found: None,
-        };
-        parsed.module.visit_with(&mut finder);
-        finder.found?
-    };
+    let parts = sources.call_at(file, (site.span_start, site.span_end))?;
     let point = {
         let parsed = sources.get(file)?;
         Point {
@@ -1356,16 +2251,50 @@ fn record(
     for written in &parts.in_args {
         idents.extend(written.idents.iter().cloned());
     }
-    let names = compiler_names(sources, positions, root, file, &idents);
-    // The literals a name's type stands for: one, or each of a union's.
-    let literals = |ident: &str| -> Vec<String> {
-        names
-            .iter()
-            .find(|name| name.text == ident)
-            .and_then(|name| name.type_text.as_deref())
-            .map(literals_of_type)
-            .unwrap_or_default()
+    let mut names = compiler_names(sources, positions, root, file, &idents);
+    // Where the name is written: this call's name arguments, or for a
+    // maker-bound name decided at another call (`new Queue(q).add(...)`),
+    // that call's (carrick#4245 T3). The name is read there, in its file.
+    let decided_at = site.name_at.as_ref().and_then(|at| {
+        let found = sources.call_at(&at.file, (at.span_start, at.span_end))?;
+        Some((at.file.as_str(), found, &at.args))
+    });
+    let (name_file, name_parts, name_args) = match &decided_at {
+        Some((at_file, at_parts, args)) => (*at_file, at_parts, *args),
+        None => (file, &parts, &site.name_args),
     };
+    if decided_at.is_some() {
+        // A maker written in the call's own callee (`new Queue(q).add(...)`)
+        // already gave its names above: each is read once.
+        let at_names: Vec<(String, Span)> = name_args
+            .iter()
+            .filter_map(|index| name_parts.in_args.get(*index))
+            .flat_map(|written| written.idents.iter().cloned())
+            .filter(|ident| name_file != file || !idents.contains(ident))
+            .collect();
+        names.extend(compiler_names(
+            sources, positions, root, name_file, &at_names,
+        ));
+    }
+    let name_exprs: Vec<&Expr> = name_args
+        .iter()
+        .filter_map(|index| name_parts.arg_exprs.get(*index))
+        .collect();
+    // The literals a name's type stands for: one, or each of a union's;
+    // else the one text the value the name slot writes folds to
+    // (carrick#3479). The first hole met reading the name is why a lead's
+    // name is unstated (carrick#3688 U2).
+    let (folded, folded_hole) = folded_values(
+        sources,
+        resolver,
+        positions,
+        root,
+        name_file,
+        &site.name,
+        &name_exprs,
+    );
+    let name_hole: Cell<Option<Stop>> = Cell::new(folded_hole);
+    let literals = |text: &str| -> Vec<String> { piece_literals(&names, &folded, text) };
 
     // The functions the call runs, two levels down.
     // Each is the function the call above enters, read at the call inside
@@ -1415,30 +2344,64 @@ fn record(
     // The whole values the name may take: a value is a candidate only when
     // the code states all of it, never one literal piece of a joined name.
     // `None` where any value it may take is not stated whole.
-    let name_exprs: Vec<&Expr> = site
-        .name_args
-        .iter()
-        .filter_map(|index| parts.arg_exprs.get(*index))
-        .collect();
-    let whole_names: Option<BTreeSet<String>> = match (&site.key, label.reads_name()) {
+    // An environment read is a base the request rows write by name
+    // (`${process.env.API}/items`). A message name (a socket event, a topic,
+    // a bus event) matches its other side by its whole text and has no
+    // base: a name that reads one is a value the run chooses, so it states
+    // no name here and is an unread site (C06 R-D3b, carrick#3846).
+    let env_bases = matches!(label.role.as_str(), "http_client" | "server_framework");
+    if !env_bases && reads_env(&site.name) {
+        name_hole.set(Some(Stop::EnvValue));
+    }
+    let whole_names: Option<Whole> = match (&site.key, label.reads_name_of(site)) {
         (Some(key), _) => {
             stated.value(key, place(PlaceFrom::ObjectKey, &at));
-            Some(BTreeSet::from([key.clone()]))
+            Some(Whole::one(key.clone()))
         }
         (None, true) => {
             if let Some(text) = literal_text(&site.name) {
                 stated.value(&text, place(PlaceFrom::StringLiteral, &at));
-            } else if let Some(text) = env_based_text(&site.name) {
+            } else if let Some(text) = env_bases.then(|| env_based_text(&site.name)).flatten() {
                 stated.value(&text, place(PlaceFrom::TemplateLiteral, &at));
             }
             // Else, for HTTP, the target the request summaries compose from
             // the same pieces (carrick#2519): a base, literal segments, and
-            // each parameter or unread value a whole segment.
-            stated_whole(sources.get(file), &site.name, &name_exprs, &literals).or_else(|| {
-                let text = site.name_text()?;
-                stated.value(&text, place(PlaceFrom::TemplateLiteral, &at));
-                Some(BTreeSet::from([text]))
-            })
+            // each parameter or unread value a whole segment. Else the
+            // template with each value it names read as the one string the
+            // compiler types it as (carrick#3213). A value the compiler
+            // types wider than the one text it always is (carrick#3479) is
+            // read before the target, as a constant the summaries link is:
+            // `${BASE}/items` with `let BASE = '/api'` is `/api/items`, not
+            // a base and a path.
+            let read_through = site.name.iter().any(|piece| {
+                matches!(piece, super::Piece::Opaque { text, .. }
+                    if folded.contains_key(text) && name_literals(&names, text).is_empty())
+            });
+            match stated_whole(
+                sources.get(name_file),
+                &site.name,
+                &name_exprs,
+                &literals,
+                &Choices {
+                    resolver,
+                    root,
+                    file: name_file,
+                    in_place: true,
+                    hole: &name_hole,
+                },
+                env_bases,
+            ) {
+                Some(values) => Some(values),
+                None => read_through
+                    .then(|| folded_text(&site.name, &literals))
+                    .flatten()
+                    .or_else(|| site.name_text())
+                    .or_else(|| folded_text(&site.name, &literals))
+                    .map(|text| {
+                        stated.value(&text, place(PlaceFrom::TemplateLiteral, &at));
+                        Whole::one(text)
+                    }),
+            }
         }
         (None, false) => None,
     };
@@ -1476,7 +2439,22 @@ fn record(
         }
     }
     let http = matches!(label.role.as_str(), "http_client" | "server_framework");
-    let method_label = label.method.clone().unwrap_or_default();
+    // A client call's procedure (`site.end`) or a server procedure op's site
+    // (`site.procedure`, set by the procedure pass): both state the wire
+    // method through one answerer (cloud#2743 item 5).
+    let procedure = site.end.procedure.is_some() || site.procedure.is_some();
+    let mut method_label = label.method.clone().unwrap_or_default();
+    // A procedure subscription the library's HTTP adapter does not serve: the
+    // site is a lead with its stop, never a row (carrick#4048).
+    let mut no_wire_method = false;
+    if procedure {
+        let (wire, stop) = procedure_wire_label(method_label, label.member.as_deref());
+        method_label = wire;
+        if let Some(stop) = stop {
+            no_wire_method = true;
+            name_hole.set(Some(stop));
+        }
+    }
     let label_place = |from: PlaceFrom| Place {
         from,
         at: label.package.clone(),
@@ -1523,11 +2501,15 @@ fn record(
         true,
         Basis::Label,
     );
-    // The name: forced only when the code states one whole value; asked
-    // when it states several; a lead when it states none whole. A label
-    // that names no name slot forces neither the name nor the argument it
-    // is read from: both are asked.
-    let name_unstated = match (label.reads_name(), &whole_names) {
+    // The name: forced when the code states one whole value; decided by
+    // the code, one row per value, when it states several (carrick#3504
+    // S2b-8, Q5): they ride on `names`, off the wire, and the name is
+    // neither forced nor asked. Asked when the compiler's type states the
+    // choice (a union of literals, record rule 2.3.6); a lead when the code
+    // states none whole. A label that names no name slot forces neither the
+    // name nor the argument it is read from: both are asked.
+    let mut several_names: Vec<String> = Vec::new();
+    let name_unstated = match (label.reads_name_of(site), &whole_names) {
         (false, _) => {
             decide(Slot::Name, Vec::new(), true, Basis::Code);
             if site.key.is_none() {
@@ -1535,17 +2517,21 @@ fn record(
             }
             false
         }
-        (true, Some(values)) if !values.is_empty() => {
+        (true, Some(whole)) if whole.values.len() > 1 && !whole.from_type => {
+            several_names = whole.values.iter().cloned().collect();
+            false
+        }
+        (true, Some(whole)) if !whole.values.is_empty() => {
             decide(
                 Slot::Name,
-                values.iter().cloned().collect(),
+                whole.values.iter().cloned().collect(),
                 false,
                 Basis::Code,
             );
             false
         }
         (true, _) => true,
-    };
+    } || no_wire_method;
     if site.key.is_none() {
         if label.name.is_some() {
             decide(
@@ -1571,29 +2557,43 @@ fn record(
         // sends, the default where nothing writes the slot, or the whole
         // values the code writes there. Forced only when that is a single
         // request method; asked otherwise.
-        let methods: Option<BTreeSet<String>> = match (&method_label.literal, &method_label.from) {
-            (Some(literal), _) => Some(BTreeSet::from([literal.clone()])),
-            (None, Some(_)) => match &site.method {
-                Some(MethodValue::Unwritten) => method_label
-                    .default
-                    .clone()
-                    .map(|default| BTreeSet::from([default])),
-                Some(MethodValue::Pieces(pieces)) => {
-                    let exprs: Vec<&Expr> = parts.arg_exprs.iter().collect();
-                    stated_whole(sources.get(file), pieces, &exprs, &literals)
-                }
-                None => None,
-            },
-            (None, None) => method_label
-                .default
-                .clone()
-                .map(|default| BTreeSet::from([default])),
+        let methods: Option<BTreeSet<String>> = match (&method_label, &site.method) {
+            (
+                MethodLabel {
+                    literal: None,
+                    from: Some(_),
+                    ..
+                },
+                Some(MethodValue::Pieces(pieces)),
+            ) => {
+                let exprs: Vec<&Expr> = parts.arg_exprs.iter().collect();
+                stated_whole(
+                    sources.get(file),
+                    pieces,
+                    &exprs,
+                    &literals,
+                    &Choices {
+                        resolver,
+                        root,
+                        file,
+                        in_place: false,
+                        hole: &Cell::new(None),
+                    },
+                    true,
+                )
+                .map(|whole| whole.values)
+            }
+            _ => label_method(&method_label, site.method.as_ref())
+                .map(|method| BTreeSet::from([method])),
         };
+        // A procedure call's method is already a wire method here
+        // ([`procedure_wire_label`], carrick#3186), like any HTTP call's.
         let methods: Vec<String> = methods
             .unwrap_or_default()
             .into_iter()
             .map(|method| method.to_ascii_uppercase())
             .collect();
+        let stated_word = is_http_method;
         // A method the code writes at the slot is the code's; the one the
         // member always sends, or its default, is the label's.
         let method_basis = match (&method_label.literal, &site.method) {
@@ -1601,14 +2601,18 @@ fn record(
             _ => Basis::Label,
         };
         match methods.as_slice() {
-            [one] if is_http_method(one) => {
-                decide(Slot::Method, methods.clone(), true, method_basis)
-            }
+            [one] if stated_word(one) => decide(Slot::Method, methods.clone(), true, method_basis),
             _ => decide(Slot::Method, Vec::new(), true, method_basis),
         }
     }
+    if !several_names.is_empty() {
+        basis.insert(Slot::Name, Basis::Code);
+    }
     asked.sort();
     asked.dedup();
+    if let Some(stop) = unread_below(&site.name, name_parts, name_args, &folded) {
+        note_hole(&name_hole, stop);
+    }
 
     let bucket = if name_unstated {
         Bucket::Lead
@@ -1727,10 +2731,29 @@ fn record(
         _ => None,
     };
     let carried = site.payload_slot.as_ref().and_then(|binding| {
-        let (arg, key) = match binding {
-            SlotBinding::Written { arg, key } | SlotBinding::Unwritten { arg, key } => (*arg, key),
-        };
-        let expr = parts.arg_exprs.get(arg)?;
+        // The literal sits in the call the slot names, which may be a call
+        // below the deciding one, in another file (carrick#4294).
+        if let SlotBinding::Unwritten { arg, key, call } = binding {
+            let expr = sources
+                .call_at(&call.file, (call.span_start, call.span_end))?
+                .arg_exprs
+                .get(*arg)?
+                .clone();
+            let Expr::Object(_) = expr else {
+                return None;
+            };
+            let parsed = sources.get(&call.file)?;
+            let span = expr.span();
+            return Some(PayloadAt::Unwritten {
+                at: AnchorAt {
+                    file: call.file.clone(),
+                    line: parsed.line(span.lo.0),
+                    span_start: span.lo.0,
+                    span_end: span.hi.0,
+                },
+                key: key.clone(),
+            });
+        }
         let parsed = sources.get(file)?;
         let at = |span: Span| AnchorAt {
             file: file.to_string(),
@@ -1739,16 +2762,22 @@ fn record(
             span_end: span.hi.0,
         };
         match binding {
-            SlotBinding::Written { .. } => {
-                payload_expr(expr, Some(key)).map(|span| PayloadAt::Value(at(span)))
+            SlotBinding::Written { arg, key } => {
+                payload_expr(parts.arg_exprs.get(*arg)?, Some(key))
+                    .map(|span| PayloadAt::Value(at(span)))
             }
-            SlotBinding::Unwritten { .. } => match expr {
-                Expr::Object(_) => Some(PayloadAt::Unwritten {
-                    at: at(expr.span()),
-                    key: key.clone(),
-                }),
-                _ => None,
-            },
+            // Read above, at the call it names.
+            SlotBinding::Unwritten { .. } => None,
+            // No call writes the payload argument (carrick#4165): the call
+            // itself is the place.
+            SlotBinding::Absent => Some(PayloadAt::Absent {
+                at: AnchorAt {
+                    file: file.to_string(),
+                    line: call_line,
+                    span_start: site.span_start,
+                    span_end: site.span_end,
+                },
+            }),
         }
     });
     let handler = site.handler.clone().map(
@@ -1788,10 +2817,32 @@ fn record(
         handler,
         key: site.key.clone(),
     };
+    // A payload a call below builds (carrick#4128): the body the wrapper
+    // makes, read where it makes it. It stands behind the carried option key
+    // and the locator's own argument.
+    let built = if anchors.payload_at.is_none() {
+        built_payload(&site.payload, sources)
+    } else {
+        None
+    };
+    // A deciding call whose callee hands back something other than the
+    // labelled call's body (a field, a flag, an envelope, the function a
+    // maker makes; carrick#4371, carrick#4319): what the send answers is
+    // read at the labelled call.
+    let result = if site.hands_back == Some(crate::return_flow::HandBack::Other) {
+        AnchorAt {
+            file: site.end.file.clone(),
+            line: site.end.line,
+            span_start: site.end.span_start,
+            span_end: site.end.span_end,
+        }
+    } else {
+        anchors.call.clone()
+    };
     let payloads = payload_slots(
-        &anchors.call,
+        &result,
         anchors.payload_at.as_ref(),
-        carried,
+        carried.or(built),
         anchors.handler.as_ref(),
     );
     Some(SiteRecord {
@@ -1799,8 +2850,10 @@ fn record(
         anchors,
         payloads,
         basis,
+        names: several_names,
         bucket,
         lead: (bucket == Bucket::Lead).then_some("name_unstated"),
+        unread: (bucket == Bucket::Lead).then(|| name_hole.get()).flatten(),
         receiver: site.receiver.clone(),
     })
 }
@@ -1898,6 +2951,106 @@ mod tests {
 
     const WEB: &str = "services/web/src/";
 
+    /// A procedure call states its wire method: the label's HTTP word, a
+    /// legacy RPC word as its wire method, or, where the label states none,
+    /// the op name's (tRPC's HTTP adapter: query GET, mutation POST).
+    #[test]
+    fn a_procedure_label_states_the_wire_method() {
+        let label = |literal: Option<&str>, default: Option<&str>| MethodLabel {
+            from: None,
+            default: default.map(str::to_string),
+            literal: literal.map(str::to_string),
+        };
+        let stated = |label: MethodLabel, member: &str| {
+            let (label, stop) = procedure_wire_label(label, Some(member));
+            assert_eq!(stop, None);
+            label.literal.or(label.default)
+        };
+        assert_eq!(
+            stated(label(Some("POST"), None), "mutate"),
+            Some("POST".into())
+        );
+        assert_eq!(
+            stated(label(None, Some("MUTATION")), "useMutation"),
+            Some("POST".into())
+        );
+        assert_eq!(
+            stated(label(None, Some("QUERY")), "useQuery"),
+            Some("GET".into())
+        );
+        assert_eq!(
+            stated(label(None, None), "useMutation"),
+            Some("POST".into())
+        );
+        assert_eq!(
+            stated(label(None, None), "queryOptions"),
+            Some("GET".into())
+        );
+        assert_eq!(stated(label(None, None), "invalidate"), None);
+    }
+
+    /// carrick#4048: a subscription kind word or member implies no HTTP
+    /// method; it states one only where the label states an HTTP method word.
+    /// A query keeps GET.
+    #[test]
+    fn a_procedure_subscription_states_a_method_only_where_the_label_does() {
+        let subscribe = |literal: Option<&str>, member: &str| {
+            let label = MethodLabel {
+                from: None,
+                default: None,
+                literal: literal.map(str::to_string),
+            };
+            let (label, stop) = procedure_wire_label(label, Some(member));
+            (label.literal.or(label.default), stop)
+        };
+        let refused = (None, Some(Stop::ProcedureSubscriptionNotHttp));
+        let get = (Some("GET".to_string()), None);
+        assert_eq!(subscribe(Some("SUBSCRIBE"), "subscribe"), refused);
+        assert_eq!(subscribe(None, "useSubscription"), refused);
+        assert_eq!(subscribe(Some("GET"), "subscribe"), get);
+        assert_eq!(subscribe(Some("QUERY"), "query"), get);
+    }
+
+    /// carrick#3213: a name written as a template folds only where every
+    /// value it names is typed as one string and the rest is literal. A
+    /// union, a `string`, a parameter or a name with no type leaves it
+    /// unstated, as does a template that names no value.
+    #[test]
+    fn a_template_folds_only_where_every_value_is_typed_as_one_string() {
+        use super::super::Piece;
+        let opaque = |text: &str| Piece::Opaque {
+            text: text.to_string(),
+            end: super::super::Root::Hole(super::super::HoleReason::UnreadExpression),
+            link: None,
+        };
+        let literals = |ident: &str| -> Vec<String> {
+            match ident {
+                "LOGIN" => vec!["/auth/login".to_string()],
+                "KIND" => vec!["a".to_string(), "b".to_string()],
+                _ => Vec::new(),
+            }
+        };
+        let lit = |text: &str| Piece::Lit(text.to_string());
+        assert_eq!(
+            folded_text(&[opaque("LOGIN"), lit("/:id")], &literals),
+            Some("/auth/login/:id".to_string())
+        );
+        assert_eq!(
+            folded_text(&[lit("/v1"), opaque("LOGIN")], &literals),
+            Some("/v1/auth/login".to_string())
+        );
+        assert_eq!(folded_text(&[opaque("KIND"), lit("/x")], &literals), None);
+        assert_eq!(folded_text(&[opaque("base"), lit("/x")], &literals), None);
+        assert_eq!(
+            folded_text(
+                &[opaque("LOGIN"), Piece::Param(0, "id".to_string())],
+                &literals
+            ),
+            None
+        );
+        assert_eq!(folded_text(&[lit("/x")], &literals), None);
+    }
+
     /// An identifier row at the first `needle` in `text`, offset `skip` into
     /// it, `len` long.
     fn ident_row(
@@ -1906,7 +3059,7 @@ mod tests {
         ident: &str,
         decl: Option<(&str, u32)>,
         type_text: &str,
-        flags: u8,
+        flags: u16,
     ) -> Row {
         let start = (text.find(needle).unwrap() + needle.find(ident).unwrap()) as u32;
         Row(
@@ -2007,7 +3160,7 @@ mod tests {
         index.bind(&repo.join(choices), &text);
         inputs.positions = Some(index);
         let decided = decided_sites(&inputs, repo, &sites, &labels);
-        let records = site_records(&inputs, repo, &decided, &labels);
+        let records = site_records(&inputs, &[], repo, &decided, &labels);
         (records, decided)
     }
 
@@ -2101,8 +3254,11 @@ mod tests {
         assert!(!call.file_path.starts_with('/'), "{call:?}");
         assert_eq!(
             call.unread.reason,
-            crate::possible_calls::UnreadReason::UnresolvedImport
+            crate::request_summary::Stop::UnresolvedImport
         );
+        // The record keeps the hole the resolver met reading the name
+        // (carrick#3688 U2); the compiler's narrower fact names the row.
+        assert_eq!(fire.unread, Some(Stop::OutsideService));
         assert_eq!(call.unread.slot, "name");
         assert_eq!(call.kind.as_deref(), Some("socket"), "{call:?}");
         assert_eq!(call.role.as_deref(), Some("producer"), "{call:?}");
@@ -2116,9 +3272,44 @@ mod tests {
         }
     }
 
+    /// A broker topic built over an environment read is a value the run
+    /// chooses: a lead read `env_value`, no name stated and no possible-call
+    /// row; the literal topic beside it keeps its forced name (carrick#3846).
+    #[test]
+    fn a_topic_built_over_an_environment_read_is_an_unread_site() {
+        let (records, decided) = records_with_rows(&repo());
+        let regional = record(&records, "events.ts:10");
+        assert_eq!(regional.bucket, Bucket::Lead, "{:?}", regional.state);
+        assert_eq!(regional.unread, Some(Stop::EnvValue));
+        assert!(!regional.state.forced.contains_key(&Slot::Name));
+        assert!(
+            regional
+                .state
+                .stated
+                .names
+                .iter()
+                .all(|value| !value.text.contains("orders")),
+            "{:?}",
+            regional.state.stated
+        );
+        let found = crate::possible_calls::from_sites(&decided, &records);
+        let call = found
+            .iter()
+            .find(|call| call.line_number == regional.anchors.call.line)
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!(call.unread.reason, Stop::EnvValue);
+        // The literal topic beside it is unchanged.
+        let order = record(&records, "events.ts:6");
+        assert_eq!(
+            order.state.forced.get(&Slot::Name).map(String::as_str),
+            Some("orders.created")
+        );
+    }
+
     /// Each bucket: a path constant from a sibling package is one stated
-    /// value (forced); a flag choosing between two constants is asked; an
-    /// event name from an import that cannot be read is a lead.
+    /// value (forced); a flag choosing between two constants states both,
+    /// each a row (carrick#3504 S2b-8: the name neither forced nor asked);
+    /// an event name from an import that cannot be read is a lead.
     #[test]
     fn each_site_falls_in_its_bucket() {
         let (records, _) = records_with_rows(&repo());
@@ -2139,8 +3330,11 @@ mod tests {
         assert!(users.state.asked.is_empty(), "{:?}", users.state.asked);
 
         let report = record(&records, "choices.ts:14");
-        assert_eq!(report.bucket, Bucket::Asked);
-        assert_eq!(report.state.asked, vec![Slot::Name]);
+        assert_eq!(report.bucket, Bucket::Forced, "{:?}", report.state);
+        assert!(report.state.asked.is_empty(), "{:?}", report.state.asked);
+        assert!(!report.state.forced.contains_key(&Slot::Name));
+        assert_eq!(report.names, ["/v1/report", "/v2/report"]);
+        assert_eq!(report.basis.get(&Slot::Name), Some(&Basis::Code));
         let offered: Vec<&str> = report
             .state
             .stated
@@ -2485,7 +3679,7 @@ mod tests {
         }
         let (sites, labels) = rooms_sites(&text);
         let decided = decided_sites(&inputs, &root, &sites, &labels);
-        (site_records(&inputs, &root, &decided, &labels), text)
+        (site_records(&inputs, &[], &root, &decided, &labels), text)
     }
 
     fn rooms_record<'r>(records: &'r [SiteRecord], text: &str, needle: &str) -> &'r SiteRecord {
@@ -2509,7 +3703,7 @@ mod tests {
             .collect();
         let labels = vec![label];
         let decided = decided_sites(&inputs, &root, &sites, &labels);
-        (site_records(&inputs, &root, &decided, &labels), text)
+        (site_records(&inputs, &[], &root, &decided, &labels), text)
     }
 
     /// carrick#2674 P3-1a: a request's slot is the value its body key holds
@@ -2571,7 +3765,23 @@ mod tests {
             direct.anchors.payload_at.clone().map(PayloadAt::Value)
         );
         assert!(direct.payloads.request.is_some());
-        for needle in ["call(\"/x\"", "wrapped(\"/wrapped\"", "direct/spread`"] {
+        // A module helper that spreads the options it is handed: the
+        // caller's literal writes no body (carrick#1561 C11).
+        let wrapped = record("wrapped(\"/wrapped\"");
+        let call = anchor("wrapped(\"/wrapped\", { method: \"POST\" })");
+        let literal = call.span_start + "wrapped(\"/wrapped\", ".len() as u32;
+        assert_eq!(
+            wrapped.payloads.request,
+            Some(PayloadAt::Unwritten {
+                at: AnchorAt {
+                    span_start: literal,
+                    span_end: literal + "{ method: \"POST\" }".len() as u32,
+                    ..call
+                },
+                key: "body".to_string(),
+            })
+        );
+        for needle in ["call(\"/x\"", "direct/spread`"] {
             assert_eq!(record(needle).payloads.request, None, "{needle}");
         }
         // Nothing else moves.
@@ -2583,6 +3793,80 @@ mod tests {
         assert!(!ping.state.forced.contains_key(&Slot::PayloadArgument));
         let whole = serde_json::to_value(ping).unwrap();
         assert!(!whole.to_string().contains("Unwritten"), "{whole}");
+    }
+
+    /// carrick#4128: a socket emit whose wrapper builds the payload itself
+    /// (the call below states it, the caller decides the name) fills the
+    /// request slot with the value the wrapper builds, read where the
+    /// wrapper builds it.
+    #[test]
+    fn a_request_slot_is_the_body_a_call_below_builds() {
+        let fixture = decided_fixture();
+        let inputs = crate::engine::discover_request_inputs(&fixture);
+        let session = std::fs::read_to_string(fixture.join("src/realtime/session.ts")).unwrap();
+        let call = "wire.emit(name, { at: Date.now() })";
+        let start = session.find(call).unwrap() as u32 + crate::swc_scanner::SWC_SPAN_BASE;
+        let end = super::super::decided_sites::LabelledEnd {
+            package: "@fixture/wire".into(),
+            export: "connect".into(),
+            member: Some("emit".into()),
+            role: "socket".into(),
+            op: Some("send".into()),
+            file: "src/realtime/session.ts".into(),
+            line: 7,
+            span_start: start,
+            new: false,
+            scope: None,
+            procedure: None,
+            span_end: start + call.len() as u32,
+        };
+        let site = super::super::decided_sites::DiscoverySite {
+            file: end.file.clone(),
+            line: end.line,
+            span_start: end.span_start,
+            span_end: end.span_end,
+            callee: "wire.emit".into(),
+            end: Some(end),
+            chain: Vec::new(),
+            stop: None,
+            receiver: None,
+            reached: None,
+            bound: Vec::new(),
+        };
+        let answer: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture.join("library-claims.json")).unwrap(),
+        )
+        .unwrap();
+        let labels = SiteLabel::from_store_answer(&answer);
+        let decided = decided_sites(&inputs, &fixture, &[site], &labels);
+        let records = site_records(&inputs, &[], &fixture, &decided, &labels);
+        let record = records
+            .iter()
+            .find(|record| record.state.point.at == "src/realtime/rooms.ts:4")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{:#?}",
+                    records
+                        .iter()
+                        .map(|r| &r.state.point.at)
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(record.anchors.payload_at, None);
+        let (span_start, span_end) = {
+            let body = "{ at: Date.now() }";
+            let lo = session.find(body).unwrap() as u32 + crate::swc_scanner::SWC_SPAN_BASE;
+            (lo, lo + body.len() as u32)
+        };
+        assert_eq!(
+            record.payloads.request,
+            Some(PayloadAt::Value(AnchorAt {
+                file: "src/realtime/session.ts".to_string(),
+                line: 7,
+                span_start,
+                span_end,
+            }))
+        );
     }
 
     /// The records of `env.ts`: each call its own discovery site.
@@ -2602,7 +3886,7 @@ mod tests {
         .collect();
         let labels = vec![label];
         let decided = decided_sites(&inputs, &root, &sites, &labels);
-        (site_records(&inputs, &root, &decided, &labels), text)
+        (site_records(&inputs, &[], &root, &decided, &labels), text)
     }
 
     fn env_record<'r>(records: &'r [SiteRecord], text: &str, needle: &str) -> &'r SiteRecord {
@@ -3002,11 +4286,11 @@ mod tests {
     /// (carrick#2519, carrick#2520).
     #[test]
     fn a_composed_path_forces_the_name_and_the_basis_is_recorded() {
-        use crate::request_summary::decided_sites::tests::{PATHS, paths_decided};
+        use super::super::decided_sites::tests::{PATHS, paths_decided};
         let root = decided_fixture();
         let inputs = crate::engine::discover_request_inputs(&root);
         let (decided, text) = paths_decided();
-        let records = site_records(&inputs, &root, &decided, &[fetch_label()]);
+        let records = site_records(&inputs, &[], &root, &decided, &[fetch_label()]);
         let at = format!("{PATHS}:{}", line_of(&text, "send(`/tasks/"));
         let record = records
             .iter()
@@ -3033,5 +4317,100 @@ mod tests {
             .unwrap_or_else(|| panic!("{at}"));
         assert_eq!(download.basis.get(&Slot::Method), Some(&Basis::Label));
         assert_eq!(download.basis.get(&Slot::Name), Some(&Basis::Code));
+    }
+
+    /// carrick#3044 S3: an optional call (`wire?.emit(...)`) keeps the record
+    /// its plain twin has, on a send and on a receive. The record step found
+    /// calls and constructions only, so a decided optional site was dropped
+    /// with no record and no lead.
+    #[test]
+    fn an_optional_call_has_the_record_its_plain_twin_has() {
+        use super::super::decided_sites::tests::wire_label;
+        let root = decided_fixture();
+        let inputs = crate::engine::discover_request_inputs(&root);
+        let file = "src/slots/optional.ts";
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let send = wire_label("emit", "send", Some(1), None);
+        let on = wire_label("on", "receive", None, Some(1));
+        let calls = [
+            ("wire.emit(\"tick\", { at: 1 })", "wire.emit", &send),
+            ("wire?.emit(\"tick\", { at: 1 })", "wire?.emit", &send),
+            (
+                "wire?.on(\"user.joined\", (data) => {\n    console.log(data);\n  })",
+                "wire?.on",
+                &on,
+            ),
+        ];
+        let sites: Vec<_> = calls
+            .iter()
+            .map(|(call, callee, label)| bottom(&end_for(label, file, &text, call), callee))
+            .collect();
+        let labels = vec![send.clone(), on.clone()];
+        let decided = decided_sites(&inputs, &root, &sites, &labels);
+        let records = site_records(&inputs, &[], &root, &decided, &labels);
+        let at = |needle: &str| {
+            let at = format!("{file}:{}", line_of(&text, needle));
+            records
+                .iter()
+                .find(|record| record.state.point.at == at)
+                .unwrap_or_else(|| panic!("no record at {at}: {records:?}"))
+        };
+        let (plain, optional, listen) = (at("wire.emit"), at("wire?.emit"), at("wire?.on"));
+        assert_eq!(optional.bucket, plain.bucket, "{:?}", optional.state);
+        assert_eq!(optional.state.forced, plain.state.forced);
+        assert_eq!(optional.lead, plain.lead);
+        assert_eq!(
+            listen.state.forced.get(&Slot::Name).map(String::as_str),
+            Some("user.joined")
+        );
+    }
+
+    /// carrick#3504 B10-1b: a choice's texts never take a text a caller
+    /// decides; the same text read through no caller is the choice's.
+    /// Fixture `resolve-text` (`callers.ts`); `walked` is `None` without the
+    /// built compiler engine, which CI refuses.
+    #[test]
+    fn a_choice_refuses_a_text_a_caller_decides() {
+        let Some(on) =
+            super::super::fixture_walk::walked("resolve-text", "services/web", "web", &[], true)
+        else {
+            return;
+        };
+        let resolver = Resolver::new(&on.inputs, &[]);
+        let path = on.path("services/web/src/callers.ts");
+        let term = super::super::row_calls::every_call(&on.inputs.files)
+            .into_iter()
+            .find(|(file, call, _)| *file == path && call.callee == "p_one")
+            .and_then(|(_, call, _)| call.arg_texts.first().cloned().flatten())
+            .expect("p_one's argument");
+        let tagged = resolver.texts_through_callers(&path, &term);
+        assert!(
+            !tagged.is_empty() && tagged.iter().all(|value| !value.callers().is_empty()),
+            "{tagged:?}"
+        );
+        let hole = Cell::new(None);
+        assert_eq!(whole_of(tagged.clone(), &hole), None);
+        assert_eq!(hole.get(), Some(Stop::UnreadExpression));
+        let untagged: Vec<TextValue> = tagged
+            .into_iter()
+            .map(|value| match value {
+                TextValue::Text {
+                    text,
+                    read_from,
+                    from_type,
+                    ..
+                } => TextValue::Text {
+                    text,
+                    read_from,
+                    from_type,
+                    callers: Vec::new(),
+                    elements: Vec::new(),
+                },
+                other => other,
+            })
+            .collect();
+        let hole = Cell::new(None);
+        let whole = whole_of(untagged, &hole).expect("the text with no caller");
+        assert!(whole.values.contains("order.created"), "{whole:?}");
     }
 }

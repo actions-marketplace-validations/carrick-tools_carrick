@@ -25,8 +25,7 @@ David's framing:
 **The GitHub Action already floats.** `action.yml` reads the version out of
 the `Cargo.toml` sitting beside it in the action checkout, and `release.yml`
 force-moves the `v1` tag onto every release commit. A workflow that says
-`carrick-tools/carrick@v1` — which is what `carrick templates workflow` and
-`carrick init` write — therefore picks up each release with nobody touching
+`carrick-tools/carrick@v1` — which is what `carrick init` used to write — therefore picks up each release with nobody touching
 anything. Nothing needed fixing there.
 
 A workflow that pins anything else (`@v1.4.2`, a branch, a commit SHA) is
@@ -180,15 +179,15 @@ it — that one is reported, never replaced.
 Never installed onto silently. Interactive `carrick init` asks;
 `carrick init --yes` prints the command and installs nothing, because `--yes`
 is an answer about the workspace; `carrick init --install-global` is the
-consent a script gives. The answer decides what the hook entries say: with a
-global they are the bare `carrick`, and without one they name the install that
-wrote them — which, under npx, is a cache directory that gets cleared.
+consent a script gives.
 
-`init` used to write the bare command whenever `which carrick` succeeded, and
-inside an npx run that is always: npm puts the exec tree's own
-`node_modules/.bin` first on PATH for the child it runs. Every hook entry
-written that way named a command that stopped existing when npx exited.
-`findCarrick` walks PATH itself and skips that entry.
+Every hook entry calls `carrick-hook.sh`, which `carrick init` writes beside the
+settings file (`.claude/` and `.codex/`). It runs the `carrick` on PATH. When
+the default Node changes and the name stops resolving, it finds a global install
+under nvm, fnm, volta, asdf, mise or the npm global prefix and runs that.
+Where it finds none, it prints one line at session start and does nothing for
+any other hook. `carrick doctor` reports an install under another Node than the
+one the shell runs.
 
 ### Release-age policy, measured
 

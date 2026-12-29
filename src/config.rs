@@ -95,6 +95,15 @@ pub struct Config {
     /// repository declared.
     #[serde(skip)]
     pub nested_directories: Vec<String>,
+    /// What the scan read of the committed printed GraphQL schemas for this
+    /// service (carrick#5307, `engine::find_printed_graphql_schemas`): the
+    /// ones its own code defines, read exactly as `graphql_schemas` entries
+    /// are ([`Config::served_graphql_schemas`]), and the root fields that
+    /// reading served and asked about, which decide whether its stored index
+    /// can be carried. Never serialized, so `config_json` keeps what the
+    /// repository declared.
+    #[serde(skip)]
+    pub printed_graphql: crate::graphql::PrintedSchemas,
 }
 
 /// A service directory as the path segments it names, so `workers/edge`,
@@ -108,6 +117,9 @@ pub fn directory_segments(directory: Option<&str>) -> Vec<&str> {
         .collect()
 }
 
+/// The `source` value that marks a generated `operations` block.
+const GENERATED_SOURCE: &str = "generated";
+
 /// One handler's operations, declared rather than inferred (carrick#831).
 ///
 /// The promotion half of body dispatch. Inference can see that a handler
@@ -120,6 +132,9 @@ pub fn directory_segments(directory: Option<&str>) -> Vec<&str> {
 /// Declared operations REPLACE the inferred ones for the handler they name:
 /// two sources for one set would leave a reader guessing which is current, and
 /// the repo's own statement is the one that wins.
+///
+/// A block Carrick Cloud generated carries `"source": "generated"` and its
+/// rows are candidates; see `docs/reference/generated-operations.md`.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct DeclaredOperations {
     /// The service (`serviceName`) whose handler this is.
@@ -137,6 +152,11 @@ pub struct DeclaredOperations {
     pub dispatch: DeclaredDispatch,
     /// The values the handler answers, one operation each.
     pub operations: Vec<DeclaredOperation>,
+    /// `"generated"` on a block Carrick Cloud wrote. Optional, and kept as
+    /// written so the blob's `config_json` carries the marker; see
+    /// [`DeclaredOperations::is_generated`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// The `{ location, field }` half of a declaration: the same two fields a
@@ -157,9 +177,20 @@ pub struct DeclaredOperation {
     /// location so a reader lands on the handler rather than on `carrick.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
+    /// The line of this entry's `value` key in the `carrick.json` it was read
+    /// from; `None` when not read from a tracked file. Never serialized, so
+    /// `config_json` keeps what the repo declared.
+    #[serde(skip)]
+    pub line: Option<u32>,
 }
 
 impl DeclaredOperations {
+    /// Whether Carrick Cloud generated this block, so its rows are candidates
+    /// rather than the repo's own facts. Any other `source` is a written block.
+    pub fn is_generated(&self) -> bool {
+        self.source.as_deref() == Some(GENERATED_SOURCE)
+    }
+
     /// `(METHOD, path)` when the block declares a route, parsed from
     /// `"POST /types/check-or-upload"`. `None` when it declares none, and an
     /// error when what it declares is not a verb and a path.
@@ -228,6 +259,88 @@ struct RootConfig {
     flat: Config,
 }
 
+/// Fill `line` on every declared operation from the file text it was parsed
+/// from. A parse or shape miss leaves `None`; serde has already accepted the
+/// file, so this never fails the load.
+fn fill_operation_lines(blocks: &mut [DeclaredOperations], content: &str) {
+    let lines = operation_value_lines(content);
+    for (block, block_lines) in blocks.iter_mut().zip(lines) {
+        for (operation, line) in block.operations.iter_mut().zip(block_lines) {
+            operation.line = line;
+        }
+    }
+}
+
+/// The line of each `operations[k].operations[j]` entry's `"value"` key, read
+/// with the crate's swc parser on `(` + text + `)`: the wrapper sits on line
+/// one, so lines are the file's own.
+fn operation_value_lines(content: &str) -> Vec<Vec<Option<u32>>> {
+    use swc_common::{FileName, SourceMap, Spanned, sync::Lrc};
+    use swc_ecma_ast::{Expr, KeyValueProp, Prop, PropName, PropOrSpread};
+    use swc_ecma_parser::{Parser, StringInput, Syntax};
+
+    let map: Lrc<SourceMap> = Default::default();
+    let file = map.new_source_file(FileName::Anon.into(), format!("({content})"));
+    let Ok(expr) = Parser::new(Syntax::default(), StringInput::from(&*file), None).parse_expr()
+    else {
+        return Vec::new();
+    };
+
+    fn key_value<'a>(object: &'a Expr, name: &str) -> Option<&'a KeyValueProp> {
+        let Expr::Object(object) = object else {
+            return None;
+        };
+        object.props.iter().rev().find_map(|prop| {
+            let PropOrSpread::Prop(prop) = prop else {
+                return None;
+            };
+            let Prop::KeyValue(pair) = &**prop else {
+                return None;
+            };
+            let key = match &pair.key {
+                PropName::Str(text) => text.value.to_string_lossy().into_owned(),
+                PropName::Ident(ident) => ident.sym.to_string(),
+                _ => return None,
+            };
+            (key == name).then_some(pair)
+        })
+    }
+    fn elements(array: &Expr) -> Vec<Option<&Expr>> {
+        match array {
+            Expr::Array(array) => array
+                .elems
+                .iter()
+                .map(|element| element.as_ref().map(|e| &*e.expr))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    let mut expr: &Expr = &expr;
+    while let Expr::Paren(paren) = expr {
+        expr = &paren.expr;
+    }
+    let Some(blocks) = key_value(expr, "operations") else {
+        return Vec::new();
+    };
+    elements(&blocks.value)
+        .into_iter()
+        .map(|block| {
+            let entries = block
+                .and_then(|block| key_value(block, "operations"))
+                .map(|pair| elements(&pair.value))
+                .unwrap_or_default();
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let pair = key_value(entry?, "value")?;
+                    Some(map.lookup_char_pos(pair.key.span().lo).line as u32)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Compare include paths by what they name, not by how they were typed:
 /// `lambdas/_shared`, `./lambdas/_shared`, and `lambdas/_shared/` are one root.
 /// Used only for matching an `includes` key against a service's `include`; the
@@ -240,6 +353,18 @@ fn normalize_include_path(path: &str) -> String {
 }
 
 impl Config {
+    /// The printed schemas this service serves: its `graphqlSchemas` entries
+    /// and the committed printed schemas the scan found its code defines
+    /// (carrick#5307). The one list every reader of a service's served
+    /// schemas resolves ([`crate::graphql::resolve_declared_schemas`]).
+    pub fn served_graphql_schemas(&self) -> Vec<String> {
+        self.graphql_schemas
+            .iter()
+            .chain(&self.printed_graphql.files)
+            .cloned()
+            .collect()
+    }
+
     // Get vec of filepaths and create HashSet from json
     pub fn new(file_paths: Vec<PathBuf>) -> Result<Self, std::io::Error> {
         let mut merged_config = Config::default();
@@ -292,8 +417,9 @@ impl Config {
         let mut services = Vec::new();
         for path in file_paths.iter() {
             let content = std::fs::read_to_string(path)?;
-            let root: RootConfig = serde_json::from_str(&content)
+            let mut root: RootConfig = serde_json::from_str(&content)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            fill_operation_lines(&mut root.operations, &content);
 
             let includes: BTreeMap<String, IncludeDeclarations> = root
                 .includes
@@ -493,28 +619,27 @@ impl Config {
         self.external_env_vars.contains(env_var)
     }
 
-    /// The service directory and the `tsconfig` this entry names, both
-    /// relative to the repo root, as
+    /// The service as
     /// [`crate::workspace_resolver::WorkspaceIndex::build_with_aliases`]
-    /// takes them: that config governs every file under the directory in
-    /// place of the nearest one on disk.
+    /// takes it: its directory and the `tsconfig` this entry names, both
+    /// relative to the repo root, so its files are read under the config the
+    /// one rule picks (carrick#3497, `docs/reference/module-resolution.md`).
     ///
-    /// `None` when the entry names no config, which leaves each file to the
-    /// nearest config above it. A Deno config named here is also `None`: Deno
+    /// Every service gets one, named or not, except a Deno service: Deno
     /// import maps are read from the tree whether or not they are named, and
-    /// treating one as a tsconfig would state `paths` it does not have.
-    pub fn alias_tsconfig(&self) -> Option<(PathBuf, PathBuf)> {
-        let config = PathBuf::from(self.tsconfig.as_deref()?);
-        if config
-            .file_name()
-            .is_some_and(|name| name == "deno.json" || name == "deno.jsonc")
-        {
+    /// its files keep the nearest config.
+    pub fn alias_scope(&self, repo_root: &Path) -> Option<crate::module_aliases::ServiceScope> {
+        if crate::deno_support::service_manifest(repo_root, self).is_some() {
             return None;
         }
-        let directory = crate::workspace_resolver::normalize(Path::new(
+        let dir = crate::workspace_resolver::normalize(Path::new(
             self.directory.as_deref().unwrap_or(""),
         ));
-        Some((directory, config))
+        let named = self
+            .tsconfig
+            .as_deref()
+            .map(|config| crate::workspace_resolver::normalize(&dir.join(config)));
+        Some(crate::module_aliases::ServiceScope { dir, named })
     }
 
     pub fn is_external_call(&self, route: &str) -> bool {
@@ -600,41 +725,52 @@ mod tests {
         assert!(config.include.is_empty());
     }
 
-    /// carrick#1411: the alias pair a service hands the module resolver. A
-    /// service that names no config leaves every file to the nearest one, and
-    /// a Deno config is not a tsconfig even when `tsconfig` names it.
+    /// carrick#1411, carrick#3497: the scope a service hands the module
+    /// resolver. A service that names no config still gets one, and a Deno
+    /// config is not a tsconfig even when `tsconfig` names it.
     #[test]
-    fn alias_tsconfig_names_the_config_that_governs_the_service() {
+    fn alias_scope_names_the_service_and_its_config() {
+        use crate::module_aliases::ServiceScope;
+        let repo = tempfile::tempdir().unwrap();
         let with_config: Config = serde_json::from_str(
-            r#"{ "name": "api", "directory": "./apps/api/", "tsconfig": "tsconfig.build.json" }"#,
+            r#"{ "name": "api", "directory": "./apps/api/", "tsconfig": "../../tsconfig.build.json" }"#,
         )
         .unwrap();
         assert_eq!(
-            with_config.alias_tsconfig(),
-            Some((
-                PathBuf::from("apps/api"),
-                PathBuf::from("tsconfig.build.json")
-            )),
-            "the directory is normalized, as the resolver keys its scopes"
+            with_config.alias_scope(repo.path()),
+            Some(ServiceScope {
+                dir: PathBuf::from("apps/api"),
+                named: Some(PathBuf::from("tsconfig.build.json")),
+            }),
+            "both paths are normalized and repo-relative"
         );
 
         let flat: Config =
             serde_json::from_str(r#"{ "name": "api", "tsconfig": "tsconfig.json" }"#).unwrap();
         assert_eq!(
-            flat.alias_tsconfig(),
-            Some((PathBuf::from(""), PathBuf::from("tsconfig.json"))),
+            flat.alias_scope(repo.path()),
+            Some(ServiceScope {
+                dir: PathBuf::from(""),
+                named: Some(PathBuf::from("tsconfig.json")),
+            }),
             "a flat config governs the whole repo"
         );
 
         let no_config: Config =
             serde_json::from_str(r#"{ "name": "api", "directory": "apps/api" }"#).unwrap();
-        assert_eq!(no_config.alias_tsconfig(), None);
+        assert_eq!(
+            no_config.alias_scope(repo.path()),
+            Some(ServiceScope {
+                dir: PathBuf::from("apps/api"),
+                named: None,
+            })
+        );
 
         for deno in ["deno.json", "deno.jsonc", "apps/api/deno.jsonc"] {
             let config: Config =
                 serde_json::from_str(&format!(r#"{{ "name": "api", "tsconfig": "{deno}" }}"#))
                     .unwrap();
-            assert_eq!(config.alias_tsconfig(), None, "{deno}");
+            assert_eq!(config.alias_scope(repo.path()), None, "{deno}");
         }
     }
 
@@ -951,6 +1087,35 @@ mod tests {
         );
     }
 
+    /// C16 T3: the `source` marker survives into the blob's `config_json`
+    /// (the struct is what is re-serialised), and a block without it
+    /// serialises with no `source` key at all.
+    #[test]
+    fn the_generated_marker_round_trips_through_config_json() {
+        let marked: DeclaredOperations = serde_json::from_str(
+            r#"{ "service": "s", "route": "POST /rpc",
+                 "dispatch": { "location": "body", "field": "kind" },
+                 "operations": [{ "value": "a" }], "source": "generated" }"#,
+        )
+        .unwrap();
+        assert!(marked.is_generated());
+        let config = Config {
+            declared_operations: vec![marked.clone()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""source":"generated""#), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.declared_operations[0].is_generated());
+
+        let unmarked = DeclaredOperations {
+            source: None,
+            ..marked
+        };
+        let json = serde_json::to_string(&unmarked).unwrap();
+        assert!(!json.contains("source"), "{json}");
+    }
+
     /// A block naming a service the file does not declare is dead config that
     /// reads as if it applies — the same failure the unused `includes` key is.
     #[test]
@@ -1124,5 +1289,55 @@ mod tests {
         std::fs::write(&path, r#"{ "name": "single" }"#).unwrap();
         let services = Config::load_services(vec![path]).unwrap();
         assert!(services[0].nested_directories.is_empty());
+    }
+
+    /// carrick-cloud#3422 S1: each declared operation records the line of its
+    /// `value` key, and the line never reaches `config_json`.
+    #[test]
+    fn declared_operations_record_the_line_of_their_value_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("carrick.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "services": [
+    { "name": "rpc", "directory": "." }
+  ],
+  "operations": [
+    {
+      "service": "rpc",
+      "route": "POST /rpc",
+      "dispatch": { "location": "body", "field": "kind" },
+      "operations": [
+        { "value": "a" },
+        {
+          "handler": "src/a.ts:b",
+          "value": "b"
+        }
+      ]
+    },
+    {
+      "service": "rpc",
+      "route": "POST /other",
+      "dispatch": { "location": "body", "field": "kind" },
+      "operations": [{ "value": "c" }]
+    }
+  ]
+}
+"#,
+        )
+        .unwrap();
+        let services = Config::load_services(vec![path]).unwrap();
+        let blocks = &services[0].declared_operations;
+        let lines: Vec<Vec<Option<u32>>> = blocks
+            .iter()
+            .map(|block| block.operations.iter().map(|op| op.line).collect())
+            .collect();
+        assert_eq!(lines, vec![vec![Some(11), Some(14)], vec![Some(22)]]);
+        let json = serde_json::to_string(&services[0]).unwrap();
+        assert!(
+            !json.contains("\"line\""),
+            "config_json keeps no line: {json}"
+        );
     }
 }

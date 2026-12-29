@@ -6,7 +6,6 @@ use swc_ecma_ast::TsTypeAnn;
 use crate::{
     app_context::AppContext,
     config::Config,
-    extractor::CoreExtractor,
     findings::{Finding, PackageVersionRef, tier},
     mount_graph::MountGraph,
     operation::{OperationKey, TypeVerdict},
@@ -14,7 +13,7 @@ use crate::{
     type_manifest::parse_file_location,
     url_normalizer::UrlNormalizer,
     utils::join_prefix_and_path,
-    visitor::{FunctionDefinition, FunctionNodeType, Json, Mount, OwnerType, TypeReference},
+    visitor::{FunctionDefinition, Json, Mount, OwnerType, TypeReference},
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
@@ -25,15 +24,12 @@ use std::{
 use tracing::{debug, warn};
 
 // Regexes are compiled once and reused across every endpoint/type-string pass.
-static ROUTE_PARAM_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r":([\w]+)").unwrap());
 static IMPORT_PATH_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r#"import\("([^"]+)"\)\.(\w+)"#).unwrap());
 static ARRAY_GENERIC_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"Array<([^>]+)>").unwrap());
 
 // Type aliases to reduce complexity
-type RouteFieldMap = HashMap<OperationKey, Json>;
 /// A verified (matched) producer endpoint for the report: display label +
 /// A verified producer endpoint: a display label + name (`(method, path)` for
 /// HTTP, `(KIND, field)` / `(direction, event)` / `("PUBSUB", topic)` for
@@ -127,23 +123,27 @@ fn conflict_tier_of(severity: &ConflictSeverity) -> &'static str {
 
 /// Project a [`DependencyConflict`] into its wire finding.
 fn dependency_conflict_finding(conflict: &DependencyConflict) -> Finding {
+    let mut versions: Vec<PackageVersionRef> = conflict
+        .repos
+        .iter()
+        .map(|repo| PackageVersionRef {
+            repo: repo.repo_name.clone(),
+            version: repo.version.clone(),
+            spec: repo.spec.clone(),
+            // A blob uploaded before paths were relativized at the
+            // source carries the runner checkout here; strip it so the
+            // conflict row cites `package.json`, not a runner path.
+            source: strip_ci_workspace_prefix(&repo.source_path.display().to_string()).to_string(),
+        })
+        .collect();
+    // The repos arrive in map order, which moves between runs of one scan;
+    // the posted row must not (carrick#3103's A/B compares whole results).
+    versions
+        .sort_by(|a, b| (&a.repo, &a.source, &a.version).cmp(&(&b.repo, &b.source, &b.version)));
     Finding::dependency_conflict(
         conflict.package_name.clone(),
         conflict_tier_of(&conflict.severity),
-        conflict
-            .repos
-            .iter()
-            .map(|repo| PackageVersionRef {
-                repo: repo.repo_name.clone(),
-                version: repo.version.clone(),
-                spec: repo.spec.clone(),
-                // A blob uploaded before paths were relativized at the
-                // source carries the runner checkout here; strip it so the
-                // conflict row cites `package.json`, not a runner path.
-                source: strip_ci_workspace_prefix(&repo.source_path.display().to_string())
-                    .to_string(),
-            })
-            .collect(),
+        versions,
     )
 }
 
@@ -231,7 +231,6 @@ pub struct ApiEndpointDetails {
     // It might make sense to split this out into its own type
     pub owner: Option<OwnerType>,
     pub key: OperationKey,
-    #[allow(dead_code)]
     pub params: Vec<String>,
     // - For endpoints, `request_body` is what the server expects to receive
     // - For calls, `request_body` is what the client is sending
@@ -300,6 +299,16 @@ pub struct ApiEndpointDetails {
     /// index, and read by matching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<crate::dispatch::Dispatch>,
+    /// The procedure this row is, when it is a procedure of an RPC router
+    /// (tRPC and similar): its key path and the router that declares it
+    /// (the router is named by
+    /// [`crate::request_summary::decided_sites::router_holder`]). It is the
+    /// row's IDENTITY where present: the base, the mount and the method are
+    /// transport. `None` on every row that is not a procedure, which is
+    /// nearly every row. Same pattern as `dispatch`: `default`, skipped when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure: Option<carrick_match::ProcedureKey>,
     /// On a GraphQL CALL entry: which schema identity the document it was
     /// parsed from is bound to (carrick#1134). `served` when a schema a
     /// service in this repository serves holds the document's fields, so an
@@ -314,12 +323,36 @@ pub struct ApiEndpointDetails {
     /// (cloud#946). Wire path: `calls[].schema_binding`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_binding: Option<crate::graphql::SchemaBinding>,
+    /// On a GraphQL CALL entry bound to a served schema: the fields its
+    /// operation selects under this row's field that the schema does not
+    /// declare, the schema file, and why that file may not be the whole schema
+    /// served, when it may not ([`crate::graphql_selection`]). A server rejects
+    /// such an operation whatever either side's types say, so the pair's
+    /// response verdict reads it ([`Analyzer::set_pair_outcomes`]).
+    ///
+    /// `None` on every other entry and whenever every selected field is
+    /// declared, which is nearly every row. Wire path:
+    /// `calls[].undeclared_selection`, omitted when `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::graphql_selection::states_nothing"
+    )]
+    pub undeclared_selection: Option<crate::graphql_selection::UndeclaredSelection>,
     /// Where the handler function sits in `file_path`'s file, 1-based and
     /// inclusive (cloud#948). Carried from the mount-graph row an HTTP endpoint
     /// is projected from; `None` on calls, on non-HTTP operations, on a handler
     /// the scan could not place, and on rows written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler_span: Option<crate::mount_graph::HandlerSpan>,
+    /// The file `handler_span` is in when it is not `file_path`'s file
+    /// (carrick#4244); carried from the mount-graph row like `handler_span`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_file: Option<String>,
+    /// Where `carrick.json` declares this operation, `carrick.json:<line>`;
+    /// set only on a row a written (not generated) `operations` block produced
+    /// from a tracked `carrick.json`. Retention only: matching never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_at: Option<String>,
     /// On a pub/sub or socket row stated through verified library claims
     /// (`resolution_source: library_claim`, carrick#1662): where its name
     /// means something. `global` pairs across services, any other scope
@@ -342,10 +375,54 @@ pub struct ApiEndpointDetails {
     /// What the site questions said about this row (carrick#2439): on a row
     /// an answer stated (`resolution_source: model`), the answer; on a reader
     /// row an answer below the fold band disagreed with, that answer as
-    /// `alternative`. `None` on every other row and on every blob written
-    /// with the switch off ([`crate::site_rows`]).
+    /// `alternative`. `None` on every other row and on every service the site
+    /// pass never read ([`crate::site_rows`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<crate::site_rows::Inference>,
+    /// On a row a kept house claim stated ([`crate::house_claims`]): the
+    /// wrapper it was read from and how its base was read. Such a row is
+    /// `model` and never the per-file reader's. Absent on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<crate::house_claims::ClaimMark>,
+}
+
+/// Every optional field absent, every flag off. `key` and `file_path` have no
+/// honest default, so this fills them with placeholders: a literal sets them
+/// and takes the rest from here with `..Default::default()`, which keeps a
+/// field added later from breaking it.
+impl Default for ApiEndpointDetails {
+    fn default() -> Self {
+        Self {
+            owner: None,
+            key: OperationKey::Http {
+                method: String::new(),
+                path: String::new(),
+            },
+            params: Vec::new(),
+            request_body: None,
+            response_body: None,
+            handler_name: None,
+            request_type: None,
+            response_type: None,
+            file_path: PathBuf::new(),
+            repo_name: None,
+            service_name: None,
+            provenance: crate::operation::EndpointProvenance::default(),
+            resolution_source: None,
+            view_module: false,
+            dispatch: None,
+            procedure: None,
+            schema_binding: None,
+            undeclared_selection: None,
+            handler_span: None,
+            handler_file: None,
+            declared_at: None,
+            name_scope: None,
+            library_semantics: Vec::new(),
+            inference: None,
+            claim: None,
+        }
+    }
 }
 
 /// `name_scope` off a row, read exactly as the cloud's `readNameScope`
@@ -380,6 +457,34 @@ where
     }))
 }
 
+/// A GraphQL, socket or pub/sub key in the forms the pairing pool reads
+/// (carrick#3496): protocol label, name and direction, as
+/// [`carrick_match::Producer`] documents them. An HTTP key has no exact key
+/// and projects to `None`s; it pairs through the mount graph's pool.
+pub(crate) fn exact_key_fields(key: &OperationKey) -> (String, Option<String>, Option<String>) {
+    match key {
+        OperationKey::Http { .. } => ("http".to_string(), None, None),
+        OperationKey::Graphql { kind, field } => (
+            "graphql".to_string(),
+            Some(format!("{}|{}", kind.as_str(), field)),
+            None,
+        ),
+        OperationKey::Socket { event, direction } => (
+            "socket".to_string(),
+            Some(event.clone()),
+            Some(
+                match direction {
+                    crate::operation::SocketDirection::ClientToServer => "client_to_server",
+                    crate::operation::SocketDirection::ServerToClient => "server_to_client",
+                    crate::operation::SocketDirection::Unknown => "unknown",
+                }
+                .to_string(),
+            ),
+        ),
+        OperationKey::Pubsub { topic } => ("pubsub".to_string(), Some(topic.clone()), None),
+    }
+}
+
 impl ApiEndpointDetails {
     /// The service this row belongs to, `service_name ?? repo_name`, as the
     /// cross-repo merge stamps it and the cloud reads it. `None` outside
@@ -388,14 +493,43 @@ impl ApiEndpointDetails {
         self.service_name.as_deref().or(self.repo_name.as_deref())
     }
 
-    /// This row as one side of a name-scope pairing
-    /// ([`carrick_match::names_pair`]). An unattributed row reads as the
-    /// empty service, so two of them are one service, as they are in a
-    /// single-service run.
+    /// This row as one side of a name-scope check
+    /// ([`carrick_match::names_pair`]) for a verdict join. An unattributed
+    /// row reads as the empty service, so two of them are one service, as
+    /// they are in a single-service run.
     fn scoped(&self) -> carrick_match::ScopedRow<'_> {
         carrick_match::ScopedRow {
             service: self.service_id().unwrap_or_default(),
             name_scope: self.name_scope.as_ref(),
+        }
+    }
+
+    /// This producer row as a pairing-pool producer. An unattributed row
+    /// reads as the empty service, so two of them are one service, as they
+    /// are in a single-service run.
+    fn exact_key_producer(&self) -> carrick_match::Producer {
+        let (protocol, name, direction) = exact_key_fields(&self.key);
+        carrick_match::Producer {
+            service: self.service_id().unwrap_or_default().to_string(),
+            protocol,
+            name,
+            direction,
+            name_scope: self.name_scope.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// This call row as a pairing-pool call, attributed as
+    /// [`Self::exact_key_producer`] attributes a producer.
+    fn exact_key_call(&self) -> carrick_match::Call {
+        let (protocol, name, direction) = exact_key_fields(&self.key);
+        carrick_match::Call {
+            service: self.service_id().unwrap_or_default().to_string(),
+            protocol,
+            name,
+            direction,
+            name_scope: self.name_scope.clone(),
+            ..Default::default()
         }
     }
 }
@@ -427,6 +561,12 @@ pub struct ApiAnalysisResult {
     /// Why the remaining SDK calls produced no edge, aggregated per package
     /// and reason. Filled in alongside `sdk_edges`.
     pub sdk_unresolved: Vec<crate::cloud_storage::SdkUnresolved>,
+    /// Source files this scan could not read (carrick#3748), from the run's
+    /// one unread list (`scan_health`). Not produced by the analyzer: the
+    /// engine fills it before the report is rendered, so the result block
+    /// never says every call matches while a file went unread. Empty
+    /// everywhere else.
+    pub unread_files: Vec<crate::findings::FileNotRead>,
     /// GraphQL libraries detected across all scanned repos (subset of
     /// `detected_data_fetchers`). When libraries are present but no
     /// operations were extracted, the formatter suggests committing an
@@ -440,6 +580,54 @@ pub struct ApiAnalysisResult {
     /// per-edge type-compat verdicts. Populated by `get_results`; consumed by
     /// the eval projection (it has no effect on the human Markdown report).
     pub cross_repo_matches: Vec<CrossRepoMatch>,
+    /// Every consumer call this run holds that no producer answers, keyed as
+    /// [`Analyzer::build_cross_repo_match`] keys a matched call's side, so a
+    /// PR run can tell which of them lost a pairing main had (carrick#3092).
+    /// Scan-local: never uploaded. A protocol with no producer at all still
+    /// lists its calls here, though it reports no `missing_endpoint`.
+    pub unpaired_calls: Vec<crate::pr_baseline::UnpairedCall>,
+    /// Every GraphQL, socket and pub/sub producer row no call reaches, one
+    /// per row (carrick#3092). An HTTP route is not listed: a removed HTTP
+    /// caller is never a break.
+    pub unpaired_producers: Vec<crate::pr_baseline::UnpairedReceiver>,
+}
+
+/// The delta identities of the routes that hold a call open (its winners, or
+/// the routed producers that agreed on a literal when it has none): what the
+/// lost-pairing marking compares with the operations the PR added
+/// (carrick#4277).
+fn held_by_routes(
+    pairing: &carrick_match::Pairing,
+    endpoints: &[crate::mount_graph::ResolvedEndpoint],
+) -> Vec<String> {
+    let producers: Vec<usize> = if pairing.winners.is_empty() {
+        pairing
+            .routed
+            .iter()
+            .filter(|routed| routed.agreement > 0)
+            .map(|routed| routed.producer)
+            .collect()
+    } else {
+        pairing.winners.iter().map(|w| w.producer).collect()
+    };
+    producers
+        .into_iter()
+        .map(|index| {
+            let endpoint = &endpoints[index];
+            OperationKey::http(
+                &endpoint.method,
+                carrick_match::route_identity(&endpoint.full_path),
+            )
+            .canonical()
+        })
+        .collect()
+}
+
+/// The file of a call or registration location, as a lost pairing compares
+/// it on both sides (carrick#3092): the runner checkout and the line dropped,
+/// so a call that moved within its file is the same call.
+pub(crate) fn location_file(location: &str) -> String {
+    parse_file_location(strip_ci_workspace_prefix(location)).0
 }
 
 /// Return the subset of `data_fetchers` that are GraphQL libraries.
@@ -519,6 +707,23 @@ fn exact_key_protocol(pseudo_method: &str) -> Option<crate::operation::Protocol>
     }
 }
 
+/// The display `(method_or_label, path_or_name)` of a pair outcome's join form
+/// (`pseudo_method`, `identity`), the labels every other finding carries
+/// (carrick#3090): `("GRAPHQL", "query|order")` -> `("QUERY", "order")`,
+/// `("SOCKET", "CLIENT->SERVER|order:update")` -> `("CLIENT->SERVER",
+/// "order:update")`. An HTTP verb and a pub/sub topic are already display
+/// form and pass through.
+fn display_labels_for_pseudo(pseudo_method: &str, identity: &str) -> (String, String) {
+    let canonical = match pseudo_method {
+        "GRAPHQL" => format!("graphql|{identity}"),
+        "SOCKET" => format!("socket|{identity}"),
+        "PUBSUB" => format!("pubsub|{identity}"),
+        _ => return (pseudo_method.to_string(), identity.to_string()),
+    };
+    producer_display_from_canonical(&canonical)
+        .unwrap_or_else(|| (pseudo_method.to_string(), identity.to_string()))
+}
+
 /// A consumer row as a verdict names it (carrick#1626): its protocol, its
 /// service (`service_name ?? repo_name`), its operation's join identity, and
 /// its call site. Two rows on one line are told apart by protocol (an HTTP
@@ -539,6 +744,107 @@ struct ConsumerRow<'a> {
     name_scope: Option<&'a carrick_match::NameScope>,
 }
 
+/// Read each GraphQL consumer row's undeclared selection
+/// ([`ApiEndpointDetails::undeclared_selection`]) onto its response pair.
+///
+/// A server validates an operation against its schema before it runs it, so
+/// a selected field the schema does not declare fails the whole operation
+/// whatever the type check read: a resolver's record can still hold the
+/// field (carrick#1875), and a generated client type marks it optional, so
+/// the check reads such a pair compatible.
+///
+/// - When the scan holds the whole schema served, the pair is incompatible,
+///   stated as a fact (`resolved`), with the fields as its diagnostic.
+/// - When it may not, the reading is a doubt: a compatible pair becomes
+///   unverifiable with the doubt as its reason. An incompatible or
+///   unverifiable pair keeps the check's own answer.
+/// - A selected field the PR retypes in a printed schema it serves
+///   ([`crate::graphql_selection::SelectedTypes::retyped`]) makes the pair
+///   incompatible, stated as a fact.
+///
+/// A same-service pair is left as the check left it (carrick#2053). An
+/// outcome this changes is never settled from a stored copy
+/// (`judged: false`): the selection is read from the rows on every run.
+fn read_undeclared_selections(calls: &[ApiEndpointDetails], outcomes: &mut [PairCheckOutcome]) {
+    use crate::operation::Protocol;
+    use crate::services::type_sidecar::VerdictBucket;
+    let rows: HashMap<ConsumerRowKey, &crate::graphql_selection::UndeclaredSelection> = calls
+        .iter()
+        .filter_map(|call| {
+            let selection = call.undeclared_selection.as_ref()?;
+            if call.key.protocol() != Protocol::Graphql {
+                return None;
+            }
+            let service = call.service_id()?;
+            let (_, identity) = parse_producer_key(&call.key.canonical())?;
+            let (file, line) = consumer_identity(&call.file_path.display().to_string());
+            Some((
+                (
+                    Protocol::Graphql,
+                    service.to_string(),
+                    carrick_match::route_identity(&identity),
+                    file,
+                    line,
+                ),
+                selection,
+            ))
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    for outcome in outcomes.iter_mut() {
+        if outcome.type_kind != crate::cloud_storage::ManifestTypeKind::Response
+            || exact_key_protocol(&outcome.pseudo_method) != Some(Protocol::Graphql)
+            || outcome.producer_service == outcome.consumer_service
+        {
+            continue;
+        }
+        let key: ConsumerRowKey = (
+            Protocol::Graphql,
+            outcome.consumer_service.clone(),
+            carrick_match::route_identity(&outcome.identity),
+            outcome.consumer_file.clone(),
+            outcome.consumer_line.max(1),
+        );
+        let Some(selection) = rows.get(&key) else {
+            continue;
+        };
+        match selection.partial {
+            // A field the PR retypes in the schema it serves is a break, and
+            // stronger than any doubt about an undeclared one.
+            _ if !selection.types.retyped.is_empty() => {
+                outcome.bucket = VerdictBucket::Incompatible;
+                outcome.resolved = true;
+                outcome.unresolved_reason = None;
+                outcome.diagnostic = Some(selection.retyped_sentence());
+                outcome.decided_by_pr_diff = selection.decided_by_pr_diff();
+            }
+            // A row that holds only the types read from the head schema.
+            _ if selection.fields.is_empty() => continue,
+            None => {
+                outcome.bucket = VerdictBucket::Incompatible;
+                outcome.resolved = true;
+                outcome.unresolved_reason = None;
+                outcome.diagnostic = Some(selection.break_sentence());
+                outcome.decided_by_pr_diff = selection.decided_by_pr_diff();
+            }
+            Some(partial) if outcome.bucket == VerdictBucket::Compatible => {
+                outcome.bucket = VerdictBucket::Unverifiable;
+                outcome.resolved = false;
+                outcome.unresolved_reason = Some(selection.doubt_sentence(partial));
+                outcome.diagnostic = None;
+            }
+            Some(_) => continue,
+        }
+        outcome.gate = None;
+        outcome.notes.clear();
+        outcome.consumer_reads.clear();
+        outcome.left_to_consumer = false;
+        outcome.judged = false;
+    }
+}
+
 /// Reconstruct a verified endpoint's DISPLAY `(method_or_label, path_or_name)`
 /// from a canonical `OperationKey` string, matching [`OperationKey::display_labels`]
 /// byte-for-byte so a cross-repo edge joins to its verified row by plain string
@@ -554,28 +860,7 @@ struct ConsumerRow<'a> {
 /// here we produce the human display form (`("QUERY", "field")`,
 /// `("dir", "event")`) instead. Returns `None` for any unrecognized key.
 fn producer_display_from_canonical(key: &str) -> Option<(String, String)> {
-    let mut parts = key.splitn(3, '|');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some("http"), Some(method), Some(path)) if !method.is_empty() && !path.is_empty() => {
-            Some((method.to_string(), path.to_string()))
-        }
-        // `display_labels` uppercases the GraphQL KIND; the canonical keeps it
-        // lowercase, so uppercase here to match the verified row.
-        (Some("graphql"), Some(kind), Some(field)) if !kind.is_empty() && !field.is_empty() => {
-            Some((kind.to_uppercase(), field.to_string()))
-        }
-        // The canonical's first socket segment IS `direction.label()`, the same
-        // value `display_labels` uses — pass it through verbatim.
-        (Some("socket"), Some(direction), Some(event))
-            if !direction.is_empty() && !event.is_empty() =>
-        {
-            Some((direction.to_string(), event.to_string()))
-        }
-        (Some("pubsub"), Some(topic), None) if !topic.is_empty() => {
-            Some(("PUBSUB".to_string(), topic.to_string()))
-        }
-        _ => None,
-    }
+    OperationKey::from_canonical(key).map(|key| key.display_labels())
 }
 
 /// Canonicalize a consumer source location (`"<file>:<line>[:<col>]"`) to the
@@ -657,7 +942,7 @@ fn mismatch_type_labels(producer: SideLabel, consumer: SideLabel) -> (String, St
     (label(producer), label(consumer))
 }
 
-fn strip_ci_workspace_prefix(location: &str) -> &str {
+pub(crate) fn strip_ci_workspace_prefix(location: &str) -> &str {
     location
         .strip_prefix("/home/runner/work/")
         .and_then(|rest| rest.split_once('/'))
@@ -667,21 +952,20 @@ fn strip_ci_workspace_prefix(location: &str) -> &str {
         .unwrap_or(location)
 }
 
-/// Collapse any dynamic path segment (`:id`, `{id}`, `[id]`) to `:param` so the
-/// compat verdict join is param-NAME-agnostic. The cross-repo edge's
-/// `producer_key` keeps the source param name (`/orders/:id`), while the
-/// outcome's `identity` is built from the normalized manifest
-/// (`/orders/:param`). Without collapsing BOTH sides, the join misses on every
-/// parameterized route and the edge falls back to the optimistic `Some(true)`
-/// default — the historical cause of compat being pinned regardless of the
-/// actual verdicts.
-fn normalize_compat_path(path: &str) -> String {
-    path.split('/')
+/// The spelling a pairing key stores a path in: [`carrick_match::route_identity`]
+/// with every parameter token written `:param`, so keys already stored
+/// (`/orders/:param`) keep reading the same. Identity JOINS call
+/// `route_identity` directly (carrick#3496 R8); only a stored key goes through
+/// this.
+fn pairing_key_path(path: &str) -> String {
+    carrick_match::route_identity(path)
+        .split('/')
         .map(|seg| {
-            let is_param = seg.starts_with(':')
-                || (seg.starts_with('{') && seg.ends_with('}'))
-                || (seg.starts_with('[') && seg.ends_with(']'));
-            if is_param { ":param" } else { seg }
+            if seg == ":" || seg == ":?" {
+                ":param"
+            } else {
+                seg
+            }
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -689,7 +973,7 @@ fn normalize_compat_path(path: &str) -> String {
 
 /// Map the structured v2 pair outcomes onto each cross-repo edge's
 /// `type_compatible`, keyed per consumer (#260) and param-name-agnostic on
-/// the path ([`normalize_compat_path`]). Pure over `(outcomes, matches)` so
+/// the path ([`carrick_match::route_identity`]). Pure over `(outcomes, matches)` so
 /// the verdict join is unit-testable without running the checker.
 ///
 /// Verdict precedence per edge key (multiple type_kinds collapse):
@@ -701,11 +985,41 @@ fn normalize_compat_path(path: &str) -> String {
 /// consumer call-site identity `(file, line)`.
 type VerdictKey = (String, String, (String, u32));
 
+/// The consumer row an outcome's verdict was reached at, if the graph holds
+/// one. The edge is the producer rows plus that one consumer call. The key is
+/// the stored (unstripped) location, matching how the data calls are keyed;
+/// `apply_pair_outcomes` reads a zero line as line 1, so this does too. It
+/// names the protocol and, for an exact-key protocol, the consumer service and
+/// the operation, so a row on the same line of another protocol, topic or repo
+/// is never the one read (carrick#1626).
+fn consumer_row_of<'a>(
+    outcome: &PairCheckOutcome,
+    rows: &HashMap<ConsumerRowKey, ConsumerRow<'a>>,
+) -> Option<ConsumerRow<'a>> {
+    let key: ConsumerRowKey = match exact_key_protocol(&outcome.pseudo_method) {
+        Some(protocol) => (
+            protocol,
+            outcome.consumer_service.clone(),
+            carrick_match::route_identity(&outcome.identity),
+            outcome.consumer_file.clone(),
+            outcome.consumer_line.max(1),
+        ),
+        None => (
+            crate::operation::Protocol::Http,
+            String::new(),
+            String::new(),
+            outcome.consumer_file.clone(),
+            outcome.consumer_line.max(1),
+        ),
+    };
+    rows.get(&key).copied()
+}
+
 /// The key an OUTCOME is filed under.
 fn verdict_key_of_outcome(outcome: &PairCheckOutcome) -> VerdictKey {
     (
         outcome.pseudo_method.clone(),
-        normalize_compat_path(&outcome.identity),
+        carrick_match::route_identity(&outcome.identity),
         (
             outcome.consumer_file.clone(),
             if outcome.consumer_line == 0 {
@@ -731,7 +1045,7 @@ fn verdict_key_of_edge(edge: &CrossRepoMatch) -> Option<VerdictKey> {
     }
     let (method, path) = parse_producer_key(&edge.producer_key)?;
     let consumer = consumer_identity(edge.consumer_location.as_deref()?);
-    Some((method, normalize_compat_path(&path), consumer))
+    Some((method, carrick_match::route_identity(&path), consumer))
 }
 
 /// The `TypeVerdict` a check bucket states. One definition, so the per-edge
@@ -776,6 +1090,11 @@ pub struct PairDirectionOutcome {
     /// return was read with no literal widened (carrick#1516). Set only on a
     /// `Compatible` direction.
     pub producer_wider: bool,
+    /// What a kept pair-judge answer said of THIS direction and did to it
+    /// (contract F-V). `None` unless every outcome publishing the
+    /// direction's verdict carries an answer, so a compiler finding is never
+    /// stated as a model's.
+    pub model: Option<crate::engine::type_compat_v2::pair_judge::ModelVerdict>,
 }
 
 /// Both directions of one edge's check. Either may be absent: the check files
@@ -785,6 +1104,10 @@ pub struct PairDirectionOutcome {
 pub struct EdgeDirections {
     pub request: Option<PairDirectionOutcome>,
     pub response: Option<PairDirectionOutcome>,
+    /// Which layer the rows behind this edge's pairing come from, the same
+    /// fold its `type_mismatch` finding carries (plan B1, cloud#1421). `None`
+    /// when unstated, and on directions built without an analyzer.
+    pub edge_source: Option<crate::findings::EdgeSource>,
 }
 
 impl EdgeDirections {
@@ -824,6 +1147,10 @@ impl EdgeDirections {
 #[derive(Debug, Default)]
 pub struct PairDirections {
     by_key: HashMap<(VerdictKey, crate::cloud_storage::ManifestTypeKind), PairDirectionOutcome>,
+    /// Each edge's [`crate::findings::EdgeSource`] fold, filled by
+    /// [`Analyzer::pair_directions_with_sources`], which holds the rows it
+    /// folds over. Empty from [`Self::from_outcomes`].
+    edge_sources: HashMap<VerdictKey, Option<crate::findings::EdgeSource>>,
 }
 
 impl PairDirections {
@@ -849,8 +1176,29 @@ impl PairDirections {
             (VerdictKey, crate::cloud_storage::ManifestTypeKind),
             PairDirectionOutcome,
         > = HashMap::new();
+        // Each direction's (verdict, model, decided by a model, diagnostic)
+        // per outcome, for the model fold below.
+        type Judged = (
+            TypeVerdict,
+            Option<crate::engine::type_compat_v2::pair_judge::ModelVerdict>,
+            bool,
+            Option<String>,
+        );
+        let mut judged: HashMap<(VerdictKey, crate::cloud_storage::ManifestTypeKind), Vec<Judged>> =
+            HashMap::new();
         for outcome in outcomes {
             let verdict = verdict_of_bucket(outcome.bucket);
+            judged
+                .entry((verdict_key_of_outcome(outcome), outcome.type_kind))
+                .or_default()
+                .push((
+                    verdict,
+                    outcome.judgement.as_ref().map(|j| j.model()),
+                    outcome.judgement.as_ref().is_some_and(|j| {
+                        j.effect == crate::engine::type_compat_v2::pair_judge::Effect::Decided
+                    }),
+                    outcome.diagnostic.clone().filter(|s| !s.is_empty()),
+                ));
             let entry = by_key
                 .entry((verdict_key_of_outcome(outcome), outcome.type_kind))
                 .or_insert_with(|| PairDirectionOutcome {
@@ -860,6 +1208,7 @@ impl PairDirections {
                     unresolved_reason: None,
                     notes: Vec::new(),
                     producer_wider: false,
+                    model: None,
                 });
             entry.verdict = entry.verdict.combine(verdict);
             entry.notes.extend(outcome.notes.iter().cloned());
@@ -885,9 +1234,38 @@ impl PairDirections {
         // worse-wins collapse could not happen this is already true; the guard
         // states it so no later edit can leave a reason on a verdict that does
         // not mean one.
-        for entry in by_key.values_mut() {
+        for (key, entry) in by_key.iter_mut() {
             if entry.verdict != TypeVerdict::Incompatible {
                 entry.reason = None;
+            }
+            // The direction states a model's answer only when every outcome
+            // publishing its verdict carries one: a compiler finding beside a
+            // model-decided sibling stays the compiler's. A mismatch's
+            // diagnostic is the compiler's when any sibling has one.
+            let publishing: Vec<&Judged> = judged
+                .get(key)
+                .into_iter()
+                .flatten()
+                .filter(|(verdict, ..)| *verdict == entry.verdict)
+                .collect();
+            // Among answers, `decided` is stated only when every publishing
+            // outcome's verdict is the model's: a compiler mismatch a model
+            // agreed with beside a decided sibling stays `agreed`.
+            if publishing.iter().all(|(_, model, ..)| model.is_some()) {
+                entry.model = publishing
+                    .iter()
+                    .find(|(_, _, decided, _)| !decided)
+                    .or(publishing.first())
+                    .and_then(|(_, model, ..)| model.clone());
+            }
+            if entry.verdict == TypeVerdict::Incompatible
+                && publishing.iter().any(|(_, _, decided, _)| *decided)
+                && let Some(found) = publishing
+                    .iter()
+                    .find(|(_, _, decided, diagnostic)| !decided && diagnostic.is_some())
+                    .and_then(|(.., diagnostic)| diagnostic.clone())
+            {
+                entry.reason = Some(found);
             }
             // Only a direction that agreed can have agreed on the narrower
             // type; a sibling that broke or compared nothing decides it.
@@ -900,7 +1278,41 @@ impl PairDirections {
             entry.notes.sort();
             entry.notes.dedup();
         }
-        Self { by_key }
+        Self {
+            by_key,
+            edge_sources: HashMap::new(),
+        }
+    }
+
+    /// Every direction's `model`, in no order. For tests.
+    #[cfg(test)]
+    pub(crate) fn models_for_tests(
+        &self,
+    ) -> Vec<crate::engine::type_compat_v2::pair_judge::ModelVerdict> {
+        self.by_key
+            .values()
+            .filter_map(|d| d.model.clone())
+            .collect()
+    }
+
+    /// Every direction's `reason`, in no order. For tests.
+    #[cfg(test)]
+    pub(crate) fn reasons_for_tests(&self) -> Vec<Option<String>> {
+        self.by_key.values().map(|d| d.reason.clone()).collect()
+    }
+
+    /// Set one edge's source, as [`Analyzer::pair_directions_with_sources`]
+    /// would. For tests that build directions without an analyzer.
+    #[cfg(test)]
+    pub(crate) fn with_edge_source(
+        mut self,
+        edge: &CrossRepoMatch,
+        source: Option<crate::findings::EdgeSource>,
+    ) -> Self {
+        if let Some(key) = verdict_key_of_edge(edge) {
+            self.edge_sources.insert(key, source);
+        }
+        self
     }
 
     /// Both directions for one edge. Empty when no outcome was filed for it —
@@ -915,7 +1327,11 @@ impl PairDirections {
                 .by_key
                 .get(&(key.clone(), ManifestTypeKind::Request))
                 .cloned(),
-            response: self.by_key.get(&(key, ManifestTypeKind::Response)).cloned(),
+            response: self
+                .by_key
+                .get(&(key.clone(), ManifestTypeKind::Response))
+                .cloned(),
+            edge_source: self.edge_sources.get(&key).copied().flatten(),
         }
     }
 }
@@ -926,7 +1342,15 @@ pub(crate) fn apply_pair_outcomes(outcomes: &[PairCheckOutcome], matches: &mut [
     let mut compatible: HashSet<VerdictKey> = HashSet::new();
     for outcome in outcomes {
         let key = verdict_key_of_outcome(outcome);
-        match verdict_of_bucket(outcome.bucket) {
+        // An edge's verdict is what the compiler proved. A pair a model
+        // decided compatible is reached and not verified (PJ-S3): it must
+        // not read as compiler-compared. The model's answer stays on the
+        // direction (`resolved` false, `model`).
+        let verdict = match verdict_of_bucket(outcome.bucket) {
+            TypeVerdict::Compatible if model_decided(outcome) => TypeVerdict::Unverifiable,
+            other => other,
+        };
+        match verdict {
             TypeVerdict::Incompatible => {
                 // Multiple type_kinds for one pair collapse to the first
                 // reason in outcome order (sorted by pair_key upstream).
@@ -1494,6 +1918,91 @@ fn is_plain_interpolation(inner: &str) -> bool {
         && !inner.contains('\'')
 }
 
+/// Each consumer call's resolved base (carrick#649), keyed the way the matcher
+/// keys a call: its canonical key and its file location.
+fn bases_by_call(
+    graph: &MountGraph,
+) -> HashMap<(String, String), &crate::call_base::CallBaseResolution> {
+    graph
+        .get_data_calls()
+        .iter()
+        .filter_map(|c| {
+            Some((
+                (
+                    OperationKey::http(&c.method, c.canonical_path.clone()).canonical(),
+                    c.file_location.clone(),
+                ),
+                c.base.as_ref()?,
+            ))
+        })
+        .collect()
+}
+
+/// The environment variable a call's base reads, when its canonical key still
+/// carries that base (carrick N14a).
+///
+/// Read off the base the AST stated (`CallBase`), not off the spelling of the
+/// key. A base the key stripped (declared internal, or an injected base) is not
+/// the key's base any more and states no variable here.
+fn call_env_var(
+    bases: &HashMap<(String, String), &crate::call_base::CallBaseResolution>,
+    key: &str,
+    file: &str,
+    target: &str,
+) -> Option<String> {
+    let base = bases.get(&(key.to_string(), file.to_string()))?;
+    if base.kind != crate::call_base::CallBaseKind::Env {
+        return None;
+    }
+    let opens = target.trim_start_matches(['`', '"', '\'']);
+    opens
+        .starts_with(&base.written)
+        .then(|| base.env_var.clone())
+        .flatten()
+}
+
+/// Whether a call target opens on an interpolated origin, `${...}/route`.
+///
+/// The origin is a value the key cannot name, so a lookup of the remainder
+/// would pair or miss a call whose host is unknown (carrick#378).
+fn opens_on_interpolated_origin(target: &str) -> bool {
+    target
+        .trim_start_matches(['`', '"', '\''])
+        .strip_prefix("${")
+        .and_then(|rest| rest.split_once('}'))
+        .is_some_and(|(_, after)| after.starts_with('/'))
+}
+
+/// Whether a consumer row's target is a route, read after the base the row
+/// states (carrick oss1109 T1, ruling R6).
+///
+/// The stated base is where the request goes, not the route: a base built by
+/// a call (`${config.apiUrl.replace(/\/$/, "")}`) says no less than
+/// `${config.apiUrl}` does, so the shape question is asked of what follows
+/// it. A base holding a fallback operator (`${URL ?? "http://…"}`) is still
+/// judged whole: that rendering has to reach the collapse pass first
+/// (carrick#399), exactly as [`is_plain_interpolation`] keeps it. A target
+/// that is its base alone, or a row with no base, is judged whole.
+pub fn is_valid_call_target(
+    target: &str,
+    base: Option<&crate::call_base::CallBaseResolution>,
+) -> bool {
+    if is_valid_route_shape(target) {
+        return true;
+    }
+    let Some(written) = base.map(|base| base.written.as_str()) else {
+        return false;
+    };
+    if written.is_empty() || written.contains("||") || written.contains("??") {
+        return false;
+    }
+    target
+        .trim()
+        .trim_start_matches(['`', '"', '\''])
+        .strip_prefix(written)
+        .is_some_and(|rest| !rest.is_empty() && is_valid_route_shape(rest))
+}
+
 pub fn is_valid_route_shape(route: &str) -> bool {
     let route = route.trim();
     if route.is_empty() {
@@ -1534,7 +2043,7 @@ pub fn is_valid_route_shape(route: &str) -> bool {
     };
 
     // Explicit `ENV_VAR:NAME:/path` form (the analyzer's canonical env-var
-    // route; see `is_env_var_base_url` / `extract_env_var_name`).
+    // route; the matcher reads the variable off the call's stated base).
     if let Some(rest) = route.strip_prefix("ENV_VAR:") {
         let mut parts = rest.splitn(2, ':');
         let name = parts.next().unwrap_or("");
@@ -1598,7 +2107,6 @@ pub struct Analyzer {
     pub mounts: Vec<Mount>,
     pub apps: HashMap<String, AppContext>,
     config: Config,
-    endpoint_router: Option<matchit::Router<Vec<(String, String)>>>,
     all_repo_packages: HashMap<String, Packages>, // repo_name -> packages
     detected_data_fetchers: Vec<String>,
     mount_graph: Option<MountGraph>, // Mount graph for framework-agnostic analysis
@@ -1610,6 +2118,15 @@ pub struct Analyzer {
     /// Merged manifest entries across every participating repo, for the
     /// alias -> display-name map the findings projection uses.
     type_manifests: Vec<crate::cloud_storage::TypeManifestEntry>,
+    /// The sides, as (service, alias), whose type was read at a place a model
+    /// found (model-built index T3): a pair reading one is stated (R7).
+    /// Keyed by service: an alias names a side only within its service.
+    model_placed_sides: HashSet<(String, String)>,
+    /// Each service's kept pair-judge answers as this run's apply left them,
+    /// for the upload to write ([`crate::engine::type_compat_v2::pair_judge::attach`]).
+    /// Empty on a run that read no answers against its sources.
+    pair_judgement_records:
+        std::collections::BTreeMap<String, crate::engine::type_compat_v2::pair_judge::Kept>,
 }
 
 /// One structured type-compat outcome for a matched (producer, consumer,
@@ -1645,7 +2162,6 @@ pub struct PairCheckOutcome {
     pub diagnostic: Option<String>,
     pub producer_alias: String,
     pub consumer_alias: String,
-    #[allow(dead_code)]
     pub producer_service: String,
     pub consumer_service: String,
     /// Whether this verdict is a FACT about two known types (carrick#707,
@@ -1671,13 +2187,46 @@ pub struct PairCheckOutcome {
     /// empty on every other outcome. Such a consumer states no type of its
     /// own, so its finding names these reads instead (carrick#1517).
     pub consumer_reads: Vec<u32>,
+    /// Lowercase hex SHA-256 of everything the pair was judged on
+    /// (carrick#3104): equal hashes mean a stored outcome is this pair's.
+    pub spec_hash: String,
+    /// False when the outcome came from how the run went (a check or retype
+    /// that did not run, a compiler that died of memory, a time limit), not
+    /// from the two types (carrick#3104). Such an outcome is never settled.
+    pub judged: bool,
+    /// What the judge read for each side from its stub (carrick#3135):
+    /// `BuiltPair`'s hashes, stored so a pull request run can settle a pair
+    /// it reaches whose judge input is main's.
+    pub producer_surface_hash: Option<String>,
+    pub consumer_surface_hash: Option<String>,
+    /// The judge left the pair to the consumer's own code (its retype), whose
+    /// file no hash covers (carrick#3135).
+    pub left_to_consumer: bool,
+    /// The GraphQL selection read decided this pair from the PR's own diff of
+    /// its schema ([`crate::graphql_selection::UndeclaredSelection::decided_by_pr_diff`]),
+    /// so main had no break here (carrick#4670). Set only by
+    /// [`read_undeclared_selections`] on a PR run; scan-local, never stored.
+    pub decided_by_pr_diff: bool,
+    /// The kept pair-judge answer that applied to this outcome, with the
+    /// compiler's fields it replaced
+    /// ([`crate::engine::type_compat_v2::pair_judge::apply`]). `None` on
+    /// every outcome no answer reached.
+    pub judgement: Option<crate::engine::type_compat_v2::pair_judge::PairJudgement>,
+}
+
+/// Whether a model's answer is this outcome's published verdict (the unsure
+/// grade): its rows are then a candidate, as a model row's are (D3b).
+fn model_decided(outcome: &PairCheckOutcome) -> bool {
+    outcome.judgement.as_ref().is_some_and(|judgement| {
+        judgement.effect == crate::engine::type_compat_v2::pair_judge::Effect::Decided
+    })
 }
 
 /// The pairing a type-mismatch outcome is about (carrick-cloud#1369): the
 /// producer service and operation, the consumer service and file, and the
 /// direction. It leaves out the line, which a PR moves by editing the consumer
 /// file above the call, and the aliases, which hash that line.
-fn type_pair_key(outcome: &PairCheckOutcome) -> String {
+pub(crate) fn type_pair_key(outcome: &PairCheckOutcome) -> String {
     pair_key_of(
         &outcome.producer_service,
         &outcome.pseudo_method,
@@ -1706,14 +2255,50 @@ fn pair_key_of(
         crate::cloud_storage::ManifestTypeKind::Response => "response",
     };
     format!(
-        "{}|{}|{}~{}|{}|{}",
-        producer_service,
-        pseudo_method,
-        normalize_compat_path(identity),
-        consumer_service,
-        consumer_file,
+        "{}|{}",
+        pairing_key_of(
+            producer_service,
+            pseudo_method,
+            identity,
+            consumer_service,
+            consumer_file
+        ),
         direction
     )
+}
+
+/// The pairing of one producer operation and one consumer file, without a
+/// direction (carrick#3092): [`pair_key_of`] minus its trailing `|direction`.
+/// A pairing is one thing whichever of its request and response halves a
+/// verdict is about, and a lost pairing has no type half at all.
+pub(crate) fn pairing_key_of(
+    producer_service: &str,
+    pseudo_method: &str,
+    identity: &str,
+    consumer_service: &str,
+    consumer_file: &str,
+) -> String {
+    format!(
+        "{}|{}|{}~{}|{}",
+        producer_service,
+        pseudo_method,
+        pairing_key_path(identity),
+        consumer_service,
+        consumer_file,
+    )
+}
+
+/// The producer and consumer services a [`pair_key_of`] spelling names, or
+/// `None` when `pair` is not one (carrick#3170).
+pub(crate) fn pair_key_services(pair: &str) -> Option<(&str, &str)> {
+    let (rest, direction) = pair.rsplit_once('|')?;
+    if direction != "request" && direction != "response" {
+        return None;
+    }
+    let (rest, _consumer_file) = rest.rsplit_once('|')?;
+    let (producer_side, consumer) = rest.rsplit_once('~')?;
+    let (producer, _operation) = producer_side.split_once('|')?;
+    Some((producer, consumer))
 }
 
 /// The pairing a stored compat verdict's site is about, spelled as
@@ -1743,8 +2328,6 @@ pub(crate) fn repo_relative_location(location: &str) -> String {
     strip_ci_workspace_prefix(location).to_string()
 }
 
-impl CoreExtractor for Analyzer {}
-
 impl Analyzer {
     pub fn new(config: Config) -> Self {
         Analyzer {
@@ -1755,12 +2338,13 @@ impl Analyzer {
             mounts: Vec::new(),
             apps: HashMap::new(),
             config,
-            endpoint_router: None,
             all_repo_packages: HashMap::new(),
             detected_data_fetchers: Vec::new(),
             mount_graph: None,
             pair_outcomes: None,
             type_manifests: Vec::new(),
+            model_placed_sides: HashSet::new(),
+            pair_judgement_records: Default::default(),
         }
     }
 
@@ -1782,6 +2366,47 @@ impl Analyzer {
         }
     }
 
+    /// [`Self::pair_directions`] with each edge's source folded in, for the
+    /// blob's stored verdict sites (plan B1, cloud#1421). Separate because the
+    /// fold reads the producer rows per edge, and only the blob write needs
+    /// it.
+    ///
+    /// The edge's source is folded over every outcome filed on it with
+    /// [`crate::findings::EdgeSource::combine`]: a candidate anywhere makes it
+    /// a candidate, an unstated one leaves it unstated, else a fact. Each
+    /// distinct input to [`Self::edge_source_of`] is folded once, since many
+    /// sites share a route and a consumer source.
+    pub fn pair_directions_with_sources(&self) -> PairDirections {
+        let mut directions = self.pair_directions();
+        let Some(outcomes) = self.pair_outcomes.as_ref() else {
+            return directions;
+        };
+        let consumer_rows = self.consumer_rows();
+        let mut memo: HashMap<String, Option<crate::findings::EdgeSource>> = HashMap::new();
+        for outcome in outcomes {
+            let row = consumer_row_of(outcome, &consumer_rows);
+            let input = format!(
+                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}",
+                outcome.pseudo_method,
+                outcome.identity,
+                outcome.producer_service,
+                outcome.consumer_service,
+                row.map(|row| (row.source, row.name_scope)),
+                self.reads_model_place(outcome),
+                model_decided(outcome),
+            );
+            let source = *memo
+                .entry(input)
+                .or_insert_with(|| self.edge_source_of(outcome, row));
+            directions
+                .edge_sources
+                .entry(verdict_key_of_outcome(outcome))
+                .and_modify(|held| *held = crate::findings::EdgeSource::combine(*held, source))
+                .or_insert(source);
+        }
+        directions
+    }
+
     /// Every type-check outcome of this analysis as one call site's answer,
     /// keyed as its type mismatch would be paired (carrick-cloud#1408). Empty
     /// when no check ran.
@@ -1796,15 +2421,39 @@ impl Analyzer {
                     outcome.consumer_file, outcome.consumer_line
                 ))
                 .to_string(),
-                incompatible: outcome.bucket
-                    == crate::services::type_sidecar::VerdictBucket::Incompatible,
-                resolved: outcome.resolved,
+                // A verdict on a side read at a model place is stated, never
+                // main's judgement (A1): main's copy counts it as unjudged, so
+                // it is never the ground for reading a pull request's
+                // finding as already on main.
+                incompatible: !self.reads_model_place(outcome)
+                    && outcome.bucket == crate::services::type_sidecar::VerdictBucket::Incompatible,
+                resolved: outcome.resolved && !self.reads_model_place(outcome),
+                model_decided: model_decided(outcome),
             })
             .collect()
     }
 
-    pub fn set_pair_outcomes(&mut self, outcomes: Vec<PairCheckOutcome>) {
+    pub fn set_pair_outcomes(&mut self, mut outcomes: Vec<PairCheckOutcome>) {
+        read_undeclared_selections(&self.calls, &mut outcomes);
         self.pair_outcomes = Some(outcomes);
+    }
+
+    /// Keep the records this run's pair-judge apply left, for the upload.
+    pub(crate) fn set_pair_judgement_records(
+        &mut self,
+        records: std::collections::BTreeMap<
+            String,
+            crate::engine::type_compat_v2::pair_judge::Kept,
+        >,
+    ) {
+        self.pair_judgement_records = records;
+    }
+
+    /// The records [`Self::set_pair_judgement_records`] kept.
+    pub(crate) fn pair_judgement_records(
+        &self,
+    ) -> &std::collections::BTreeMap<String, crate::engine::type_compat_v2::pair_judge::Kept> {
+        &self.pair_judgement_records
     }
 
     /// The type check's outcomes, as stored. Empty when no check ran.
@@ -1815,6 +2464,37 @@ impl Analyzer {
     /// Store the merged manifest entries (all repos) for display-name mapping.
     pub fn set_type_manifests(&mut self, entries: Vec<crate::cloud_storage::TypeManifestEntry>) {
         self.type_manifests = entries;
+    }
+
+    /// Store the sides of every participating service read at a model place
+    /// (model-built index T3), from each service's own manifest.
+    pub fn set_model_placed_sides(&mut self, services: &[crate::cloud_storage::CloudRepoData]) {
+        self.model_placed_sides = services
+            .iter()
+            .flat_map(|service| {
+                let id = service
+                    .service_name
+                    .clone()
+                    .unwrap_or_else(|| service.repo_name.clone());
+                service
+                    .type_manifest
+                    .iter()
+                    .flatten()
+                    .filter(|entry| entry.read_at_model_place())
+                    .map(move |entry| (id.clone(), entry.type_alias.clone()))
+            })
+            .collect();
+    }
+
+    /// True when either side of `outcome` reads a type at a place a model
+    /// found (model-built index T3).
+    pub(crate) fn reads_model_place(&self, outcome: &PairCheckOutcome) -> bool {
+        let side = |service: &str, alias: &str| {
+            self.model_placed_sides
+                .contains(&(service.to_string(), alias.to_string()))
+        };
+        side(&outcome.producer_service, &outcome.producer_alias)
+            || side(&outcome.consumer_service, &outcome.consumer_alias)
     }
 
     pub fn add_repo_packages(&mut self, repo_name: String, packages: Packages) {
@@ -2057,145 +2737,6 @@ impl Analyzer {
         result
     }
 
-    /// Extract environment variable name from a route
-    /// Examples:
-    /// - "ENV_VAR:API_URL:/users" -> "API_URL"
-    /// - "${process.env.SERVICE_URL}/orders" -> "SERVICE_URL"
-    /// - "${API_BASE}/users" -> "API_BASE"
-    /// - "unknown" -> "UNKNOWN_API"
-    pub(crate) fn extract_env_var_name(route: &str) -> String {
-        // Handle ENV_VAR:NAME:/path format
-        if route.starts_with("ENV_VAR:") {
-            let parts: Vec<&str> = route.splitn(3, ':').collect();
-            if parts.len() >= 2 {
-                return parts[1].to_string();
-            }
-        }
-
-        // Handle ${process.env.VAR} or ${VAR} patterns
-        if let Some(start) = route.find("${")
-            && let Some(end) = route[start..].find('}')
-        {
-            let inner = &route[start + 2..start + end];
-            // Handle process.env.VAR -> VAR
-            if let Some(last_dot) = inner.rfind('.') {
-                return inner[last_dot + 1..].to_string();
-            }
-            return inner.to_string();
-        }
-
-        // Handle process.env.VAR patterns (without ${})
-        if let Some(idx) = route.find("process.env.") {
-            let after = &route[idx + 12..];
-            let end = after
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(after.len());
-            if end > 0 {
-                return after[..end].to_string();
-            }
-        }
-
-        // Handle start-of-string variable (e.g. API_URL + "/path")
-        if let Some(first_char) = route.chars().next()
-            && first_char.is_uppercase()
-        {
-            let end = route
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(route.len());
-            if end > 0 {
-                return route[..end].to_string();
-            }
-        }
-
-        "UNKNOWN_API".to_string()
-    }
-
-    /// Check if a route represents an environment variable base URL.
-    ///
-    /// Returns true for:
-    /// - "ENV_VAR:API_URL:/users" (explicit ENV_VAR format)
-    /// - "${process.env.API_URL}/users" (process.env pattern at start)
-    /// - "${API_BASE_URL}/users" (UPPER_CASE var at start)
-    /// - "${authHost}/oauth/token" (ANY leading variable followed by a path)
-    ///
-    /// Returns false for:
-    /// - "/users/${userId}" (path parameter, not base URL)
-    /// - "/api/${version}/data" (path parameter in middle)
-    /// - "${userId}" (whole-URL opaque variable — no path to classify)
-    pub(crate) fn is_env_var_base_url(route: &str) -> bool {
-        // Check for explicit ENV_VAR: prefix format
-        if route.starts_with("ENV_VAR:") {
-            return true;
-        }
-
-        // Check for process.env pattern
-        if route.contains("process.env.") {
-            return true;
-        }
-
-        // Check for ${...} at the START of the route (not in the middle)
-        if route.starts_with("${")
-            && let Some(end) = route.find('}')
-        {
-            let var_name = &route[2..end];
-            // If it contains a dot (like process.env.X) or is UPPER_CASE, it's an env var
-            if var_name.contains('.')
-                || var_name
-                    .chars()
-                    .all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit())
-            {
-                return true;
-            }
-            // #378: casing is not identity. ANY leading variable followed by
-            // a path remainder is structurally a base URL — the call cannot
-            // be located without knowing it, so it must be classified
-            // (internalEnvVars/externalEnvVars) before it may match;
-            // previously the matcher silently stripped lowercase bases and
-            // paired third-party calls with in-org producers that happened to
-            // share a generic path.
-            //
-            // #467 narrowed the persisted consumer key: `consumer_call_path`
-            // now keeps only an ENV-VAR-SHAPED undeclared base
-            // (`process.env.*` / `SCREAMING_SNAKE`) verbatim and strips an
-            // injected one (`${this.apiUrl}/…`), because no `internalEnvVars`
-            // entry could ever classify a class property. This gate is
-            // deliberately left as-is: it runs on the ALREADY-canonicalized
-            // key, so an injected base no longer reaches it as a `${var}`
-            // prefix, and the branch still guards any other route shape that
-            // does.
-            if route[end + 1..].starts_with('/') {
-                return true;
-            }
-        }
-
-        // Check for start-of-string variables (e.g. API_URL + "/path")
-        // If it starts with an uppercase letter and is not a path (doesn't start with /),
-        // we treat it as a potential environment variable or constant base URL.
-        if let Some(first_char) = route.chars().next()
-            && first_char.is_uppercase()
-        {
-            // Extract the first identifier
-            let end = route
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(route.len());
-
-            // If the identifier is non-empty and looks like a constant (mostly uppercase/digits/underscore)
-            // we treat it as an env var.
-            // We verify it's at least 2 chars to avoid single letters being treated as vars excessively
-            if end >= 2 {
-                let ident = &route[..end];
-                if ident
-                    .chars()
-                    .all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit())
-                {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
     /// Helper to process a TsTypeAnn and produce a TypeReference.
     /// This function encapsulates the logic to find the correct span,
     /// calculate the UTF-16 offset, and build the TypeReference struct.
@@ -2332,98 +2873,23 @@ impl Analyzer {
         self
     }
 
-    // This function analyzes the function definitions and returns a HashMap of route fields.
-    pub fn resolve_imported_handler_route_fields(
-        &self,
-        imported_handlers: &[(String, String, String, String)],
-        function_definitions: &HashMap<String, FunctionDefinition>,
-    ) -> (RouteFieldMap, RouteFieldMap) {
-        let mut response_fields = HashMap::new();
-        let mut request_fields = HashMap::new();
-
-        for (route, method, handler_name, _) in imported_handlers {
-            if let Some(func_def) = function_definitions.get(handler_name) {
-                // Extract response fields from the handler function
-                let resp_json = match &func_def.node_type {
-                    FunctionNodeType::ArrowFunction(arrow) => self.extract_fields_from_arrow(arrow),
-                    FunctionNodeType::FunctionDeclaration(decl) => {
-                        self.extract_fields_from_function_decl(decl)
-                    }
-                    FunctionNodeType::FunctionExpression(expr) => {
-                        self.extract_fields_from_function_expr(expr)
-                    }
-                    FunctionNodeType::FromPayload(_) | FunctionNodeType::Placeholder => {
-                        // No AST in hand, so no fields to read off it
-                        Json::Null
-                    }
-                };
-
-                // Extract request body fields from the handler function
-                let req_json = match &func_def.node_type {
-                    FunctionNodeType::ArrowFunction(arrow) => {
-                        if let swc_ecma_ast::ArrowFunctionBody::FunctionBody(block) = &*arrow.body {
-                            self.extract_req_body_fields(block)
-                        } else {
-                            None
-                        }
-                    }
-                    FunctionNodeType::FunctionDeclaration(decl) => {
-                        if let Some(body) = &decl.function.body {
-                            self.extract_req_body_fields(body)
-                        } else {
-                            None
-                        }
-                    }
-                    FunctionNodeType::FunctionExpression(expr) => {
-                        if let Some(body) = &expr.function.body {
-                            self.extract_req_body_fields(body)
-                        } else {
-                            None
-                        }
-                    }
-                    FunctionNodeType::FromPayload(_) | FunctionNodeType::Placeholder => {
-                        // No AST in hand, so no request body to read off it
-                        None
-                    }
-                };
-
-                // Store with composite key
-                let key = OperationKey::http(method, route.clone());
-                response_fields.insert(key.clone(), resp_json);
-                if let Some(req) = req_json {
-                    request_fields.insert(key, req);
-                }
-            }
-        }
-
-        (response_fields, request_fields)
-    }
-
-    // We know endpoints will exist for each imported handler
-    pub fn update_endpoints_with_resolved_fields(
-        &mut self,
-        response_fields: RouteFieldMap,
-        request_fields: RouteFieldMap,
-    ) -> &mut Self {
-        for endpoint in &mut self.endpoints {
-            if let Some(response) = response_fields.get(&endpoint.key) {
-                endpoint.response_body = Some(response.clone());
-            }
-            if let Some(request) = request_fields.get(&endpoint.key) {
-                endpoint.request_body = Some(request.clone());
-            }
-        }
-
-        self
-    }
-
     /// Framework-agnostic analysis using mount graph.
     /// Returns `(findings, verified_endpoints, cross_repo_matches)` — the
     /// second element captures (method, path) of every endpoint that at least
     /// one consumer call successfully matched (positive signal for the PR
     /// comment), and the third captures the structured producer→consumer
     /// edges (consumed only by the eval projection).
+    #[cfg(test)]
     fn analyze_matches_with_mount_graph(&self, mount_graph: &MountGraph) -> MatcherOutput {
+        self.http_matches(mount_graph).0
+    }
+
+    /// [`Self::analyze_matches_with_mount_graph`], with every call that
+    /// lands in a `missing_endpoint` listed as unpaired (carrick#3092).
+    fn http_matches(
+        &self,
+        mount_graph: &MountGraph,
+    ) -> (MatcherOutput, crate::pr_baseline::RunUnpaired) {
         /// A wrong-verb call group awaiting resolution. Producers hold
         /// `(EXPECTED_METHOD, suppression key, declared full_path)` for every
         /// exact-path producer; resolution is deferred to after the call loop
@@ -2531,11 +2997,20 @@ impl Analyzer {
 
         // Track which endpoints have been matched
         let mut matched_endpoints: HashSet<String> = HashSet::new();
+        // Each call that lands in `missing`, keyed as a matched call's edge
+        // would key it (carrick#3092).
+        let mut unpaired_calls: Vec<crate::pr_baseline::UnpairedCall> = Vec::new();
 
         // Deduplicate calls
         let mut unique_calls = Vec::new();
         let mut seen_calls = HashSet::new();
         for call in &self.calls {
+            // A claim row whose base the resolver could not read pairs with
+            // nothing, as an external call does: stored and shown, never
+            // paired and never a finding (`house_claims::row_may_pair`).
+            if !crate::house_claims::row_may_pair(call.claim.as_ref()) {
+                continue;
+            }
             // Drop HTTP calls whose target is not a real outgoing-call shape.
             // The file-analyzer LLM sometimes emits SDK ops, bare identifiers,
             // or member expressions as a call target (e.g. `DynamoDB:PutItem`,
@@ -2543,13 +3018,23 @@ impl Analyzer {
             // flood the report as "missing endpoints" / env-var suggestions.
             // Non-HTTP operations (GraphQL/Socket) are keyed exactly and handled
             // by their own matchers, so this route-shape gate only applies to HTTP.
+            // A procedure call (carrick#3186) states no path: its
+            // procedure is what it calls, paired below by that key.
             if let Some((_, target)) = call.key.as_http()
+                && call.procedure.is_none()
                 && !is_valid_route_shape(target)
             {
                 debug!("Skipping call with non-route value: {}", call.key);
                 continue;
             }
-            let key = format!("{}:{}", call.key.canonical(), call.file_path.display());
+            // Every query call of a file shares the key `http|GET|`: the
+            // procedure is part of what tells two calls apart.
+            let key = format!(
+                "{}:{}{}",
+                call.key.canonical(),
+                call.file_path.display(),
+                crate::mount_graph::procedure_suffix(call.procedure.as_ref())
+            );
             if seen_calls.insert(key) {
                 unique_calls.push(call);
             }
@@ -2557,6 +3042,10 @@ impl Analyzer {
 
         // Create URL normalizer once for all calls
         let normalizer = UrlNormalizer::new(&self.config);
+        let call_bases = bases_by_call(mount_graph);
+        // Every route in every service, indexed once for the whole call loop.
+        let pool = mount_graph.http_pairing_pool();
+        let pool_endpoints = mount_graph.get_resolved_endpoints();
 
         // For each call, try to find matching endpoint using mount graph.
         // This is the HTTP matcher: non-HTTP operations are dispatched to
@@ -2565,6 +3054,76 @@ impl Analyzer {
             let Some((method, target)) = call.key.as_http() else {
                 continue;
             };
+            // A procedure call pairs by its procedure alone (carrick-match's
+            // procedure arm), before any reading of its empty target: a
+            // matched procedure is an edge, and one no row serves is no
+            // missing endpoint.
+            if let Some(procedure) = &call.procedure {
+                let pairing = pool.pair(&carrick_match::Call {
+                    service: consumer_repo_by_call
+                        .get(&(
+                            method.to_uppercase(),
+                            target.to_string(),
+                            call.file_path.display().to_string(),
+                        ))
+                        .cloned()
+                        .unwrap_or_default(),
+                    protocol: "http".to_string(),
+                    method: Some(method.to_string()),
+                    path: Some(target.to_string()),
+                    procedure: Some(procedure.clone()),
+                    ..Default::default()
+                });
+                // No row serves the procedure: never a missing endpoint, but
+                // kept for the lost-pairing marking, which writes a row only
+                // when main paired this very call site with a route the PR
+                // removed (carrick#3778). Its label is the removed route's.
+                if pairing.winners.is_empty()
+                    && let Some(service) = consumer_repo_by_call.get(&(
+                        method.to_uppercase(),
+                        target.to_string(),
+                        call.file_path.display().to_string(),
+                    ))
+                {
+                    let site = strip_ci_workspace_prefix(&call.file_path.display().to_string())
+                        .to_string();
+                    unpaired_calls.push(crate::pr_baseline::UnpairedCall {
+                        service: service.clone(),
+                        key: OperationKey::http(method, target.to_string()).canonical(),
+                        file: location_file(&site),
+                        method: method.to_string(),
+                        path: String::new(),
+                        sites: vec![site],
+                        source: consumer_source_by_call
+                            .get(&consumer_identity(&call.file_path.display().to_string()))
+                            .copied()
+                            .flatten(),
+                        held_open: false,
+                        held_by: Vec::new(),
+                        procedure: true,
+                    });
+                }
+                for winner in &pairing.winners {
+                    let endpoint = &pool_endpoints[winner.producer];
+                    matched_endpoints.insert(format!(
+                        "{}:{}{}",
+                        endpoint.method,
+                        endpoint.full_path,
+                        crate::dispatch::Dispatch::key_suffix(endpoint.dispatch.as_ref())
+                    ));
+                    if let Some(edge) = Self::build_cross_repo_match(
+                        call,
+                        method,
+                        target,
+                        target,
+                        endpoint,
+                        &consumer_repo_by_call,
+                    ) {
+                        cross_repo_matches.push(edge);
+                    }
+                }
+                continue;
+            }
             // Rendered, not joined: `call_site` feeds the missing-endpoint,
             // wrong-verb, shared-contract and env-var rows. Blobs uploaded
             // before paths were relativized at the source carry the runner
@@ -2580,9 +3139,20 @@ impl Analyzer {
             // false positives on path parameters) look up by their canonical
             // `ENV_VAR:` route; everything else looks up the raw target.
             let (lookup_url, miss_path);
-            let is_env_route = Self::is_env_var_base_url(target);
-            if is_env_route {
-                let env_var_name = Self::extract_env_var_name(target);
+            let env_var_name = call_env_var(
+                &call_bases,
+                &call.key.canonical(),
+                &call.file_path.display().to_string(),
+                target,
+            );
+            let is_env_route = env_var_name.is_some();
+            // A call whose key opens on an interpolated origin the AST stated
+            // no base for names no host to look up and no variable to report:
+            // it is neither an env-var finding nor a missing endpoint.
+            if !is_env_route && opens_on_interpolated_origin(target) {
+                continue;
+            }
+            if let Some(env_var_name) = env_var_name {
                 let normalized_path = normalizer.extract_path(target);
                 let canonical_env_var_route =
                     format!("ENV_VAR:{}:{}", env_var_name, normalized_path);
@@ -2603,96 +3173,144 @@ impl Analyzer {
                 lookup_url = target.to_string();
                 miss_path = normalizer.extract_path(target);
             }
+            // This call as a `missing_endpoint` holds it: the consumer side a
+            // matched edge names (`build_cross_repo_match`), and the label
+            // and site the row carries.
+            let unpaired = |held_by: Option<Vec<String>>| {
+                let normalized_path = if is_env_route {
+                    miss_path.clone()
+                } else {
+                    normalizer.normalize(&lookup_url).path
+                };
+                let service = consumer_repo_by_call.get(&(
+                    method.to_uppercase(),
+                    target.to_string(),
+                    call.file_path.display().to_string(),
+                ))?;
+                Some(crate::pr_baseline::UnpairedCall {
+                    service: service.clone(),
+                    key: OperationKey::http(method, normalized_path).canonical(),
+                    file: location_file(&call_site),
+                    method: method.to_string(),
+                    path: miss_path.clone(),
+                    sites: vec![call_site.clone()],
+                    source: consumer_source_by_call
+                        .get(&consumer_identity(&call.file_path.display().to_string()))
+                        .copied()
+                        .flatten(),
+                    held_open: held_by.is_some(),
+                    held_by: held_by.unwrap_or_default(),
+                    procedure: false,
+                })
+            };
 
-            match mount_graph.find_matching_endpoints_with_normalizer(
-                &lookup_url,
-                method,
-                &normalizer,
-            ) {
-                None => {
-                    // URL was identified as external - skip it
+            // External targets, and a URL that was one opaque variable we
+            // could not resolve (e.g. `${url}`), name no path to pair:
+            // reporting them produces bogus "missing endpoint" noise.
+            //
+            // So is a literal host no service declares internal: a third
+            // party, not a pair, a gap or a wrong verb (carrick#3468). A host
+            // any service declares internal still pairs by its path, because
+            // this normalizer reads the merged config.
+            let normalized = normalizer.normalize(&lookup_url);
+            if normalized.is_external
+                || normalized.is_unresolved
+                || normalizer.outside_origin(&lookup_url).is_some()
+            {
+                continue;
+            }
+            // The env-var edge keys on the extracted path (identical to the
+            // pre-typed matcher); the plain edge re-normalizes the raw target.
+            let normalized_path = if is_env_route {
+                miss_path.clone()
+            } else {
+                normalized.path
+            };
+            // Which producers this call reaches, and what the call is to the
+            // routes as a whole, is `carrick_match`'s one pairing rule
+            // (carrick#3496): a call path with no literal segment pairs with
+            // nothing (#537); the routes whose method serves the call are
+            // ranked and only the most literal are kept (#381), so a
+            // catch-all never shadows a concrete route and a route that
+            // agrees on no literal (`GET /*`) routes the call without
+            // pairing; each kept route answers for the dispatch case the
+            // call states (carrick#831); and the answers decide the call
+            // (carrick#2048). The cloud's MCP tools still run their own copy
+            // of this rule until #3496 slice 4 moves them onto the same
+            // pool over wasm.
+            let pairing = pool.pair(&carrick_match::Call {
+                service: consumer_repo_by_call
+                    .get(&(
+                        method.to_uppercase(),
+                        target.to_string(),
+                        call.file_path.display().to_string(),
+                    ))
+                    .cloned()
+                    .unwrap_or_default(),
+                protocol: "http".to_string(),
+                method: Some(method.to_string()),
+                path: Some(normalized_path.clone()),
+                dispatch: crate::dispatch::Dispatch::key_of(call.dispatch.as_ref()),
+                ..Default::default()
+            });
+            for routed in &pairing.routed {
+                if matches!(
+                    routed.verdict,
+                    carrick_match::MatchVerdict::DispatchValueUnknown
+                        | carrick_match::MatchVerdict::DispatchValueMismatch
+                ) {
+                    let endpoint = &pool_endpoints[routed.producer];
+                    debug!(
+                        "Dispatch case declined {} {} for {}: {:?}",
+                        endpoint.method, endpoint.full_path, call_site, routed.verdict
+                    );
                 }
-                Some(matching_endpoints) if !matching_endpoints.is_empty() => {
-                    // The env-var edge keys on the extracted path (identical
-                    // to the pre-typed matcher); the plain edge re-normalizes
-                    // the raw target.
-                    let normalized_path = if is_env_route {
-                        miss_path.clone()
-                    } else {
-                        normalizer.normalize(&lookup_url).path
-                    };
-                    // #537: the consumer's own path never resolved to a
-                    // literal segment (`/*`, a wholly-interpolated template,
-                    // empty). The call names no operation, so no producer may
-                    // claim it — and a catch-all producer will otherwise route
-                    // every one of them, which is how a handful of
-                    // path-less calls became a handful of confident-looking
-                    // edges against one SPA fallback. Report it UNMATCHED, the
-                    // same as when no producer matched at all: the reason is
-                    // the extraction gap on this side, not the absence of a
-                    // producer.
-                    if carrick_match::is_unknown_call_path(&normalized_path) {
-                        missing
-                            .entry((method.to_string(), miss_path))
-                            .or_default()
-                            .insert(call_site);
-                        continue;
+            }
+
+            match pairing.outcome {
+                // #537: the consumer's own path never resolved to a literal
+                // segment (`/*`, a wholly-interpolated template, empty). The
+                // call names no operation, so no producer may claim it, and
+                // a catch-all producer would otherwise route every one of
+                // them. Report it UNMATCHED: the reason is the extraction gap
+                // on this side, not the absence of a producer.
+                //
+                // Or the call states a dispatch value no case of the route
+                // answers (carrick#831): recorded UNMATCHED for the same
+                // reason, or it matched nothing and is reported nowhere.
+                carrick_match::PairOutcome::UnknownCallPath
+                | carrick_match::PairOutcome::NoCaseAnswers => {
+                    unpaired_calls.extend(unpaired(None));
+                    missing
+                        .entry((method.to_string(), miss_path))
+                        .or_default()
+                        .insert(call_site);
+                }
+                // #381: the best route agrees on no literal (a wildcard-only
+                // or param-only producer absorbing an arbitrary call). The
+                // call is ROUTED, so it is not a missing endpoint, but not
+                // MATCHED: no verified mark, no cross-repo edge.
+                //
+                // `ProcedureUnserved`: the call names a procedure no row
+                // serves. A reading gap or an unindexed service, never a
+                // missing endpoint. A procedure call pairs above and never
+                // reaches here.
+                //
+                // A call held only by routes whose literals it leaves to its
+                // placeholders is kept for the lost-pairing marking
+                // (carrick#4277); the edges and findings are unchanged.
+                carrick_match::PairOutcome::NoLiteralAgreement
+                | carrick_match::PairOutcome::ProcedureUnserved => {
+                    if pairing.held_by_open_literals_only() {
+                        unpaired_calls
+                            .extend(unpaired(Some(held_by_routes(&pairing, pool_endpoints))));
                     }
-                    // The case this call states for a dispatching producer's
-                    // field (carrick#831), computed once for the whole
-                    // producer loop. `None` is a call that states nothing —
-                    // against a plain route that is every call there has ever
-                    // been, and against a dispatching one it is the reason the
-                    // pair cannot be drawn.
-                    let call_dispatch = crate::dispatch::Dispatch::key_of(call.dispatch.as_ref());
-                    // Each producer's answer about this call: a case it names
-                    // (or a route that dispatches on nothing), a dispatching
-                    // route whose case the call does not state, or a case the
-                    // call names another value of.
-                    let mut matched = Vec::new();
-                    let mut case_unknown = Vec::new();
-                    let mut case_mismatched = 0u32;
-                    for endpoint in matching_endpoints {
-                        // #381: a pairing with zero literal agreement — a
-                        // wildcard-only producer (`GET /*`) absorbing an
-                        // arbitrary call — carries no signal. The call is
-                        // ROUTED (so it is not a missing endpoint) but not
-                        // MATCHED: no verified mark, no cross-repo edge.
-                        // Non-zero pairs are already the most specific
-                        // available (the mount graph filters to maximal
-                        // agreement). `reportable_agreement` is the shared
-                        // definition of that rule (#537) — the cloud and the
-                        // MCP server run the same one over wasm.
-                        //
-                        // The dispatch form of it (carrick#831) adds the one
-                        // question the path cannot answer: when this producer
-                        // is one case of a body-dispatching handler, does the
-                        // call send its value? Ranking is unaffected — the
-                        // cases of one route share a path, so they scored
-                        // identically above and the maximal-agreement filter
-                        // has already kept all of them or none.
-                        let verdict = carrick_match::match_verdict_with_dispatch(
-                            &endpoint.full_path,
-                            &normalized_path,
-                            crate::dispatch::Dispatch::key_of(endpoint.dispatch.as_ref()),
-                            call_dispatch.clone(),
-                        );
-                        match verdict {
-                            carrick_match::MatchVerdict::Matched => matched.push(endpoint),
-                            carrick_match::MatchVerdict::DispatchValueUnknown
-                            | carrick_match::MatchVerdict::DispatchValueMismatch => {
-                                debug!(
-                                    "Dispatch case declined {} {} for {}: {:?}",
-                                    endpoint.method, endpoint.full_path, call_site, verdict
-                                );
-                                if verdict == carrick_match::MatchVerdict::DispatchValueUnknown {
-                                    case_unknown.push(endpoint);
-                                } else {
-                                    case_mismatched += 1;
-                                }
-                            }
-                            _ => {}
-                        }
+                }
+                carrick_match::PairOutcome::Matched
+                | carrick_match::PairOutcome::RouteCaseUnknown => {
+                    if pairing.held_by_open_literals_only() {
+                        unpaired_calls
+                            .extend(unpaired(Some(held_by_routes(&pairing, pool_endpoints))));
                     }
                     // The dispatch case is part of an operation's identity,
                     // so it is part of the consumed key: without it the nine
@@ -2706,49 +3324,23 @@ impl Analyzer {
                             crate::dispatch::Dispatch::key_suffix(endpoint.dispatch.as_ref())
                         )
                     };
-                    // What the call is to those producers as a whole
-                    // (carrick#2048), decided where the cloud can read the
-                    // same rule.
-                    let drawn = match carrick_match::dispatch_outcome(
-                        matched.len() as u32,
-                        case_unknown.len() as u32,
-                        case_mismatched,
-                    ) {
-                        carrick_match::DispatchOutcome::Matched => {
-                            for endpoint in &matched {
-                                matched_endpoints.insert(consumed_key(endpoint));
-                            }
-                            matched
-                        }
-                        // The call reaches a route that dispatches, and states
-                        // no value its cases can be told apart by. The route
-                        // exists, so this is never a missing endpoint: the
-                        // call keeps an edge to the route, with its case
-                        // unknown. An edge's key is the route's and holds no
-                        // case, so the cases' edges for this call are one edge
-                        // after `sort_dedup_cross_repo_matches`. Any case may
-                        // be the one it sends, so none of them is reported as
-                        // having no consumer.
-                        carrick_match::DispatchOutcome::RouteCaseUnknown => {
-                            for endpoint in &case_unknown {
-                                matched_endpoints.insert(consumed_key(endpoint));
-                            }
-                            case_unknown
-                        }
-                        // The call states a value no case of the route
-                        // answers (carrick#831). Record it UNMATCHED for the
-                        // same reason #537 records a path-less call: the
-                        // alternative is a call that matched nothing and is
-                        // reported nowhere.
-                        carrick_match::DispatchOutcome::NoCaseAnswers => {
-                            missing
-                                .entry((method.to_string(), miss_path))
-                                .or_default()
-                                .insert(call_site.clone());
-                            Vec::new()
-                        }
-                        carrick_match::DispatchOutcome::NotMatched => Vec::new(),
-                    };
+                    // `RouteCaseUnknown`: the call reaches a route that
+                    // dispatches, and states no value its cases can be told
+                    // apart by. The route exists, so this is never a missing
+                    // endpoint: the call keeps an edge to the route, with its
+                    // case unknown. An edge's key is the route's and holds no
+                    // case, so the cases' edges for this call are one edge
+                    // after `sort_dedup_cross_repo_matches`. Any case may be
+                    // the one it sends, so none of them is reported as having
+                    // no consumer.
+                    let drawn: Vec<&crate::mount_graph::ResolvedEndpoint> = pairing
+                        .winners
+                        .iter()
+                        .map(|winner| &pool_endpoints[winner.producer])
+                        .collect();
+                    for endpoint in &drawn {
+                        matched_endpoints.insert(consumed_key(endpoint));
+                    }
                     for endpoint in drawn {
                         let Some(edge) = Self::build_cross_repo_match(
                             call,
@@ -2804,7 +3396,7 @@ impl Analyzer {
                         }
                     }
                 }
-                Some(_) => {
+                carrick_match::PairOutcome::NoRoute => {
                     // No producer under this method — retry with an EXACT
                     // path match (param-name-agnostic, never wildcarding a
                     // param against a concrete segment) ignoring the method,
@@ -2825,6 +3417,7 @@ impl Analyzer {
                         endpoint.evidence == carrick_match::MatchEvidence::RouteDefinition
                     });
                     if path_matches.is_empty() {
+                        unpaired_calls.extend(unpaired(None));
                         missing
                             .entry((method.to_string(), miss_path))
                             .or_default()
@@ -3037,7 +3630,13 @@ impl Analyzer {
         // combined set, so this is the HTTP-only first pass.
         sort_dedup_cross_repo_matches(&mut cross_repo_matches);
 
-        (findings, verified, cross_repo_matches)
+        (
+            (findings, verified, cross_repo_matches),
+            crate::pr_baseline::RunUnpaired {
+                calls: unpaired_calls,
+                receivers: Vec::new(),
+            },
+        )
     }
 
     /// Build a [`CrossRepoMatch`] from a matched consumer call + producer
@@ -3102,39 +3701,53 @@ impl Analyzer {
     /// URL or mount hierarchy to normalize. Returns `(findings, verified,
     /// cross_repo_matches)`.
     ///
-    /// A call pairs with a producer row when their keys are equal and
-    /// [`carrick_match::names_pair`] allows it: a name scoped to one service
-    /// pairs only inside it, and two namespaces never pair (carrick#1663). A
-    /// row that states no `name_scope` adds no restriction, so an index
-    /// written before the field pairs as it did. The cloud reads the same
-    /// rule, so the PR check and the cloud agree on which rows pair.
+    /// Which producer rows a call pairs with is
+    /// [`carrick_match::PairingPool::pair`] (carrick#3496): keys equal and
+    /// [`carrick_match::names_pair`] allows it, so a name scoped to one
+    /// service pairs only inside it, and two namespaces never pair
+    /// (carrick#1663). A row that states no `name_scope` adds no restriction,
+    /// so an index written before the field pairs as it did. The cloud's MCP
+    /// tools still run their own copy of the name-scope rule until #3496
+    /// slice 4 moves them onto the same pool over wasm.
     ///
     /// If no producer of the protocol is indexed anywhere, consumers are
     /// skipped silently: the producing service may simply not be scanned,
     /// and guessing would create false "missing endpoint" noise. Unconsumed
     /// producers are reported as orphans, the same soft signal REST orphans
     /// get.
+    ///
+    #[cfg(test)]
     fn analyze_exact_key_matches(&self, protocol: crate::operation::Protocol) -> MatcherOutput {
+        self.exact_key_matches(protocol).0
+    }
+
+    /// [`Self::analyze_exact_key_matches`], with every call no producer row
+    /// pairs with and every producer row no call pairs with listed as
+    /// unpaired (carrick#3092). The calls of a protocol with no producer at
+    /// all are listed too: a PR that removes the last one leaves calls a
+    /// pairing on main answered.
+    fn exact_key_matches(
+        &self,
+        protocol: crate::operation::Protocol,
+    ) -> (MatcherOutput, crate::pr_baseline::RunUnpaired) {
         let producers: Vec<&ApiEndpointDetails> = self
             .endpoints
             .iter()
             .filter(|endpoint| endpoint.key.protocol() == protocol)
             .collect();
-        if producers.is_empty() {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-        // The producer rows under each exact key, by their index in
-        // `producers`. Several rows can legitimately share one key — two
+        let no_producer = producers.is_empty();
+        let mut unpaired = crate::pr_baseline::RunUnpaired::default();
+        // The producer rows, indexed once: a winner's `producer` is its index
+        // in `producers`. Several rows can legitimately share one key (two
         // services exposing the same GraphQL field, several listeners for one
-        // socket event — and the name-scope rule decides, row by row, which
-        // of them a call pairs with.
-        let mut producers_by_key: HashMap<&OperationKey, Vec<usize>> = HashMap::new();
-        for (index, endpoint) in producers.iter().enumerate() {
-            producers_by_key
-                .entry(&endpoint.key)
-                .or_default()
-                .push(index);
-        }
+        // socket event), and the pool's name-scope rule decides, row by row,
+        // which of them a call pairs with (carrick#3496).
+        let pool = carrick_match::PairingPool::new(
+            producers
+                .iter()
+                .map(|endpoint| endpoint.exact_key_producer())
+                .collect(),
+        );
 
         // (label, name) → call sites, BTree-keyed so same-op call sites
         // collapse into one finding in deterministic order.
@@ -3145,6 +3758,10 @@ impl Analyzer {
         let mut seen_calls = HashSet::new();
         for call in &self.calls {
             if call.key.protocol() != protocol {
+                continue;
+            }
+            // As the HTTP loop: an unresolved claim row pairs with nothing.
+            if !crate::house_claims::row_may_pair(call.claim.as_ref()) {
                 continue;
             }
             // One call per site. The call's service and scope are part of the
@@ -3159,20 +3776,31 @@ impl Analyzer {
             if !seen_calls.insert(dedup) {
                 continue;
             }
-            let pairs_with: Vec<usize> = producers_by_key
-                .get(&call.key)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&index| {
-                    carrick_match::names_pair(call.scoped(), producers[index].scoped())
-                })
+            let pairs_with: Vec<usize> = pool
+                .pair(&call.exact_key_call())
+                .winners
+                .iter()
+                .map(|winner| winner.producer)
                 .collect();
             if pairs_with.is_empty() {
                 let (label, name) = call.key.display_labels();
-                missing.entry((label, name)).or_default().insert(
-                    strip_ci_workspace_prefix(&call.file_path.display().to_string()).to_string(),
-                );
+                let site =
+                    strip_ci_workspace_prefix(&call.file_path.display().to_string()).to_string();
+                if let Some(service) = call.service_id() {
+                    unpaired.calls.push(crate::pr_baseline::UnpairedCall {
+                        service: service.to_string(),
+                        key: call.key.canonical(),
+                        file: location_file(&site),
+                        method: label.clone(),
+                        path: name.clone(),
+                        sites: vec![site.clone()],
+                        source: call.resolution_source,
+                        held_open: false,
+                        held_by: Vec::new(),
+                        procedure: false,
+                    });
+                }
+                missing.entry((label, name)).or_default().insert(site);
                 continue;
             }
             // Producer repo ids (service_name ?? repo_name) of the rows this
@@ -3245,6 +3873,9 @@ impl Analyzer {
                 });
             }
         }
+        if no_producer {
+            return ((Vec::new(), Vec::new(), Vec::new()), unpaired);
+        }
 
         let mut findings: Vec<Finding> = missing
             .into_iter()
@@ -3261,6 +3892,24 @@ impl Analyzer {
         let mut seen_verified = HashSet::new();
         let mut seen_orphans = HashSet::new();
         for (index, endpoint) in producers.iter().enumerate() {
+            if !paired[index]
+                && let Some(service) = endpoint.service_id()
+            {
+                let (label, name) = endpoint.key.display_labels();
+                unpaired
+                    .receivers
+                    .push(crate::pr_baseline::UnpairedReceiver {
+                        service: service.to_string(),
+                        key: endpoint.key.canonical(),
+                        method: label,
+                        path: name,
+                        sites: vec![
+                            strip_ci_workspace_prefix(&endpoint.file_path.display().to_string())
+                                .to_string(),
+                        ],
+                        source: endpoint.resolution_source,
+                    });
+            }
             let first = if paired[index] {
                 seen_verified.insert(&endpoint.key)
             } else {
@@ -3283,7 +3932,7 @@ impl Analyzer {
         }
         sort_dedup_verified(&mut verified);
 
-        (findings, verified, cross_repo_matches)
+        ((findings, verified, cross_repo_matches), unpaired)
     }
 
     pub fn compute_full_paths_for_endpoint(
@@ -3360,48 +4009,13 @@ impl Analyzer {
         new_endpoints
     }
 
-    fn normalize_route_params(&self, route: &str) -> String {
-        // Replace all parameter placeholders with a consistent name.
-        ROUTE_PARAM_RE.replace_all(route, "{param}").to_string()
-    }
-
-    pub fn build_endpoint_router(&mut self) {
-        let mut router = matchit::Router::new();
-
-        // Use a HashMap to collect all endpoints by path before inserting into router
-        let mut path_to_endpoints: HashMap<String, Vec<(String, String)>> = HashMap::new();
-
-        for endpoint in &self.endpoints {
-            let Some((method, route)) = endpoint.key.as_http() else {
-                continue;
-            };
-            let normalized_route = self.normalize_route_params(route);
-
-            path_to_endpoints
-                .entry(normalized_route)
-                .or_default()
-                .push((route.to_string(), method.to_string()));
-        }
-
-        debug!("Unique endpoint paths: {}", path_to_endpoints.len());
-
-        // Now insert each unique path once, with a collection of route-method pairs
-        for (path, route_methods) in path_to_endpoints {
-            if let Err(e) = router.insert(&path, route_methods) {
-                warn!("Could not add route to router: {}", e);
-            }
-        }
-
-        self.endpoint_router = Some(router);
-    }
-
     pub fn get_results(&self) -> ApiAnalysisResult {
         // Framework-agnostic analysis using mount graph (required)
         let mount_graph = self.mount_graph.as_ref()
             .expect("Mount graph must be set before calling get_results(). This is a framework-agnostic requirement.");
 
-        let (matcher_findings, mut verified_endpoints, mut cross_repo_matches) =
-            self.analyze_matches_with_mount_graph(mount_graph);
+        let ((matcher_findings, mut verified_endpoints, mut cross_repo_matches), mut unpaired) =
+            self.http_matches(mount_graph);
         // Findings order mirrors the report: contract risks first (type
         // mismatches, then the matchers' method mismatches), then gaps, then
         // advisories.
@@ -3412,11 +4026,15 @@ impl Analyzer {
             crate::operation::Protocol::Websocket,
             crate::operation::Protocol::Pubsub,
         ] {
-            let (protocol_findings, protocol_verified, protocol_cross_repo_matches) =
-                self.analyze_exact_key_matches(protocol);
+            let (
+                (protocol_findings, protocol_verified, protocol_cross_repo_matches),
+                protocol_unpaired,
+            ) = self.exact_key_matches(protocol);
             findings.extend(protocol_findings);
             verified_endpoints.extend(protocol_verified);
             cross_repo_matches.extend(protocol_cross_repo_matches);
+            unpaired.calls.extend(protocol_unpaired.calls);
+            unpaired.receivers.extend(protocol_unpaired.receivers);
         }
         // Route-wins per (method, path) over the combined HTTP + non-HTTP set.
         sort_dedup_verified(&mut verified_endpoints);
@@ -3494,9 +4112,12 @@ impl Analyzer {
             // reads the peer blobs, which the analyzer does not hold.
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries,
             graphql_operations_indexed,
             cross_repo_matches,
+            unpaired_calls: unpaired.calls,
+            unpaired_producers: unpaired.receivers,
         }
     }
 
@@ -3624,7 +4245,8 @@ impl Analyzer {
                 crate::cloud_storage::ManifestTypeKind::Request => "request",
                 crate::cloud_storage::ManifestTypeKind::Response => "response",
             };
-            let display = crate::type_manifest::build_display_name(&entry.key, type_kind);
+            let display =
+                crate::type_manifest::build_display_name(&entry.key, entry.role, type_kind);
             map.insert(entry.type_alias.clone(), display);
         }
         map
@@ -3674,30 +4296,8 @@ impl Analyzer {
                 let location = format!("{}:{}", outcome.consumer_file, outcome.consumer_line);
                 let call_sites = vec![strip_ci_workspace_prefix(&location).to_string()];
                 // The edge is the producer rows plus the one consumer call
-                // this verdict was reached at. The consumer key is the stored
-                // (unstripped) location, matching how the data calls are keyed;
-                // `apply_pair_outcomes` reads a zero line as line 1, so this
-                // does too. It names the protocol and, for an exact-key
-                // protocol, the consumer service and the operation, so a row
-                // on the same line of another protocol, topic or repo is never
-                // the one read (carrick#1626).
-                let consumer_key: ConsumerRowKey = match exact_key_protocol(&method) {
-                    Some(protocol) => (
-                        protocol,
-                        outcome.consumer_service.clone(),
-                        normalize_compat_path(&outcome.identity),
-                        outcome.consumer_file.clone(),
-                        outcome.consumer_line.max(1),
-                    ),
-                    None => (
-                        crate::operation::Protocol::Http,
-                        String::new(),
-                        String::new(),
-                        outcome.consumer_file.clone(),
-                        outcome.consumer_line.max(1),
-                    ),
-                };
-                let consumer_row = consumer_rows.get(&consumer_key).copied();
+                // this verdict was reached at (see `consumer_row_of`).
+                let consumer_row = consumer_row_of(outcome, &consumer_rows);
                 // The consumer as a side of a name-scope pairing: the
                 // producer rows this verdict rests on are the ones it pairs
                 // with (carrick#1663), as the cloud folds a pair. A consumer
@@ -3712,26 +4312,7 @@ impl Analyzer {
                     &outcome.producer_service,
                     consumer,
                 );
-                let edge_source = match consumer_row {
-                    Some(row) => {
-                        let mut sources = self.producer_resolution_sources_for(
-                            &method,
-                            &path,
-                            &outcome.producer_service,
-                            consumer,
-                        );
-                        sources.push(row.source);
-                        crate::findings::EdgeSource::fold(sources)
-                    }
-                    // The verdict was reached at a consumer call this graph
-                    // holds no row for (a peer whose calls did not merge). A
-                    // pairing with a side the scan cannot see is not a fact,
-                    // so it is a candidate, as a model row would make it
-                    // (carrick#1735). Not the fold's silence: that is a row
-                    // the scan holds which states no source, and stays
-                    // unstated.
-                    None => Some(crate::findings::EdgeSource::Candidate),
-                };
+                let edge_source = self.edge_source_of(outcome, consumer_row);
                 let detail = outcome
                     .diagnostic
                     .clone()
@@ -3753,9 +4334,13 @@ impl Analyzer {
                     side_label(&outcome.producer_alias),
                     side_label(&outcome.consumer_alias),
                 );
+                // The finding carries the operation's display labels, as every
+                // other finding and the delta do (carrick#3090); the join form
+                // above stays on the outcome for the lookups.
+                let (display_method, display_path) = display_labels_for_pseudo(&method, &path);
                 Finding::type_mismatch(
-                    method,
-                    path,
+                    display_method,
+                    display_path,
                     None,
                     call_sites,
                     self.clean_type_string(&producer_label, &display_names),
@@ -3771,11 +4356,21 @@ impl Analyzer {
                 // finding carries it rather than leaving a reader to infer a
                 // direction from an alias name.
                 .with_direction(Some(outcome.type_kind))
+                // Its protocol (carrick#4770): a socket or pub/sub pair has no
+                // request or response half, so the local join needs it to say
+                // which side sends. An HTTP verb names no exact-key protocol.
+                .with_protocol(Some(
+                    exact_key_protocol(&outcome.pseudo_method)
+                        .unwrap_or(crate::operation::Protocol::Http),
+                ))
                 // The pairing, for the PR run's comparison with main
                 // (carrick-cloud#1369). Not `outcome.pair_key`: both of its
                 // aliases hash a site's line, so an edit above the call would
                 // read as a new pair.
                 .with_pair(Some(type_pair_key(outcome)))
+                // A break the PR's own schema diff proves (carrick#4670).
+                .with_decided_by_pr_diff(outcome.decided_by_pr_diff)
+                .with_model_decided(model_decided(outcome))
             })
             .collect()
     }
@@ -3798,7 +4393,8 @@ impl Analyzer {
         producer_service: &'a str,
         consumer: carrick_match::ScopedRow<'a>,
     ) -> impl Iterator<Item = &'a ApiEndpointDetails> + 'a {
-        let want = exact_key_protocol(pseudo_method).map(|_| normalize_compat_path(identity));
+        let want =
+            exact_key_protocol(pseudo_method).map(|_| carrick_match::route_identity(identity));
         self.endpoints.iter().filter(move |endpoint| {
             let Some(want) = want.as_deref() else {
                 return false;
@@ -3806,7 +4402,7 @@ impl Analyzer {
             endpoint.key.protocol() != crate::operation::Protocol::Http
                 && endpoint.service_id() == Some(producer_service)
                 && parse_producer_key(&endpoint.key.canonical()).is_some_and(|(method, path)| {
-                    method == pseudo_method && normalize_compat_path(&path) == want
+                    method == pseudo_method && carrick_match::route_identity(&path) == want
                 })
                 && carrick_match::names_pair(consumer, endpoint.scoped())
         })
@@ -3836,13 +4432,13 @@ impl Analyzer {
         let Some(mount_graph) = self.mount_graph.as_ref() else {
             return Default::default();
         };
-        let want = normalize_compat_path(path);
+        let want = carrick_match::route_identity(path);
         mount_graph
             .get_resolved_endpoints()
             .iter()
             .filter(|endpoint| {
                 carrick_match::method_matches(&endpoint.method, method)
-                    && normalize_compat_path(&endpoint.full_path) == want
+                    && carrick_match::route_identity(&endpoint.full_path) == want
             })
             .map(|endpoint| endpoint.provenance)
             .min()
@@ -3877,7 +4473,7 @@ impl Analyzer {
         let Some(mount_graph) = self.mount_graph.as_ref() else {
             return Vec::new();
         };
-        let want = normalize_compat_path(path);
+        let want = carrick_match::route_identity(path);
         mount_graph
             .get_resolved_endpoints()
             .iter()
@@ -3888,10 +4484,52 @@ impl Analyzer {
                 // deterministic route that happens to share its key.
                 endpoint.evidence == carrick_match::MatchEvidence::RouteDefinition
                     && carrick_match::method_matches(&endpoint.method, method)
-                    && normalize_compat_path(&endpoint.full_path) == want
+                    && carrick_match::route_identity(&endpoint.full_path) == want
             })
             .map(|endpoint| endpoint.resolution_source)
             .collect()
+    }
+
+    /// Which layer the rows behind one outcome's pairing come from: the
+    /// producer rows it pairs with and its consumer call, folded by
+    /// [`crate::findings::EdgeSource::fold`]. The one fold both the
+    /// `type_mismatch` finding and the stored verdict site read (plan B1,
+    /// cloud#1421), so the blob never states a source the finding does not.
+    fn edge_source_of(
+        &self,
+        outcome: &PairCheckOutcome,
+        consumer_row: Option<ConsumerRow<'_>>,
+    ) -> Option<crate::findings::EdgeSource> {
+        match consumer_row {
+            Some(row) => {
+                let consumer = carrick_match::ScopedRow {
+                    service: &outcome.consumer_service,
+                    name_scope: row.name_scope,
+                };
+                let mut sources = self.producer_resolution_sources_for(
+                    &outcome.pseudo_method,
+                    &outcome.identity,
+                    &outcome.producer_service,
+                    consumer,
+                );
+                sources.push(row.source);
+                // A side read at a place a model found is a stated type, as a
+                // model row is a stated row (R7).
+                if self.reads_model_place(outcome) || model_decided(outcome) {
+                    sources.push(Some(
+                        crate::agents::file_analyzer_agent::ResolutionSource::Model,
+                    ));
+                }
+                crate::findings::EdgeSource::fold(sources)
+            }
+            // The verdict was reached at a consumer call this graph holds no
+            // row for (a peer whose calls did not merge). A pairing with a
+            // side the scan cannot see is not a fact, so it is a candidate,
+            // as a model row would make it (carrick#1735). Not the fold's
+            // silence: that is a row the scan holds which states no source,
+            // and stays unstated.
+            None => Some(crate::findings::EdgeSource::Candidate),
+        }
     }
 
     /// Consumer call rows by call-site identity (`file`, `line`) — the same key
@@ -3937,7 +4575,7 @@ impl Analyzer {
                 (
                     protocol,
                     service.to_string(),
-                    normalize_compat_path(&identity),
+                    carrick_match::route_identity(&identity),
                     file,
                     line,
                 ),
@@ -4013,7 +4651,6 @@ impl Analyzer {
     /// Extract repository prefix from endpoint owner information
     /// Note: Currently unused but kept for future multi-repo scenarios where
     /// owner names might contain repo prefixes (format: "repo_prefix:name")
-    #[allow(dead_code)]
     pub fn extract_repo_prefix_from_owner(&self, owner: &Option<OwnerType>) -> String {
         if let Some(owner) = owner {
             match owner {
@@ -4038,6 +4675,123 @@ mod tests {
             text: Some(text.to_string()),
             display: "Endpoint_x_Response".to_string(),
         }
+    }
+
+    /// carrick#4774: the display map the mismatch detail is scrubbed with
+    /// names a message pair's two sides apart. A socket and a pub/sub pair
+    /// each get "sent payload" / "expected payload"; an HTTP pair keeps its
+    /// Response names.
+    #[test]
+    fn a_message_pair_detail_names_the_sent_and_the_expected_payload() {
+        use crate::cloud_storage::{
+            ManifestRole, ManifestTypeKind, ManifestTypeState, TypeEvidence, TypeManifestEntry,
+        };
+        use crate::operation::SocketDirection;
+        let entry = |key: OperationKey, role: ManifestRole, alias: &str| TypeManifestEntry {
+            key,
+            role,
+            type_kind: ManifestTypeKind::Response,
+            type_alias: alias.to_string(),
+            file_path: "src/a.ts".to_string(),
+            line_number: 1,
+            is_explicit: false,
+            type_state: ManifestTypeState::Unknown,
+            evidence: TypeEvidence {
+                file_path: "src/a.ts".to_string(),
+                span_start: None,
+                span_end: None,
+                expression_text: None,
+                expression_line: None,
+                line_number: 1,
+                infer_kind: crate::services::type_sidecar::InferKind::CallResult,
+                is_explicit: false,
+                type_state: ManifestTypeState::Unknown,
+                value_spans: Vec::new(),
+            },
+            resolved_definition: None,
+            expanded_definition: None,
+            primary_type_symbol: None,
+            defined_in: None,
+            any_provenance: Vec::new(),
+            unwidened_definition: None,
+            unwidened_out_of_budget: false,
+            response_modes: None,
+            stated_values: Default::default(),
+            graphql_root: None,
+            v1_before_demotion: None,
+            anchor_origin: None,
+        };
+        let socket = || OperationKey::Socket {
+            event: "orders:subscribe".to_string(),
+            direction: SocketDirection::ClientToServer,
+        };
+        let mut analyzer = Analyzer::new(Config::default());
+        analyzer.set_type_manifests(vec![
+            entry(socket(), ManifestRole::Consumer, "Endpoint_s1_Response"),
+            entry(socket(), ManifestRole::Producer, "Endpoint_s2_Response"),
+            entry(
+                OperationKey::pubsub("orders.shipped"),
+                ManifestRole::Consumer,
+                "Endpoint_p1_Response",
+            ),
+            entry(
+                OperationKey::pubsub("orders.shipped"),
+                ManifestRole::Producer,
+                "Endpoint_p2_Response",
+            ),
+            entry(
+                OperationKey::http("GET", "/api/orders"),
+                ManifestRole::Consumer,
+                "Endpoint_h1_Response",
+            ),
+            entry(
+                OperationKey::http("GET", "/api/orders"),
+                ManifestRole::Producer,
+                "Endpoint_h2_Response",
+            ),
+        ]);
+        let names = analyzer.build_display_name_map();
+        let detail = |a: &str, b: &str| {
+            analyzer.clean_error_message(
+                &format!("Type '{a}' is not assignable to type '{b}'."),
+                &names,
+            )
+        };
+        assert_eq!(
+            detail("Endpoint_s1_Response", "Endpoint_s2_Response"),
+            "orders:subscribe (client→server) → sent payload not assignable to \
+             orders:subscribe (client→server) → expected payload"
+        );
+        assert_eq!(
+            detail("Endpoint_p1_Response", "Endpoint_p2_Response"),
+            "orders.shipped (pub/sub) → sent payload not assignable to \
+             orders.shipped (pub/sub) → expected payload"
+        );
+        assert_eq!(
+            detail("Endpoint_h1_Response", "Endpoint_h2_Response"),
+            "GET /api/orders → Response not assignable to GET /api/orders → Response"
+        );
+    }
+
+    #[test]
+    fn a_dependency_conflict_lists_its_repos_in_one_order() {
+        let repo = |name: &str, version: &str| RepoPackageInfo {
+            repo_name: name.to_string(),
+            version: version.to_string(),
+            spec: format!("^{version}"),
+            source_path: PathBuf::from("package.json"),
+        };
+        let conflict = |repos| DependencyConflict {
+            package_name: "zod".to_string(),
+            repos,
+            severity: ConflictSeverity::Critical,
+        };
+        let one = conflict(vec![repo("orders", "4.0.0"), repo("storefront", "3.22.0")]);
+        let other = conflict(vec![repo("storefront", "3.22.0"), repo("orders", "4.0.0")]);
+        assert_eq!(
+            serde_json::to_value(dependency_conflict_finding(&one)).unwrap(),
+            serde_json::to_value(dependency_conflict_finding(&other)).unwrap()
+        );
     }
 
     /// Two sides anchored at one name print their type text, so the finding
@@ -4410,9 +5164,49 @@ mod tests {
         }
     }
 
+    /// oss1109 T1 (ruling R6): the route-shape question is asked of what
+    /// follows a row's stated base, so a base built by a call does not fail
+    /// it. The path after the base is still judged, a base holding a
+    /// fallback operator is still judged whole, and with no stated base
+    /// the target is judged whole, as before.
+    #[test]
+    fn a_stated_base_built_by_a_call_does_not_fail_the_route_shape() {
+        let base = |written: &str| crate::call_base::CallBaseResolution {
+            written: written.to_string(),
+            kind: crate::call_base::CallBaseKind::Injected,
+            env_var: None,
+            fallback: None,
+            fallback_is_loopback: false,
+            declared_optional: None,
+        };
+        let replaced = r#"${config.apiUrl.replace(/\/$/, "")}"#;
+        let target = format!("{replaced}/sessions/${{id}}");
+        assert!(!is_valid_route_shape(&target), "control: judged whole");
+        assert!(!is_valid_call_target(&target, None));
+        assert!(is_valid_call_target(&target, Some(&base(replaced))));
+        assert!(is_valid_call_target(
+            &format!("`{target}`"),
+            Some(&base(replaced))
+        ));
+
+        // The path after the base is judged as before.
+        let bad_path = format!(r#"{replaced}/sessions/${{a || "b"}}"#);
+        assert!(!is_valid_call_target(&bad_path, Some(&base(replaced))));
+        // A target that is its base alone states no route.
+        assert!(!is_valid_call_target(replaced, Some(&base(replaced))));
+        // A fallback in the base still has to reach the collapse pass.
+        let fallback = r#"${URL ?? "http://localhost:1"}"#;
+        assert!(!is_valid_call_target(
+            &format!("{fallback}/events"),
+            Some(&base(fallback))
+        ));
+        // A base the target does not open with changes nothing.
+        assert!(!is_valid_call_target(&target, Some(&base("${other}"))));
+    }
+
     /// Acceptance from carrick#399: feeding the run-29677844107 verbatim target
-    /// through the consumer-call path yields canonical `/audit/events` with
-    /// env-var base `AUDIT_WEBHOOK_URL` — byte-identical to the clean
+    /// through the consumer-call path yields canonical `/audit/events` —
+    /// byte-identical to the clean
     /// `${AUDIT_WEBHOOK_URL}/audit/events` rendering's key.
     #[test]
     fn normalized_fallback_target_produces_the_clean_canonical_key() {
@@ -4431,13 +5225,12 @@ mod tests {
         let normalized = normalize_env_fallback_target(verbatim).expect("collapses");
         assert!(is_valid_route_shape(&normalized));
         assert_eq!(
-            normalizer.consumer_call_path(&normalized),
-            normalizer.consumer_call_path(clean)
+            normalizer.consumer_call_path_read(&normalized),
+            normalizer.consumer_call_path_read(clean)
         );
-        assert_eq!(normalizer.consumer_call_path(&normalized), "/audit/events");
         assert_eq!(
-            Analyzer::extract_env_var_name(&normalized),
-            "AUDIT_WEBHOOK_URL"
+            normalizer.consumer_call_path_read(&normalized),
+            "/audit/events"
         );
     }
 
@@ -4638,101 +5431,11 @@ mod tests {
         assert_eq!(Analyzer::to_pascal_case(""), "");
     }
 
-    #[test]
-    fn test_extract_env_var_name() {
-        // ENV_VAR:NAME:/path format
-        assert_eq!(
-            Analyzer::extract_env_var_name("ENV_VAR:API_URL:/users"),
-            "API_URL"
-        );
-        assert_eq!(
-            Analyzer::extract_env_var_name("ENV_VAR:ORDER_SERVICE_URL:/orders"),
-            "ORDER_SERVICE_URL"
-        );
-
-        // ${process.env.VAR} format
-        assert_eq!(
-            Analyzer::extract_env_var_name("${process.env.SERVICE_URL}/orders"),
-            "SERVICE_URL"
-        );
-        assert_eq!(
-            Analyzer::extract_env_var_name("${process.env.API_BASE}/users/123"),
-            "API_BASE"
-        );
-
-        // ${VAR} format (without process.env)
-        assert_eq!(
-            Analyzer::extract_env_var_name("${BASE_URL}/orders"),
-            "BASE_URL"
-        );
-
-        // process.env.VAR without ${}
-        assert_eq!(
-            Analyzer::extract_env_var_name("process.env.MY_API_URL + \"/data\""),
-            "MY_API_URL"
-        );
-
-        // Unknown/fallback
-        assert_eq!(Analyzer::extract_env_var_name("unknown"), "UNKNOWN_API");
-        assert_eq!(Analyzer::extract_env_var_name("/users"), "UNKNOWN_API");
-    }
-
-    #[test]
-    fn test_is_env_var_base_url() {
-        // Should return true for env var base URLs
-        assert!(Analyzer::is_env_var_base_url("ENV_VAR:API_URL:/users"));
-        assert!(Analyzer::is_env_var_base_url(
-            "ENV_VAR:ORDER_SERVICE_URL:/orders"
-        ));
-        assert!(Analyzer::is_env_var_base_url(
-            "${process.env.API_URL}/users"
-        ));
-        assert!(Analyzer::is_env_var_base_url(
-            "${process.env.SERVICE_URL}/orders"
-        ));
-        assert!(Analyzer::is_env_var_base_url("${API_BASE_URL}/users"));
-        assert!(Analyzer::is_env_var_base_url("${ORDER_SERVICE}/orders"));
-        assert!(Analyzer::is_env_var_base_url(
-            "process.env.API_URL + \"/data\""
-        ));
-
-        // Should return false for path parameters (not base URL env vars)
-        assert!(!Analyzer::is_env_var_base_url("/users/${userId}"));
-        assert!(!Analyzer::is_env_var_base_url("/api/${version}/data"));
-        assert!(!Analyzer::is_env_var_base_url("/orders/${orderId}/items"));
-        assert!(!Analyzer::is_env_var_base_url("/users/:id"));
-        assert!(!Analyzer::is_env_var_base_url("/api/users"));
-
-        // Edge cases
-        assert!(!Analyzer::is_env_var_base_url("${userId}")); // whole-URL opaque var, no path to classify
-        // #378: a leading variable followed by a path is a base regardless of
-        // casing — it must be classified before the path may match anything.
-        assert!(Analyzer::is_env_var_base_url("${camelCase}/path"));
-        assert!(Analyzer::is_env_var_base_url("${authHost}/oauth/token"));
-        assert!(Analyzer::is_env_var_base_url("${API_V2}/users")); // UPPER_CASE with digit
-    }
     fn graphql_details(key: OperationKey, file: &str) -> ApiEndpointDetails {
         ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key,
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from(file),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         }
     }
 
@@ -5345,6 +6048,157 @@ mod tests {
         assert!(verified.is_empty());
     }
 
+    /// A consumer call whose key still carries an env-var base, with the base
+    /// the AST stated for it on the mount graph's row: `(call, graph row)`.
+    fn env_base_call(
+        key: &str,
+        written: &str,
+        env_var: &str,
+        file: &str,
+    ) -> (ApiEndpointDetails, crate::mount_graph::DataFetchingCall) {
+        let mut call = op_details_in_repo(OperationKey::http("GET", key), file, "repo");
+        call.repo_name = None;
+        let row = crate::mount_graph::DataFetchingCall {
+            procedure: None,
+            method: "GET".to_string(),
+            target_url: key.to_string(),
+            canonical_path: key.to_string(),
+            client: "fetch".to_string(),
+            file_location: file.to_string(),
+            call_kind: None,
+            repo_name: None,
+            service_name: None,
+            host: None,
+            line: None,
+            base: Some(crate::call_base::CallBaseResolution {
+                written: written.to_string(),
+                kind: crate::call_base::CallBaseKind::Env,
+                env_var: Some(env_var.to_string()),
+                fallback: None,
+                fallback_is_loopback: false,
+                declared_optional: None,
+            }),
+            consumers_not_resolved: None,
+            resolution_source: None,
+            dispatch: None,
+            role: None,
+            reaches_request: None,
+            library_semantics: Vec::new(),
+            own_route: false,
+            static_asset: None,
+            claim: None,
+        };
+        (call, row)
+    }
+
+    /// N14a: the variable an env-var finding names is the one the call's base
+    /// READS, not text cut from the key. `${config.apiUrl}` is a property that
+    /// holds `process.env.ORDERS_URL`; the old reading named it `apiUrl`.
+    #[test]
+    fn the_env_var_finding_names_the_variable_the_base_reads() {
+        let mut analyzer = Analyzer::new(Config::default());
+        let mut graph = MountGraph::new();
+        let (call, row) = env_base_call(
+            "${config.apiUrl}/orders",
+            "${config.apiUrl}",
+            "ORDERS_URL",
+            "src/client.ts:7",
+        );
+        analyzer.calls.push(call);
+        graph.data_calls.push(row);
+
+        let (findings, _verified, _edges) = analyzer.analyze_matches_with_mount_graph(&graph);
+
+        assert!(
+            findings.iter().any(|f| matches!(
+                f,
+                Finding::EnvVarCall { env_var, path, .. }
+                    if env_var == "ORDERS_URL" && path == "/orders"
+            )),
+            "the finding names the variable the base reads: {findings:?}"
+        );
+    }
+
+    /// N14a: a base the canonical key no longer carries (declared internal, so
+    /// the key is the bare path) is not an env-var call, whatever the base reads.
+    #[test]
+    fn a_stripped_base_is_not_an_env_var_call() {
+        let mut analyzer = Analyzer::new(Config::default());
+        let mut graph = MountGraph::new();
+        let (call, row) = env_base_call(
+            "/orders",
+            "${process.env.ORDERS_URL}",
+            "ORDERS_URL",
+            "src/client.ts:7",
+        );
+        analyzer.calls.push(call);
+        graph.data_calls.push(row);
+
+        let (findings, _verified, _edges) = analyzer.analyze_matches_with_mount_graph(&graph);
+
+        assert!(
+            !findings
+                .iter()
+                .any(|f| matches!(f, Finding::EnvVarCall { .. })),
+            "a stripped base reports no env-var call: {findings:?}"
+        );
+    }
+
+    /// N14a: a call whose key opens on an origin variable the call's row states
+    /// no base for is neither an env-var finding nor a missing endpoint.
+    #[test]
+    fn a_call_with_no_stated_base_reports_neither_env_var_nor_missing() {
+        let mut analyzer = Analyzer::new(Config::default());
+        let mut graph = MountGraph::new();
+        analyzer.calls.push(http_call(
+            "POST",
+            "${BILLING_API_URL}/usage/ingest",
+            "src/route.ts:12",
+        ));
+        graph.data_calls.push(data_call_in(
+            "POST",
+            "${BILLING_API_URL}/usage/ingest",
+            "src/route.ts:12",
+            "web",
+        ));
+
+        let (findings, _verified, _edges) = analyzer.analyze_matches_with_mount_graph(&graph);
+
+        assert!(
+            !findings.iter().any(|f| matches!(
+                f,
+                Finding::EnvVarCall { .. } | Finding::MissingEndpoint { .. }
+            )),
+            "no stated base, so nothing to report: {findings:?}"
+        );
+    }
+
+    /// N14a: a variable read in the PATH of a literal-host call is not the
+    /// call's base. The call names no variable; it is judged by its host like
+    /// any other literal-host call (an undeclared host is a gap, a declared
+    /// one is silent).
+    #[test]
+    fn a_variable_in_the_path_of_a_literal_host_call_names_no_env_var() {
+        let mut analyzer = Analyzer::new(Config::default());
+        let mut graph = MountGraph::new();
+        let route = "https://vendor.test/v1/projects/${PROJECT_ID}/models";
+        analyzer
+            .calls
+            .push(http_call("POST", route, "src/client.ts:9"));
+        let mut row = data_call_in("POST", route, "src/client.ts:9", "web");
+        row.host = Some("vendor.test".to_string());
+        graph.data_calls.push(row);
+
+        let (findings, _verified, _edges) = analyzer.analyze_matches_with_mount_graph(&graph);
+
+        assert!(
+            !findings
+                .iter()
+                .any(|f| matches!(f, Finding::EnvVarCall { .. })),
+            "a path variable is not a base: {findings:?}"
+        );
+    }
+
     #[test]
     fn test_analyze_matches_with_mount_graph_env_vars() {
         // Setup config with internal env vars
@@ -5353,108 +6207,31 @@ mod tests {
             ..Config::default()
         };
 
-        // Create analyzer with dummy source map (not used for this analysis)
         let mut analyzer = Analyzer::new(config);
+        let mut mount_graph = MountGraph::new();
 
-        // Add calls that use env vars
-        // 1. Valid internal call (should match if endpoint exists, or report missing)
-        analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
-            key: OperationKey::http("GET", "ENV_VAR:API_URL:/users"),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
-            file_path: PathBuf::from("test.ts"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
-        });
-
-        // 2. Unclassified env var (not in internal/external list)
-        analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
-            key: OperationKey::http("GET", "ENV_VAR:UNKNOWN_VAR:/posts"),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
-            file_path: PathBuf::from("test.ts"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
-        });
-
-        // 3. Process.env pattern (should be detected as env var)
-        analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
-            key: OperationKey::http("GET", "${process.env.OTHER_VAR}/comments"),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
-            file_path: PathBuf::from("test.ts"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
-        });
+        // 1. Valid internal call (should match if endpoint exists, or report
+        // missing): its base was declared, so the key is the bare path.
+        // 2. Unclassified env var (not in internal/external list).
+        // 3. Process.env pattern (detected as an env var by its stated base).
+        for (key, written, env_var) in [
+            ("/users", "${process.env.API_URL}", "API_URL"),
+            ("${UNKNOWN_VAR}/posts", "${UNKNOWN_VAR}", "UNKNOWN_VAR"),
+            (
+                "${process.env.OTHER_VAR}/comments",
+                "${process.env.OTHER_VAR}",
+                "OTHER_VAR",
+            ),
+        ] {
+            let (call, row) = env_base_call(key, written, env_var, "test.ts");
+            analyzer.calls.push(call);
+            mount_graph.data_calls.push(row);
+        }
 
         // 4. Raw code pattern with UPPERCASE var (common in legacy code)
-        // e.g. LEGACY_API_URL + "/users"
-        analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
-            key: OperationKey::http("GET", "LEGACY_API_URL + \"/users\""),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
-            file_path: PathBuf::from("test.ts"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
-        });
-
-        let mount_graph = MountGraph::new(); // Empty graph
+        // e.g. LEGACY_API_URL + "/users": no base was stated for it.
+        let (call, _) = env_base_call("LEGACY_API_URL + \"/users\"", "", "", "test.ts");
+        analyzer.calls.push(call);
 
         // Run analysis
         let (findings, _verified, _cross_repo_matches) =
@@ -5507,36 +6284,18 @@ mod tests {
             ..Config::default()
         };
         let mut analyzer = Analyzer::new(config);
-        for route in [
-            "ENV_VAR:BILLING_API:/invoices",
-            "ENV_VAR:UNKNOWN_API:/posts",
+        let mut graph = MountGraph::new();
+        for (route, written, env_var) in [
+            ("${BILLING_API}/invoices", "${BILLING_API}", "BILLING_API"),
+            ("${UNKNOWN_API}/posts", "${UNKNOWN_API}", "UNKNOWN_API"),
         ] {
-            analyzer.calls.push(ApiEndpointDetails {
-                view_module: false,
-                owner: None,
-                key: OperationKey::http("GET", route),
-                params: vec![],
-                request_body: None,
-                response_body: None,
-                handler_name: None,
-                request_type: None,
-                response_type: None,
-                file_path: PathBuf::from("src/client.ts"),
-                repo_name: None,
-                service_name: None,
-                provenance: Default::default(),
-                resolution_source: None,
-                dispatch: None,
-                schema_binding: None,
-                handler_span: None,
-                name_scope: None,
-                library_semantics: Vec::new(),
-                inference: None,
-            });
+            let (call, row) = env_base_call(route, written, env_var, "src/client.ts:3");
+            analyzer.calls.push(call);
+            graph.data_calls.push(row);
         }
 
         let (findings, verified, cross_repo_matches) =
-            analyzer.analyze_matches_with_mount_graph(&MountGraph::new());
+            analyzer.analyze_matches_with_mount_graph(&graph);
 
         assert!(
             !findings.iter().any(|f| matches!(
@@ -5566,14 +6325,15 @@ mod tests {
         assert!(cross_repo_matches.is_empty());
     }
 
-    /// The `externalDomains` half of the same rule: a literal absolute URL to a
-    /// declared host reaches matching with its origin intact (see
+    /// The `externalDomains` half of the same rule, and the undeclared half
+    /// (carrick-cloud#656, carrick#3468): a literal absolute URL to a host
+    /// that is not declared internal is a third party, declared external or
+    /// not. It reaches matching with its origin intact (see
     /// `UrlNormalizer::consumer_call_path`) and is excluded — no missing
     /// endpoint, no cross-repo edge. Had the origin been stripped to
-    /// `/v1/charges`, the declaration would be invisible here and the call
-    /// would report as a gap in the service graph.
+    /// `/v1/charges`, the call would report as a gap in the service graph.
     #[test]
-    fn external_domain_calls_stay_excluded_and_silent() {
+    fn literal_hosts_not_declared_internal_stay_excluded_and_silent() {
         let config = Config {
             external_domains: ["https://api.vendor.test".to_string()]
                 .into_iter()
@@ -5586,26 +6346,9 @@ mod tests {
             "https://undeclared.test/v1/orders",
         ] {
             analyzer.calls.push(ApiEndpointDetails {
-                view_module: false,
-                owner: None,
                 key: OperationKey::http("GET", route),
-                params: vec![],
-                request_body: None,
-                response_body: None,
-                handler_name: None,
-                request_type: None,
-                response_type: None,
                 file_path: PathBuf::from("src/client.ts"),
-                repo_name: None,
-                service_name: None,
-                provenance: Default::default(),
-                resolution_source: None,
-                dispatch: None,
-                schema_binding: None,
-                handler_span: None,
-                name_scope: None,
-                library_semantics: Vec::new(),
-                inference: None,
+                ..Default::default()
             });
         }
 
@@ -5619,14 +6362,108 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            missing,
-            vec!["/v1/orders"],
-            "only the UNDECLARED host reports a gap: {:?}",
+        assert!(
+            missing.is_empty(),
+            "neither the declared nor the undeclared host reports a gap: {:?}",
             findings
         );
         assert!(verified.is_empty());
         assert!(cross_repo_matches.is_empty());
+    }
+
+    /// A call-site fixture for the host tests below.
+    fn host_test_call(method: &str, url: &str) -> ApiEndpointDetails {
+        ApiEndpointDetails {
+            key: OperationKey::http(method, url),
+            file_path: PathBuf::from("src/client.ts"),
+            ..Default::default()
+        }
+    }
+
+    fn host_test_route(method: &str, path: &str) -> crate::mount_graph::ResolvedEndpoint {
+        crate::mount_graph::ResolvedEndpoint {
+            declared_at: None,
+            procedure: None,
+            view_module: false,
+            method: method.to_string(),
+            path: path.to_string(),
+            full_path: path.to_string(),
+            handler: None,
+            owner: "app".to_string(),
+            file_location: "server.ts:10".to_string(),
+            middleware_chain: vec![],
+            repo_name: Some("api".to_string()),
+            service_name: None,
+            provenance: Default::default(),
+            evidence: carrick_match::MatchEvidence::RouteDefinition,
+            resolution_source: None,
+            dispatch: None,
+            handler_span: None,
+            handler_file: None,
+            address: None,
+        }
+    }
+
+    /// A host nobody declares internal is neither a pair nor a wrong verb
+    /// (carrick#3468): a vendor's root URL does not meet our `GET /`, and its
+    /// `/v1/send` does not meet our `POST /v1/send`.
+    #[test]
+    fn an_undeclared_host_is_neither_a_pair_nor_a_wrong_verb() {
+        let mut analyzer = Analyzer::new(Config::default());
+        analyzer
+            .calls
+            .push(host_test_call("POST", "https://api.vendor.test"));
+        analyzer
+            .calls
+            .push(host_test_call("POST", "https://api.vendor.test/v1/send"));
+        let mut graph = MountGraph::new();
+        graph.endpoints.push(host_test_route("GET", "/"));
+        graph.endpoints.push(host_test_route("POST", "/v1/send"));
+
+        let (findings, verified, edges) = analyzer.analyze_matches_with_mount_graph(&graph);
+
+        assert!(
+            !findings.iter().any(|f| matches!(
+                f,
+                Finding::MethodMismatch { .. } | Finding::MissingEndpoint { .. }
+            )),
+            "an outside host reported: {findings:?}"
+        );
+        assert!(verified.is_empty(), "paired: {verified:?}");
+        assert!(edges.is_empty());
+    }
+
+    /// The must-not-change guard at unit level: a host the merged config
+    /// declares internal (and its subdomains) still pairs by its path.
+    #[test]
+    fn a_host_the_merged_config_declares_internal_pairs_by_path() {
+        let config = Config {
+            internal_domains: ["https://api.ledger.test".to_string()]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let mut graph = MountGraph::new();
+        graph.endpoints.push(host_test_route("POST", "/jobs/run"));
+
+        // One call per analysis: `verified` dedups by method and path.
+        for url in [
+            "https://api.ledger.test/jobs/run",
+            "https://eu.api.ledger.test/jobs/run",
+        ] {
+            let mut analyzer = Analyzer::new(config.clone());
+            analyzer.calls.push(host_test_call("POST", url));
+
+            let (findings, verified, _edges) = analyzer.analyze_matches_with_mount_graph(&graph);
+
+            assert!(
+                !findings
+                    .iter()
+                    .any(|f| matches!(f, Finding::MissingEndpoint { .. })),
+                "{url} went unpaired: {findings:?}"
+            );
+            assert_eq!(verified.len(), 1, "{url} pairs: {verified:?}");
+        }
     }
 
     /// A consumer call whose path exists in the index under a different verb
@@ -5639,45 +6476,21 @@ mod tests {
         let mut analyzer = Analyzer::new(Config::default());
 
         analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http("GET", "/api/orders"),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from("client.ts:12"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         });
 
         let mut mount_graph = MountGraph::new();
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/api/orders".to_string(),
             full_path: "/api/orders".to_string(),
-            handler: None,
             owner: "app".to_string(),
             file_location: "server.ts:10".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("api".to_string()),
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         let (findings, verified, _edges) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
@@ -5734,47 +6547,26 @@ mod tests {
         for (consumer_source, producer_source, expected) in cases {
             let mut analyzer = Analyzer::new(Config::default());
             analyzer.calls.push(ApiEndpointDetails {
-                view_module: false,
-                owner: None,
                 key: OperationKey::http("GET", "/api/orders"),
-                params: vec![],
-                request_body: None,
-                response_body: None,
-                handler_name: None,
-                request_type: None,
-                response_type: None,
                 file_path: PathBuf::from("client.ts:12"),
-                repo_name: None,
-                service_name: None,
-                provenance: Default::default(),
                 resolution_source: consumer_source,
-                dispatch: None,
-                schema_binding: None,
-                handler_span: None,
-                name_scope: None,
-                library_semantics: Vec::new(),
-                inference: None,
+                ..Default::default()
             });
 
             let mut mount_graph = MountGraph::new();
             mount_graph.endpoints.push(ResolvedEndpoint {
-                view_module: false,
                 method: "POST".to_string(),
                 path: "/api/orders".to_string(),
                 full_path: "/api/orders".to_string(),
-                handler: None,
                 owner: "app".to_string(),
                 file_location: "server.ts:10".to_string(),
-                middleware_chain: vec![],
                 repo_name: Some("api".to_string()),
-                service_name: None,
-                provenance: Default::default(),
                 evidence: carrick_match::MatchEvidence::RouteDefinition,
                 resolution_source: producer_source,
-                dispatch: None,
-                handler_span: None,
+                ..Default::default()
             });
             mount_graph.data_calls.push(DataFetchingCall {
+                procedure: None,
                 method: "GET".to_string(),
                 target_url: "/api/orders".to_string(),
                 canonical_path: "/api/orders".to_string(),
@@ -5793,6 +6585,8 @@ mod tests {
                 reaches_request: None,
                 library_semantics: Vec::new(),
                 own_route: false,
+                static_asset: None,
+                claim: None,
             });
 
             let (findings, _verified, _edges) =
@@ -5849,6 +6643,7 @@ mod tests {
             });
             for location in held {
                 mount_graph.data_calls.push(DataFetchingCall {
+                    procedure: None,
                     method: "GET".to_string(),
                     target_url: "/api/orders".to_string(),
                     canonical_path: "/api/orders".to_string(),
@@ -5867,6 +6662,8 @@ mod tests {
                     reaches_request: None,
                     library_semantics: Vec::new(),
                     own_route: false,
+                    static_asset: None,
+                    claim: None,
                 });
             }
 
@@ -5893,26 +6690,11 @@ mod tests {
         resolution_source: Option<crate::agents::file_analyzer_agent::ResolutionSource>,
     ) -> ApiEndpointDetails {
         ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key,
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from(file_path),
-            repo_name: None,
             service_name: Some(service.to_string()),
-            provenance: Default::default(),
             resolution_source,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         }
     }
 
@@ -6004,6 +6786,78 @@ mod tests {
         }
     }
 
+    /// Plan B1 (cloud#1421): the edge source each stored verdict site carries
+    /// is the fold the site's `type_mismatch` finding carries, computed by
+    /// the one function, and it is filed for a site whose check agreed too
+    /// (no finding there, but the site is still stored).
+    #[test]
+    fn the_stored_site_source_is_the_findings_fold() {
+        use crate::agents::file_analyzer_agent::ResolutionSource::{LibraryClaim, Model};
+        use crate::findings::EdgeSource;
+
+        let topic = || OperationKey::pubsub("orders.created");
+        // (producer source, consumer source, consumer row held) -> expected
+        let cases = [
+            (
+                Some(LibraryClaim),
+                Some(LibraryClaim),
+                true,
+                Some(EdgeSource::Fact),
+            ),
+            (
+                Some(Model),
+                Some(LibraryClaim),
+                true,
+                Some(EdgeSource::Candidate),
+            ),
+            (None, None, true, None),
+            (
+                Some(LibraryClaim),
+                Some(LibraryClaim),
+                false,
+                Some(EdgeSource::Candidate),
+            ),
+        ];
+        for bucket in [VerdictBucket::Incompatible, VerdictBucket::Compatible] {
+            for (producer_source, consumer_source, held, expected) in cases {
+                let filed = outcome(
+                    "PUBSUB",
+                    "orders.created",
+                    "web/src/client.ts:9",
+                    bucket,
+                    Some("Type 'A' is not assignable to type 'B'"),
+                );
+                let mut analyzer = analyzer_with_outcomes(vec![filed.clone()]);
+                analyzer.endpoints.push(protocol_row(
+                    topic(),
+                    "orders-svc/src/server.ts:5",
+                    "producer-svc",
+                    producer_source,
+                ));
+                if held {
+                    analyzer.calls.push(protocol_row(
+                        topic(),
+                        "web/src/client.ts:9",
+                        "consumer-svc",
+                        consumer_source,
+                    ));
+                }
+                let stored = analyzer
+                    .pair_directions_with_sources()
+                    .edge_sources
+                    .get(&verdict_key_of_outcome(&filed))
+                    .copied()
+                    .flatten();
+                let case =
+                    format!("{bucket:?}: {producer_source:?} + {consumer_source:?}, held {held}");
+                assert_eq!(stored, expected, "{case}");
+                if bucket == VerdictBucket::Incompatible {
+                    assert_eq!(type_mismatch_sources(&analyzer), vec![stored], "{case}");
+                }
+            }
+        }
+    }
+
     /// The consumer row behind a verdict is looked up by its protocol as well
     /// as its `file:line`: an HTTP call and a pub/sub publish written on one
     /// line are two rows, and neither may lend the other its source.
@@ -6047,23 +6901,18 @@ mod tests {
         // The HTTP request on the same line is a fact, and so is its route.
         let mut mount_graph = MountGraph::new();
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/api/orders".to_string(),
             full_path: "/api/orders".to_string(),
-            handler: None,
             owner: "app".to_string(),
             file_location: "orders-svc/src/routes.ts:10".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("orders-svc".to_string()),
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
             resolution_source: Some(FileBasedRoute),
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         mount_graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "/api/orders".to_string(),
             canonical_path: "/api/orders".to_string(),
@@ -6082,6 +6931,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
         analyzer.mount_graph = Some(mount_graph);
 
@@ -6130,25 +6981,20 @@ mod tests {
         ));
         let mut mount_graph = MountGraph::new();
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/api/orders".to_string(),
             full_path: "/api/orders".to_string(),
-            handler: None,
             owner: "app".to_string(),
             file_location: "orders-svc/src/routes.ts:10".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("orders-svc".to_string()),
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
             resolution_source: Some(FileBasedRoute),
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         // The one call row the scan holds in that file is on another line,
         // and there is no pub/sub call row at all.
         mount_graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "/api/orders".to_string(),
             canonical_path: "/api/orders".to_string(),
@@ -6167,6 +7013,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
         analyzer.mount_graph = Some(mount_graph);
 
@@ -6400,6 +7248,299 @@ mod tests {
         assert_eq!(*producer_provenance, EndpointProvenance::Mock);
     }
 
+    /// PJ-S2 test 6: a mismatch a model's answer decided is a `type_mismatch`
+    /// finding graded candidate and unresolved, here and on the stored
+    /// direction; one the model only agreed with stays the compiler's fact.
+    #[test]
+    fn a_model_decided_mismatch_is_a_candidate_and_an_agreed_one_a_fact() {
+        use crate::agents::file_analyzer_agent::ResolutionSource::LibraryClaim;
+        use crate::engine::type_compat_v2::pair_judge::{
+            CompilerVerdict, Effect, PairAnswer, PairJudgement,
+        };
+        use crate::findings::{EdgeSource, VerdictState};
+
+        let topic = || serde_json::json!({ "protocol": "pubsub", "topic": "jobs.done" });
+        let null = serde_json::json!({ "scope": "global", "namespace": null });
+        let with_rows = |outcome: PairCheckOutcome| {
+            let mut analyzer = analyzer_with_outcomes(vec![outcome]);
+            let mut topic_row =
+                peer_row(topic(), "src/subscribe.ts:7", "producer-svc", Some(&null));
+            topic_row.resolution_source = Some(LibraryClaim);
+            analyzer.endpoints.push(topic_row);
+            let mut call = peer_row(topic(), "src/client.ts:9", "consumer-svc", Some(&null));
+            call.resolution_source = Some(LibraryClaim);
+            analyzer.calls.push(call);
+            analyzer
+        };
+        let judged = |effect: Effect, resolved: bool| {
+            let mut row = outcome(
+                "PUBSUB",
+                "jobs.done",
+                "src/client.ts:9",
+                VerdictBucket::Incompatible,
+                Some("the model's sentence"),
+            );
+            row.resolved = resolved;
+            row.unresolved_reason = (!resolved).then(|| "unsure".to_string());
+            row.judgement = Some(PairJudgement {
+                answer: PairAnswer::Incompatible,
+                reason: "raw text".to_string(),
+                effect,
+                fresh: true,
+                compiler: CompilerVerdict {
+                    bucket: VerdictBucket::Unverifiable,
+                    gate: None,
+                    diagnostic: None,
+                    resolved: false,
+                    unresolved_reason: None,
+                    notes: Vec::new(),
+                    consumer_reads: Vec::new(),
+                },
+            });
+            row
+        };
+        let finding = |analyzer: &Analyzer| match analyzer.get_type_mismatch_findings().as_slice() {
+            [
+                Finding::TypeMismatch {
+                    edge_source,
+                    verdict_state,
+                    ..
+                },
+            ] => (*edge_source, *verdict_state),
+            other => panic!("expected one TypeMismatch finding, got {other:?}"),
+        };
+        let stored = |analyzer: &Analyzer| {
+            analyzer
+                .pair_directions_with_sources()
+                .edge_sources
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+
+        let decided = with_rows(judged(Effect::Decided, false));
+        assert_eq!(
+            finding(&decided),
+            (Some(EdgeSource::Candidate), Some(VerdictState::Unresolved))
+        );
+        assert_eq!(stored(&decided), vec![Some(EdgeSource::Candidate)]);
+
+        let agreed = with_rows(judged(Effect::Agreed, true));
+        assert_eq!(
+            finding(&agreed),
+            (Some(EdgeSource::Fact), Some(VerdictState::Resolved))
+        );
+        assert_eq!(stored(&agreed), vec![Some(EdgeSource::Fact)]);
+    }
+
+    /// PJ-S3: an edge's verdict is what the compiler proved. A pair a model
+    /// decided is compatible only on the model's word (`resolved` false), so
+    /// the edge, and the Verified table that reads it, says "reached, not
+    /// verified" and never "compiler-compared".
+    #[test]
+    fn an_edge_a_model_decided_compatible_is_not_compiler_compared() {
+        use crate::engine::type_compat_v2::pair_judge::{
+            CompilerVerdict, Effect, PairAnswer, PairJudgement,
+        };
+        let mut judged = outcome(
+            "GET",
+            "/widgets",
+            PAYMENTS_CONSUMER_LOC,
+            VerdictBucket::Compatible,
+            None,
+        );
+        judged.judgement = Some(PairJudgement {
+            answer: PairAnswer::Compatible,
+            reason: "raw".to_string(),
+            effect: Effect::Decided,
+            fresh: true,
+            compiler: CompilerVerdict {
+                bucket: VerdictBucket::Unverifiable,
+                gate: None,
+                diagnostic: None,
+                resolved: false,
+                unresolved_reason: None,
+                notes: Vec::new(),
+                consumer_reads: Vec::new(),
+            },
+        });
+        let mut matches = vec![edge("http|GET|/widgets")];
+        apply_pair_outcomes(std::slice::from_ref(&judged), &mut matches);
+        assert_eq!(matches[0].type_verdict, Some(TypeVerdict::Unverifiable));
+        assert_eq!(matches[0].type_compatible, None);
+
+        // The model only agreeing with a compiler's compatible changes nothing.
+        let mut agreed = judged;
+        agreed.judgement.as_mut().unwrap().effect = Effect::Agreed;
+        let mut matches = vec![edge("http|GET|/widgets")];
+        apply_pair_outcomes(std::slice::from_ref(&agreed), &mut matches);
+        assert_eq!(matches[0].type_verdict, Some(TypeVerdict::Compatible));
+    }
+
+    /// PJ-S3: main's recomputed answer says which sites a model decided, so
+    /// the PR comparison can tell main's guess from main's proof.
+    #[test]
+    fn type_sites_name_the_sites_a_model_decided() {
+        use crate::engine::type_compat_v2::pair_judge::{
+            CompilerVerdict, Effect, PairAnswer, PairJudgement,
+        };
+        let judged = |effect: Effect| {
+            let mut row = outcome(
+                "GET",
+                "/widgets",
+                "src/client.ts:9",
+                VerdictBucket::Incompatible,
+                Some("sentence"),
+            );
+            row.judgement = Some(PairJudgement {
+                answer: PairAnswer::Incompatible,
+                reason: "raw".to_string(),
+                effect,
+                fresh: true,
+                compiler: CompilerVerdict {
+                    bucket: VerdictBucket::Unverifiable,
+                    gate: None,
+                    diagnostic: None,
+                    resolved: false,
+                    unresolved_reason: None,
+                    notes: Vec::new(),
+                    consumer_reads: Vec::new(),
+                },
+            });
+            row
+        };
+        let decided = |effect: Effect| {
+            let sites = analyzer_with_outcomes(vec![judged(effect)]).type_sites();
+            assert_eq!(sites.len(), 1);
+            sites[0].model_decided
+        };
+        assert!(decided(Effect::Decided));
+        assert!(!decided(Effect::Agreed));
+        let plain = analyzer_with_outcomes(vec![outcome(
+            "GET",
+            "/widgets",
+            "src/client.ts:9",
+            VerdictBucket::Incompatible,
+            None,
+        )]);
+        assert!(!plain.type_sites()[0].model_decided);
+    }
+
+    /// Model-built index T3 (R7): a mismatch on a pair whose side was read at
+    /// a place a model found is a stated finding, `candidate`, whatever the
+    /// rows' sources, here and in every surface that reads the pair's
+    /// direction; a peer's side is marked by its own blob's manifest.
+    #[test]
+    fn a_type_mismatch_on_a_side_read_at_a_model_place_is_a_candidate() {
+        use crate::agents::file_analyzer_agent::ResolutionSource::LibraryClaim;
+        use crate::cloud_storage::ManifestAnchorOrigin;
+        use crate::findings::EdgeSource;
+
+        let topic = || serde_json::json!({ "protocol": "pubsub", "topic": "jobs.done" });
+        let null = serde_json::json!({ "scope": "global", "namespace": null });
+        let fact_rows = |analyzer: &mut Analyzer| {
+            let mut topic_row =
+                peer_row(topic(), "src/subscribe.ts:7", "producer-svc", Some(&null));
+            topic_row.resolution_source = Some(LibraryClaim);
+            analyzer.endpoints.push(topic_row);
+            let mut call = peer_row(topic(), "src/client.ts:9", "consumer-svc", Some(&null));
+            call.resolution_source = Some(LibraryClaim);
+            analyzer.calls.push(call);
+        };
+        let mismatch = || {
+            let mut judged = outcome(
+                "PUBSUB",
+                "jobs.done",
+                "src/client.ts:9",
+                VerdictBucket::Incompatible,
+                None,
+            );
+            judged.resolved = true;
+            judged
+        };
+        let entry = |alias: &str, placed: bool| -> crate::cloud_storage::TypeManifestEntry {
+            let mut entry: crate::cloud_storage::TypeManifestEntry =
+                serde_json::from_value(serde_json::json!({
+                    "protocol": "pubsub", "topic": "jobs.done",
+                    "role": "producer", "type_kind": "request", "type_alias": alias,
+                    "file_path": "src/subscribe.ts", "line_number": 7, "is_explicit": false,
+                    "type_state": "implicit",
+                    "evidence": {
+                        "file_path": "src/subscribe.ts", "span_start": null, "span_end": null,
+                        "line_number": 7, "infer_kind": "expression", "is_explicit": false,
+                        "type_state": "implicit"
+                    }
+                }))
+                .expect("an entry reads");
+            entry.anchor_origin = placed.then_some(ManifestAnchorOrigin::ModelPlace);
+            entry
+        };
+        let edge = |analyzer: &Analyzer| {
+            let findings = analyzer.get_type_mismatch_findings();
+            match findings.as_slice() {
+                [Finding::TypeMismatch { edge_source, .. }] => *edge_source,
+                other => panic!("expected one TypeMismatch finding, got {other:?}"),
+            }
+        };
+
+        // The services whose own blob holds each entry.
+        let blob = |service: &str, entries: Vec<crate::cloud_storage::TypeManifestEntry>| {
+            let mut blob: crate::cloud_storage::CloudRepoData =
+                serde_json::from_value(serde_json::json!({
+                    "repo_name": "shop", "service_name": service, "endpoints": [],
+                    "calls": [], "mounts": [], "apps": {}, "imported_handlers": [],
+                    "function_definitions": {}, "config_json": null, "package_json": null,
+                    "packages": null, "last_updated": "2026-12-14T00:00:00Z",
+                    "commit_hash": "abc"
+                }))
+                .expect("a minimal blob reads");
+            blob.type_manifest = Some(entries);
+            blob
+        };
+        let judged = |analyzer: &Analyzer| -> (bool, bool) {
+            let sites = analyzer.type_sites();
+            (sites[0].incompatible, sites[0].resolved)
+        };
+
+        // Control: the same pair with no model place is a fact, and main's
+        // copy counts it as judged.
+        let mut analyzer = analyzer_with_outcomes(vec![mismatch()]);
+        fact_rows(&mut analyzer);
+        analyzer
+            .set_model_placed_sides(&[blob("producer-svc", vec![entry("Producer_Alias", false)])]);
+        assert_eq!(edge(&analyzer), Some(EdgeSource::Fact));
+        assert_eq!(judged(&analyzer), (true, true));
+
+        // The same alias marked in another service's blob names another side.
+        let mut analyzer = analyzer_with_outcomes(vec![mismatch()]);
+        fact_rows(&mut analyzer);
+        analyzer
+            .set_model_placed_sides(&[blob("elsewhere-svc", vec![entry("Producer_Alias", true)])]);
+        assert_eq!(edge(&analyzer), Some(EdgeSource::Fact));
+
+        for (service, placed) in [
+            ("producer-svc", "Producer_Alias"),
+            ("consumer-svc", "Consumer_Alias"),
+        ] {
+            let mut analyzer = analyzer_with_outcomes(vec![mismatch()]);
+            fact_rows(&mut analyzer);
+            analyzer.set_model_placed_sides(&[blob(service, vec![entry(placed, true)])]);
+            assert_eq!(edge(&analyzer), Some(EdgeSource::Candidate), "{placed}");
+            let directions = analyzer.pair_directions_with_sources();
+            assert!(
+                directions
+                    .edge_sources
+                    .values()
+                    .all(|source| *source == Some(EdgeSource::Candidate)),
+                "{placed}: {:?}",
+                directions.edge_sources
+            );
+            // As main's copy, a stated verdict is no judgement: it never makes
+            // a pull request's finding read as already on main, nor as new.
+            assert_eq!(judged(&analyzer), (false, false), "{placed}");
+        }
+    }
+
     #[test]
     fn a_non_http_type_mismatch_folds_only_the_named_services_rows() {
         use crate::agents::file_analyzer_agent::ResolutionSource::Model;
@@ -6486,26 +7627,10 @@ mod tests {
 
         let mut analyzer = Analyzer::new(Config::default());
         analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http("GET", "/api/orders"),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from("client.ts:12"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             resolution_source: Some(ResolutionSource::ImportedMember),
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         });
 
         let mut mount_graph = MountGraph::new();
@@ -6520,24 +7645,19 @@ mod tests {
             ),
         ] {
             mount_graph.endpoints.push(ResolvedEndpoint {
-                view_module: false,
                 method: "POST".to_string(),
                 path: "/api/orders".to_string(),
                 full_path: "/api/orders".to_string(),
-                handler: None,
                 owner: "app".to_string(),
                 file_location: "server.ts:10".to_string(),
-                middleware_chain: vec![],
                 repo_name: Some("api".to_string()),
-                service_name: None,
-                provenance: Default::default(),
                 evidence,
                 resolution_source: source,
-                dispatch: None,
-                handler_span: None,
+                ..Default::default()
             });
         }
         mount_graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "GET".to_string(),
             target_url: "/api/orders".to_string(),
             canonical_path: "/api/orders".to_string(),
@@ -6556,6 +7676,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
 
         let (findings, _verified, _edges) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
@@ -6584,17 +7706,11 @@ mod tests {
                 method: "GET".to_string(),
                 path: path.to_string(),
                 full_path: path.to_string(),
-                handler: None,
                 owner: "app".to_string(),
                 file_location: format!("app{path}/route.tsx:1"),
-                middleware_chain: vec![],
                 repo_name: Some("web".to_string()),
-                service_name: None,
-                provenance: Default::default(),
                 evidence: carrick_match::MatchEvidence::RouteDefinition,
-                resolution_source: None,
-                dispatch: None,
-                handler_span: None,
+                ..Default::default()
             });
         }
 
@@ -6643,26 +7759,11 @@ mod tests {
         let mut analyzer = Analyzer::new(Config::default());
         let mut call = |value: Option<&str>, line: u32| {
             analyzer.calls.push(ApiEndpointDetails {
-                view_module: false,
-                owner: None,
                 key: OperationKey::http("POST", ROUTE),
-                params: vec![],
-                request_body: None,
-                response_body: None,
-                handler_name: None,
-                request_type: None,
-                response_type: None,
                 file_path: PathBuf::from(format!("api-client.ts:{line}")),
                 repo_name: Some("mcp".to_string()),
-                service_name: None,
-                provenance: Default::default(),
-                resolution_source: None,
                 dispatch: value.map(case),
-                schema_binding: None,
-                handler_span: None,
-                name_scope: None,
-                library_semantics: Vec::new(),
-                inference: None,
+                ..Default::default()
             });
         };
         call(Some("search-by-intent"), 115);
@@ -6672,21 +7773,16 @@ mod tests {
         let mut mount_graph = MountGraph::new();
         for value in CASES {
             mount_graph.endpoints.push(ResolvedEndpoint {
-                view_module: false,
                 method: "POST".to_string(),
                 path: ROUTE.to_string(),
                 full_path: ROUTE.to_string(),
                 handler: Some(format!("handle-{value}")),
                 owner: "app".to_string(),
                 file_location: "index.ts:400".to_string(),
-                middleware_chain: vec![],
                 repo_name: Some("cloud".to_string()),
-                service_name: None,
-                provenance: Default::default(),
                 evidence: carrick_match::MatchEvidence::RouteDefinition,
-                resolution_source: None,
                 dispatch: Some(case(value)),
-                handler_span: None,
+                ..Default::default()
             });
         }
 
@@ -6731,49 +7827,30 @@ mod tests {
 
         let mut analyzer = Analyzer::new(Config::default());
         analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http("POST", ROUTE),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from("api-client.ts:115"),
             repo_name: Some("mcp".to_string()),
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
             dispatch: sends.map(case),
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         });
 
         let mut mount_graph = MountGraph::new();
         for (value, line) in [("search-by-intent", 400), ("list-external-calls", 412)] {
             mount_graph.endpoints.push(ResolvedEndpoint {
-                view_module: false,
                 method: "POST".to_string(),
                 path: ROUTE.to_string(),
                 full_path: ROUTE.to_string(),
                 handler: Some(format!("handle-{value}")),
                 owner: "app".to_string(),
                 file_location: format!("index.ts:{line}"),
-                middleware_chain: vec![],
                 repo_name: Some("cloud".to_string()),
-                service_name: None,
-                provenance: Default::default(),
                 evidence: carrick_match::MatchEvidence::RouteDefinition,
-                resolution_source: None,
                 dispatch: Some(case(value)),
-                handler_span: None,
+                ..Default::default()
             });
         }
         mount_graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: ROUTE.to_string(),
             canonical_path: ROUTE.to_string(),
@@ -6792,6 +7869,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
 
         analyzer.analyze_matches_with_mount_graph(&mount_graph)
@@ -6860,45 +7939,21 @@ mod tests {
         let mut analyzer = Analyzer::new(Config::default());
 
         analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http("GET", "/api/missing"),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from("client.ts:3"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         });
 
         let mut mount_graph = MountGraph::new();
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/api/orders".to_string(),
             full_path: "/api/orders".to_string(),
-            handler: None,
             owner: "app".to_string(),
             file_location: "server.ts:10".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("api".to_string()),
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         let (findings, _, _) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
@@ -6924,47 +7979,23 @@ mod tests {
         let mut analyzer = Analyzer::new(Config::default());
 
         analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http("GET", "/api/missing"),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from(
                 "/home/runner/work/acme-app/acme-app/src/providers/search.ts:313",
             ),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         });
 
         let mut mount_graph = MountGraph::new();
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/api/orders".to_string(),
             full_path: "/api/orders".to_string(),
-            handler: None,
             owner: "app".to_string(),
             file_location: "server.ts:10".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("api".to_string()),
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         let (findings, _, _) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
@@ -6992,66 +8023,39 @@ mod tests {
         let mut analyzer = Analyzer::new(Config::default());
 
         analyzer.calls.push(ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http("GET", "/api/widgets"),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from("client.ts:12"),
             repo_name: Some("consumer-repo".to_string()),
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         });
 
         let mut mount_graph = MountGraph::new();
         // The matched producer: an MSW-style handler under a mock tree.
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "GET".to_string(),
             path: "/api/widgets".to_string(),
             full_path: "/api/widgets".to_string(),
-            handler: None,
             owner: "http".to_string(),
             file_location: "src/mocks/handlers.ts:5".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("producer-repo".to_string()),
-            service_name: None,
             provenance: EndpointProvenance::Mock,
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         // An unmatched mock producer: must orphan WITH the mock tag.
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/api/widgets".to_string(),
             full_path: "/api/widgets".to_string(),
-            handler: None,
             owner: "http".to_string(),
             file_location: "src/mocks/handlers.ts:9".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("producer-repo".to_string()),
-            service_name: None,
             provenance: EndpointProvenance::Mock,
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         mount_graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "GET".to_string(),
             target_url: "/api/widgets".to_string(),
             canonical_path: "/api/widgets".to_string(),
@@ -7070,6 +8074,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
 
         let (findings, verified, edges) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
@@ -7098,6 +8104,171 @@ mod tests {
             ],
             "the orphaned mock must carry the mock tag"
         );
+    }
+
+    fn claim_mark(base: crate::house_claims::BaseRead) -> crate::house_claims::ClaimMark {
+        crate::house_claims::ClaimMark {
+            definition: crate::claim_queue::Definition {
+                file: "src/net/client.ts".to_string(),
+                name: "Client.send".to_string(),
+                occurrence: 1,
+                line: 1,
+                sha256: String::new(),
+            },
+            base,
+        }
+    }
+
+    fn http_claim_fixture(base: Option<crate::house_claims::BaseRead>) -> MatcherOutput {
+        http_claim_fixture_at(base, "/health", "/health")
+    }
+
+    fn http_claim_fixture_at(
+        base: Option<crate::house_claims::BaseRead>,
+        call_path: &str,
+        route_path: &str,
+    ) -> MatcherOutput {
+        use crate::mount_graph::ResolvedEndpoint;
+        let mut analyzer = Analyzer::new(Config::default());
+        analyzer.calls.push(ApiEndpointDetails {
+            key: OperationKey::http("GET", call_path),
+            file_path: PathBuf::from("web/client.ts:12"),
+            repo_name: Some("web".to_string()),
+            resolution_source: Some(crate::agents::file_analyzer_agent::ResolutionSource::Model),
+            claim: base.map(claim_mark),
+            ..Default::default()
+        });
+        let mut graph = MountGraph::new();
+        graph.endpoints.push(ResolvedEndpoint {
+            method: "GET".to_string(),
+            path: route_path.to_string(),
+            full_path: route_path.to_string(),
+            owner: "app".to_string(),
+            file_location: "server.ts:3".to_string(),
+            repo_name: Some("api".to_string()),
+            evidence: carrick_match::MatchEvidence::RouteDefinition,
+            ..Default::default()
+        });
+        graph.data_calls.push(crate::mount_graph::DataFetchingCall {
+            procedure: None,
+            method: "GET".to_string(),
+            target_url: call_path.to_string(),
+            canonical_path: route_path.to_string(),
+            client: "fetch".to_string(),
+            file_location: "web/client.ts:12".to_string(),
+            call_kind: None,
+            repo_name: Some("web".to_string()),
+            service_name: None,
+            host: None,
+            line: None,
+            base: None,
+            consumers_not_resolved: None,
+            resolution_source: None,
+            dispatch: None,
+            role: None,
+            reaches_request: None,
+            library_semantics: Vec::new(),
+            own_route: false,
+            static_asset: None,
+            claim: base.map(claim_mark),
+        });
+        analyzer.analyze_matches_with_mount_graph(&graph)
+    }
+
+    /// A claim row whose base the resolver could not read pairs with no
+    /// route, as an external call does (model-built index A9, W3). It adds
+    /// no finding: not a missing endpoint (it was never allowed to pair).
+    /// An env, literal or relative base, and a row with no claim, pair as
+    /// before. HTTP, `Analyzer::analyze_matches_with_mount_graph`.
+    #[test]
+    fn an_unresolved_claim_row_pairs_with_no_http_route_and_raises_no_finding() {
+        use crate::house_claims::BaseRead;
+        let (findings, _, edges) = http_claim_fixture(Some(BaseRead::Unresolved));
+        assert!(edges.is_empty(), "an unresolved row paired: {edges:?}");
+        assert!(
+            !findings
+                .iter()
+                .any(|f| matches!(f, Finding::MissingEndpoint { .. })),
+            "an unresolved row raised a missing endpoint: {findings:?}"
+        );
+        for base in [
+            None,
+            Some(BaseRead::Env),
+            Some(BaseRead::Literal),
+            Some(BaseRead::Relative),
+            Some(BaseRead::Injected),
+        ] {
+            let (_, _, edges) = http_claim_fixture(base);
+            assert_eq!(edges.len(), 1, "{base:?} must pair: {edges:?}");
+        }
+    }
+
+    /// A claim row keyed on one whole value and no path (`${presignedUrl}`)
+    /// is no path anyone can pair: injected or not, it pairs with no route,
+    /// even a parameter-only one, as a walk row keyed so does (an unknown
+    /// call path, carrick#537). It raises no missing-endpoint finding.
+    #[test]
+    fn a_claim_row_keyed_on_one_whole_value_pairs_with_nothing() {
+        use crate::house_claims::BaseRead;
+        for base in [None, Some(BaseRead::Injected), Some(BaseRead::Env)] {
+            let (findings, _, edges) = http_claim_fixture_at(base, "${presignedUrl}", "/:id");
+            assert!(edges.is_empty(), "{base:?} paired: {edges:?}");
+            assert!(
+                !findings
+                    .iter()
+                    .any(|f| matches!(f, Finding::MissingEndpoint { .. })),
+                "{base:?}: {findings:?}"
+            );
+        }
+    }
+
+    /// The same rule at the exact-key loop: a socket emit and a topic
+    /// publish whose claim base is unresolved pair with their listener and
+    /// subscriber only when the base is stated. RPC and GraphQL rows are
+    /// never claim rows (no claim row is applied for them), so this guard
+    /// does not reach them.
+    #[test]
+    fn an_unresolved_claim_row_pairs_with_no_exact_key_producer() {
+        use crate::house_claims::BaseRead;
+        use crate::operation::{Protocol, SocketDirection};
+        let socket = || OperationKey::socket("status:ping", SocketDirection::ServerToClient);
+        let topic = || OperationKey::pubsub("status.ping");
+        for (protocol, key) in [
+            (Protocol::Websocket, socket as fn() -> OperationKey),
+            (Protocol::Pubsub, topic),
+        ] {
+            for (base, pairs) in [
+                (None, true),
+                (Some(BaseRead::Env), true),
+                (Some(BaseRead::Literal), true),
+                (Some(BaseRead::Injected), true),
+                (Some(BaseRead::Unresolved), false),
+            ] {
+                let mut analyzer = Analyzer::new(Config::default());
+                analyzer
+                    .endpoints
+                    .push(op_details_in_repo(key(), "api/live.ts:8", "api"));
+                let mut call = op_details_in_repo(key(), "web/live.ts:9", "web");
+                call.resolution_source =
+                    Some(crate::agents::file_analyzer_agent::ResolutionSource::Model);
+                call.claim = base.map(claim_mark);
+                analyzer.calls.push(call);
+                let (findings, _, edges) = analyzer.analyze_exact_key_matches(protocol);
+                assert_eq!(
+                    edges.len(),
+                    usize::from(pairs),
+                    "{protocol:?} {base:?}: {edges:?}"
+                );
+                assert!(
+                    !findings
+                        .iter()
+                        .any(|f| matches!(f, Finding::MissingEndpoint { .. })),
+                    "{protocol:?} {base:?}: {findings:?}"
+                );
+                // Stored and shown: the row keeps its claim.
+                assert_eq!(analyzer.calls[0].claim.is_some(), base.is_some());
+            }
+        }
     }
 
     /// Exact-key protocols thread producer provenance onto the edge the same
@@ -7151,24 +8322,18 @@ mod tests {
         // reclassified to call-site evidence at scan time.
         let mut mount_graph = MountGraph::new();
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/v2/widgets".to_string(),
             full_path: "/v2/widgets".to_string(),
-            handler: None,
             owner: "app".to_string(),
             file_location: "operations/create-widget.ts:14".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("repo-alpha".to_string()),
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::CallSite,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         // repo-beta: the identical call to the same external endpoint.
         mount_graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "https://api.vendor.example/v2/widgets".to_string(),
             canonical_path: "/v2/widgets".to_string(),
@@ -7187,6 +8352,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
         analyzer
             .calls
@@ -7238,23 +8405,18 @@ mod tests {
 
         let mut mount_graph = MountGraph::new();
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/v2/widgets".to_string(),
             full_path: "/v2/widgets".to_string(),
             handler: Some("createWidget".to_string()),
             owner: "app".to_string(),
             file_location: "src/server.ts:14".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("repo-alpha".to_string()),
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         mount_graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "/v2/widgets".to_string(),
             canonical_path: "/v2/widgets".to_string(),
@@ -7273,6 +8435,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
         analyzer
             .calls
@@ -7307,23 +8471,17 @@ mod tests {
 
         let mut mount_graph = MountGraph::new();
         mount_graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/v2/widgets".to_string(),
             full_path: "/v2/widgets".to_string(),
-            handler: None,
             owner: "app".to_string(),
             file_location: "operations/create-widget.ts:14".to_string(),
-            middleware_chain: vec![],
             repo_name: Some("repo-alpha".to_string()),
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::CallSite,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         mount_graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "/v2/widgets".to_string(),
             canonical_path: "/v2/widgets".to_string(),
@@ -7342,6 +8500,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
         analyzer.calls.push(http_call(
             "POST",
@@ -7367,6 +8527,8 @@ mod tests {
     /// Producer endpoint in the mount graph, repo-tagged `"api"`.
     fn resolved(method: &str, full_path: &str) -> crate::mount_graph::ResolvedEndpoint {
         crate::mount_graph::ResolvedEndpoint {
+            declared_at: None,
+            procedure: None,
             view_module: false,
             method: method.to_string(),
             path: full_path.to_string(),
@@ -7382,6 +8544,8 @@ mod tests {
             resolution_source: None,
             dispatch: None,
             handler_span: None,
+            handler_file: None,
+            address: None,
         }
     }
 
@@ -7575,6 +8739,13 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             consumer_reads: Vec::new(),
+            spec_hash: String::new(),
+            judged: true,
+            producer_surface_hash: None,
+            consumer_surface_hash: None,
+            left_to_consumer: false,
+            decided_by_pr_diff: false,
+            judgement: None,
         }
     }
 
@@ -7919,6 +9090,39 @@ mod tests {
         };
         assert_eq!(call_sites, &vec!["server.ts:66".to_string()]);
         assert_eq!(detail, "NotificationStatus not assignable to StatusView");
+    }
+
+    /// carrick#3090: a type mismatch on a GraphQL, socket or pub/sub pair names
+    /// its operation by the display labels every other finding carries, not
+    /// the join form the outcome keeps; an HTTP one is unchanged.
+    #[test]
+    fn a_type_mismatch_is_labelled_with_the_operations_display_labels() {
+        let cases = [
+            ("GRAPHQL", "query|order", "QUERY", "order"),
+            ("GRAPHQL", "mutation|cancelOrder", "MUTATION", "cancelOrder"),
+            (
+                "SOCKET",
+                "CLIENT->SERVER|order:update",
+                "CLIENT->SERVER",
+                "order:update",
+            ),
+            ("PUBSUB", "orders.shipped", "PUBSUB", "orders.shipped"),
+            ("GET", "/orders/:id", "GET", "/orders/:id"),
+        ];
+        for (pseudo, identity, want_method, want_path) in cases {
+            let analyzer = analyzer_with_outcomes(vec![outcome(
+                pseudo,
+                identity,
+                "client/src/call.ts:9",
+                VerdictBucket::Incompatible,
+                Some("not assignable"),
+            )]);
+            let findings = analyzer.get_type_mismatch_findings();
+            let Finding::TypeMismatch { method, path, .. } = &findings[0] else {
+                panic!("expected a TypeMismatch finding, got {:?}", findings[0]);
+            };
+            assert_eq!((method.as_str(), path.as_str()), (want_method, want_path));
+        }
     }
 
     /// carrick#1517: a pair the retype check decided has a consumer that states
@@ -8429,12 +9633,76 @@ mod tests {
     }
 
     #[test]
-    fn normalize_compat_path_collapses_param_syntaxes() {
-        assert_eq!(normalize_compat_path("/orders/:id"), "/orders/:param");
-        assert_eq!(normalize_compat_path("/orders/{id}"), "/orders/:param");
-        assert_eq!(normalize_compat_path("/orders/[id]"), "/orders/:param");
-        assert_eq!(normalize_compat_path("/payments"), "/payments");
-        assert_eq!(normalize_compat_path("/"), "/");
+    fn verdict_join_reads_every_param_spelling_as_one_identity() {
+        for spelled in [
+            "/orders/:id",
+            "/orders/{id}",
+            "/orders/[id]",
+            "/orders/<id>",
+            "/orders/${id}",
+        ] {
+            assert_eq!(carrick_match::route_identity(spelled), "/orders/:");
+            assert_eq!(pairing_key_path(spelled), "/orders/:param");
+        }
+        assert_eq!(carrick_match::route_identity("/payments"), "/payments");
+        assert_eq!(carrick_match::route_identity("/"), "/");
+    }
+
+    /// carrick#3496 slice 2b: a producer key spelled `<id>` joins an outcome
+    /// whose identity is `:id` (the old reader kept `<id>` and missed).
+    #[test]
+    fn apply_pair_outcomes_joins_angle_bracket_producer_key() {
+        let outcomes = vec![outcome(
+            "GET",
+            "/orders/:id",
+            "web-frontend/lib/api.ts:36",
+            VerdictBucket::Incompatible,
+            Some("Order is not assignable to OrderView"),
+        )];
+        let mut matches = vec![edge_at(
+            "http|GET|/orders/<id>",
+            "web-frontend",
+            "web-frontend/lib/api.ts:36",
+        )];
+        apply_pair_outcomes(&outcomes, &mut matches);
+        assert_eq!(matches[0].type_compatible, Some(false));
+    }
+
+    /// carrick#3170: the services read back out of a type pairing are the
+    /// ones it was spelled from, and no other spelling reads as one.
+    #[test]
+    fn pair_key_services_reads_back_the_two_services() {
+        let pair = pair_key_of(
+            "orders-api",
+            "GRAPHQL",
+            "Query.order",
+            "web",
+            "src/a~b.ts",
+            crate::cloud_storage::ManifestTypeKind::Response,
+        );
+        assert_eq!(pair_key_services(&pair), Some(("orders-api", "web")));
+        assert_eq!(pair_key_services("POST /orders/:id~PUT"), None);
+        assert_eq!(
+            pair_key_services("orders-api|GET|/x~web|src/a.ts|both"),
+            None
+        );
+    }
+
+    /// carrick#3092: the pairing key is the type pairing's spelling without its
+    /// direction, so the type pair keeps the spelling it always had.
+    #[test]
+    fn pairing_key_is_the_type_pair_key_without_its_direction() {
+        let pairing = pairing_key_of("orders-api", "GET", "/orders/{id}", "web", "src/a.ts");
+        assert_eq!(pairing, "orders-api|GET|/orders/:param~web|src/a.ts");
+        for (kind, direction) in [
+            (crate::cloud_storage::ManifestTypeKind::Request, "request"),
+            (crate::cloud_storage::ManifestTypeKind::Response, "response"),
+        ] {
+            assert_eq!(
+                pair_key_of("orders-api", "GET", "/orders/{id}", "web", "src/a.ts", kind),
+                format!("{pairing}|{direction}")
+            );
+        }
     }
 
     /// THE #260 regression. One producer endpoint (`GET /orders/:id`) with TWO
@@ -8526,6 +9794,195 @@ mod tests {
             "a GraphQL edge with an explicit compatible verdict reads Some(true)"
         );
         assert!(matches[0].mismatch_reason.is_none());
+    }
+
+    /// A GraphQL consumer row that selects a field its served schema does not
+    /// declare decides its response pair (crate::graphql_selection): a break
+    /// when the scan holds the whole schema, a doubt that keeps the pair from
+    /// reading compatible when it may not. The check's own incompatible
+    /// answer stands beside a doubt, and a request pair and a same-service pair
+    /// are left as the check left them.
+    #[test]
+    fn an_undeclared_selection_decides_the_graphql_response_pair() {
+        use crate::graphql_selection::{PartialSchema, UndeclaredField, UndeclaredSelection};
+        use crate::operation::GraphqlOperationKind;
+        let row = |field: &str, line: u32, partial: Option<PartialSchema>| ApiEndpointDetails {
+            service_name: Some("consumer-svc".to_string()),
+            undeclared_selection: Some(UndeclaredSelection {
+                fields: vec![UndeclaredField {
+                    on_type: "Order".to_string(),
+                    field: "etaDays".to_string(),
+                }],
+                schema: "api/schema.graphql".to_string(),
+                partial,
+                types: Default::default(),
+                base_declared: false,
+            }),
+            ..graphql_details(
+                OperationKey::graphql(GraphqlOperationKind::Query, field),
+                &format!("web/src/{field}.tsx:{line}"),
+            )
+        };
+        let mut analyzer = Analyzer::new(Config::default());
+        analyzer.calls = vec![
+            row("order", 7, None),
+            row("invoice", 3, Some(PartialSchema::SchemaTextInSource)),
+            row("refund", 4, Some(PartialSchema::SeveralSchemas)),
+            row("note", 5, None),
+            row("ledger", 6, None),
+        ];
+        let mut same_service = outcome(
+            "GRAPHQL",
+            "query|note",
+            "web/src/note.tsx:5",
+            VerdictBucket::Compatible,
+            None,
+        );
+        same_service.producer_service = "consumer-svc".to_string();
+        let mut request = outcome(
+            "GRAPHQL",
+            "query|ledger",
+            "web/src/ledger.tsx:6",
+            VerdictBucket::Compatible,
+            None,
+        );
+        request.type_kind = crate::cloud_storage::ManifestTypeKind::Request;
+        analyzer.set_pair_outcomes(vec![
+            outcome(
+                "GRAPHQL",
+                "query|order",
+                "web/src/order.tsx:7",
+                VerdictBucket::Compatible,
+                None,
+            ),
+            outcome(
+                "GRAPHQL",
+                "query|invoice",
+                "web/src/invoice.tsx:3",
+                VerdictBucket::Compatible,
+                None,
+            ),
+            outcome(
+                "GRAPHQL",
+                "query|refund",
+                "web/src/refund.tsx:4",
+                VerdictBucket::Incompatible,
+                Some("Type 'string' is not assignable to type 'number'."),
+            ),
+            same_service,
+            request,
+        ]);
+        let outcomes = analyzer.pair_outcomes();
+
+        let broken = &outcomes[0];
+        assert_eq!(broken.bucket, VerdictBucket::Incompatible);
+        assert!(broken.resolved && broken.unresolved_reason.is_none());
+        assert_eq!(
+            broken.diagnostic.as_deref(),
+            Some(
+                "The operation selects `Order.etaDays`, which the schema `api/schema.graphql` \
+                 does not declare; a GraphQL server rejects the whole operation."
+            )
+        );
+        assert!(!broken.judged, "read from the rows again on every run");
+
+        let doubted = &outcomes[1];
+        assert_eq!(doubted.bucket, VerdictBucket::Unverifiable);
+        assert!(!doubted.resolved);
+        assert!(
+            doubted
+                .unresolved_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("`Order.etaDays`")
+                    && reason.contains("builds its schema")),
+            "{:?}",
+            doubted.unresolved_reason
+        );
+
+        let checked = &outcomes[2];
+        assert_eq!(checked.bucket, VerdictBucket::Incompatible);
+        assert_eq!(
+            checked.diagnostic.as_deref(),
+            Some("Type 'string' is not assignable to type 'number'.")
+        );
+        assert!(checked.judged);
+
+        assert_eq!(
+            outcomes[3].bucket,
+            VerdictBucket::Compatible,
+            "same service"
+        );
+        assert_eq!(
+            outcomes[4].bucket,
+            VerdictBucket::Compatible,
+            "request half"
+        );
+    }
+
+    /// carrick#4670: a selection break the PR's own schema diff proves
+    /// carries that mark onto its finding; a break with no base read behind
+    /// it, and a GraphQL break the type check found, carry none.
+    #[test]
+    fn a_selection_break_the_pr_diff_proves_marks_its_finding() {
+        use crate::graphql_selection::{UndeclaredField, UndeclaredSelection};
+        use crate::operation::GraphqlOperationKind;
+        let row = |field: &str, line: u32, base_declared: bool| ApiEndpointDetails {
+            service_name: Some("consumer-svc".to_string()),
+            undeclared_selection: Some(UndeclaredSelection {
+                fields: vec![UndeclaredField {
+                    on_type: "Order".to_string(),
+                    field: "etaDays".to_string(),
+                }],
+                schema: "api/schema.graphql".to_string(),
+                partial: None,
+                types: Default::default(),
+                base_declared,
+            }),
+            ..graphql_details(
+                OperationKey::graphql(GraphqlOperationKind::Query, field),
+                &format!("web/src/{field}.tsx:{line}"),
+            )
+        };
+        let mut analyzer = Analyzer::new(Config::default());
+        analyzer.calls = vec![row("order", 7, true), row("invoice", 3, false)];
+        let compatible = |field: &str, site: &str| {
+            outcome(
+                "GRAPHQL",
+                &format!("query|{field}"),
+                site,
+                VerdictBucket::Compatible,
+                None,
+            )
+        };
+        analyzer.set_pair_outcomes(vec![
+            compatible("order", "web/src/order.tsx:7"),
+            compatible("invoice", "web/src/invoice.tsx:3"),
+            outcome(
+                "GRAPHQL",
+                "query|refund",
+                "web/src/refund.tsx:4",
+                VerdictBucket::Incompatible,
+                Some("Type 'string' is not assignable to type 'number'."),
+            ),
+        ]);
+        let marks: Vec<(String, bool)> = analyzer
+            .get_type_mismatch_findings()
+            .iter()
+            .map(|finding| {
+                let Finding::TypeMismatch { call_sites, .. } = finding else {
+                    panic!("{finding:?}");
+                };
+                (call_sites.join(","), finding.decided_by_pr_diff())
+            })
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("web/src/order.tsx:7".to_string(), true),
+                ("web/src/invoice.tsx:3".to_string(), false),
+                ("web/src/refund.tsx:4".to_string(), false),
+            ]
+        );
     }
 
     /// The socket cross-repo join. A `socket|DIRECTION|event` edge joins its
@@ -8661,7 +10118,7 @@ mod tests {
     /// Pub/sub canonical keys are 2-segment (`pubsub|<topic>`, broker excluded
     /// from identity), so the third `splitn(3, '|')` field is `None`.
     /// `parse_producer_key` must still recover `("PUBSUB", "<topic>")`. A
-    /// topic carries no path params, so `normalize_compat_path` leaves it
+    /// topic carries no path params, so `route_identity` leaves it
     /// unchanged — guarding a future param-collapse refactor from silently
     /// breaking the pub/sub join.
     #[test]
@@ -8674,7 +10131,10 @@ mod tests {
         assert_eq!(parse_producer_key("pubsub|"), None);
         // A topic with dots/no slashes is unaffected by the HTTP path-param
         // collapse, so the two sides of the join still agree.
-        assert_eq!(normalize_compat_path("order.placed"), "order.placed");
+        assert_eq!(
+            carrick_match::route_identity("order.placed"),
+            "order.placed"
+        );
     }
 
     /// The pub/sub cross-repo join. The outcome's `("PUBSUB", "<topic>")`
@@ -8778,6 +10238,7 @@ mod tests {
         repo: &str,
     ) -> crate::mount_graph::DataFetchingCall {
         crate::mount_graph::DataFetchingCall {
+            procedure: None,
             method: method.to_string(),
             target_url: canonical_path.to_string(),
             canonical_path: canonical_path.to_string(),
@@ -8796,6 +10257,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         }
     }
 
@@ -8992,7 +10455,7 @@ mod tests {
     /// KILL (#378): a consumer call whose base is an UNDECLARED template
     /// variable (`${authHost}/oauth/token`) must not silently strip the base
     /// and pair with an in-org producer that happens to serve the same
-    /// generic path. The call surfaces as an env-var advisory (declare the
+    /// generic path. The call (its base read from the AST as `AUTH_HOST`) surfaces as an env-var advisory (declare the
     /// base in carrick.json) and the producer keeps its honest orphan state.
     #[test]
     fn unknown_template_base_is_advisory_not_match() {
@@ -9000,7 +10463,7 @@ mod tests {
 
         analyzer.calls.push(http_call(
             "POST",
-            "${authHost}/oauth/token",
+            "${AUTH_HOST}/oauth/token",
             "billing-svc/src/auth.ts:21",
         ));
 
@@ -9008,12 +10471,21 @@ mod tests {
         mount_graph
             .endpoints
             .push(resolved_in("POST", "/oauth/token", "auth-shim"));
-        mount_graph.data_calls.push(data_call_in(
+        let mut stated = data_call_in(
             "POST",
-            "${authHost}/oauth/token",
+            "${AUTH_HOST}/oauth/token",
             "billing-svc/src/auth.ts:21",
             "billing-svc",
-        ));
+        );
+        stated.base = Some(crate::call_base::CallBaseResolution {
+            written: "${AUTH_HOST}".to_string(),
+            kind: crate::call_base::CallBaseKind::Env,
+            env_var: Some("AUTH_HOST".to_string()),
+            fallback: None,
+            fallback_is_loopback: false,
+            declared_optional: None,
+        });
+        mount_graph.data_calls.push(stated);
 
         let (findings, verified, edges) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
 
@@ -9029,7 +10501,7 @@ mod tests {
                 Finding::env_var_call(
                     "POST",
                     "/oauth/token",
-                    "authHost",
+                    "AUTH_HOST",
                     vec!["billing-svc/src/auth.ts:21".into()],
                 ),
             ],
@@ -9296,5 +10768,280 @@ mod tests {
             )]
         );
         assert!(findings.is_empty(), "got {findings:?}");
+    }
+
+    /// A call path with no literal segment names no operation, so it pairs
+    /// with nothing before any method is asked (carrick#3496 slice 2: the
+    /// pool checks the unknown path first). A param-only route under another
+    /// method is therefore no wrong-verb candidate: the call is missing.
+    #[test]
+    fn unknown_call_path_is_missing_before_any_wrong_verb_lookup() {
+        let mut analyzer = Analyzer::new(Config::default());
+        analyzer
+            .calls
+            .push(http_call("POST", "/:a/:b", "web/src/client.ts:4"));
+        let mut mount_graph = MountGraph::new();
+        mount_graph
+            .endpoints
+            .push(resolved_in("GET", "/:x/:y", "api"));
+        mount_graph
+            .data_calls
+            .push(data_call_in("POST", "/:a/:b", "web/src/client.ts:4", "web"));
+
+        let (findings, _verified, edges) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
+
+        assert!(edges.is_empty(), "got {edges:?}");
+        let kinds: Vec<&str> = findings
+            .iter()
+            .map(Finding::kind)
+            .filter(|kind| *kind != "orphaned_endpoint")
+            .collect();
+        assert_eq!(kinds, vec!["missing_endpoint"], "got {findings:?}");
+    }
+
+    /// The pinned pairing vectors (`crates/carrick-match/tests/fixtures/
+    /// pairing.vectors.json`, carrick#3496) run through the scanner's own
+    /// call path: each case's producers and call become mount-graph routes
+    /// and data calls (HTTP) or index rows (GraphQL, socket, pub/sub), the
+    /// analyzer's matchers run, and what they report must be what the
+    /// case's `expect` means for the scanner's edges and missing rows. So a
+    /// scanner that stops asking `carrick_match::PairingPool`, or reads its
+    /// answer differently, fails here and not only on a replay.
+    #[test]
+    fn pairing_vectors_hold_through_the_scanners_matchers() {
+        use sha2::{Digest, Sha256};
+
+        const VECTORS: &[u8] =
+            include_bytes!("../../crates/carrick-match/tests/fixtures/pairing.vectors.json");
+        // The crate pins the same file (`crates/carrick-match/tests/
+        // pairing_vectors.rs` `PINNED_SHA256`); re-pin both together.
+        const PINNED_SHA256: &str =
+            "48373db96c94a323dc1d8353ae0c1fc51e4ceb8838db13964b5ebff23741c3ff";
+        let digest: String = Sha256::digest(VECTORS)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(digest, PINNED_SHA256, "the pairing vector file moved");
+
+        let file: serde_json::Value = serde_json::from_slice(VECTORS).expect("vector JSON");
+        let cases = file["cases"].as_array().expect("cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let id = case["id"].as_str().expect("case id");
+            let producers: Vec<carrick_match::Producer> =
+                serde_json::from_value(case["input"]["producers"].clone())
+                    .unwrap_or_else(|err| panic!("{id}: producers: {err}"));
+            let call: carrick_match::Call = serde_json::from_value(case["input"]["call"].clone())
+                .unwrap_or_else(|err| panic!("{id}: call: {err}"));
+            // A call that names a procedure is paired by the pool alone: the
+            // scanner states no procedure on a call or an endpoint yet, so
+            // its matchers cannot be driven by these cases. Its own test
+            // arrives with the rows that carry one. An empty call path is
+            // the same call as the scanner reads it: the route-shape gate
+            // drops an empty target before pairing, so it reports nothing
+            // (the pool still answers `unknown_call_path`).
+            if call.procedure.is_some() || call.path.as_deref() == Some("") {
+                continue;
+            }
+            let expect = &case["expect"];
+            let outcome = expect["outcome"].as_str().expect("outcome");
+            let winners = expect["winners"].as_array().expect("winners");
+            if call.protocol == "http" {
+                check_http_vector(id, &producers, &call, outcome, winners);
+            } else {
+                check_exact_key_vector(id, &producers, &call, outcome, winners);
+            }
+        }
+    }
+
+    /// A vector's `dispatch_key` string (`body:action=list`) as the row's
+    /// dispatch object.
+    fn vector_dispatch(key: Option<&str>) -> Option<crate::dispatch::Dispatch> {
+        let (location, rest) = key?.split_once(':').expect("location:field=value");
+        let (field, value) = rest.split_once('=').expect("field=value");
+        Some(crate::dispatch::Dispatch {
+            location: match location {
+                "body" => crate::dispatch::DispatchLocation::Body,
+                "header" => crate::dispatch::DispatchLocation::Header,
+                other => panic!("dispatch location {other}"),
+            },
+            field: field.to_string(),
+            value: value.to_string(),
+        })
+    }
+
+    fn vector_kinds(findings: &[Finding]) -> Vec<&'static str> {
+        findings
+            .iter()
+            .map(Finding::kind)
+            .filter(|kind| !matches!(*kind, "orphaned_endpoint" | "shared_external_contract"))
+            .collect()
+    }
+
+    fn check_http_vector(
+        id: &str,
+        producers: &[carrick_match::Producer],
+        call: &carrick_match::Call,
+        outcome: &str,
+        winners: &[serde_json::Value],
+    ) {
+        let method = call.method.as_deref().expect("http call method");
+        let path = call.path.as_deref().expect("http call path");
+        let file = format!("{}/src/client.ts:1", call.service);
+        let mut analyzer = Analyzer::new(Config::default());
+        let mut details = http_call(method, path, &file);
+        details.dispatch = vector_dispatch(call.dispatch.as_deref());
+        analyzer.calls.push(details);
+        let mut mount_graph = MountGraph::new();
+        for (index, producer) in producers.iter().enumerate() {
+            let mut endpoint = resolved_in(
+                producer.method.as_deref().expect("http producer method"),
+                producer.path.as_deref().expect("http producer path"),
+                &producer.service,
+            );
+            endpoint.file_location = format!("{}/src/server.ts:{}", producer.service, index + 1);
+            endpoint.evidence = producer.evidence;
+            endpoint.dispatch = vector_dispatch(producer.dispatch.as_deref());
+            mount_graph.endpoints.push(endpoint);
+        }
+        let mut data_call = data_call_in(method, path, &file, &call.service);
+        data_call.dispatch = vector_dispatch(call.dispatch.as_deref());
+        mount_graph.data_calls.push(data_call);
+
+        let (findings, _verified, edges) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
+        let drawn: BTreeSet<(String, String)> = edges
+            .iter()
+            .map(|edge| (edge.producer_repo.clone(), edge.producer_key.clone()))
+            .collect();
+        // Every winner is an edge, the caller's own route included
+        // (carrick#1926), except the caller's own call-site twin (#379).
+        let wanted: BTreeSet<(String, String)> = winners
+            .iter()
+            .map(|winner| &producers[winner["producer"].as_u64().expect("index") as usize])
+            .filter(|producer| {
+                producer.evidence == carrick_match::MatchEvidence::RouteDefinition
+                    || producer.service != call.service
+            })
+            .map(|producer| {
+                (
+                    producer.service.clone(),
+                    OperationKey::http(
+                        producer.method.as_deref().unwrap_or_default(),
+                        producer.path.clone().unwrap_or_default(),
+                    )
+                    .canonical(),
+                )
+            })
+            .collect();
+        assert_eq!(drawn, wanted, "{id}: edges; findings {findings:?}");
+        let kinds = vector_kinds(&findings);
+        match outcome {
+            "matched" | "route_case_unknown" | "no_literal_agreement" => {
+                assert!(kinds.is_empty(), "{id}: {outcome} reports {findings:?}")
+            }
+            "unknown_call_path" | "no_case_answers" => {
+                assert_eq!(kinds, vec!["missing_endpoint"], "{id}: {findings:?}")
+            }
+            // No route under the call's method: missing, or a wrong verb on
+            // a route declared at exactly this path.
+            "no_route" => assert!(
+                kinds == vec!["missing_endpoint"] || kinds == vec!["method_mismatch"],
+                "{id}: {findings:?}"
+            ),
+            other => panic!("{id}: outcome {other}"),
+        }
+    }
+
+    /// A vector row's key: GraphQL `<kind>|<field>`, socket event plus the
+    /// serde direction, pub/sub topic.
+    fn vector_key(protocol: &str, name: &str, direction: Option<&str>) -> OperationKey {
+        use crate::operation::{GraphqlOperationKind, SocketDirection};
+        match protocol {
+            "graphql" => {
+                let (kind, field) = name.split_once('|').expect("<kind>|<field>");
+                let kind = match kind {
+                    "query" => GraphqlOperationKind::Query,
+                    "mutation" => GraphqlOperationKind::Mutation,
+                    "subscription" => GraphqlOperationKind::Subscription,
+                    other => panic!("graphql kind {other}"),
+                };
+                OperationKey::graphql(kind, field)
+            }
+            "socket" => OperationKey::socket(
+                name,
+                match direction.expect("socket direction") {
+                    "client_to_server" => SocketDirection::ClientToServer,
+                    "server_to_client" => SocketDirection::ServerToClient,
+                    "unknown" => SocketDirection::Unknown,
+                    other => panic!("socket direction {other}"),
+                },
+            ),
+            "pubsub" => OperationKey::pubsub(name),
+            other => panic!("protocol {other}"),
+        }
+    }
+
+    fn check_exact_key_vector(
+        id: &str,
+        producers: &[carrick_match::Producer],
+        call: &carrick_match::Call,
+        outcome: &str,
+        winners: &[serde_json::Value],
+    ) {
+        let row = |protocol: &str,
+                   name: Option<&str>,
+                   direction: Option<&str>,
+                   service: &str,
+                   file: String,
+                   name_scope: Option<carrick_match::NameScope>| {
+            let mut details = graphql_details(
+                vector_key(protocol, name.expect("exact-key name"), direction),
+                &file,
+            );
+            details.service_name = Some(service.to_string());
+            details.name_scope = name_scope;
+            details
+        };
+        let mut analyzer = Analyzer::new(Config::default());
+        for (index, producer) in producers.iter().enumerate() {
+            analyzer.endpoints.push(row(
+                &producer.protocol,
+                producer.name.as_deref(),
+                producer.direction.as_deref(),
+                &producer.service,
+                format!("{}/src/server.ts:{}", producer.service, index + 1),
+                producer.name_scope.clone(),
+            ));
+        }
+        analyzer.calls.push(row(
+            &call.protocol,
+            call.name.as_deref(),
+            call.direction.as_deref(),
+            &call.service,
+            format!("{}/src/client.ts:1", call.service),
+            call.name_scope.clone(),
+        ));
+        let protocol = analyzer.calls[0].key.protocol();
+
+        let (findings, _verified, edges) = analyzer.analyze_exact_key_matches(protocol);
+        let drawn: BTreeSet<String> = edges
+            .iter()
+            .map(|edge| edge.producer_repo.clone())
+            .collect();
+        // GraphQL, socket and pub/sub draw no same-service edge (#397/#410);
+        // the pair still keeps the call off the missing list.
+        let wanted: BTreeSet<String> = winners
+            .iter()
+            .map(|winner| &producers[winner["producer"].as_u64().expect("index") as usize])
+            .filter(|producer| producer.service != call.service)
+            .map(|producer| producer.service.clone())
+            .collect();
+        assert_eq!(drawn, wanted, "{id}: edges; findings {findings:?}");
+        let kinds = vector_kinds(&findings);
+        match outcome {
+            "matched" => assert!(kinds.is_empty(), "{id}: {findings:?}"),
+            "no_route" => assert_eq!(kinds, vec!["missing_endpoint"], "{id}: {findings:?}"),
+            other => panic!("{id}: outcome {other}"),
+        }
     }
 }

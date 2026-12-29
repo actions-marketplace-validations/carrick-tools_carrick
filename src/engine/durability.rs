@@ -57,9 +57,9 @@
 use std::time::Duration;
 
 use crate::agents::framework_guidance_agent::ProtocolGuidance;
-use crate::cloud_storage::CloudRepoData;
+use crate::cloud_storage::{CloudRepoData, TypeDegradation};
 use crate::framework_detector::DetectionResult;
-use crate::scan_health::ServiceLosses;
+use crate::scan_health::{ServiceLosses, TypeMemoryDeath};
 
 /// What a service's model stages settled on before its files are analysed.
 pub struct ModelSetup {
@@ -182,6 +182,17 @@ pub struct ServiceAnalysis {
     /// Its fallbacks, stated once the routes across services are written:
     /// `None` where they were stated already.
     pub fallbacks: Option<crate::fallback_tally::Pending>,
+    /// Its type-reach record, for the store to keep beside its blob
+    /// (carrick#3101). Never serialised into the blob.
+    pub type_reach: Option<crate::cloud_storage::TypeReachObject>,
+    /// Its registrations whose name the scan could not read
+    /// ([`crate::site_rows::UnreadRegistration`]), for a PR's endpoint delta
+    /// and removal marking (carrick#3222, #3224). Never serialised.
+    pub unread_registrations: Vec<crate::site_rows::UnreadRegistration>,
+    /// The call edges discovery's walk entered, paths repo-relative,
+    /// written into its definitions once every service's call-through is
+    /// settled ([`crate::call_graph::plan_edges`]). Never serialised.
+    pub discovered_edges: crate::call_graph::PlannedEdges,
 }
 
 /// The model work one service still owes once its analysis has run.
@@ -232,9 +243,30 @@ impl OwedWork {
     /// Whether another try in this run could change anything. A budget that
     /// refused the model will refuse it again a few minutes later, and a file
     /// whose answer the cloud called final gets that answer again
-    /// (carrick#1897).
+    /// (carrick#1897). So does an intent a limit refused (carrick#2558): a
+    /// service that owes only those is not analysed a second time.
     pub fn worth_retrying(&self) -> bool {
-        !self.is_empty() && !self.deferred_by_refusal() && !self.owes_only_final_files()
+        if self.is_empty() || self.deferred_by_refusal() {
+            return false;
+        }
+        self.deferred.is_some()
+            || self.retry_error.is_some()
+            || self.losses.files > self.losses.final_files
+            || self.losses.intents > self.losses.refused_intents
+    }
+
+    /// The line the run logs for a service it does not ask again because a
+    /// limit refused what it owes, or `None` when that is not why. Read
+    /// beside [`Self::worth_retrying`] being false.
+    pub fn not_retried_for_refusal_line(&self, label: &str) -> Option<String> {
+        if self.worth_retrying() || self.losses.refused_intents == 0 {
+            return None;
+        }
+        Some(format!(
+            "Not retrying {label}: a usage limit refused its {} function description(s) and \
+             would refuse them again in this run.",
+            self.losses.refused_intents
+        ))
     }
 
     /// Whether all this service owes is files whose answer the cloud called
@@ -320,6 +352,9 @@ impl OwedWork {
 ///
 /// `allow_partial` (`CARRICK_ALLOW_PARTIAL_ANALYSIS`) lands everything but a
 /// failed retry.
+///
+/// A service whose types the run lost, rather than model work, is decided by
+/// [`holds_back_for_types`].
 pub fn holds_back(owed: &OwedWork, has_index: bool, laptop: bool, allow_partial: bool) -> bool {
     if owed.retry_error.is_some() {
         return true;
@@ -332,6 +367,55 @@ pub fn holds_back(owed: &OwedWork, has_index: bool, laptop: bool, allow_partial:
     }
     let mendable = owed.losses.files.saturating_sub(owed.losses.final_files);
     mendable > 0 && (has_index || !laptop)
+}
+
+/// The stages of `types_degraded` at which a typed stored index is kept.
+const HELD_STAGES: [&str; 2] = ["resolve", "capture"];
+
+/// Whether a service whose types this run lost is kept out of its upload, so
+/// its stored index keeps them (carrick#3992). The model-loss rule above,
+/// for the compiler engine: an index stale but typed, and true for its
+/// commit, stands rather than one current but typeless.
+///
+/// Held when every one of these holds:
+/// - `lost` is a loss at type resolution (`resolve`) or at the capture
+///   (`capture`, carrick#4145): both are the engine dying (or timing out)
+///   in a service it had started on, and both leave a typeless blob. The
+///   stages left are `spawn` and `init`: a machine with no engine loses
+///   every service there, and holding them all would freeze it (carrick#4145).
+/// - `memory_death` (the service's first, if it died of memory) is one that
+///   would stop a runner run ([`TypeMemoryDeath::stops_the_run`]). A death
+///   under a cap below the run's is not held: the cap came from the stored
+///   peak, so keeping that generation would start the next scan at the same
+///   cap (carrick#3084). A death of no recorded memory (a crash) is held.
+/// - `stored`, the generation the index serves, has types to keep:
+///   `types_degraded` none and a non-empty `type_manifest`. A first index,
+///   or one that already lost its types, lands.
+/// - `allow_missing_types` (`CARRICK_ALLOW_MISSING_TYPES`) is off.
+///
+/// The service owes no model work, so this never goes through [`OwedWork`]:
+/// a retry in the same run would die again, and the pending text would be
+/// false.
+pub fn holds_back_for_types(
+    lost: Option<&TypeDegradation>,
+    memory_death: Option<&TypeMemoryDeath>,
+    run_cap_mb: Option<u64>,
+    stored: Option<&CloudRepoData>,
+    allow_missing_types: bool,
+) -> bool {
+    if allow_missing_types || lost.is_none_or(|lost| !HELD_STAGES.contains(&lost.stage.as_str())) {
+        return false;
+    }
+    if memory_death.is_some_and(|death| !death.stops_the_run(run_cap_mb)) {
+        return false;
+    }
+    stored.is_some_and(|stored| {
+        stored.types_degraded.is_none()
+            && stored
+                .type_manifest
+                .as_ref()
+                .is_some_and(|manifest| !manifest.is_empty())
+    })
 }
 
 /// Set to a number of seconds to change how long a run waits before it
@@ -731,6 +815,101 @@ mod tests {
         assert!(!holds_back(&OwedWork::default(), true, false, false));
     }
 
+    /// A stored generation, with a type manifest of `entries` rows and, when
+    /// `degraded`, types already lost at resolution.
+    fn stored(entries: usize, degraded: bool) -> CloudRepoData {
+        let row = serde_json::json!({
+            "protocol": "http", "method": "GET", "path": "/status",
+            "role": "producer", "type_kind": "response", "type_alias": "Status",
+            "file_path": "src/server.ts", "line_number": 5,
+            "is_explicit": false, "type_state": "implicit",
+            "evidence": {
+                "file_path": "src/server.ts", "line_number": 5, "infer_kind": "response_body",
+                "is_explicit": false, "type_state": "implicit"
+            }
+        });
+        let manifest = vec![row; entries];
+        let mut data: CloudRepoData = serde_json::from_value(serde_json::json!({
+            "repo_name": "monorepo",
+            "service_name": "beta",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {}, "imported_handlers": [],
+            "function_definitions": {},
+            "last_updated": "2026-11-13T00:00:00Z",
+            "commit_hash": "1d263e2",
+            "type_manifest": manifest,
+        }))
+        .expect("a stored service deserializes");
+        if degraded {
+            data.types_degraded = Some(lost_at("resolve"));
+        }
+        data
+    }
+
+    fn lost_at(stage: &str) -> TypeDegradation {
+        TypeDegradation {
+            stage: stage.to_string(),
+            detail: "the compiler engine could not read types".to_string(),
+        }
+    }
+
+    /// A memory death in beta's analysis, alone unless `beside`, under
+    /// `heap_cap_mb`.
+    fn memory_death(heap_cap_mb: Option<u64>, beside: bool) -> TypeMemoryDeath {
+        TypeMemoryDeath {
+            service: Some("beta".to_string()),
+            stage: crate::scan_stage::Stage::TypeCapture,
+            kind: crate::services::type_sidecar::MemoryDeath::HeapLimit,
+            heap_cap_mb,
+            in_analysis: true,
+            beside,
+        }
+    }
+
+    #[test]
+    fn a_service_is_held_for_its_types_only_when_a_stored_index_has_them() {
+        let typed = stored(1, false);
+        let resolve = lost_at("resolve");
+        fn held(
+            lost: Option<&TypeDegradation>,
+            death: Option<&TypeMemoryDeath>,
+            stored: Option<&CloudRepoData>,
+            allow: bool,
+        ) -> bool {
+            holds_back_for_types(lost, death, Some(4096), stored, allow)
+        }
+        // The case: types lost at resolution, a typed index stored.
+        assert!(held(Some(&resolve), None, Some(&typed), false));
+        // Lost at the capture is held too (carrick#4145).
+        assert!(held(Some(&lost_at("capture")), None, Some(&typed), false));
+        // Nothing lost, or lost at a stage with no engine to blame: it lands.
+        assert!(!held(None, None, Some(&typed), false));
+        for stage in ["spawn", "init"] {
+            assert!(
+                !held(Some(&lost_at(stage)), None, Some(&typed), false),
+                "{stage}"
+            );
+        }
+        // Nothing to protect: a first index, an empty manifest, no manifest,
+        // a stored index that already lost its types.
+        assert!(!held(Some(&resolve), None, None, false));
+        assert!(!held(Some(&resolve), None, Some(&stored(0, false)), false));
+        let mut no_manifest = stored(1, false);
+        no_manifest.type_manifest = None;
+        assert!(!held(Some(&resolve), None, Some(&no_manifest), false));
+        assert!(!held(Some(&resolve), None, Some(&stored(1, true)), false));
+        // The opt-out.
+        assert!(!held(Some(&resolve), None, Some(&typed), true));
+        // A memory death that would stop a runner run: alone at the run's cap.
+        let at_run_cap = memory_death(Some(4096), false);
+        assert!(held(Some(&resolve), Some(&at_run_cap), Some(&typed), false));
+        // One that would not (carrick#3084): under a stored-peak cap below the
+        // run's, or beside another service.
+        let below = memory_death(Some(1024), false);
+        assert!(!held(Some(&resolve), Some(&below), Some(&typed), false));
+        let beside = memory_death(Some(4096), true);
+        assert!(!held(Some(&resolve), Some(&beside), Some(&typed), false));
+    }
+
     #[test]
     fn a_missing_intent_is_owed_work_but_does_not_thin_the_index() {
         let owed = OwedWork {
@@ -907,6 +1086,50 @@ mod tests {
             ..lost_with_final(1, 1)
         };
         assert!(deferred.worth_retrying());
+    }
+
+    /// carrick#2558: a service whose missing intents a limit refused
+    /// (`llm_disabled`, `retriable: false`) is not analysed again in the run,
+    /// and says so in one line. Anything else owed beside them is retried as
+    /// it always was.
+    #[test]
+    fn a_service_that_owes_only_refused_intents_is_not_retried() {
+        let refused = |intents: usize, refused_intents: usize| OwedWork {
+            losses: ServiceLosses {
+                intents,
+                refused_intents,
+                ..ServiceLosses::default()
+            },
+            ..OwedWork::default()
+        };
+        let only_refused = refused(50, 50);
+        assert!(!only_refused.worth_retrying());
+        assert!(!only_refused.thins_the_index());
+        assert_eq!(
+            only_refused.not_retried_for_refusal_line("api").as_deref(),
+            Some(
+                "Not retrying api: a usage limit refused its 50 function description(s) and \
+                 would refuse them again in this run."
+            )
+        );
+
+        // An intent the model did not answer for is still asked again.
+        assert!(refused(50, 49).worth_retrying());
+        assert_eq!(refused(50, 49).not_retried_for_refusal_line("api"), None);
+        // So is a file a re-run can mend.
+        let with_a_file = OwedWork {
+            losses: ServiceLosses {
+                files: 1,
+                ..refused(3, 3).losses
+            },
+            ..OwedWork::default()
+        };
+        assert!(with_a_file.worth_retrying());
+        // Nothing refused, nothing to say.
+        assert_eq!(
+            lost_with_final(2, 2).not_retried_for_refusal_line("api"),
+            None
+        );
     }
 
     /// A service whose only losses are final lands in CI with an index; one

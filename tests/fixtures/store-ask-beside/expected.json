@@ -1,0 +1,1550 @@
+{
+  "full": {
+    "cli": {
+      "call_through": {
+        "return_shapes": [
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 5
+            },
+            "shape": {
+              "first_line": 5,
+              "kind": "value",
+              "last_line": 5
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 6
+            },
+            "shape": {
+              "first_line": 6,
+              "kind": "value",
+              "last_line": 6
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 7
+            },
+            "shape": {
+              "first_line": 7,
+              "kind": "value",
+              "last_line": 7
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 8
+            },
+            "shape": {
+              "first_line": 8,
+              "kind": "value",
+              "last_line": 8
+            }
+          }
+        ]
+      },
+      "calls": [
+        {
+          "file_path": "services/cli/src/client.ts:4",
+          "handler_name": null,
+          "key": {
+            "direction": "client_to_server",
+            "event": "chat.in",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "compat_verdicts": [
+        {
+          "consumer_key": "socket|CLIENT->SERVER|chat.in",
+          "consumer_repo": "cli",
+          "producer_key": "socket|CLIENT->SERVER|chat.in",
+          "producer_repo": "srv",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/cli/src/client.ts:4",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        }
+      ],
+      "endpoints": [
+        {
+          "file_path": "services/cli/src/client.ts:5",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.hello",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:6",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.reply",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:7",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.fan",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:8",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.notice",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "mounts": [],
+      "pair_outcomes": {
+        "commit": "e2dbd6a1bf9044289e12abdfd03980bf3cccbf46",
+        "outcomes": [
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "6aadcf65c6257bc468eee318703439a806846fb8808340a544aafede23f9fa91",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "srv/Endpoint_5e8bf21bef2aabc5_Response~cli/Endpoint_606b11e5d3f6b96f_Response_Call14340dff0fd1f1cf",
+            "producer_surface_hash": "26f917bd83442fc0cea5f7d8408125abe6118483d83c0fbd9ab3e362a42b5d3f",
+            "resolved": false,
+            "spec_hash": "c0e37bdfdafe6a40ca923042706be2b05af9a0c13c4730ea2c314af3f4f33d3a",
+            "unresolved_reason": "the producer type is 'unknown'"
+          }
+        ],
+        "scanner_build": null,
+        "version": 2
+      },
+      "possible_calls": [],
+      "possible_calls_omitted": null,
+      "unread_sites": [],
+      "unread_sites_by_reason": null,
+      "unread_sites_total": null
+    },
+    "srv": {
+      "call_through": null,
+      "calls": [
+        {
+          "file_path": "services/srv/src/server.ts:9",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.hello",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:13",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.reply",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:18",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.fan",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:23",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.notice",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "compat_verdicts": [
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.fan",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.fan",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:18",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.hello",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.hello",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:9",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.notice",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.notice",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:23",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.reply",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.reply",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:13",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        }
+      ],
+      "endpoints": [
+        {
+          "file_path": "services/srv/src/server.ts:6",
+          "handler_name": null,
+          "key": {
+            "direction": "client_to_server",
+            "event": "chat.in",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "mounts": [],
+      "pair_outcomes": {
+        "commit": "e2dbd6a1bf9044289e12abdfd03980bf3cccbf46",
+        "outcomes": [
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "04a6670d78f532af49f84ce9e4ea7bee936ae7602ff21ff571a5c3acb296f07f",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_0fc1d8241d8214a0_Response~srv/Endpoint_41e86151040ea076_Response_Calld5f323e62ca6d1d0",
+            "producer_surface_hash": "ebbaa5a1e108d67c2d8a6265a4c594c3e25492f88a89665059ab5f9f214fb3ee",
+            "resolved": false,
+            "spec_hash": "48e44d0a2564d0319915d7a53a5612c804ce47e245c3922ebdefdd1f52faa960",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "cf78e5a9b44618e6fa483ef3bcea1ec254178295aa8dde17ea5a21bed9f378b5",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_2fef651e9ddc7bbe_Response~srv/Endpoint_bb767a7349f12448_Response_Call8ca0fc9c582e568a",
+            "producer_surface_hash": "d9779685dd975af73a31aa1b25cc2516697371ace1b1c881f911bc17e25e7783",
+            "resolved": false,
+            "spec_hash": "536a305990470403c051e5bcf79be9afeef7d0f8429e09f01d28889b1e431566",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "ff62479ff54397309de8675642bad74a53e5c3f20690bbc80425e34bc014b4cf",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_a4c99afee8eed164_Response~srv/Endpoint_32ab3a5a2607c832_Response_Call64f22dedaf01399b",
+            "producer_surface_hash": "52db431cb40e41a2594b2b2e0135cf84894166fe7f8c2b887f94e7d0bcd78a1e",
+            "resolved": false,
+            "spec_hash": "cc892f124c11e987811c92e867abaff8fc8e0dfc3a25d959681b5912f44945ea",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "e74e88d5e914c7dde09436e85ea1bb7546d4e1f1b7e03bda7188903eb7a2e90a",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_cb47492e00eaa2c1_Response~srv/Endpoint_f4d75d4922516d33_Response_Call6c193372d326c69d",
+            "producer_surface_hash": "93d9ef0f59e79855cac1f1566d56674b56060fe2bac8fe214517db8f2b25310c",
+            "resolved": false,
+            "spec_hash": "56993d60dd3bb5a052b2dda9feb8eecf3d12e59343ac754a048c97dab586a8b4",
+            "unresolved_reason": "the producer type is 'unknown'"
+          }
+        ],
+        "scanner_build": null,
+        "version": 2
+      },
+      "possible_calls": [
+        {
+          "file_path": "services/srv/src/server.ts",
+          "kind": "socket",
+          "labelled_end": {
+            "export": "Server",
+            "member": "on",
+            "package": "socket.io"
+          },
+          "line_number": 5,
+          "role": "consumer",
+          "span_end": 245,
+          "span_start": 87,
+          "trace_depth": 0,
+          "unread": {
+            "reason": "unanswered",
+            "slot": "name"
+          }
+        }
+      ],
+      "possible_calls_omitted": null,
+      "unread_sites": [
+        {
+          "depth": 0,
+          "file": "services/srv/src/server.ts",
+          "kind": "socket",
+          "labelled_end": {
+            "export": "Server",
+            "member": "on",
+            "package": "socket.io"
+          },
+          "line": 5,
+          "reason": "unanswered",
+          "role": "consumer",
+          "slot": "name",
+          "span_end": 245,
+          "span_start": 87
+        }
+      ],
+      "unread_sites_by_reason": {
+        "unanswered": 1
+      },
+      "unread_sites_total": 1
+    }
+  },
+  "incremental": {
+    "cli": {
+      "call_through": {
+        "return_shapes": [
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 5
+            },
+            "shape": {
+              "first_line": 5,
+              "kind": "value",
+              "last_line": 5
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 6
+            },
+            "shape": {
+              "first_line": 6,
+              "kind": "value",
+              "last_line": 6
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 7
+            },
+            "shape": {
+              "first_line": 7,
+              "kind": "value",
+              "last_line": 7
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 8
+            },
+            "shape": {
+              "first_line": 8,
+              "kind": "value",
+              "last_line": 8
+            }
+          }
+        ]
+      },
+      "calls": [
+        {
+          "file_path": "services/cli/src/client.ts:4",
+          "handler_name": null,
+          "key": {
+            "direction": "client_to_server",
+            "event": "chat.in",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "compat_verdicts": [
+        {
+          "consumer_key": "socket|CLIENT->SERVER|chat.in",
+          "consumer_repo": "cli",
+          "producer_key": "socket|CLIENT->SERVER|chat.in",
+          "producer_repo": "srv",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/cli/src/client.ts:4",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        }
+      ],
+      "endpoints": [
+        {
+          "file_path": "services/cli/src/client.ts:5",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.hello",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:6",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.reply",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:7",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.fan",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:8",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.notice",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "mounts": [],
+      "pair_outcomes": {
+        "commit": "d60c61e4740756fe89c61ed00f837e8022e189d9",
+        "outcomes": [
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "6aadcf65c6257bc468eee318703439a806846fb8808340a544aafede23f9fa91",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "srv/Endpoint_5e8bf21bef2aabc5_Response~cli/Endpoint_606b11e5d3f6b96f_Response_Call14340dff0fd1f1cf",
+            "producer_surface_hash": "26f917bd83442fc0cea5f7d8408125abe6118483d83c0fbd9ab3e362a42b5d3f",
+            "resolved": false,
+            "spec_hash": "c0e37bdfdafe6a40ca923042706be2b05af9a0c13c4730ea2c314af3f4f33d3a",
+            "unresolved_reason": "the producer type is 'unknown'"
+          }
+        ],
+        "scanner_build": null,
+        "version": 2
+      },
+      "possible_calls": [],
+      "possible_calls_omitted": null,
+      "unread_sites": [],
+      "unread_sites_by_reason": null,
+      "unread_sites_total": null
+    },
+    "srv": {
+      "call_through": null,
+      "calls": [
+        {
+          "file_path": "services/srv/src/server.ts:9",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.hello",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:13",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.reply",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:18",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.fan",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:23",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.notice",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "compat_verdicts": [
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.fan",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.fan",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:18",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.hello",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.hello",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:9",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.notice",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.notice",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:23",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.reply",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.reply",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:13",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        }
+      ],
+      "endpoints": [
+        {
+          "file_path": "services/srv/src/server.ts:6",
+          "handler_name": null,
+          "key": {
+            "direction": "client_to_server",
+            "event": "chat.in",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "mounts": [],
+      "pair_outcomes": {
+        "commit": "d60c61e4740756fe89c61ed00f837e8022e189d9",
+        "outcomes": [
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "04a6670d78f532af49f84ce9e4ea7bee936ae7602ff21ff571a5c3acb296f07f",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_0fc1d8241d8214a0_Response~srv/Endpoint_41e86151040ea076_Response_Calld5f323e62ca6d1d0",
+            "producer_surface_hash": "ebbaa5a1e108d67c2d8a6265a4c594c3e25492f88a89665059ab5f9f214fb3ee",
+            "resolved": false,
+            "spec_hash": "48e44d0a2564d0319915d7a53a5612c804ce47e245c3922ebdefdd1f52faa960",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "cf78e5a9b44618e6fa483ef3bcea1ec254178295aa8dde17ea5a21bed9f378b5",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_2fef651e9ddc7bbe_Response~srv/Endpoint_bb767a7349f12448_Response_Call8ca0fc9c582e568a",
+            "producer_surface_hash": "d9779685dd975af73a31aa1b25cc2516697371ace1b1c881f911bc17e25e7783",
+            "resolved": false,
+            "spec_hash": "536a305990470403c051e5bcf79be9afeef7d0f8429e09f01d28889b1e431566",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "ff62479ff54397309de8675642bad74a53e5c3f20690bbc80425e34bc014b4cf",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_a4c99afee8eed164_Response~srv/Endpoint_32ab3a5a2607c832_Response_Call64f22dedaf01399b",
+            "producer_surface_hash": "52db431cb40e41a2594b2b2e0135cf84894166fe7f8c2b887f94e7d0bcd78a1e",
+            "resolved": false,
+            "spec_hash": "cc892f124c11e987811c92e867abaff8fc8e0dfc3a25d959681b5912f44945ea",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "e74e88d5e914c7dde09436e85ea1bb7546d4e1f1b7e03bda7188903eb7a2e90a",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_cb47492e00eaa2c1_Response~srv/Endpoint_f4d75d4922516d33_Response_Call6c193372d326c69d",
+            "producer_surface_hash": "93d9ef0f59e79855cac1f1566d56674b56060fe2bac8fe214517db8f2b25310c",
+            "resolved": false,
+            "spec_hash": "56993d60dd3bb5a052b2dda9feb8eecf3d12e59343ac754a048c97dab586a8b4",
+            "unresolved_reason": "the producer type is 'unknown'"
+          }
+        ],
+        "scanner_build": null,
+        "version": 2
+      },
+      "possible_calls": [
+        {
+          "file_path": "services/srv/src/server.ts",
+          "kind": "socket",
+          "labelled_end": {
+            "export": "Server",
+            "member": "on",
+            "package": "socket.io"
+          },
+          "line_number": 5,
+          "role": "consumer",
+          "span_end": 245,
+          "span_start": 87,
+          "trace_depth": 0,
+          "unread": {
+            "reason": "unanswered",
+            "slot": "name"
+          }
+        }
+      ],
+      "possible_calls_omitted": null,
+      "unread_sites": [
+        {
+          "depth": 0,
+          "file": "services/srv/src/server.ts",
+          "kind": "socket",
+          "labelled_end": {
+            "export": "Server",
+            "member": "on",
+            "package": "socket.io"
+          },
+          "line": 5,
+          "reason": "unanswered",
+          "role": "consumer",
+          "slot": "name",
+          "span_end": 245,
+          "span_start": 87
+        }
+      ],
+      "unread_sites_by_reason": {
+        "unanswered": 1
+      },
+      "unread_sites_total": 1
+    }
+  },
+  "incremental_no_lane": {
+    "cli": {
+      "call_through": {
+        "return_shapes": [
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 5
+            },
+            "shape": {
+              "first_line": 5,
+              "kind": "value",
+              "last_line": 5
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 6
+            },
+            "shape": {
+              "first_line": 6,
+              "kind": "value",
+              "last_line": 6
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 7
+            },
+            "shape": {
+              "first_line": 7,
+              "kind": "value",
+              "last_line": 7
+            }
+          },
+          {
+            "definition": {
+              "file": "services/cli/src/client.ts",
+              "line": 8
+            },
+            "shape": {
+              "first_line": 8,
+              "kind": "value",
+              "last_line": 8
+            }
+          }
+        ]
+      },
+      "calls": [
+        {
+          "file_path": "services/cli/src/client.ts:4",
+          "handler_name": null,
+          "key": {
+            "direction": "client_to_server",
+            "event": "chat.in",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "compat_verdicts": [
+        {
+          "consumer_key": "socket|CLIENT->SERVER|chat.in",
+          "consumer_repo": "cli",
+          "producer_key": "socket|CLIENT->SERVER|chat.in",
+          "producer_repo": "srv",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/cli/src/client.ts:4",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        }
+      ],
+      "endpoints": [
+        {
+          "file_path": "services/cli/src/client.ts:5",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.hello",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:6",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.reply",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:7",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.fan",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/cli/src/client.ts:8",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.notice",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "mounts": [],
+      "pair_outcomes": {
+        "commit": "3ccb9ca5017a245320f890737dff1c61cbce6b17",
+        "outcomes": [
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "6aadcf65c6257bc468eee318703439a806846fb8808340a544aafede23f9fa91",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "srv/Endpoint_5e8bf21bef2aabc5_Response~cli/Endpoint_606b11e5d3f6b96f_Response_Call14340dff0fd1f1cf",
+            "producer_surface_hash": "26f917bd83442fc0cea5f7d8408125abe6118483d83c0fbd9ab3e362a42b5d3f",
+            "resolved": false,
+            "spec_hash": "c0e37bdfdafe6a40ca923042706be2b05af9a0c13c4730ea2c314af3f4f33d3a",
+            "unresolved_reason": "the producer type is 'unknown'"
+          }
+        ],
+        "scanner_build": null,
+        "version": 2
+      },
+      "possible_calls": [],
+      "possible_calls_omitted": null,
+      "unread_sites": [],
+      "unread_sites_by_reason": null,
+      "unread_sites_total": null
+    },
+    "srv": {
+      "call_through": null,
+      "calls": [
+        {
+          "file_path": "services/srv/src/server.ts:9",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.hello",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:13",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.reply",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:18",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.fan",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        },
+        {
+          "file_path": "services/srv/src/server.ts:23",
+          "handler_name": null,
+          "key": {
+            "direction": "server_to_client",
+            "event": "chat.notice",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "compat_verdicts": [
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.fan",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.fan",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:18",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.hello",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.hello",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:9",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.notice",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.notice",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:23",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        },
+        {
+          "consumer_key": "socket|SERVER->CLIENT|chat.reply",
+          "consumer_repo": "srv",
+          "producer_key": "socket|SERVER->CLIENT|chat.reply",
+          "producer_repo": "cli",
+          "response": {
+            "resolved": false,
+            "unresolved_reason": "the producer type is 'unknown'",
+            "verdict": "unverifiable"
+          },
+          "scanner_version": "<scanner version>",
+          "sites": [
+            {
+              "consumer_location": "services/srv/src/server.ts:13",
+              "edge_source": "fact",
+              "response": {
+                "resolved": false,
+                "unresolved_reason": "the producer type is 'unknown'",
+                "verdict": "unverifiable"
+              }
+            }
+          ]
+        }
+      ],
+      "endpoints": [
+        {
+          "file_path": "services/srv/src/server.ts:6",
+          "handler_name": null,
+          "key": {
+            "direction": "client_to_server",
+            "event": "chat.in",
+            "protocol": "socket"
+          },
+          "name_scope": {
+            "namespace": null,
+            "scope": "global"
+          },
+          "owner": null,
+          "params": [],
+          "provenance": "route",
+          "request_body": null,
+          "request_type": null,
+          "resolution_source": "library_claim",
+          "response_body": null,
+          "response_type": null
+        }
+      ],
+      "mounts": [],
+      "pair_outcomes": {
+        "commit": "3ccb9ca5017a245320f890737dff1c61cbce6b17",
+        "outcomes": [
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "04a6670d78f532af49f84ce9e4ea7bee936ae7602ff21ff571a5c3acb296f07f",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_0fc1d8241d8214a0_Response~srv/Endpoint_41e86151040ea076_Response_Calld5f323e62ca6d1d0",
+            "producer_surface_hash": "ebbaa5a1e108d67c2d8a6265a4c594c3e25492f88a89665059ab5f9f214fb3ee",
+            "resolved": false,
+            "spec_hash": "48e44d0a2564d0319915d7a53a5612c804ce47e245c3922ebdefdd1f52faa960",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "cf78e5a9b44618e6fa483ef3bcea1ec254178295aa8dde17ea5a21bed9f378b5",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_2fef651e9ddc7bbe_Response~srv/Endpoint_bb767a7349f12448_Response_Call8ca0fc9c582e568a",
+            "producer_surface_hash": "d9779685dd975af73a31aa1b25cc2516697371ace1b1c881f911bc17e25e7783",
+            "resolved": false,
+            "spec_hash": "536a305990470403c051e5bcf79be9afeef7d0f8429e09f01d28889b1e431566",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "ff62479ff54397309de8675642bad74a53e5c3f20690bbc80425e34bc014b4cf",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_a4c99afee8eed164_Response~srv/Endpoint_32ab3a5a2607c832_Response_Call64f22dedaf01399b",
+            "producer_surface_hash": "52db431cb40e41a2594b2b2e0135cf84894166fe7f8c2b887f94e7d0bcd78a1e",
+            "resolved": false,
+            "spec_hash": "cc892f124c11e987811c92e867abaff8fc8e0dfc3a25d959681b5912f44945ea",
+            "unresolved_reason": "the producer type is 'unknown'"
+          },
+          {
+            "bucket": "unverifiable",
+            "consumer_surface_hash": "e74e88d5e914c7dde09436e85ea1bb7546d4e1f1b7e03bda7188903eb7a2e90a",
+            "diagnostic": "the producer type resolved to 'unknown' at check time; compatibility cannot be verified.",
+            "gate": "producer:unknown",
+            "judged": true,
+            "pair_key": "cli/Endpoint_cb47492e00eaa2c1_Response~srv/Endpoint_f4d75d4922516d33_Response_Call6c193372d326c69d",
+            "producer_surface_hash": "93d9ef0f59e79855cac1f1566d56674b56060fe2bac8fe214517db8f2b25310c",
+            "resolved": false,
+            "spec_hash": "56993d60dd3bb5a052b2dda9feb8eecf3d12e59343ac754a048c97dab586a8b4",
+            "unresolved_reason": "the producer type is 'unknown'"
+          }
+        ],
+        "scanner_build": null,
+        "version": 2
+      },
+      "possible_calls": [
+        {
+          "file_path": "services/srv/src/server.ts",
+          "kind": "socket",
+          "labelled_end": {
+            "export": "Server",
+            "member": "on",
+            "package": "socket.io"
+          },
+          "line_number": 5,
+          "role": "consumer",
+          "span_end": 245,
+          "span_start": 87,
+          "trace_depth": 0,
+          "unread": {
+            "reason": "unanswered",
+            "slot": "name"
+          }
+        }
+      ],
+      "possible_calls_omitted": null,
+      "unread_sites": [
+        {
+          "depth": 0,
+          "file": "services/srv/src/server.ts",
+          "kind": "socket",
+          "labelled_end": {
+            "export": "Server",
+            "member": "on",
+            "package": "socket.io"
+          },
+          "line": 5,
+          "reason": "unanswered",
+          "role": "consumer",
+          "slot": "name",
+          "span_end": 245,
+          "span_start": 87
+        }
+      ],
+      "unread_sites_by_reason": {
+        "unanswered": 1
+      },
+      "unread_sites_total": 1
+    }
+  }
+}

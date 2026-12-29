@@ -10,7 +10,9 @@
 //! from the code, top down, one adapter call at a time:
 //!
 //! - **The collection** the adapter is handed at its `runs` slot is read
-//!   through the syntax: a call the compiler resolves to a verified
+//!   through what the scan's IR holds of each value ([`ValueAt`], with an
+//!   object literal's entries in order, [`super::super::resolve::ObjectEntries`],
+//!   and the binding table, carrick#3538): a call the compiler resolves to a verified
 //!   `collects` member (its object at the label's slot, each key joined
 //!   with the label's `join`), a name the compiler resolves to a binding of
 //!   this service (its initialiser, in its own module), a call of one of
@@ -25,7 +27,10 @@
 //!   whose binding it cannot read (a destructured one), a function whose
 //!   returns it cannot read, and the depth cap are counted on the pass
 //!   ([`super::Decided::procedure_stops`]), apart from a procedure no
-//!   adapter serves.
+//!   adapter serves. A name declared in a nested block, and a function no
+//!   definition key joins, are read from a fallback the binding table does
+//!   not yet replace (carrick#3794), and each such read is counted there
+//!   too.
 //! - **The adapter's mount**: every value its `prefix` slot states; with
 //!   none, the host call the adapter's result is handed to: a verified
 //!   `mounts` member at its mounted slot, under its prefix and the scopes
@@ -34,6 +39,14 @@
 //!   paths. A catch-all segment at the end of either is dropped
 //!   ([`carrick_match::is_catch_all_path`]). Anything else is unread.
 //!
+//! - **A GraphQL server** (a make the store labels `protocol: "graphql"`,
+//!   contract amendment 11) is read by the same mount reader and never
+//!   walked: its `runs` slot holds a schema, not a collection. Each one is
+//!   written to [`super::Decided::graphql_mounts`] with every path its mount
+//!   states; a mount with no path the code writes (a library default, a
+//!   host with no verified mount, a mount call with no path) is still a
+//!   mount, saved with `graphql_mount_path_unread`.
+//!
 //! A procedure's full path is the mount, `/`, and its key path, one per
 //! mount and per key path that reach it (#2474 Q2). The served paths ride
 //! on the site ([`super::DecidedSite::procedure`]) and never on its record's
@@ -41,17 +54,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
-use swc_common::{SourceMap, Spanned, sync::Lrc};
-use swc_ecma_ast::*;
-use swc_ecma_visit::{Visit, VisitWith};
-
-use super::super::RequestSummaryInputs;
+use super::super::resolve::{BindingKind, MAX_PROCEDURE_DEPTH, ValueAt};
+use super::super::row_calls::Reach;
+use super::super::{CallIr, FileIr, RequestSummaryInputs};
 use super::composed::{Mounts, compose};
 use super::instances::{InstanceWalk, MakerLabel, Prefix, ScopeBinds, ScopeLabel, WalkIndex};
 use super::{Calls, Decided, LabelledEnd, SiteLabel, relative};
 use crate::position_rows::Kind;
+use crate::request_summary::stop::Stop;
 
 /// What the store labels for procedure routers, as this pass reads it.
 #[derive(Debug, Clone, Default)]
@@ -60,6 +71,8 @@ pub struct ProcedureLabels {
     keyed: Vec<(String, String, String)>,
     /// The verified router members.
     collects: Vec<CollectsLabel>,
+    /// The verified members that merge the routers they are given.
+    merges: Vec<MergesLabel>,
     /// The makers that take a collection at their `runs` slot.
     adapters: Vec<AdapterLabel>,
 }
@@ -75,8 +88,20 @@ struct CollectsLabel {
     declarations: Vec<(String, u32)>,
 }
 
+/// A member the trace's own request verified as taking routers from `arg`
+/// on (a rest slot, contract amendment 9), and the declarations its
+/// verdicts name. Its return serves every argument's procedures at the
+/// level it is called at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MergesLabel {
+    arg: usize,
+    declarations: Vec<(String, u32)>,
+}
+
 /// A maker that may serve a collection: the export, the member and form,
-/// the `runs` slot and the `prefix` slot.
+/// the `runs` slot and the `prefix` slot. With `graphql`, a GraphQL server
+/// (contract amendment 11): its `runs` slot holds a schema, never a
+/// collection, so only its mount is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AdapterLabel {
     package: String,
@@ -85,6 +110,54 @@ struct AdapterLabel {
     new: bool,
     runs: (usize, Option<String>),
     prefix: Option<(usize, Option<String>)>,
+    graphql: bool,
+}
+
+/// Where a GraphQL server a store make labels (`protocol: "graphql"`,
+/// contract amendment 11) is mounted: its make's call, and every path the
+/// mount reader states for it. A mount whose path is unread is still a
+/// mount, saved with [`Stop::GraphqlMountPathUnread`]. In-run only: nothing
+/// reads it yet (carrick#1213 S2b-2 is its reader).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GraphqlMount {
+    /// Repo-relative, `/`-separated.
+    pub file: String,
+    pub line: u32,
+    /// Sorted, without repeats.
+    pub paths: Vec<String>,
+    /// Set where any way the mount reader followed named no path.
+    pub stop: Option<Stop>,
+}
+
+/// What the trace's ask returned for each scope check
+/// ([`super::super::discovery::MemberDeclarations::scope_answers`]).
+type ScopeAnswers =
+    HashMap<super::super::discovery::AskedScope, super::super::discovery::ScopeAnswer>;
+
+/// The member declarations the request's verdicts name for the claim
+/// `claim_id` of `export`, sorted and without repeats. A claim the ask got
+/// no answer for names none: no procedure label reads it (carrick#4155:
+/// a dead ask leaves the procedure ops themselves unread, saved
+/// `unanswered` by [`super::super::discovery::Discovery::declarations_unanswered`]).
+fn verified_declarations(
+    export: &crate::library_claims::ExportClaims,
+    claim_id: &str,
+    verified: &ScopeAnswers,
+) -> Vec<(String, u32)> {
+    let mut declarations: Vec<(String, u32)> = verified
+        .iter()
+        .filter(|(asked, _)| {
+            asked.package == export.package
+                && asked.export == export.export
+                && asked.claim_id == claim_id
+        })
+        .filter_map(|(_, answer)| answer.verified())
+        .flatten()
+        .cloned()
+        .collect();
+    declarations.sort();
+    declarations.dedup();
+    declarations
 }
 
 impl ProcedureLabels {
@@ -93,9 +166,11 @@ impl ProcedureLabels {
     /// and receiver, as [`ScopeLabel::from_exports`] reads them).
     pub fn from_exports(
         exports: &[crate::library_claims::ExportClaims],
-        verified: &HashMap<super::super::discovery::AskedScope, Vec<(String, u32)>>,
+        verified: &ScopeAnswers,
     ) -> Self {
-        use crate::services::type_sidecar::{BoundName, LibraryClaim, MakeForm, OpName};
+        use crate::services::type_sidecar::{
+            BoundName, ClaimProtocol, LibraryClaim, MakeForm, OpName,
+        };
         let mut labels = ProcedureLabels::default();
         for export in exports {
             for (claim_id, claim) in export.claims_with_scopes_by_id() {
@@ -105,17 +180,7 @@ impl ProcedureLabels {
                         path,
                         ..
                     } if path.is_empty() => {
-                        let mut declarations: Vec<(String, u32)> = verified
-                            .iter()
-                            .filter(|(asked, _)| {
-                                asked.package == export.package
-                                    && asked.export == export.export
-                                    && asked.claim_id == claim_id
-                            })
-                            .flat_map(|(_, declarations)| declarations.iter().cloned())
-                            .collect();
-                        declarations.sort();
-                        declarations.dedup();
+                        let declarations = verified_declarations(export, &claim_id, verified);
                         if declarations.is_empty() {
                             continue;
                         }
@@ -129,14 +194,36 @@ impl ProcedureLabels {
                             labels.collects.push(label);
                         }
                     }
+                    LibraryClaim::Scope {
+                        merges: Some(merges),
+                        collects: None,
+                        path,
+                        ..
+                    } if path.is_empty() => {
+                        let declarations = verified_declarations(export, &claim_id, verified);
+                        if declarations.is_empty() {
+                            continue;
+                        }
+                        let label = MergesLabel {
+                            arg: merges.arg as usize,
+                            declarations,
+                        };
+                        if !labels.merges.contains(&label) {
+                            labels.merges.push(label);
+                        }
+                    }
                     LibraryClaim::Op {
                         member: Some(member),
-                        name:
-                            Some(OpName::Bound {
-                                bound: BoundName::Key,
-                            }),
+                        name: Some(name),
                         ..
-                    } => {
+                    } if matches!(
+                        **name,
+                        OpName::Bound {
+                            bound: BoundName::Key,
+                            ..
+                        }
+                    ) =>
+                    {
                         let keyed = (
                             export.package.clone(),
                             export.export.clone(),
@@ -155,6 +242,7 @@ impl ProcedureLabels {
                     member,
                     runs: Some(runs),
                     prefix,
+                    protocol,
                     ..
                 } = claim
                 {
@@ -167,6 +255,7 @@ impl ProcedureLabels {
                         prefix: prefix
                             .as_ref()
                             .map(|prefix| (prefix.arg as usize, prefix.key.clone())),
+                        graphql: *protocol == Some(ClaimProtocol::Graphql),
                     };
                     if !labels.adapters.contains(&label) {
                         labels.adapters.push(label);
@@ -186,9 +275,12 @@ impl ProcedureLabels {
         })
     }
 
-    fn adapter(&self, end: &LabelledEnd) -> Option<&AdapterLabel> {
+    /// The maker label of the call `end`: a procedure adapter, or with
+    /// `graphql` a GraphQL server's.
+    fn adapter(&self, end: &LabelledEnd, graphql: bool) -> Option<&AdapterLabel> {
         self.adapters.iter().find(|adapter| {
-            adapter.package == end.package
+            adapter.graphql == graphql
+                && adapter.package == end.package
                 && adapter.export == end.export
                 && adapter.member == end.member
                 && adapter.new == end.new
@@ -208,21 +300,42 @@ pub struct Procedure {
     /// The binding of the innermost router that collects it, where one
     /// holds it.
     pub owner: Option<String>,
+    /// Sorted: each full path with the key path it is served under and the
+    /// router that declares it, where the router is named.
+    pub at: Vec<ProcedureAt>,
     /// `unread_key`, `walk_stopped`, `unread_mount`, `mount_hole`: one per adapter and key
     /// path that reached the site and named no path.
     pub unread: BTreeMap<String, usize>,
+    /// Why no full path names it, as the saved stop list spells it: the
+    /// reason of the first adapter (in adapter order) that reached it and
+    /// named no path. `None` where no adapter reached it (carrick#3688).
+    pub stop: Option<Stop>,
 }
 
-/// One parsed module, with the source map its spans are in.
-struct Parsed {
-    cm: Lrc<SourceMap>,
-    module: Module,
-}
+/// Why an adapter's mount is unread: the key its count is kept under
+/// (`unread_mount`, `mount_hole`) and the word the saved stop list says.
+type Unmounted = (&'static str, Stop);
 
-impl Parsed {
-    fn line(&self, span: swc_common::Span) -> u32 {
-        self.cm.lookup_char_pos(span.lo).line as u32
-    }
+/// The mount is unread and nothing says more.
+const MOUNT_UNREAD: Unmounted = ("unread_mount", Stop::OwnerUnknown);
+/// The adapter's result goes to a call no verified mount reads, or to a
+/// route whose composed path the walk cannot state.
+const MOUNT_UNVERIFIED: Unmounted = ("unread_mount", Stop::MountUnverified);
+/// The host route's composed path is trimmed or ends below the top.
+const MOUNT_HOLE: Unmounted = ("mount_hole", Stop::MountUnverified);
+/// The adapter has no prefix and no host call to mount it.
+const MOUNT_NONE: Unmounted = ("unread_mount", Stop::ProcedureUnmounted);
+
+/// A procedure at one full path: the key path it is served under and the
+/// router that declares it, as [`super::router_holder`] names it. The repo
+/// is the engine's to add.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProcedureAt {
+    pub full_path: String,
+    pub key_path: String,
+    /// Repo-relative, `/`-separated.
+    pub router_file: String,
+    pub router_binding: String,
 }
 
 /// The key path above a value: `Some` while every key is read.
@@ -232,15 +345,34 @@ struct Above {
     /// The innermost router's join, once one is reached.
     join: Option<String>,
     owner: Option<String>,
+    /// The file and line of the property of the first key under the router,
+    /// once one is read.
+    first_key: Option<(String, u32)>,
     /// The binding whose initialiser the value is.
     bound: Option<String>,
     /// The value is read through a binding that may be set again: a
     /// procedure below it is counted, never named.
     stopped: bool,
+    /// The value is part of what a function returns, read with the
+    /// function's own locals in place: a local it is held in binds no
+    /// router name, as the returns were always read (carrick#3538 M1).
+    inlined: bool,
 }
 
-/// The deepest a value is followed before the walk gives up on it.
-const MAX_DEPTH: usize = 32;
+/// A span in SWC's own numbering, as the compiler's rows and the sites key
+/// one.
+type SwcSpan = (u32, u32);
+
+/// A binding a name reads, as [`Pass::binding`] finds it.
+struct Binding {
+    init: Vec<ValueAt>,
+    /// Declared `const`: never set again.
+    constant: bool,
+    /// Read from the fallback (carrick#3794).
+    fallback: bool,
+    /// A function's own local, not a module binding.
+    local: bool,
+}
 
 pub(super) struct Pass<'w, 'a> {
     pub(super) calls: &'w Calls<'a>,
@@ -261,6 +393,7 @@ type Leaf = (
     (String, u32, u32),
     Result<String, &'static str>,
     Option<String>,
+    Option<(String, u32)>,
 );
 
 /// What the walk down one adapter's collection reached.
@@ -277,6 +410,7 @@ impl Pass<'_, '_> {
     /// Name every procedure route site of `out` (carrick#2474 R6c), read
     /// from the adapter calls among `discovered`.
     pub(super) fn run(&self, out: &mut Decided, discovered: &[super::DiscoverySite]) {
+        self.graphql_mounts(out, discovered);
         let leaves: HashSet<(String, u32, u32)> = out
             .sites
             .iter()
@@ -292,32 +426,26 @@ impl Pass<'_, '_> {
         if leaves.is_empty() {
             return;
         }
-        let mut modules: HashMap<PathBuf, Option<Rc<Parsed>>> = HashMap::new();
+        // The router each first key's property is held by, by its file and
+        // line ([`super::router_holder::router_holder`]).
+        let mut holders: HashMap<(String, u32), Option<String>> = HashMap::new();
         let mut served: HashMap<(String, u32, u32), Procedure> = HashMap::new();
         let mut adapters: BTreeSet<(String, u32, u32)> = BTreeSet::new();
         for site in discovered {
             let (Some(end), None) = (&site.end, &site.stop) else {
                 continue;
             };
-            let Some(adapter) = self.labels.adapter(end) else {
+            let Some(adapter) = self.labels.adapter(end, false) else {
                 continue;
             };
             if !adapters.insert((end.file.clone(), end.span_start, end.span_end)) {
                 continue;
             }
             let file = self.root.join(&end.file);
-            let Some(parsed) = self.parsed(&mut modules, &file) else {
+            let Some(placed) = self.calls.at_span(&file, end.span_start, end.span_end) else {
                 continue;
             };
-            let mut at = super::CallAt {
-                target: (end.span_start, end.span_end),
-                args: None,
-            };
-            parsed.module.visit_with(&mut at);
-            let Some(args) = at.args else {
-                continue;
-            };
-            let Some(collection) = slot_expr(&args, &adapter.runs) else {
+            let Some(collection) = slot_values(placed.call, &adapter.runs) else {
                 continue;
             };
             let mut reached = Reached::default();
@@ -325,28 +453,41 @@ impl Pass<'_, '_> {
                 path: Some(String::new()),
                 join: None,
                 owner: None,
+                first_key: None,
                 bound: None,
                 stopped: false,
+                inlined: false,
             };
-            self.walk(
-                &mut modules,
-                &file,
-                &collection,
-                above,
-                &leaves,
-                &mut Vec::new(),
-                &mut reached,
-            );
+            let mut stack = Vec::new();
+            for value in &collection {
+                self.walk(
+                    &file,
+                    value,
+                    above.clone(),
+                    &leaves,
+                    &mut stack,
+                    &mut reached,
+                );
+            }
             out.procedure_stops += reached.stops;
             if reached.leaves.is_empty() {
                 continue;
             }
-            let mounts = self.mounts_of(&mut modules, &file, end, adapter, &out.sites);
-            for (leaf, path, owner) in reached.leaves {
+            let mounts = self.mounts_of(&file, end, adapter, &out.sites);
+            for (leaf, path, owner, first_key) in reached.leaves {
                 let procedure = served.entry(leaf).or_default();
                 if procedure.owner.is_none() {
                     procedure.owner = owner;
                 }
+                let router = first_key.and_then(|(router_file, line)| {
+                    let binding = holders
+                        .entry((router_file.clone(), line))
+                        .or_insert_with(|| {
+                            super::router_holder::router_holder(self.root, &router_file, line)
+                        })
+                        .clone()?;
+                    Some((router_file, binding))
+                });
                 for mount in &mounts {
                     match (mount, &path) {
                         (Ok(mount), Ok(path)) => {
@@ -354,9 +495,26 @@ impl Pass<'_, '_> {
                                 .full_paths
                                 .push(crate::utils::join_prefix_and_path(mount, path));
                             procedure.key_paths.push(path.clone());
+                            if let Some((router_file, router_binding)) = &router {
+                                procedure.at.push(ProcedureAt {
+                                    full_path: crate::utils::join_prefix_and_path(mount, path),
+                                    key_path: path.clone(),
+                                    router_file: router_file.clone(),
+                                    router_binding: router_binding.clone(),
+                                });
+                            }
                         }
-                        (Err(reason), _) | (Ok(_), Err(reason)) => {
-                            *procedure.unread.entry(reason.to_string()).or_default() += 1
+                        (Err((reason, stop)), _) => {
+                            *procedure.unread.entry(reason.to_string()).or_default() += 1;
+                            procedure.stop.get_or_insert(*stop);
+                        }
+                        (Ok(_), Err(reason)) => {
+                            *procedure.unread.entry(reason.to_string()).or_default() += 1;
+                            procedure.stop.get_or_insert(if *reason == "walk_stopped" {
+                                Stop::Reassigned
+                            } else {
+                                Stop::ProcedurePathUnread
+                            });
                         }
                     }
                 }
@@ -376,29 +534,70 @@ impl Pass<'_, '_> {
             procedure.full_paths.dedup();
             procedure.key_paths.sort();
             procedure.key_paths.dedup();
+            procedure.at.sort();
+            procedure.at.dedup();
             site.procedure = Some(procedure);
         }
     }
 
-    fn parsed(
-        &self,
-        modules: &mut HashMap<PathBuf, Option<Rc<Parsed>>>,
-        file: &Path,
-    ) -> Option<Rc<Parsed>> {
-        modules
-            .entry(file.to_path_buf())
-            .or_insert_with(|| {
-                let cm: Lrc<SourceMap> = Default::default();
-                let handler = swc_common::errors::Handler::with_tty_emitter(
-                    swc_common::errors::ColorConfig::Never,
-                    false,
-                    false,
-                    Some(cm.clone()),
-                );
-                let module = crate::parser::parse_file(file, &cm, &handler)?;
-                Some(Rc::new(Parsed { cm, module }))
-            })
-            .clone()
+    /// Write where each GraphQL server the store labels is mounted
+    /// (`protocol: "graphql"` makes, contract amendment 11), read by the
+    /// adapter's own mount reader ([`Pass::mounts_of`]). Its `runs` slot is
+    /// never walked: it holds a schema, not a procedure collection.
+    fn graphql_mounts(&self, out: &mut Decided, discovered: &[super::DiscoverySite]) {
+        let mut seen: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+        for site in discovered {
+            let (Some(end), None) = (&site.end, &site.stop) else {
+                continue;
+            };
+            let Some(server) = self.labels.adapter(end, true) else {
+                continue;
+            };
+            if !seen.insert((end.file.clone(), end.span_start, end.span_end)) {
+                continue;
+            }
+            let file = self.root.join(&end.file);
+            let mut mount = GraphqlMount {
+                file: end.file.clone(),
+                line: end.line,
+                paths: Vec::new(),
+                stop: None,
+            };
+            for path in self.mounts_of(&file, end, server, &out.sites) {
+                match path {
+                    Ok(path) => mount.paths.push(path),
+                    Err(_) => mount.stop = Some(Stop::GraphqlMountPathUnread),
+                }
+            }
+            mount.paths.sort();
+            mount.paths.dedup();
+            out.graphql_mounts.push(mount);
+        }
+        out.graphql_mounts.sort();
+        out.graphql_mounts.dedup();
+        if out.graphql_mounts.is_empty() {
+            return;
+        }
+        tracing::debug!(
+            graphql_mounts = %out
+                .graphql_mounts
+                .iter()
+                .map(|mount| format!(
+                    "{}:{} {}",
+                    mount.file,
+                    mount.line,
+                    mount
+                        .paths
+                        .iter()
+                        .map(String::as_str)
+                        .chain(mount.stop.map(Stop::as_str))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))
+                .collect::<Vec<_>>()
+                .join(";"),
+            "receiver trace: graphql mounts"
+        );
     }
 
     /// The declaration the compiler's row of `kind` at `span` in `file`
@@ -408,11 +607,11 @@ impl Pass<'_, '_> {
     fn own_declaration(
         &self,
         file: &Path,
-        span: swc_common::Span,
+        span: SwcSpan,
         kind: Kind,
     ) -> Option<(PathBuf, u32, Option<String>)> {
         let positions = self.inputs.positions.as_ref()?;
-        let row = positions.lookup(file, span.lo.0, span.hi.0, kind).ok()?;
+        let row = positions.lookup(file, span.0, span.1, kind).ok()?;
         if !super::super::discovery::in_repo(row) {
             return None;
         }
@@ -426,157 +625,284 @@ impl Pass<'_, '_> {
 
     /// The verified router member the call at `span` in `file` resolves
     /// to, as the compiler's call row names its declaration.
-    fn collects_of(&self, file: &Path, span: swc_common::Span) -> Option<&CollectsLabel> {
+    fn collects_of(&self, file: &Path, span: SwcSpan) -> Option<&CollectsLabel> {
         let positions = self.inputs.positions.as_ref()?;
-        let row = positions
-            .lookup(file, span.lo.0, span.hi.0, Kind::Call)
-            .ok()?;
-        let declared = (row.decl_file()?.to_string(), row.decl_line()?);
+        let row = positions.lookup(file, span.0, span.1, Kind::Call).ok()?;
+        self.collects_at(&(row.decl_file()?.to_string(), row.decl_line()?))
+    }
+
+    /// The one `collects` label that holds `declared` as a declaration.
+    fn collects_at(&self, declared: &(String, u32)) -> Option<&CollectsLabel> {
         let mut matched = self
             .labels
             .collects
             .iter()
-            .filter(|label| label.declarations.contains(&declared));
+            .filter(|label| label.declarations.contains(declared));
         let label = matched.next()?;
         // Two router members at one declaration that collect differently
         // say nothing about which this is.
         matched.all(|other| other == label).then_some(label)
     }
 
-    /// Walk down `expr`, written in `file`, to every procedure site in
+    /// The one `merges` label that holds `declared` as a declaration.
+    fn merges_at(&self, declared: &(String, u32)) -> Option<&MergesLabel> {
+        let mut matched = self
+            .labels
+            .merges
+            .iter()
+            .filter(|label| label.declarations.contains(declared));
+        let label = matched.next()?;
+        matched.all(|other| other == label).then_some(label)
+    }
+
+    /// The verified merging member the call at `span` in `file` resolves
+    /// to, directly or through one `const` alias. A declaration both a
+    /// `collects` and a `merges` label hold says nothing.
+    fn merges_of(&self, file: &Path, span: SwcSpan) -> Option<&MergesLabel> {
+        let direct = self.inputs.positions.as_ref().and_then(|positions| {
+            let row = positions.lookup(file, span.0, span.1, Kind::Call).ok()?;
+            Some((row.decl_file()?.to_string(), row.decl_line()?))
+        });
+        let declared = match direct.filter(|declared| self.merges_at(declared).is_some()) {
+            Some(declared) => declared,
+            None => self.aliased_declaration(file, span)?,
+        };
+        let label = self.merges_at(&declared)?;
+        (self.collects_at(&declared).is_none()).then_some(label)
+    }
+
+    /// The declaration (file and line) a call's callee names through one
+    /// hop: the callee is an in-repo `const` whose initialiser is a member
+    /// or a name, and the compiler's row at that initialiser names the
+    /// declaration. A `let`, or any other initialiser, names nothing.
+    fn aliased_declaration(&self, file: &Path, span: SwcSpan) -> Option<(String, u32)> {
+        let (declared, line, symbol) = self.own_declaration(file, span, Kind::Call)?;
+        let binding = self.binding(&declared, line, &symbol?)?;
+        if !binding.constant {
+            return None;
+        }
+        let ir = self.calls.file_ir(&declared)?;
+        let (lo, hi, kinds): (u32, u32, &[Kind]) = match binding.init.as_slice() {
+            [
+                ValueAt::KeyOf { lo, hi, .. }
+                | ValueAt::Field { lo, hi, .. }
+                | ValueAt::Read {
+                    lo,
+                    hi,
+                    member: true,
+                    ..
+                },
+            ] => (*lo, *hi, &[Kind::Member, Kind::Ident]),
+            [
+                ValueAt::Read {
+                    lo,
+                    hi,
+                    member: false,
+                    ..
+                },
+            ] => (*lo, *hi, &[Kind::Ident, Kind::Member]),
+            _ => return None,
+        };
+        let positions = self.inputs.positions.as_ref()?;
+        let (lo, hi) = (ir.swc_start(lo), ir.swc_start(hi));
+        kinds.iter().find_map(|kind| {
+            let row = positions.lookup(&declared, lo, hi, *kind).ok()?;
+            Some((row.decl_file()?.to_string(), row.decl_line()?))
+        })
+    }
+
+    /// The verified router member a call goes through an alias to.
+    fn collects_through_alias(&self, file: &Path, span: SwcSpan) -> Option<&CollectsLabel> {
+        let declared = self.aliased_declaration(file, span)?;
+        self.collects_at(&declared)
+    }
+
+    /// The initialiser of the plain binding `name` declared on `line` of
+    /// `declared`, whether it is a `const` (one that is not may be set
+    /// again), and whether it was read from the fallback: the binding
+    /// table's row, or, for a declarator a nested block writes, the fallback
+    /// (carrick#3794). `None` for anything else the name declares (a
+    /// destructured key, a parameter, an enum, a class member, a function)
+    /// and for a declaration with no initialiser.
+    fn binding(&self, declared: &Path, line: u32, name: &str) -> Option<Binding> {
+        let ir = self.calls.file_ir(declared)?;
+        let key = (line, name.to_string());
+        // A block-scoped or nested local is in the table, and the walk does
+        // not read it from there yet (carrick#3794): it reads the fallback.
+        let held = ir
+            .module_bindings
+            .get(&key)
+            .filter(|binding| !binding.scoped_entry());
+        let binding = match held {
+            Some(binding) => {
+                let plain = binding.plain
+                    && matches!(
+                        binding.kind,
+                        BindingKind::Const | BindingKind::Let | BindingKind::Var
+                    );
+                if !plain {
+                    return None;
+                }
+                Binding {
+                    init: binding.init.clone(),
+                    constant: binding.kind == BindingKind::Const,
+                    fallback: false,
+                    local: !binding.declared.module_scope(),
+                }
+            }
+            // FALLBACK (carrick#3794): delete once block-scoped and
+            // nested-function locals are in the one binding table.
+            None => {
+                let block = ir.block_bindings.get(&key)?;
+                Binding {
+                    init: block.init.clone(),
+                    constant: block.constant,
+                    fallback: true,
+                    local: true,
+                }
+            }
+        };
+        (!binding.init.is_empty()).then_some(binding)
+    }
+
+    /// The values the function the declaration of `name` on `line` of
+    /// `declared` is returns: its definition's, or, for a function no
+    /// definition key joins, the fallback (counted on `reached`).
+    fn returns_of(
+        &self,
+        declared: &Path,
+        line: u32,
+        name: Option<&str>,
+        reached: &mut Reached,
+    ) -> Vec<ValueAt> {
+        let Some(name) = name else {
+            return Vec::new();
+        };
+        let Some(ir) = self.calls.file_ir(declared) else {
+            return Vec::new();
+        };
+        if let Reach::Function(_, key) = self.inputs.definition_at(declared, Some(line), name)
+            && let Some(function) = ir.functions.get(&key)
+        {
+            return function.returned_values.clone();
+        }
+        // FALLBACK (carrick#3794): delete once block-scoped and
+        // nested-function locals are in the one binding table.
+        match ir.block_returns.get(&(line, name.to_string())) {
+            Some(values) => {
+                reached.stops += 1;
+                values.clone()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// The call of `file` handed the expression at `span` (SWC numbering) as
+    /// one of its arguments, before any spread: its span and that argument.
+    fn host_of(&self, file: &Path, lo: u32, hi: u32) -> Option<(u32, u32, usize)> {
+        let ir = self.calls.file_ir(file)?;
+        let target = (ir.discovery_start(lo), ir.discovery_start(hi));
+        self.calls
+            .by_span
+            .iter()
+            .filter(|(key, placed)| key.0 == file && !placed.call.constructs)
+            .find_map(|(_, placed)| {
+                let index = placed.call.arg_spans.iter().position(|at| *at == target)?;
+                Some((
+                    placed.call.site.span_start,
+                    placed.call.site.span_end,
+                    index,
+                ))
+            })
+    }
+
+    /// Walk down `value`, read in `file`, to every procedure site in
     /// `leaves` it holds, each with the key path above it.
-    #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
-        modules: &mut HashMap<PathBuf, Option<Rc<Parsed>>>,
         file: &Path,
-        expr: &Expr,
+        value: &ValueAt,
         above: Above,
         leaves: &HashSet<(String, u32, u32)>,
         stack: &mut Vec<(PathBuf, u32, u32)>,
         reached: &mut Reached,
     ) {
-        let expr = super::super::unwrap_value(expr);
-        let span = expr.span();
-        let here = (file.to_path_buf(), span.lo.0, span.hi.0);
+        let (lo, hi) = match value {
+            // A parameter's binding holds no initialiser to read.
+            ValueAt::Param { .. } => {
+                reached.stops += 1;
+                return;
+            }
+            ValueAt::Returned { lo, hi, .. }
+            | ValueAt::Read {
+                lo,
+                hi,
+                member: false,
+                ..
+            } => (*lo, *hi),
+            ValueAt::Object { entries, .. } => (entries.lo, entries.hi),
+            _ => return,
+        };
+        let here = (file.to_path_buf(), lo, hi);
         if stack.contains(&here) {
             return;
         }
-        if stack.len() >= MAX_DEPTH {
+        if stack.len() >= MAX_PROCEDURE_DEPTH {
             reached.stops += 1;
             return;
         }
+        let Some(ir) = self.calls.file_ir(file) else {
+            return;
+        };
+        // A value read through a function-local name is the binding's
+        // (carrick#3538 M1), as one read through a module binding is.
+        let held = ir.held_inits.get(&(lo, hi)).filter(|_| !above.inlined);
+        let above = match held {
+            Some(held) => Above {
+                bound: Some(held.name.clone()),
+                stopped: above.stopped || !held.constant,
+                ..above
+            },
+            None => above,
+        };
         stack.push(here);
-        match expr {
-            Expr::Call(call) => {
-                let leaf = (relative(self.root, file), span.lo.0, span.hi.0);
-                if leaves.contains(&leaf) {
-                    // A procedure is named by its keys only under a router,
-                    // and never below a binding that may be set again.
-                    let path = if above.stopped {
-                        Err("walk_stopped")
-                    } else {
-                        above
-                            .join
-                            .as_ref()
-                            .and(above.path.clone())
-                            .ok_or("unread_key")
-                    };
-                    reached.leaves.push((leaf, path, above.owner.clone()));
-                } else if let Some(label) = self.collects_of(file, span) {
-                    let collected = slot_expr(&call.args, &(label.arg, label.key.clone()));
-                    if let Some(collected) = collected {
-                        let below = Above {
-                            path: above.path.clone(),
-                            join: Some(label.join.clone()),
-                            owner: above.bound.clone().or(above.owner.clone()),
-                            bound: None,
-                            stopped: above.stopped,
-                        };
-                        self.walk(modules, file, &collected, below, leaves, stack, reached);
-                    }
-                } else if let Some((declared, line, _)) =
-                    self.own_declaration(file, span, Kind::Call)
-                {
-                    let values = self
-                        .parsed(modules, &declared)
-                        .map(|parsed| returned_values(&parsed, line))
-                        .unwrap_or_default();
-                    if values.is_empty() {
-                        reached.stops += 1;
-                    }
-                    for value in values {
-                        let below = Above {
-                            bound: None,
-                            ..above.clone()
-                        };
-                        self.walk(modules, &declared, &value, below, leaves, stack, reached);
-                    }
-                }
+        match value {
+            ValueAt::Returned { .. } => {
+                self.call(file, ir, (lo, hi), above, leaves, stack, reached);
             }
-            Expr::Ident(_) => {
-                if let Some((declared, line, symbol)) =
-                    self.own_declaration(file, span, Kind::Ident)
-                {
-                    // The binding the compiler resolves the name to, by the
-                    // name it declares: a use under an import alias reads
-                    // the declaration's own name.
-                    let binding = symbol.and_then(|symbol| {
-                        let parsed = self.parsed(modules, &declared)?;
-                        binding_init(&parsed, &symbol, line).map(|binding| (symbol, binding))
-                    });
-                    match binding {
-                        Some((symbol, (init, constant))) => {
-                            let below = Above {
-                                bound: Some(symbol),
-                                stopped: above.stopped || !constant,
-                                ..above
-                            };
-                            self.walk(modules, &declared, &init, below, leaves, stack, reached);
+            ValueAt::Read { .. } => self.name(file, ir, (lo, hi), above, leaves, stack, reached),
+            ValueAt::Object {
+                fields, entries, ..
+            } => {
+                for entry in &entries.props {
+                    let path = match (&above.path, &above.join, &entry.key) {
+                        (Some(path), Some(join), Some(key)) if !entry.widened => {
+                            Some(if path.is_empty() {
+                                key.clone()
+                            } else {
+                                format!("{path}{join}{key}")
+                            })
                         }
-                        None => reached.stops += 1,
-                    }
-                }
-            }
-            Expr::Object(object) => {
-                // A key some later spread, computed key or accessor may set
-                // again is not read as written.
-                let wide_after: Vec<bool> = {
-                    let mut wide = false;
-                    let mut after = vec![false; object.props.len()];
-                    for (index, prop) in object.props.iter().enumerate().rev() {
-                        after[index] = wide;
-                        wide |= widens(prop);
-                    }
-                    after
-                };
-                for (prop, wide) in object.props.iter().zip(wide_after) {
-                    let (key, value): (Option<String>, Expr) = match prop {
-                        PropOrSpread::Spread(spread) => (None, (*spread.expr).clone()),
-                        PropOrSpread::Prop(prop) => match &**prop {
-                            Prop::KeyValue(entry) => {
-                                (super::super::prop_name(&entry.key), (*entry.value).clone())
-                            }
-                            Prop::Shorthand(name) => {
-                                (Some(name.sym.to_string()), Expr::Ident(name.clone()))
-                            }
-                            _ => continue,
-                        },
-                    };
-                    let path = match (&above.path, &above.join, key) {
-                        (Some(path), Some(join), Some(key)) if !wide => Some(if path.is_empty() {
-                            key
-                        } else {
-                            format!("{path}{join}{key}")
-                        }),
                         _ => None,
                     };
+                    // The first key read under a router is the property the
+                    // router is named from (`router_holder`).
+                    let first_key =
+                        match (&above.path, &above.join, &path, above.first_key.is_none()) {
+                            (Some(before), Some(_), Some(_), true) if before.is_empty() => {
+                                Some((relative(self.root, file), entry.line))
+                            }
+                            _ => above.first_key.clone(),
+                        };
                     let below = Above {
                         path,
+                        first_key,
                         bound: None,
                         ..above.clone()
                     };
-                    self.walk(modules, file, &value, below, leaves, stack, reached);
+                    for value in entry.values(fields) {
+                        self.walk(file, value, below.clone(), leaves, stack, reached);
+                    }
                 }
             }
             _ => {}
@@ -584,16 +910,164 @@ impl Pass<'_, '_> {
         stack.pop();
     }
 
+    /// The name read at `at` (discovery numbering) in `file`: the
+    /// initialiser of the binding the compiler's row names.
+    #[allow(clippy::too_many_arguments)]
+    fn name(
+        &self,
+        file: &Path,
+        ir: &FileIr,
+        at: (u32, u32),
+        above: Above,
+        leaves: &HashSet<(String, u32, u32)>,
+        stack: &mut Vec<(PathBuf, u32, u32)>,
+        reached: &mut Reached,
+    ) {
+        let span = (ir.swc_start(at.0), ir.swc_start(at.1));
+        let Some((declared, line, symbol)) = self.own_declaration(file, span, Kind::Ident) else {
+            return;
+        };
+        // The binding the compiler resolves the name to, by the name it
+        // declares: a use under an import alias reads the declaration's own
+        // name.
+        let binding = symbol.and_then(|symbol| {
+            let binding = self.binding(&declared, line, &symbol)?;
+            Some((symbol, binding))
+        });
+        match binding {
+            Some((symbol, binding)) => {
+                // FALLBACK (carrick#3794): each read is counted.
+                if binding.fallback {
+                    reached.stops += 1;
+                }
+                let stopped = above.stopped || !binding.constant;
+                // A function's own local read inside what it returns is in
+                // place there, as the returns were always read: it names
+                // no router.
+                let below = if above.inlined && binding.local {
+                    Above { stopped, ..above }
+                } else {
+                    Above {
+                        bound: Some(symbol),
+                        stopped,
+                        inlined: false,
+                        ..above
+                    }
+                };
+                for value in &binding.init {
+                    self.walk(&declared, value, below.clone(), leaves, stack, reached);
+                }
+            }
+            None => reached.stops += 1,
+        }
+    }
+
+    /// The call at `at` (discovery numbering) in `file`: a procedure, a
+    /// router member, a merge, or a function of this service.
+    #[allow(clippy::too_many_arguments)]
+    fn call(
+        &self,
+        file: &Path,
+        ir: &FileIr,
+        at: (u32, u32),
+        above: Above,
+        leaves: &HashSet<(String, u32, u32)>,
+        stack: &mut Vec<(PathBuf, u32, u32)>,
+        reached: &mut Reached,
+    ) {
+        let span = (ir.swc_start(at.0), ir.swc_start(at.1));
+        let leaf = (relative(self.root, file), span.0, span.1);
+        if leaves.contains(&leaf) {
+            // A procedure is named by its keys only under a router, and
+            // never below a binding that may be set again.
+            let path = if above.stopped {
+                Err("walk_stopped")
+            } else {
+                above
+                    .join
+                    .as_ref()
+                    .and(above.path.clone())
+                    .ok_or("unread_key")
+            };
+            reached
+                .leaves
+                .push((leaf, path, above.owner.clone(), above.first_key.clone()));
+            return;
+        }
+        if let Some(label) = self
+            .collects_of(file, span)
+            .or_else(|| self.collects_through_alias(file, span))
+        {
+            let collected = self
+                .calls
+                .at_span(file, span.0, span.1)
+                .and_then(|placed| slot_values(placed.call, &(label.arg, label.key.clone())));
+            if let Some(collected) = collected {
+                let below = Above {
+                    path: above.path.clone(),
+                    join: Some(label.join.clone()),
+                    owner: above.bound.clone().or(above.owner.clone()),
+                    first_key: above.first_key.clone(),
+                    bound: None,
+                    stopped: above.stopped,
+                    inlined: above.inlined,
+                };
+                for value in &collected {
+                    self.walk(file, value, below.clone(), leaves, stack, reached);
+                }
+            }
+        } else if let Some(label) = self.merges_of(file, span) {
+            // Every argument from the slot on is a router served at the
+            // level the merge is called at, under the same keys.
+            let Some(placed) = self.calls.at_span(file, span.0, span.1) else {
+                return;
+            };
+            let below = Above {
+                owner: above.bound.clone().or(above.owner.clone()),
+                bound: None,
+                ..above.clone()
+            };
+            let arguments = placed
+                .call
+                .arg_values
+                .iter()
+                .chain(&placed.call.rest_values)
+                .skip(label.arg);
+            for argument in arguments {
+                // A spread argument: an empty entry.
+                if argument.is_empty() {
+                    reached.stops += 1;
+                }
+                for value in argument {
+                    self.walk(file, value, below.clone(), leaves, stack, reached);
+                }
+            }
+        } else if let Some((declared, line, symbol)) = self.own_declaration(file, span, Kind::Call)
+        {
+            let values = self.returns_of(&declared, line, symbol.as_deref(), reached);
+            if values.is_empty() {
+                reached.stops += 1;
+            }
+            let below = Above {
+                bound: None,
+                inlined: true,
+                ..above.clone()
+            };
+            for value in &values {
+                self.walk(&declared, value, below.clone(), leaves, stack, reached);
+            }
+        }
+    }
+
     /// Where the adapter call `end`, written in `file`, serves what it
     /// runs: each mount path, or why one is unread.
     fn mounts_of(
         &self,
-        modules: &mut HashMap<PathBuf, Option<Rc<Parsed>>>,
         file: &Path,
         end: &LabelledEnd,
         adapter: &AdapterLabel,
         sites: &[super::DecidedSite],
-    ) -> Vec<Result<String, &'static str>> {
+    ) -> Vec<Result<String, Unmounted>> {
         let walk = || {
             InstanceWalk::new(
                 self.calls,
@@ -605,51 +1079,55 @@ impl Pass<'_, '_> {
             )
         };
         let Some(placed) = self.calls.at_span(file, end.span_start, end.span_end) else {
-            return vec![Err("unread_mount")];
+            return vec![Err(MOUNT_UNREAD)];
         };
-        if let Some(prefix) = &adapter.prefix {
-            match walk().prefix_of(&placed, prefix, None) {
+        if adapter.prefix.is_some() {
+            match walk().prefix_of(&placed, &adapter.prefix, None) {
                 Prefix::Stated { values } => return values.into_iter().map(Ok).collect(),
-                Prefix::Unread { .. } => return vec![Err("unread_mount")],
+                Prefix::Unread { .. } => return vec![Err(MOUNT_UNREAD)],
                 Prefix::Unstated => {}
             }
         }
-        let Some(parsed) = self.parsed(modules, file) else {
-            return vec![Err("unread_mount")];
-        };
-        let Some((host_lo, host_hi, arg)) = host_of(&parsed.module, end.span_start, end.span_end)
-        else {
-            return vec![Err("unread_mount")];
+        let Some((host_lo, host_hi, arg)) = self.host_of(file, end.span_start, end.span_end) else {
+            return vec![Err(MOUNT_NONE)];
         };
         let Some(host) = self.calls.at_span(file, host_lo, host_hi) else {
-            return vec![Err("unread_mount")];
+            return vec![Err(MOUNT_UNREAD)];
         };
-        // A verified mount member, at the slot it mounts.
-        let mount_labels: Vec<&ScopeLabel> = self
-            .scopes
-            .iter()
-            .filter(|label| {
-                label.member == host.call.callee
-                    && matches!(&label.binds, ScopeBinds::Mounts { arg: at, key: None } if *at == arg)
-            })
-            .collect();
+        // A verified mount member, at the slot it mounts: an instance mount
+        // or a handle mount (K1), one label per slot where both twins are
+        // stored.
+        let mut mount_labels: Vec<&ScopeLabel> = Vec::new();
+        for label in self.scopes.iter().filter(|label| {
+            label.member == host.call.callee
+                && matches!(&label.binds, ScopeBinds::Mounts { arg: at, key: None, .. } if *at == arg)
+        }) {
+            if !mount_labels.iter().any(|known| known.twin_of(label))
+                && (label.name.is_some() || walk().name_less_stands(host))
+            {
+                mount_labels.push(label);
+            }
+        }
         if !mount_labels.is_empty() && walk().library_call(file, host.call) {
             let receivers = walk().of(&[host]);
-            let mut out: Vec<Result<String, &'static str>> = Vec::new();
-            for label in mount_labels {
-                let applying: Vec<_> = receivers
-                    .iter()
-                    .filter(|end| label.applies_to(end))
-                    .cloned()
-                    .collect();
+            let mut out: Vec<Result<String, Unmounted>> = Vec::new();
+            let applying_to = walk().applying(&host, &mount_labels, &receivers);
+            for (label, applying) in mount_labels.into_iter().zip(applying_to) {
                 if applying.is_empty() {
                     continue;
                 }
                 let values = match walk().prefix_of(&host, &label.name, None) {
                     Prefix::Stated { values } => values,
+                    // A GraphQL server mounted with no path serves at an
+                    // endpoint of its own, which may be a library default
+                    // the code never writes: the path is unread.
+                    Prefix::Unstated if adapter.graphql => {
+                        out.push(Err(MOUNT_UNREAD));
+                        continue;
+                    }
                     Prefix::Unstated => vec!["/".to_string()],
                     Prefix::Unread { .. } => {
-                        out.push(Err("unread_mount"));
+                        out.push(Err(MOUNT_UNREAD));
                         continue;
                     }
                 };
@@ -681,16 +1159,16 @@ impl Pass<'_, '_> {
             })
             .collect();
         if routes.is_empty() {
-            return vec![Err("unread_mount")];
+            return vec![Err(MOUNT_UNVERIFIED)];
         }
         let mut out = Vec::new();
         for route in routes {
             if route.composed_trimmed || route.composed.is_empty() {
-                out.push(Err("mount_hole"));
+                out.push(Err(MOUNT_HOLE));
                 continue;
             }
             for path in served_at(&route.composed) {
-                out.push(path.and_then(|path| below_catch_all(&path).ok_or("unread_mount")));
+                out.push(path.and_then(|path| below_catch_all(&path).ok_or(MOUNT_UNVERIFIED)));
             }
         }
         out
@@ -698,30 +1176,27 @@ impl Pass<'_, '_> {
 }
 
 /// Each composed path served from the top, or why it is not.
-fn served_at(composed: &[super::Composed]) -> Vec<Result<String, &'static str>> {
+fn served_at(composed: &[super::Composed]) -> Vec<Result<String, Unmounted>> {
     composed
         .iter()
         .map(|composed| match (composed.end.as_str(), &composed.path) {
             ("top", Some(path)) => Ok(path.clone()),
-            ("top", None) => Err("unread_mount"),
-            _ => Err("mount_hole"),
+            ("top", None) => Err(MOUNT_UNREAD),
+            _ => Err(MOUNT_HOLE),
         })
         .collect()
 }
 
-/// `path` without its last segment, when that segment is a catch-all
-/// ([`carrick_match::is_catch_all_path`]: `*`, `**`, `(.*)`): what serves
-/// every path below it.
+/// The prefix a catch-all path covers ([`carrick_match::catch_all_prefix`]:
+/// `*`, `**`, `(.*)`, a named `*name` / `{*name}`, or a trailing
+/// `{/*name}`): what serves every path below it.
 fn below_catch_all(path: &str) -> Option<String> {
     let path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
-    if !carrick_match::is_catch_all_path(&path) {
-        return None;
-    }
-    let (above, _) = path.rsplit_once('/')?;
+    let above = carrick_match::catch_all_prefix(&path)?;
     Some(if above.is_empty() {
         "/".to_string()
     } else {
@@ -729,169 +1204,38 @@ fn below_catch_all(path: &str) -> Option<String> {
     })
 }
 
-/// Whether `prop` may set a key the object writes before it: a spread, a
-/// computed key, or an accessor or method.
-fn widens(prop: &PropOrSpread) -> bool {
-    match prop {
-        PropOrSpread::Spread(_) => true,
-        PropOrSpread::Prop(prop) => match &**prop {
-            Prop::KeyValue(entry) => super::super::prop_name(&entry.key).is_none(),
-            Prop::Shorthand(_) => false,
-            _ => true,
-        },
-    }
-}
-
-/// The expression at `slot` (an argument, or one key of the object written
-/// there) of a call's arguments; `None` past a spread argument, for a key
-/// of anything but an object literal, or for a key a later spread or
-/// computed key may set.
-fn slot_expr(args: &[ExprOrSpread], slot: &(usize, Option<String>)) -> Option<Expr> {
+/// What the call's argument at `slot` (an argument, or one key of the
+/// object literal written there) may hold; `None` past a spread argument,
+/// for a key of anything but an object literal written in place, or for a
+/// key a later spread or computed key may set.
+fn slot_values(call: &CallIr, slot: &(usize, Option<String>)) -> Option<Vec<ValueAt>> {
     let (arg, key) = slot;
-    if args.iter().take(arg + 1).any(|arg| arg.spread.is_some()) {
-        return None;
-    }
-    let written = super::super::unwrap_value(&args.get(*arg)?.expr);
+    // A spread at or before the position leaves it empty or absent.
+    let values = call
+        .arg_values
+        .get(*arg)
+        .filter(|values| !values.is_empty())?;
     let Some(key) = key else {
-        return Some(written.clone());
+        return Some(values.clone());
     };
-    let Expr::Object(object) = written else {
+    let written = call.arg_spans.get(*arg)?;
+    let (fields, entries) = values.iter().find_map(|value| match value {
+        ValueAt::Object {
+            fields, entries, ..
+        } if (entries.lo, entries.hi) == *written => Some((fields, entries)),
+        _ => None,
+    })?;
+    let mut matching = entries
+        .props
+        .iter()
+        .filter(|entry| entry.key.as_deref() == Some(key.as_str()));
+    let first = matching.next()?;
+    if first.widened {
         return None;
-    };
-    let mut found = None;
-    for prop in &object.props {
-        if found.is_some() && widens(prop) {
-            return None;
-        }
-        if let PropOrSpread::Prop(prop) = prop {
-            match &**prop {
-                Prop::KeyValue(entry)
-                    if super::super::prop_name(&entry.key).as_ref() == Some(key) =>
-                {
-                    found = Some((*entry.value).clone());
-                }
-                Prop::Shorthand(name) if name.sym == *key.as_str() => {
-                    found = Some(Expr::Ident(name.clone()));
-                }
-                _ => {}
-            }
-        }
     }
-    found
-}
-
-/// The call of `module` handed the expression at `lo..hi` as one of its
-/// arguments (before any spread): its span and that argument.
-fn host_of(module: &Module, lo: u32, hi: u32) -> Option<(u32, u32, usize)> {
-    struct Find {
-        target: (u32, u32),
-        found: Option<(u32, u32, usize)>,
-    }
-    impl Visit for Find {
-        fn visit_call_expr(&mut self, call: &CallExpr) {
-            for (index, arg) in call.args.iter().enumerate() {
-                if arg.spread.is_some() {
-                    break;
-                }
-                let span = super::super::unwrap_value(&arg.expr).span();
-                if (span.lo.0, span.hi.0) == self.target {
-                    self.found = Some((call.span.lo.0, call.span.hi.0, index));
-                }
-            }
-            call.visit_children_with(self);
-        }
-    }
-    let mut find = Find {
-        target: (lo, hi),
-        found: None,
-    };
-    module.visit_with(&mut find);
-    find.found
-}
-
-/// The initialiser of the binding `name` declared on `line`, and whether
-/// the binding is `const` (one that is not may be set again).
-fn binding_init(parsed: &Parsed, name: &str, line: u32) -> Option<(Expr, bool)> {
-    struct Find<'p> {
-        parsed: &'p Parsed,
-        name: &'p str,
-        line: u32,
-        found: Option<(Expr, bool)>,
-    }
-    impl Visit for Find<'_> {
-        fn visit_var_decl(&mut self, var: &VarDecl) {
-            for declarator in &var.decls {
-                if let Pat::Ident(binding) = &declarator.name
-                    && binding.id.sym == *self.name
-                    && self.parsed.line(binding.id.span) == self.line
-                    && let Some(init) = &declarator.init
-                {
-                    self.found = Some(((**init).clone(), var.kind == VarDeclKind::Const));
-                }
-            }
-            var.visit_children_with(self);
-        }
-    }
-    let mut find = Find {
-        parsed,
-        name,
-        line,
-        found: None,
-    };
-    parsed.module.visit_with(&mut find);
-    find.found
-}
-
-/// The values the function declared on `line` returns: an arrow's body
-/// expression, or each value its body returns as a builder's is read
-/// ([`super::super::returned_values`]: a body of `const`s and `return`s,
-/// none for any other).
-fn returned_values(parsed: &Parsed, line: u32) -> Vec<Expr> {
-    fn of_body(body: &FunctionBody) -> Vec<Expr> {
-        super::super::returned_values(&body.stmts).unwrap_or_default()
-    }
-    fn of_arrow(arrow: &ArrowExpr) -> Vec<Expr> {
-        match &*arrow.body {
-            ArrowFunctionBody::Expr(expr) => vec![(**expr).clone()],
-            ArrowFunctionBody::FunctionBody(body) => of_body(body),
-        }
-    }
-    struct Find<'p> {
-        parsed: &'p Parsed,
-        line: u32,
-        found: Option<Vec<Expr>>,
-    }
-    impl Visit for Find<'_> {
-        fn visit_fn_decl(&mut self, decl: &FnDecl) {
-            if self.parsed.line(decl.ident.span) == self.line
-                && let Some(body) = &decl.function.body
-            {
-                self.found = Some(of_body(body));
-            }
-            decl.visit_children_with(self);
-        }
-        fn visit_var_declarator(&mut self, declarator: &VarDeclarator) {
-            if let Pat::Ident(binding) = &declarator.name
-                && self.parsed.line(binding.id.span) == self.line
-            {
-                match declarator.init.as_deref().map(super::super::unwrap_value) {
-                    Some(Expr::Arrow(arrow)) => self.found = Some(of_arrow(arrow)),
-                    Some(Expr::Fn(function)) => {
-                        self.found = function.function.body.as_ref().map(of_body);
-                    }
-                    _ => {}
-                }
-            }
-            declarator.visit_children_with(self);
-        }
-    }
-    let mut find = Find {
-        parsed,
-        line,
-        found: None,
-    };
-    parsed.module.visit_with(&mut find);
-    find.found.unwrap_or_default()
+    // The last write of the key is the value.
+    let last = matching.next_back().unwrap_or(first);
+    Some(last.values(fields).to_vec())
 }
 
 #[cfg(test)]
@@ -910,6 +1254,22 @@ mod tests {
         );
         assert_eq!(below_catch_all("/(.*)"), Some("/".to_string()));
         assert_eq!(below_catch_all("/api/rpc"), None);
+        // carrick#4205: the path-to-regexp v8 named forms.
+        assert_eq!(
+            below_catch_all("/api/rpc/*rest"),
+            Some("/api/rpc".to_string())
+        );
+        assert_eq!(
+            below_catch_all("/api/rpc/{*rest}"),
+            Some("/api/rpc".to_string())
+        );
+        assert_eq!(
+            below_catch_all("/api/rpc{/*rest}"),
+            Some("/api/rpc".to_string())
+        );
+        assert_eq!(below_catch_all("*splat"), Some("/".to_string()));
+        assert_eq!(below_catch_all("/{/*splat}"), Some("/".to_string()));
+        assert_eq!(below_catch_all("/api/*.js"), None);
         assert_eq!(below_catch_all("/api/:rest"), None);
     }
 }

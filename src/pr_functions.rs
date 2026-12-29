@@ -14,29 +14,34 @@
 //! - in both, same text: not listed, wherever its lines now sit;
 //! - in the base copy only: removed.
 //!
-//! The text is compared as written, so a reformat reads as an edit. A copy
-//! that does not parse states no definitions, as it states no rows in the
-//! index. The module-scope row is not a function and is never listed.
+//! The text is compared as written, so a reformat reads as an edit. A file
+//! this scan could not read (the scan-health list), or one whose base or PR
+//! copy does not parse, states none of its functions as added, edited or
+//! removed: the scan holds no row for it, so a list of its functions would be
+//! a list of what Carrick could not read. The result names the file once, in
+//! `delta.files_not_read`. The module-scope row is not a function and is
+//! never listed.
 //!
 //! Each listed function is then joined to the row this run holds for it, by
 //! the file path the uploaded blob carries and the name the index spells it
 //! with, which is the key the cloud joins main's row by. The intent, the
 //! callees and the callers come from those rows.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use swc_common::errors::Handler;
 use swc_common::sync::Lrc;
 use swc_common::{FileName, SourceMap, SourceMapper, Spanned};
 use swc_ecma_visit::VisitWith;
-use tracing::debug;
+use tracing::info;
 
 use crate::cloud_storage::CloudRepoData;
 use crate::config::Config;
 use crate::findings::{
     ChangedFunction, FunctionChange, FunctionCounts, FunctionRef, FunctionsBlock, FunctionsUnknown,
     MAX_CHANGED_FUNCTIONS, MAX_FUNCTION_EDGES, MAX_REMOVED_FUNCTIONS, NamedFunctions,
+    SimilarIndexSize,
 };
 use crate::visitor::{FunctionDefinition, FunctionDefinitionExtractor, MODULE_SCOPE_KEY};
 
@@ -54,45 +59,71 @@ pub struct Stated {
 }
 
 /// The definitions one copy of `path` states, by name. `label` names the copy
-/// for the source map. Empty when the copy does not parse.
+/// for the source map. `None` when the copy does not parse.
 ///
 /// The extractor keys a file's definitions by name, so a name stated twice in
 /// one file is one definition here, the one the index holds.
-pub fn stated_in(path: &Path, label: String, source: String) -> BTreeMap<String, Stated> {
+pub fn stated_in(path: &Path, label: String, source: String) -> Option<BTreeMap<String, Stated>> {
+    extracted_in(path, label, source).map(|extracted| extracted.stated())
+}
+
+/// One parse of one copy of a file, through the extractor discovery runs: the
+/// definitions as the index would hold them before the call graph fills their
+/// `calls`, and the call sites written in each body.
+pub struct Extracted {
+    pub source_map: Lrc<SourceMap>,
+    pub extractor: FunctionDefinitionExtractor,
+}
+
+/// Parse and extract one copy of `path`. `None` when the copy does not parse.
+pub fn extracted_in(path: &Path, label: String, source: String) -> Option<Extracted> {
     let source_map: Lrc<SourceMap> = Default::default();
     let handler = Handler::with_emitter_writer(Box::new(std::io::sink()), None);
-    let Some(module) =
-        crate::parser::parse_source(path, FileName::Custom(label), source, &source_map, &handler)
-    else {
-        return BTreeMap::new();
-    };
+    let module = crate::parser::parse_source(
+        path,
+        FileName::Custom(label),
+        source,
+        &source_map,
+        &handler,
+        None,
+    )?;
     let mut extractor = FunctionDefinitionExtractor::new(path.to_path_buf(), source_map.clone());
     module.visit_with(&mut extractor);
     extractor.finalize_exports();
-    extractor
-        .function_definitions
-        .into_iter()
-        .filter(|(key, _)| key != MODULE_SCOPE_KEY)
-        .filter_map(|(key, definition)| {
-            let anonymous = extractor.synthetic_names.contains(&key);
-            let span = definition.node_type.span();
-            if span.is_dummy() {
-                return None;
-            }
-            let text = source_map.span_to_snippet(span).ok()?;
-            Some((
-                definition.name.clone(),
-                Stated {
-                    name: definition.name,
-                    text,
-                    line: definition.line_number,
-                    end_line: definition.end_line,
-                    exported: definition.is_exported,
-                    anonymous,
-                },
-            ))
-        })
-        .collect()
+    Some(Extracted {
+        source_map,
+        extractor,
+    })
+}
+
+impl Extracted {
+    /// The definitions this copy states, by name ([`stated_in`]).
+    pub fn stated(&self) -> BTreeMap<String, Stated> {
+        self.extractor
+            .function_definitions
+            .iter()
+            .filter(|(key, _)| key.as_str() != MODULE_SCOPE_KEY)
+            .filter_map(|(key, definition)| {
+                let anonymous = self.extractor.synthetic_names.contains(key);
+                let span = definition.node_type.span();
+                if span.is_dummy() {
+                    return None;
+                }
+                let text = self.source_map.span_to_snippet(span).ok()?;
+                Some((
+                    definition.name.clone(),
+                    Stated {
+                        name: definition.name.clone(),
+                        text,
+                        line: definition.line_number,
+                        end_line: definition.end_line,
+                        exported: definition.is_exported,
+                        anonymous,
+                    },
+                ))
+            })
+            .collect()
+    }
 }
 
 /// How one file's definitions differ between its two copies.
@@ -151,6 +182,9 @@ pub struct Scope<'a> {
     /// A path only the base commit holds: a deleted file, or the old path of
     /// a renamed one.
     pub base: &'a dyn Fn(&str) -> bool,
+    /// A path in the PR's tree this scan could not read: its file states
+    /// nothing.
+    pub unread: &'a dyn Fn(&str) -> bool,
 }
 
 /// `path` under `root`, in the form a row's `file_path` uploads in: the
@@ -159,7 +193,7 @@ pub struct Scope<'a> {
 /// Read segment by segment, never as text, so a `.` segment counts for
 /// nothing wherever it sits: a scan root of `.` with a service directory of
 /// `.` walks `././src/a.ts`, and that is `src/a.ts`.
-fn blob_path(path: &Path, root: &Path) -> Option<String> {
+pub(crate) fn blob_path(path: &Path, root: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?;
     Some(
         relative
@@ -194,7 +228,8 @@ pub fn name_changes(
     // A path git names, in the form the blob carries. `None` for one outside
     // the scan root, which no row is at.
     let as_blob = |path: &str| blob_path(&top.join(path), &root);
-    let copy_at = |commit: &str, path: &str| -> Result<BTreeMap<String, Stated>, String> {
+    // `None` when the copy does not parse.
+    let copy_at = |commit: &str, path: &str| -> Result<Option<BTreeMap<String, Stated>>, String> {
         let source = crate::git_state::file_at(repo_path, commit, path)?;
         Ok(stated_in(
             Path::new(path),
@@ -231,13 +266,22 @@ pub fn name_changes(
         if new.is_none() && matches!(change.status, 'M' | 'T') {
             continue;
         }
+        // A file this scan could not read states nothing, and neither does a
+        // change one of whose copies does not parse; that skips the old path
+        // of a rename too.
+        if matches!(&new, Some((_, file)) if (scope.unread)(file)) {
+            continue;
+        }
         let before = match &old {
             Some((path, _)) => base_copy(path)?,
-            None => BTreeMap::new(),
+            None => Some(BTreeMap::new()),
         };
         let after = match &new {
             Some((path, _)) => head_copy(path)?,
-            None => BTreeMap::new(),
+            None => Some(BTreeMap::new()),
+        };
+        let (Some(before), Some(after)) = (before, after) else {
+            continue;
         };
         let diff = diff_definitions(&before, &after);
         if let Some((_, file)) = &new {
@@ -341,6 +385,7 @@ pub fn join_rows<'a>(
                         }
                     })),
                     called_by: edges(callers.get(&key).into_iter().flatten().cloned()),
+                    similar: None,
                     file: key.0,
                     name: key.1,
                 }
@@ -377,6 +422,7 @@ pub fn join_rows<'a>(
         changed,
         removed,
         counts,
+        similar_index: None,
     }
 }
 
@@ -395,6 +441,28 @@ pub fn block_for_run(
     base: Option<&str>,
     services: &[Config],
     data: &[CloudRepoData],
+    unread: &BTreeSet<String>,
+) -> FunctionsBlock {
+    block_for_run_with(repo_path, base, services, data, unread, None)
+}
+
+/// The index an added function's `similar` rows are ranked against: every
+/// blob the run holds of main's copy of this repo and of its peers, each with
+/// the repo it belongs to. `repo` is this run's repo, the one the PR is in.
+pub struct SimilarSource<'a> {
+    pub repo: &'a str,
+    pub blobs: Vec<(String, &'a CloudRepoData)>,
+}
+
+/// [`block_for_run`], and each added function's `similar` rows when `similar`
+/// holds an index (carrick-cloud#3490).
+pub fn block_for_run_with(
+    repo_path: &str,
+    base: Option<&str>,
+    services: &[Config],
+    data: &[CloudRepoData],
+    unread: &BTreeSet<String>,
+    similar: Option<SimilarSource<'_>>,
 ) -> FunctionsBlock {
     let Some(base) = base else {
         return FunctionsBlock::Unknown {
@@ -430,6 +498,7 @@ pub fn block_for_run(
     let scope = Scope {
         head: &|file| source(file) && in_head(file),
         base: &|file| source(file) && in_base(file),
+        unread: &|file| unread.contains(file),
     };
     // What the PR changed is what its commits changed since they left the
     // base branch: the checked-out commit against its merge base with `base`.
@@ -438,22 +507,112 @@ pub fn block_for_run(
     // against it would read each of those backwards as the PR's: a function
     // main removed since would read as one the PR added.
     let named = crate::git_state::head_commit(repo_path).and_then(|head| {
-        let from = crate::git_state::merge_base(repo_path, base, &head)?;
+        let from = crate::git_state::pr_fork_point(repo_path, base)?;
         name_changes(repo_path, &from, &head, &scope)
     });
     match named {
-        Ok(named) => FunctionsBlock::Named(join_rows(
-            named,
-            data.iter()
-                .flat_map(|service| service.function_definitions.values()),
-        )),
+        Ok(named) => {
+            // Read before `join_rows` caps the lists: a function the PR
+            // changed or removed is never a twin, listed or not.
+            let except = similar
+                .as_ref()
+                .map(|source| changed_keys(source.repo, &named));
+            let mut block = join_rows(
+                named,
+                data.iter()
+                    .flat_map(|service| service.function_definitions.values()),
+            );
+            if let (Some(source), Some(except)) = (similar, except) {
+                attach_similar(&mut block, data, source, &except);
+            }
+            FunctionsBlock::Named(block)
+        }
         Err(reason) => {
-            debug!("The functions this PR changed are not named: {reason}");
+            // At info, on one line: git's stderr can run to several, and a
+            // runner's log keeps each line as its own event (carrick#2285).
+            let reason = reason.lines().collect::<Vec<_>>().join("; ");
+            info!("The functions this PR changed are not named: {reason}");
             FunctionsBlock::Unknown {
                 unknown: FunctionsUnknown::BaseUnavailable,
             }
         }
     }
+}
+
+/// Every function the PR changed or removed, by (lower-cased repo, file, name)
+/// as [`crate::local_mode::similar::Similar::build_except`] reads it. An
+/// edited function's base path counts too, so a renamed file's old rows go.
+fn changed_keys(repo: &str, named: &Named) -> HashSet<(String, String, String)> {
+    let repo = repo.to_lowercase();
+    let mut keys = HashSet::new();
+    for change in &named.changed {
+        keys.insert((
+            repo.clone(),
+            change.file.clone(),
+            change.stated.name.clone(),
+        ));
+        if let Some(previous) = &change.previous_file {
+            keys.insert((repo.clone(), previous.clone(), change.stated.name.clone()));
+        }
+    }
+    for removed in &named.removed {
+        keys.insert((repo.clone(), removed.file.clone(), removed.name.clone()));
+    }
+    keys
+}
+
+/// Give each added function the indexed functions it looks like, as the edit
+/// hook ranks them. One index per run, built only when something was added.
+fn attach_similar(
+    block: &mut NamedFunctions,
+    data: &[CloudRepoData],
+    source: SimilarSource<'_>,
+    except: &HashSet<(String, String, String)>,
+) {
+    if !block
+        .changed
+        .iter()
+        .any(|entry| entry.change == FunctionChange::Added)
+    {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let index = crate::local_mode::similar::Similar::build_except(source.blobs, except);
+    // This run's own rows, by the key the blob carries: they hold the tokens,
+    // the written signature and the callees the added function is asked by.
+    let rows: HashMap<(String, String), &FunctionDefinition> = data
+        .iter()
+        .flat_map(|service| service.function_definitions.values())
+        .filter(|row| row.name != MODULE_SCOPE_KEY)
+        .map(|row| (key_of(row), row))
+        .collect();
+    let mut ranked = 0;
+    for entry in block
+        .changed
+        .iter_mut()
+        .filter(|entry| entry.change == FunctionChange::Added)
+    {
+        let query = rows
+            .get(&(entry.file.clone(), entry.name.clone()))
+            .map_or_else(
+                || crate::local_mode::similar::Query::named(&entry.name),
+                |row| {
+                    let callees = row.calls.iter().map(|call| call.name.clone()).collect();
+                    crate::local_mode::similar::Query::of(row, callees)
+                },
+            );
+        entry.similar = Some(index.similar(&query, source.repo, &entry.file));
+        ranked += 1;
+    }
+    let (functions, with_tokens) = index.size();
+    block.similar_index = Some(SimilarIndexSize {
+        functions,
+        with_tokens,
+    });
+    info!(
+        "Similar functions: ranked {ranked} added function(s) against {functions} indexed function(s) in {} ms",
+        started.elapsed().as_millis()
+    );
 }
 
 #[cfg(test)]
@@ -552,6 +711,7 @@ export function n(): number {
         Scope {
             head: &|_| true,
             base: &|_| true,
+            unread: &|_| false,
         }
     }
 
@@ -643,19 +803,37 @@ export function n(): number {
             Vec::new(),
         );
         assert_eq!(
-            listed(&block_for_run(root, Some(&main_tip), &services, &[])),
+            listed(&block_for_run(
+                root,
+                Some(&main_tip),
+                &services,
+                &[],
+                &BTreeSet::new()
+            )),
             own
         );
 
         // A merge checkout descends from the base, so the base is the merge
         // base and the same changes are named.
         assert_eq!(
-            listed(&block_for_run(root, Some(&branch_point), &services, &[])),
+            listed(&block_for_run(
+                root,
+                Some(&branch_point),
+                &services,
+                &[],
+                &BTreeSet::new()
+            )),
             own
         );
         git_in(path, &["merge", "-q", "--no-edit", "main"]);
         assert_eq!(
-            listed(&block_for_run(root, Some(&main_tip), &services, &[])),
+            listed(&block_for_run(
+                root,
+                Some(&main_tip),
+                &services,
+                &[],
+                &BTreeSet::new()
+            )),
             own
         );
     }
@@ -668,7 +846,13 @@ export function n(): number {
         pr_tree(repo.path());
         let root = repo.path().to_str().unwrap();
         let services = [Config::default()];
-        let committed = listed(&block_for_run(root, Some(&base), &services, &[]));
+        let committed = listed(&block_for_run(
+            root,
+            Some(&base),
+            &services,
+            &[],
+            &BTreeSet::new(),
+        ));
         assert_eq!(committed.0.len(), 3, "{committed:?}");
 
         std::fs::write(
@@ -678,7 +862,13 @@ export function n(): number {
         .unwrap();
         std::fs::write(repo.path().join("d.ts"), D.replace("f(1)", "f(2)")).unwrap();
         assert_eq!(
-            listed(&block_for_run(root, Some(&base), &services, &[])),
+            listed(&block_for_run(
+                root,
+                Some(&base),
+                &services,
+                &[],
+                &BTreeSet::new()
+            )),
             committed
         );
     }
@@ -718,6 +908,7 @@ export function n(): number {
         let moved_out = Scope {
             head: &outside,
             base: &outside,
+            unread: &|_| false,
         };
         let named = name_changes(root, &base, &head, &moved_out).unwrap();
         assert!(named.changed.is_empty(), "{named:?}");
@@ -730,6 +921,7 @@ export function n(): number {
         let moved_in = Scope {
             head: &inside,
             base: &inside,
+            unread: &|_| false,
         };
         let named = name_changes(root, &base, &head, &moved_in).unwrap();
         assert_eq!(
@@ -789,7 +981,8 @@ export function n(): number {
         assert_eq!(named.removed, vec![at("src/a.ts", "h")]);
     }
 
-    /// A copy that does not parse states no definitions, as it states no rows.
+    /// A change one of whose copies does not parse states no function, added or
+    /// removed: the scan holds no row for it either way.
     #[test]
     fn a_copy_that_does_not_parse_states_nothing() {
         let (repo, base) = committed_repo(&[("a.ts", "export function f( {\n")]);
@@ -797,13 +990,47 @@ export function n(): number {
         let head = commit_all(repo.path());
         let root = repo.path().to_str().unwrap();
         let named = name_changes(root, &base, &head, &everything()).unwrap();
-        assert_eq!(named.changed.len(), 3, "{named:?}");
-        assert!(
-            named
-                .changed
-                .iter()
-                .all(|c| c.change == FunctionChange::Added)
-        );
+        assert!(named.changed.is_empty(), "{named:?}");
+        assert!(named.removed.is_empty(), "{named:?}");
+    }
+
+    #[test]
+    fn a_pr_copy_that_does_not_parse_states_none_of_its_functions() {
+        let (repo, base) = committed_repo(&[("a.ts", A_BASE)]);
+        // A conflict block that leaves a syntax error behind, as the half-merged
+        // file of a PR does (the parser skips bare markers).
+        let broken =
+            format!("{A_BASE}<<<<<<< ours\nfunction broken( {{{{\n=======\n>>>>>>> theirs\n");
+        std::fs::write(repo.path().join("a.ts"), broken).unwrap();
+        let head = commit_all(repo.path());
+        let root = repo.path().to_str().unwrap();
+        let named = name_changes(root, &base, &head, &everything()).unwrap();
+        assert!(named.changed.is_empty(), "{named:?}");
+        assert!(named.removed.is_empty(), "{named:?}");
+    }
+
+    #[test]
+    fn a_file_this_scan_could_not_read_states_none_of_its_functions() {
+        let (repo, base) = committed_repo(&[("a.ts", A_BASE)]);
+        // Not UTF-8: git's copy decodes lossily and still parses.
+        let mut bytes = b"// caf\xe9\n".to_vec();
+        bytes.extend_from_slice(A_HEAD.as_bytes());
+        std::fs::write(repo.path().join("a.ts"), bytes).unwrap();
+        std::fs::write(repo.path().join("e.ts"), E).unwrap();
+        let head = commit_all(repo.path());
+        let root = repo.path().to_str().unwrap();
+        let unread = |file: &str| file == "a.ts";
+        let scope = Scope {
+            unread: &unread,
+            ..everything()
+        };
+        let named = name_changes(root, &base, &head, &scope).unwrap();
+        assert!(named.changed.iter().all(|c| c.file == "e.ts"), "{named:?}");
+        assert!(!named.changed.is_empty(), "{named:?}");
+        assert!(named.removed.is_empty(), "{named:?}");
+        // The list is the key, not the parse.
+        let named = name_changes(root, &base, &head, &everything()).unwrap();
+        assert!(named.changed.iter().any(|c| c.file == "a.ts"), "{named:?}");
     }
 
     fn block_json(block: &FunctionsBlock) -> serde_json::Value {
@@ -817,15 +1044,193 @@ export function n(): number {
         let root = repo.path().to_str().unwrap();
         let services = [Config::default()];
         assert_eq!(
-            block_json(&block_for_run(root, None, &services, &[])),
+            block_json(&block_for_run(root, None, &services, &[], &BTreeSet::new())),
             json!({ "unknown": "no_base_commit" })
         );
         // A well-formed commit id this clone does not hold.
         let absent = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
-            block_json(&block_for_run(root, Some(absent), &services, &[])),
+            block_json(&block_for_run(
+                root,
+                Some(absent),
+                &services,
+                &[],
+                &BTreeSet::new()
+            )),
             json!({ "unknown": "base_unavailable" })
         );
+    }
+
+    /// Whether this machine's git reads a partial clone without fetching
+    /// (`GIT_NO_LAZY_FETCH`, git 2.44 and later). CI's does. An older git is
+    /// refused before any read.
+    fn git_reads_offline() -> bool {
+        std::process::Command::new("git")
+            .args(["--no-lazy-fetch", "version"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    /// The cloud runner's clone of a pull request (carrick-cloud
+    /// `runner/image/src/clone.ts`): the merge of the PR's head into its
+    /// base, fetched by id at depth 2 with no file contents and checked out
+    /// detached. With `prefetch`, one full diff from the base fetches the
+    /// changed files' copies on both sides, as the runner does before the
+    /// scan. The PR edits `a.ts`, renames `b.ts` to `c.ts` with an edit, so
+    /// pairing the two reads both copies, and adds `e.ts`.
+    ///
+    /// Returns the server, the clone and the base. The server still serves,
+    /// so a fetch the scan made would succeed and show.
+    fn runner_clone(prefetch: bool) -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let (server, base) = base_repo();
+        let path = server.path();
+        git_in(path, &["config", "uploadpack.allowFilter", "true"]);
+        git_in(path, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        git_in(path, &["checkout", "-q", "-b", "pr"]);
+        std::fs::write(path.join("a.ts"), A_HEAD).unwrap();
+        git_in(path, &["mv", "b.ts", "c.ts"]);
+        std::fs::write(path.join("c.ts"), B.replace("return 1;", "return 10;")).unwrap();
+        std::fs::write(path.join("e.ts"), E).unwrap();
+        let head = commit_all(path);
+        let tree = format!("{head}^{{tree}}");
+        let merge = git_in(
+            path,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &base,
+                "-p",
+                &head,
+                "-m",
+                "merge",
+            ],
+        );
+
+        let clone = tempfile::TempDir::new().unwrap();
+        let dir = clone.path();
+        let url = format!("file://{}", path.display());
+        git_in(dir, &["init", "-q"]);
+        git_in(dir, &["remote", "add", "origin", &url]);
+        git_in(
+            dir,
+            &[
+                "fetch",
+                "-q",
+                "--depth=2",
+                "--filter=blob:none",
+                "--no-tags",
+                "origin",
+                &merge,
+            ],
+        );
+        git_in(dir, &["checkout", "-q", "--detach", &merge]);
+        if prefetch {
+            git_in(
+                dir,
+                &[
+                    "diff",
+                    "-M",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--output=/dev/null",
+                    &base,
+                    "HEAD",
+                    "--",
+                ],
+            );
+        }
+        (server, clone, base)
+    }
+
+    /// How many objects the base and HEAD name that the clone does not hold.
+    /// `--missing=print` lists them and fetches none.
+    fn missing_objects(clone: &Path, base: &str) -> usize {
+        git_in(
+            clone,
+            &["rev-list", "--objects", "--missing=print", base, "HEAD"],
+        )
+        .lines()
+        .filter(|line| line.starts_with('?'))
+        .count()
+    }
+
+    /// carrick#2285: a partial clone was refused whole, so every PR the cloud
+    /// runner scanned said `base_unavailable`. The runner's clone holds the
+    /// merge base and the changed files' copies; with its remote gone, as the
+    /// scan holds no credential, the PR's functions are named from them.
+    #[test]
+    fn a_runner_clone_names_the_prs_functions_from_the_copies_it_holds() {
+        let (_server, clone, base) = runner_clone(true);
+        git_in(
+            clone.path(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "file:///nonexistent/carrick-2285",
+            ],
+        );
+        let root = clone.path().to_str().unwrap();
+        let block = block_for_run(
+            root,
+            Some(&base),
+            &[Config::default()],
+            &[],
+            &BTreeSet::new(),
+        );
+        if !git_reads_offline() {
+            assert_eq!(block_json(&block), json!({ "unknown": "base_unavailable" }));
+            return;
+        }
+        let file = |f: &str| f.to_string();
+        assert_eq!(
+            listed(&block),
+            (
+                vec![
+                    (file("a.ts"), file("f"), FunctionChange::Edited),
+                    (file("a.ts"), file("k"), FunctionChange::Added),
+                    (file("c.ts"), file("p"), FunctionChange::Edited),
+                    (file("e.ts"), file("n"), FunctionChange::Added),
+                ],
+                vec![at("a.ts", "h")],
+            )
+        );
+        let FunctionsBlock::Named(named) = &block else {
+            unreachable!()
+        };
+        let p = named.changed.iter().find(|f| f.name == "p").unwrap();
+        assert_eq!(p.previous_file.as_deref(), Some("b.ts"));
+    }
+
+    /// A copy the clone does not hold is never fetched: the run says
+    /// `base_unavailable`, and the clone holds what it held before. The
+    /// server still serves, so a lazy fetch would succeed here.
+    #[test]
+    fn a_runner_clone_without_a_copy_fetches_nothing() {
+        let (_server, clone, base) = runner_clone(false);
+        let root = clone.path().to_str().unwrap();
+        let before = missing_objects(clone.path(), &base);
+        assert!(
+            before > 0,
+            "the base's copies of the changed files are absent"
+        );
+        assert_eq!(
+            block_json(&block_for_run(
+                root,
+                Some(&base),
+                &[Config::default()],
+                &[],
+                &BTreeSet::new()
+            )),
+            json!({ "unknown": "base_unavailable" })
+        );
+        assert_eq!(missing_objects(clone.path(), &base), before);
+        if git_reads_offline() {
+            // Read alone, past the pairing that fails first above.
+            assert!(crate::git_state::file_at(root, &base, "a.ts").is_err());
+            assert_eq!(missing_objects(clone.path(), &base), before);
+        }
     }
 
     /// The scope a run uses: the service's own walk for the PR's tree, and
@@ -850,7 +1255,13 @@ export function n(): number {
         std::fs::remove_file(repo.path().join("old.test.ts")).unwrap();
         commit_all(repo.path());
         let root = repo.path().to_str().unwrap();
-        let block = block_for_run(root, Some(&base), &[Config::default()], &[]);
+        let block = block_for_run(
+            root,
+            Some(&base),
+            &[Config::default()],
+            &[],
+            &BTreeSet::new(),
+        );
         let FunctionsBlock::Named(named) = &block else {
             panic!("{block:?}")
         };
@@ -903,7 +1314,13 @@ export function n(): number {
             directory: Some("./pkg/.".to_string()),
             ..Config::default()
         };
-        let block = block_for_run(repo.path().to_str().unwrap(), Some(&base), &[service], &[]);
+        let block = block_for_run(
+            repo.path().to_str().unwrap(),
+            Some(&base),
+            &[service],
+            &[],
+            &BTreeSet::new(),
+        );
         let FunctionsBlock::Named(named) = &block else {
             panic!("{block:?}")
         };
@@ -1083,6 +1500,7 @@ export function n(): number {
         let scope = Scope {
             head: &read,
             base: &read,
+            unread: &|_| false,
         };
         let log = git_in(
             Path::new(&repo),
@@ -1146,5 +1564,294 @@ export function n(): number {
             }
         }
         println!("total: {all_files} changed source file(s) in {all_ms} ms");
+    }
+}
+
+/// The `similar` rows of a PR run's added functions (carrick-cloud#3490): a
+/// three-function PR over a small shop repo, ranked by the edit hook's ranker.
+#[cfg(test)]
+mod similar_rows {
+    use super::*;
+    use crate::git_state::tests::{committed_repo, git_in};
+    use serde_json::json;
+
+    const TOTAL: &str = "\
+export function totalPrice(items: { price: number; quantity: number }[]): number {
+  let total = 0;
+  for (const item of items) {
+    total += item.price * item.quantity;
+  }
+  return total;
+}
+";
+    /// A renamed near copy of `totalPrice`.
+    const SUM: &str = "\
+export function sumPrices(entries: { price: number; quantity: number }[]): number {
+  let total = 0;
+  for (const entry of entries) {
+    total += entry.price * entry.quantity;
+  }
+  return total;
+}
+";
+    /// Another copy of it, which the PR deletes.
+    const LEGACY: &str = "\
+export function legacyTotal(rows: { price: number; quantity: number }[]): number {
+  let total = 0;
+  for (const row of rows) {
+    total += row.price * row.quantity;
+  }
+  return total;
+}
+";
+    const LABEL: &str = "\
+export function formatLabel(name: string, count: number): string {
+  const suffix = count === 1 ? \"item\" : \"items\";
+  return `${name} (${count} ${suffix})`;
+}
+";
+    /// The PR edits `formatLabel`: its wording changes.
+    const LABEL_EDITED: &str = "\
+export function formatLabel(name: string, count: number): string {
+  const suffix = count === 1 ? \"thing\" : \"things\";
+  return `${name} (${count} ${suffix})`;
+}
+";
+    /// A renamed near copy of `formatLabel`.
+    const CAPTION: &str = "\
+export function captionText(title: string, amount: number): string {
+  const unit = amount === 1 ? \"item\" : \"items\";
+  return `${title} (${amount} ${unit})`;
+}
+";
+    const PLURAL: &str = "\
+export function pluralize(word: string, count: number): string {
+  return count === 1 ? word : word + \"s\";
+}
+";
+    const LONE: &str = "export function qzxwv(): void {}\n";
+    /// Unrelated functions, so the corpus is wide enough for a near copy to
+    /// clear the quiet floor (`SIMILAR_QUIET_BELOW`).
+    const FILLER: &str = "\
+export function parseColor(hex: string) {
+  return [hex.slice(1, 3), hex.slice(3, 5)].map((part) => parseInt(part, 16));
+}
+export function debounceTimer(wait: number) {
+  return setTimeout(() => undefined, wait);
+}
+export function groupByOwner(rows: Row[]) {
+  return rows.reduce((acc, row) => ({ ...acc, [row.owner]: row }), {});
+}
+export function randomToken() {
+  return Math.random().toString(36).slice(2);
+}
+export function mergeHeaders(a: Headers, b: Headers) {
+  return new Headers([...a.entries(), ...b.entries()]);
+}
+";
+
+    const REPO: &str = "shop";
+
+    fn blob(files: &[(&str, &str)]) -> CloudRepoData {
+        let mut definitions = HashMap::new();
+        for (file, source) in files {
+            let extracted =
+                extracted_in(Path::new(file), file.to_string(), source.to_string()).unwrap();
+            for (key, definition) in extracted.extractor.function_definitions {
+                definitions.insert(format!("{file}:{key}"), definition);
+            }
+        }
+        serde_json::from_value(json!({
+            "repo_name": REPO,
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [],
+            "function_definitions": serde_json::to_value(&definitions).unwrap(),
+            "config_json": null, "package_json": null, "packages": null,
+            "last_updated": "2026-11-14T00:00:00Z", "commit_hash": "abc",
+        }))
+        .unwrap()
+    }
+
+    const BASE: [(&str, &str); 5] = [
+        ("cart/total.ts", TOTAL),
+        ("cart/legacy.ts", LEGACY),
+        ("ui/label.ts", LABEL),
+        ("ui/plural.ts", PLURAL),
+        ("util/misc.ts", FILLER),
+    ];
+
+    /// The PR: `sumPrices` and `captionText` added, `formatLabel` edited,
+    /// `legacy.ts` deleted. Returns the block the run writes with the index.
+    fn run(with_index: bool) -> FunctionsBlock {
+        let mut files = vec![("package.json", r#"{ "name": "shop", "private": true }"#)];
+        files.extend(BASE);
+        let (repo, base) = committed_repo(&files);
+        let root = repo.path();
+        std::fs::write(root.join("cart/sum.ts"), SUM).unwrap();
+        std::fs::write(root.join("ui/caption.ts"), CAPTION).unwrap();
+        std::fs::write(root.join("ui/label.ts"), LABEL_EDITED).unwrap();
+        git_in(root, &["rm", "-q", "cart/legacy.ts"]);
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "-qm", "pr"]);
+        let main = blob(&BASE);
+        let head = blob(&[
+            ("cart/total.ts", TOTAL),
+            ("cart/sum.ts", SUM),
+            ("ui/label.ts", LABEL_EDITED),
+            ("ui/caption.ts", CAPTION),
+            ("ui/plural.ts", PLURAL),
+            ("util/misc.ts", FILLER),
+        ]);
+        let source = with_index.then(|| SimilarSource {
+            repo: REPO,
+            blobs: vec![(REPO.to_string(), &main)],
+        });
+        block_for_run_with(
+            root.to_str().unwrap(),
+            Some(&base),
+            &[Config::default()],
+            std::slice::from_ref(&head),
+            &BTreeSet::new(),
+            source,
+        )
+    }
+
+    fn named(block: &FunctionsBlock) -> &NamedFunctions {
+        let FunctionsBlock::Named(named) = block else {
+            panic!("{block:?}")
+        };
+        named
+    }
+
+    fn entry<'a>(block: &'a FunctionsBlock, name: &str) -> &'a ChangedFunction {
+        named(block)
+            .changed
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+    }
+
+    fn listed_names(entry: &ChangedFunction) -> Vec<&str> {
+        entry
+            .similar
+            .iter()
+            .flatten()
+            .map(|row| row.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn an_added_near_copy_of_a_main_function_lists_it_first() {
+        let block = run(true);
+        let sum = entry(&block, "sumPrices");
+        let names = listed_names(sum);
+        assert_eq!(names.first(), Some(&"totalPrice"), "{names:?}");
+        assert!(
+            !names.contains(&"legacyTotal"),
+            "removed by the PR: {names:?}"
+        );
+        assert!(!names.contains(&"sumPrices"));
+        // The index held main's functions less the PR's own: totalPrice, pluralize
+        // and the five filler functions.
+        let size = named(&block).similar_index.expect("an index was ranked");
+        assert_eq!((size.functions, size.with_tokens), (7, 7));
+    }
+
+    #[test]
+    fn an_added_function_whose_twin_the_pr_edited_does_not_list_it() {
+        let block = run(true);
+        let caption = entry(&block, "captionText");
+        assert!(!listed_names(caption).contains(&"formatLabel"));
+        // No slot lost: the rows are those of an index that never held the
+        // edited and removed functions.
+        let mut kept = blob(&BASE);
+        kept.function_definitions
+            .retain(|_, d| d.name != "formatLabel" && d.name != "legacyTotal");
+        let index = crate::local_mode::similar::Similar::build([(REPO.to_string(), &kept)]);
+        let head = blob(&[("ui/caption.ts", CAPTION)]);
+        let row = head.function_definitions.values().next().unwrap();
+        let query = crate::local_mode::similar::Query::of(row, Vec::new());
+        let expected = index.similar(&query, REPO, "ui/caption.ts");
+        // `captionText`'s only twin is the edited function, so nothing is left to
+        // list: the list is `Some` and empty (quiet), never `None`.
+        assert!(caption.similar.is_some());
+        assert_eq!(caption.similar.as_ref(), Some(&expected));
+    }
+
+    /// The PR wire is pinned by the cloud's copy of the fixture: a row there
+    /// never carries `checkout` (the hook-only field), so the bytes stay.
+    #[test]
+    fn a_pr_similar_row_writes_no_checkout() {
+        let block = run(true);
+        // `sumPrices` lists `totalPrice` (a near copy over the quiet floor).
+        let sum = entry(&block, "sumPrices");
+        let rows = sum.similar.as_ref().expect("a ranked function");
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row.checkout.is_none()));
+        let json = serde_json::to_string(rows).unwrap();
+        assert!(!json.contains("checkout"), "{json}");
+    }
+
+    #[test]
+    fn an_edited_function_carries_no_similar() {
+        let block = run(true);
+        let label = entry(&block, "formatLabel");
+        assert_eq!(label.change, FunctionChange::Edited);
+        assert!(label.similar.is_none());
+        let json = serde_json::to_value(label).unwrap();
+        assert!(json.get("similar").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_run_without_an_index_writes_the_block_it_wrote_before() {
+        let block = run(false);
+        assert!(named(&block).similar_index.is_none());
+        let text = serde_json::to_value(&block).unwrap().to_string();
+        assert!(!text.contains("similar"), "{text}");
+        assert!(
+            text.contains("sumPrices"),
+            "the block still names the PR's functions"
+        );
+    }
+
+    #[test]
+    fn a_ranked_function_sharing_no_word_writes_an_empty_list() {
+        let (repo, base) = committed_repo(&[
+            ("package.json", r#"{ "name": "shop", "private": true }"#),
+            ("cart/total.ts", TOTAL),
+        ]);
+        std::fs::write(repo.path().join("lone.ts"), LONE).unwrap();
+        git_in(repo.path(), &["add", "-A"]);
+        git_in(repo.path(), &["commit", "-qm", "pr"]);
+        let main = blob(&[("cart/total.ts", TOTAL)]);
+        let head = blob(&[("cart/total.ts", TOTAL), ("lone.ts", LONE)]);
+        let block = block_for_run_with(
+            repo.path().to_str().unwrap(),
+            Some(&base),
+            &[Config::default()],
+            std::slice::from_ref(&head),
+            &BTreeSet::new(),
+            Some(SimilarSource {
+                repo: REPO,
+                blobs: vec![(REPO.to_string(), &main)],
+            }),
+        );
+        let json = serde_json::to_value(entry(&block, "qzxwv")).unwrap();
+        assert_eq!(json["similar"], json!([]));
+    }
+
+    #[test]
+    fn the_wire_snapshot_is_the_one_the_cloud_reads() {
+        let wire = serde_json::to_value(run(true)).unwrap();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pr-functions-similar.json"
+        );
+        if std::env::var_os("CARRICK_BLESS_SNAPSHOT").is_some() {
+            std::fs::write(path, serde_json::to_string_pretty(&wire).unwrap() + "\n").unwrap();
+        }
+        let held: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(wire, held);
     }
 }

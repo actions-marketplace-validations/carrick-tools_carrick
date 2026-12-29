@@ -18,44 +18,60 @@
 //!
 //! - **a root**: the result of a maker the store labels (`make()`,
 //!   `new Server()`), at the maker call's `file:line`, read where the
-//!   syntax holds it ([`super::super::HeldInstance`]): a binding the
-//!   library-site reader holds an instance in, a maker or own factory call
-//!   (followed into what the factory returns), or an import of this
-//!   service's module, whose declaration the compiler names;
+//!   value resolver's lowering holds it ([`super::super::ValueAt`],
+//!   carrick#3504 S3): a binding the library-site reader holds an instance
+//!   in, a maker or own factory call (followed into what the factory
+//!   returns), a local declared once (read through to its value), or a name
+//!   whose declaration the compiler names;
 //! - **a scope** a labelled member opens (carrick#2474 R2b): the parameter
 //!   of a function a member labelled with `runs` and `yields` runs with a
 //!   scoped instance (`app.register(plugin, { prefix })`), under the prefix
 //!   its `name` slot states, whose own instance is the member's receiver,
 //!   walked the same way ([`InstanceAt::Scope`]);
+//! - **a handed instance** (carrick#1670): the parameter of a function a
+//!   socket library's own call runs (`hub.on("connection", (peer) => …)`),
+//!   which that call's export hands in on the side the store states for it
+//!   ([`InstanceAt::Handed`]); [`origin_side`] folds it, and a root, into the
+//!   side of a `by_origin` socket;
 //! - **a hole**, with its reason ([`InstanceHole`]).
+//!
+//! A receiver that is a field of a class (`this.peer`) is the constructor
+//! parameter it is set from when nothing else may set it (carrick#1670):
+//! the instance is what each `new` of the class hands in there, walked as a
+//! call hands in a parameter ([`InstanceWalk::field`]).
 //!
 //! An instance handed to a member labelled with `mounts` is served under
 //! that member's prefix: those edges are read once per service and joined
 //! into each site's composed path ([`super::composed`]).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::super::constructions::Constructed;
 use super::super::{
-    CallIr, ClientRef, HeldInstance, KeyState, MadeBy, MakerForm, Piece, RequestSummaryInputs,
-    Value, Way,
+    CallIr, ClientRef, FoldPiece, Holds, KeyState, Link, MadeBy, MakerForm, Piece,
+    RequestSummaryInputs, Root, Value, ValueAt, Way,
 };
 use super::boundaries::{Boundary, FnAt};
 use super::{Calls, Placed, filled, holds_parameter, relative, to_definition};
+use crate::address;
 use crate::position_rows::{FLAG_ANY, FLAG_DECLARATION_UNNAMED, Kind};
 
 /// A maker the store labels: the package (as the store keys it), the
 /// export, the member (`None`: the export itself) and whether it is
-/// constructed.
+/// constructed, and the slot of its call that holds the name its instance
+/// is made with, when the claim states one (read for an op whose name is
+/// bound to its maker, carrick#3527).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MakerLabel {
     pub package: String,
     pub export: String,
     pub member: Option<String>,
     pub new: bool,
+    pub name: Option<super::ArgSlot>,
 }
 
 impl MakerLabel {
@@ -65,12 +81,19 @@ impl MakerLabel {
         let mut makers = Vec::new();
         for export in exports {
             for claim in &export.claims {
-                if let LibraryClaim::Make { form, member, .. } = claim {
+                if let LibraryClaim::Make {
+                    form, member, name, ..
+                } = claim
+                {
                     let maker = MakerLabel {
                         package: export.package.clone(),
                         export: export.export.clone(),
                         member: member.clone(),
                         new: *form == MakeForm::New,
+                        name: name.as_ref().map(|slot| super::ArgSlot {
+                            arg: slot.arg as usize,
+                            key: slot.key.clone(),
+                        }),
                     };
                     if !makers.contains(&maker) {
                         makers.push(maker);
@@ -92,10 +115,39 @@ pub enum ScopeBinds {
         key: Option<String>,
         param: usize,
     },
-    /// The instance at `arg` (`key`) is served under the prefix.
-    Mounts { arg: usize, key: Option<String> },
+    /// The instance at `arg` (`key`) is served under the prefix. With
+    /// `handle`, the slot takes a handler (K1): what is handed there serves
+    /// only where it is itself an instance a label reads (a pass-through's
+    /// receiver, a maker's root); anything else is plain middleware.
+    Mounts {
+        arg: usize,
+        key: Option<String>,
+        handle: bool,
+    },
     /// It returns the scoped instance.
     Returns,
+    /// Its value is its receiver itself, served at the receiver's own
+    /// address (K1: `router.routes()`).
+    Passes,
+}
+
+impl ScopeBinds {
+    /// Whether `other` binds the same slot the same way, a handle twin
+    /// counting as its instance-rule claim: both read one argument, and one
+    /// edge stands for both (K1).
+    fn same_as(&self, other: &ScopeBinds) -> bool {
+        match (self, other) {
+            (
+                ScopeBinds::Mounts { arg, key, .. },
+                ScopeBinds::Mounts {
+                    arg: other_arg,
+                    key: other_key,
+                    ..
+                },
+            ) => arg == other_arg && key == other_key,
+            _ => self == other,
+        }
+    }
 }
 
 /// A scope member the store labels (carrick#2474 R2b): the package (as the
@@ -111,33 +163,47 @@ pub struct ScopeLabel {
     /// declarations (`decl_file`, `decl_line`) its verdict names
     /// (carrick#2636).
     verified_on: Vec<(String, Vec<(String, u32)>)>,
-    pub name: (usize, Option<String>),
+    /// The slot the prefix sits in; `None` for a scope that binds no prefix
+    /// (K1: a name-less mount or `runs`, served at its parent's address,
+    /// and a pass-through).
+    pub name: Option<(usize, Option<String>)>,
     pub binds: ScopeBinds,
+    /// A claim the trace's ask got no answer for (carrick#4155): never read
+    /// as a scope. `verified_on` holds the receivers it was asked on, with
+    /// no declarations. The decided pass takes it apart from the verified
+    /// labels and only reads which instances a call of its member is handed
+    /// ([`super::composed::reads_open`]).
+    pub open: bool,
 }
 
 impl ScopeLabel {
     /// Every scope claim of `exports` whose member is one path hop off the
     /// receiver, on each receiver the trace's own request verified it on
-    /// ([`super::super::discovery::declaration_ask`]), by claim id: a claim
+    /// ([`super::super::discovery::declaration_ask_answered`]), by claim id: a claim
     /// verified on no receiver is no label, whatever its siblings on the
-    /// same member were verified as.
+    /// same member were verified as. A claim verified on none that the ask
+    /// got no answer for is an `open` label (carrick#4155).
     pub fn from_exports(
         exports: &[crate::library_claims::ExportClaims],
-        verified: &HashMap<super::super::discovery::AskedScope, Vec<(String, u32)>>,
+        verified: &HashMap<
+            super::super::discovery::AskedScope,
+            super::super::discovery::ScopeAnswer,
+        >,
     ) -> Vec<ScopeLabel> {
         use crate::services::type_sidecar::LibraryClaim;
         let mut labels = Vec::new();
         for export in exports {
             for (claim_id, claim) in export.claims_with_scopes_by_id() {
-                // A procedure router's member has no name (#2474 R6a): it binds
-                // no prefix, and R6c reads its collection.
                 let LibraryClaim::Scope {
                     member,
-                    name: Some(name),
+                    name,
                     path,
                     runs,
                     yields,
                     mounts,
+                    collects,
+                    merges,
+                    passes,
                     ..
                 } = claim
                 else {
@@ -146,28 +212,53 @@ impl ScopeLabel {
                 if !path.is_empty() {
                     continue;
                 }
-                let binds = match (runs, yields, mounts) {
-                    (Some(runs), Some(yields), None) => ScopeBinds::Runs {
+                let binds = match (runs, yields, mounts, *passes) {
+                    (Some(runs), Some(yields), None, false) => ScopeBinds::Runs {
                         arg: runs.arg as usize,
                         key: runs.key.clone(),
                         param: yields.param as usize,
                     },
-                    (None, None, Some(mounts)) => ScopeBinds::Mounts {
+                    (None, None, Some(mounts), false) => ScopeBinds::Mounts {
                         arg: mounts.arg as usize,
                         key: mounts.key.clone(),
+                        handle: mounts.handle,
                     },
-                    (None, None, None) => ScopeBinds::Returns,
+                    (None, None, None, false) => ScopeBinds::Returns,
+                    (None, None, None, true) if name.is_none() => ScopeBinds::Passes,
                     _ => continue,
                 };
-                let mut verified_on: Vec<(String, Vec<(String, u32)>)> = verified
+                // A procedure router's member has no name (#2474 R6a): it
+                // binds no prefix, and R6c reads its collection. A name-less
+                // scope is a label only where it binds or passes (K1): a
+                // name-less `returns` would open a scope on what a procedure
+                // router's member returns.
+                if name.is_none()
+                    && (collects.is_some() || merges.is_some() || binds == ScopeBinds::Returns)
+                {
+                    continue;
+                }
+                let asked: Vec<(&String, &super::super::discovery::ScopeAnswer)> = verified
                     .iter()
                     .filter(|(asked, _)| {
                         asked.package == export.package
                             && asked.export == export.export
                             && asked.claim_id == claim_id
                     })
-                    .map(|(asked, declarations)| (asked.receiver.clone(), declarations.clone()))
+                    .map(|(asked, answer)| (&asked.receiver, answer))
                     .collect();
+                let mut verified_on: Vec<(String, Vec<(String, u32)>)> = asked
+                    .iter()
+                    .filter_map(|(receiver, answer)| {
+                        Some(((*receiver).clone(), answer.verified()?.to_vec()))
+                    })
+                    .collect();
+                let open = verified_on.is_empty();
+                if open {
+                    verified_on = asked
+                        .iter()
+                        .map(|(receiver, _)| ((*receiver).clone(), Vec::new()))
+                        .collect();
+                }
                 if verified_on.is_empty() {
                     continue;
                 }
@@ -177,8 +268,11 @@ impl ScopeLabel {
                     export: export.export.clone(),
                     member: member.clone(),
                     verified_on,
-                    name: (name.arg as usize, name.key.clone()),
+                    name: name
+                        .as_ref()
+                        .map(|name| (name.arg as usize, name.key.clone())),
                     binds,
+                    open,
                 };
                 if !labels.contains(&label) {
                     labels.push(label);
@@ -206,6 +300,41 @@ impl ScopeLabel {
             .map(|(receiver, _)| receiver.as_str())
     }
 
+    /// Whether `other` opens the same scope at a call: the same member, the
+    /// prefix in the same slot, and the same binding (carrick#3185), a
+    /// handle twin counting as its instance-rule claim (K1).
+    pub(super) fn binds_as(&self, other: &ScopeLabel) -> bool {
+        self.member == other.member && self.name == other.name && self.binds.same_as(&other.binds)
+    }
+
+    /// Whether `other` is this claim or its handle twin (K1): the same
+    /// export of the same package, binding the same way. One mount edge
+    /// stands for both.
+    pub(super) fn twin_of(&self, other: &ScopeLabel) -> bool {
+        self.package == other.package && self.export == other.export && self.binds_as(other)
+    }
+
+    /// Whether this label and `other` may both apply at one call where
+    /// only the member declaration says which apply (K1): they bind the
+    /// same way, or both mount and read different slots (a path-first and
+    /// a path-less `use`), so the slot that holds an instance decides.
+    fn agrees_with(&self, other: &ScopeLabel) -> bool {
+        if self.binds_as(other) {
+            return true;
+        }
+        match (&self.binds, &other.binds) {
+            (
+                ScopeBinds::Mounts { arg, key, .. },
+                ScopeBinds::Mounts {
+                    arg: other_arg,
+                    key: other_key,
+                    ..
+                },
+            ) => self.member == other.member && (arg, key) != (other_arg, other_key),
+            _ => false,
+        }
+    }
+
     /// Whether the member returns the scoped instance and was verified on
     /// the receiver `receiver` of `package`'s `export`: a call of it on an
     /// instance read through `receiver` returns the object an op claimed on
@@ -229,7 +358,7 @@ impl ScopeLabel {
                 receiver,
                 ..
             } => self.applies(package, export, receiver),
-            InstanceAt::Hole { .. } => false,
+            InstanceAt::Hole { .. } | InstanceAt::Handed { .. } => false,
         }
     }
 }
@@ -251,9 +380,9 @@ pub enum Prefix {
     },
 }
 
-/// Why an instance walk ends at no maker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// Why an instance walk ends at no maker. It has no spelling of its own: it
+/// serialises through [`crate::request_summary::Stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InstanceHole {
     /// The function that holds the receiver is called by nothing in the
     /// service, and handed to no library call.
@@ -297,6 +426,12 @@ pub enum InstanceAt {
         /// The receiver id its instances are read through
         /// (`instance:()`, `instance:new`).
         receiver: String,
+        /// How the maker call is written and what it was handed: where a
+        /// client's base is read when the library-site reader holds no
+        /// instance at the site (carrick#3488). `None` where the walk did
+        /// not read the maker call. Never part of a record's state.
+        #[serde(skip)]
+        made: Option<MakerCall>,
     },
     /// A scope a labelled member opens (carrick#2474 R2b), at the member's
     /// call: the scoped instance is of the same export as the member's
@@ -308,10 +443,26 @@ pub enum InstanceAt {
         member: String,
         #[serde(flatten)]
         prefix: Prefix,
+        /// What the prefix slot states as an address part's value
+        /// ([`InstanceWalk::value_of`]).
+        #[serde(skip)]
+        value: address::Value,
         package: String,
         export: String,
         receiver: String,
         parents: Vec<InstanceEnd>,
+    },
+    /// A function a socket library's call runs, at that call: the parameter
+    /// that holds the instance is one the call's export hands in, on `side`
+    /// of the connection (carrick#1670). The store labels the call (`export`
+    /// is the instance handed in when the op's `yields` names it, else the
+    /// call's own export), so the instance has no maker in this service.
+    Handed {
+        file: String,
+        line: u32,
+        package: String,
+        export: String,
+        side: String,
     },
     Hole {
         reason: InstanceHole,
@@ -326,6 +477,39 @@ pub enum InstanceAt {
     },
 }
 
+/// A labelled maker call a walk ended at: its form and its arguments, as a
+/// library claim's slot reads them (carrick#3488).
+#[derive(Debug, Clone)]
+pub struct MakerCall {
+    pub form: MakerForm,
+    pub args: Vec<super::super::SiteArg>,
+    /// The maker call's span, in the file the root names: where a name
+    /// bound to the maker is read (carrick#3527).
+    pub span: (u32, u32),
+    /// Each path of own-factory calls the instance walk came through to
+    /// this maker, innermost first, as the resolver's caller chains are
+    /// ordered (carrick#3504 QW-2a). An instance made where it is used has
+    /// the one empty path. Nothing reads it yet.
+    pub(in crate::request_summary) via: Vec<Vec<super::super::resolve::CallAt>>,
+}
+
+/// `via` is where the walk came from, not what the end is.
+impl PartialEq for MakerCall {
+    fn eq(&self, other: &Self) -> bool {
+        self.form == other.form && self.args == other.args && self.span == other.span
+    }
+}
+
+impl Eq for MakerCall {}
+
+impl std::hash::Hash for MakerCall {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.form.hash(state);
+        self.args.hash(state);
+        self.span.hash(state);
+    }
+}
+
 /// One instance end of a decided site: the call that hands the instance
 /// in (`file:line`, the deciding caller), or where the walk stopped, and
 /// what it ends at.
@@ -337,11 +521,11 @@ pub struct InstanceEnd {
 }
 
 impl InstanceEnd {
-    /// The hole reason, or `None` for a root or a scope.
+    /// The hole reason, or `None` for a root, a scope or a handed instance.
     pub fn hole(&self) -> Option<InstanceHole> {
         match &self.end {
             InstanceAt::Hole { reason, .. } => Some(*reason),
-            InstanceAt::Root { .. } | InstanceAt::Scope { .. } => None,
+            InstanceAt::Root { .. } | InstanceAt::Scope { .. } | InstanceAt::Handed { .. } => None,
         }
     }
 }
@@ -353,17 +537,28 @@ type Host<'a> = (Placed<'a>, usize);
 /// service (carrick#2474 R2b): the library calls that may run a function,
 /// and the receiver ends of each scope call already walked.
 pub(super) struct WalkIndex<'a> {
-    /// By file and function name: the library calls written in that file
-    /// handed the function by name (`server.register(plugin)`).
+    /// By the definition's file and key: the library calls of the service
+    /// handed the function whole by name (`server.register(plugin)`), in
+    /// any file ([`Calls::handed_on`], carrick#4176), once per call.
     by_name: HashMap<(PathBuf, String), Vec<Host<'a>>>,
     /// By the declaration (`decl_file`, `decl_line`) the compiler resolves
     /// an argument to: the calls of a `runs` scope member handed it
     /// (`app.register(items)`, `items` imported).
     by_declaration: HashMap<(String, u32), Vec<Host<'a>>>,
+    /// The socket calls the store labels, by file and span: what a function
+    /// one of them runs is handed in (carrick#1670).
+    socket_hosts: HashMap<HostSpan, HostLabel>,
     /// The ends of a scope call's own receiver, by the scope calls being
     /// walked around it (outermost first) and the call: a walk reached
     /// again from another site reads them here.
     parents: RefCell<HashMap<ParentsKey, Vec<InstanceEnd>>>,
+    /// The service's own inputs and the constructions in them, read when a
+    /// field first needs them ([`InstanceWalk::field`]).
+    inputs: &'a RequestSummaryInputs,
+    constructed: OnceCell<Constructed<'a>>,
+    /// The scope claims the trace's ask got no answer for (carrick#4155,
+    /// [`ScopeLabel::open`]): never read as a scope.
+    pub(super) open: Vec<ScopeLabel>,
 }
 
 /// A call by its file and span.
@@ -372,50 +567,96 @@ type HostSpan = (PathBuf, u32, u32);
 /// A scope call, with the scope calls walked around it.
 type ParentsKey = (Vec<HostSpan>, HostSpan);
 
+/// A socket call the store labels, read for what it hands the function it
+/// runs (carrick#1670).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLabel {
+    pub package: String,
+    pub export: String,
+    /// The side the store states for the call's export; `None` for a
+    /// `by_origin` export.
+    pub side: Option<String>,
+    /// What the op's handler is handed, when the store states it.
+    pub yields: Option<crate::services::type_sidecar::Yields>,
+}
+
+impl HostLabel {
+    /// Every discovered call of a socket export the store labels, by the
+    /// file (joined to `root`) and span of the labelled call.
+    pub(super) fn of_discovered(
+        root: &Path,
+        discovered: &[super::DiscoverySite],
+        labels: &[super::SiteLabel],
+    ) -> HashMap<HostSpan, HostLabel> {
+        let mut hosts = HashMap::new();
+        for site in discovered {
+            let Some(end) = site.end.as_ref().filter(|_| site.stop.is_none()) else {
+                continue;
+            };
+            let Some(label) = super::SiteLabel::find(labels, end).filter(|l| l.role == "socket")
+            else {
+                continue;
+            };
+            hosts.insert(
+                (root.join(&end.file), end.span_start, end.span_end),
+                HostLabel {
+                    package: label.package.clone(),
+                    export: label.export.clone(),
+                    side: label.side.clone(),
+                    yields: label.yields.clone(),
+                },
+            );
+        }
+        hosts
+    }
+}
+
 impl<'a> WalkIndex<'a> {
     pub(super) fn of(
         calls: &Calls<'a>,
-        inputs: &RequestSummaryInputs,
+        inputs: &'a RequestSummaryInputs,
         scopes: &[ScopeLabel],
+        open: Vec<ScopeLabel>,
+        socket_hosts: HashMap<HostSpan, HostLabel>,
     ) -> Self {
         let mut index = WalkIndex {
             by_name: HashMap::new(),
             by_declaration: HashMap::new(),
+            socket_hosts,
             parents: RefCell::new(HashMap::new()),
+            inputs,
+            constructed: OnceCell::new(),
+            open,
         };
         let runs: HashSet<&str> = scopes
             .iter()
             .filter(|label| matches!(label.binds, ScopeBinds::Runs { .. }))
             .map(|label| label.member.as_str())
             .collect();
+        for (def, handed) in calls.every_handed_on() {
+            if !handed.keys.is_empty()
+                || !calls.is_own(handed.placed.file)
+                || !library_call(inputs, handed.placed.file, handed.placed.call)
+            {
+                continue;
+            }
+            index
+                .by_name
+                .entry(def.clone())
+                .or_default()
+                .push((handed.placed, handed.arg));
+        }
+        for hosts in index.by_name.values_mut() {
+            // One host per call: the first argument it hands the function at.
+            sort_hosts(hosts);
+            hosts.dedup_by(|a, b| same_call(&a.0, &b.0));
+        }
         for placed in calls.by_span.values() {
-            // Read off the syntax first: the compiler's row is looked up
-            // only for a call handed a function by name, or a `runs`
-            // member's.
-            let names: Vec<(usize, &str)> = {
-                let mut names: Vec<(usize, &str)> = Vec::new();
-                for (arg, keys, name) in &placed.call.handed {
-                    if keys.is_empty() && !names.iter().any(|(_, known)| known == name) {
-                        names.push((*arg, name.as_str()));
-                    }
-                }
-                names
-            };
-            let runs_member = runs.contains(placed.call.callee.as_str());
-            if names.is_empty() && !runs_member {
-                continue;
-            }
-            if !library_call(inputs, placed.file, placed.call) {
-                continue;
-            }
-            for (arg, name) in names {
-                index
-                    .by_name
-                    .entry((placed.file.to_path_buf(), name.to_string()))
-                    .or_default()
-                    .push((*placed, arg));
-            }
-            if !runs_member {
+            // The compiler's row is looked up only for a `runs` member's
+            // call.
+            if !runs.contains(placed.call.callee.as_str())
+                || !library_call(inputs, placed.file, placed.call)
+            {
                 continue;
             }
             let (Some(positions), Some(ir)) =
@@ -456,6 +697,18 @@ impl<'a> WalkIndex<'a> {
     /// The calls of a `runs` scope member handed a name the compiler
     /// resolves to the declaration `(decl_file, decl_line)`, by that
     /// declaration (carrick#2474 R5a).
+    /// Every construction of the class whose span starts at `class` in
+    /// `file`, when the class is read through its constructions
+    /// ([`super::super::constructions::constructed`]).
+    fn constructions<'s>(&'s self, file: &Path, class: u32) -> Option<&'s [Placed<'a>]> {
+        self.constructed
+            .get_or_init(|| super::super::constructions::constructed(self.inputs))
+            .built
+            .iter()
+            .find(|((built_in, at), _)| *built_in == file && *at == class)
+            .map(|(_, built)| built.as_slice())
+    }
+
     pub(super) fn runs_hosts(&self) -> impl Iterator<Item = (&(String, u32), &[Host<'a>])> {
         self.by_declaration
             .iter()
@@ -466,6 +719,13 @@ impl<'a> WalkIndex<'a> {
 /// `hosts` in file and source order: by file, span start, span end and
 /// argument, since a chained call starts where the call it is made on does
 /// (`app.register(a).register(b)`).
+/// Whether `a` and `b` are the one call: its file and span.
+fn same_call(a: &Placed<'_>, b: &Placed<'_>) -> bool {
+    a.file == b.file
+        && a.call.site.span_start == b.call.site.span_start
+        && a.call.site.span_end == b.call.site.span_end
+}
+
 fn sort_hosts(hosts: &mut [Host<'_>]) {
     hosts.sort_by(|a, b| {
         (
@@ -507,6 +767,13 @@ pub(super) struct InstanceWalk<'w, 'a> {
     /// The own factories being followed, so a factory that returns its own
     /// call ends. Two calls of one factory each give their end.
     factories: HashSet<(PathBuf, String)>,
+    /// The fields being followed to their constructions, by file, class and
+    /// field: one reached again inside its own walk ends it (a field passed
+    /// back into its own class).
+    fielding: Vec<(PathBuf, u32, String)>,
+    /// The own-factory calls being followed, outermost first: the path a
+    /// root is reached through (QW-2a).
+    via: Vec<super::super::resolve::CallAt>,
 }
 
 impl<'w, 'a> InstanceWalk<'w, 'a> {
@@ -530,6 +797,8 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
             walked: HashSet::new(),
             passing: Vec::new(),
             factories: HashSet::new(),
+            fielding: Vec::new(),
+            via: Vec::new(),
         }
     }
 
@@ -543,8 +812,27 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
 
     fn push(&mut self, at: String, end: InstanceAt) {
         let end = InstanceEnd { at, end };
-        if !self.ends.contains(&end) {
-            self.ends.push(end);
+        match self.ends.iter_mut().find(|kept| **kept == end) {
+            // The same end reached through another path of own-factory
+            // calls keeps those paths too (QW-2a).
+            Some(kept) => {
+                if let (
+                    InstanceAt::Root {
+                        made: Some(kept), ..
+                    },
+                    InstanceAt::Root {
+                        made: Some(new), ..
+                    },
+                ) = (&mut kept.end, &end.end)
+                {
+                    for path in &new.via {
+                        if !kept.via.contains(path) {
+                            kept.via.push(path.clone());
+                        }
+                    }
+                }
+            }
+            None => self.ends.push(end),
         }
     }
 
@@ -589,11 +877,7 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
     pub(super) fn of(self, down: &[Placed<'a>]) -> Vec<InstanceEnd> {
         let last = down[down.len() - 1];
         let instance = &last.call.instance;
-        self.of_value(
-            down,
-            instance.receiver_value.as_ref(),
-            instance.receiver_held.as_ref(),
-        )
+        self.of_value(down, instance.receiver_value.as_ref(), &instance.receiver)
     }
 
     /// The instance ends of the site whose calls are `down`, when its
@@ -602,11 +886,7 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
     /// `scope` reads in the body of the labelled call's function.
     pub(super) fn of_scoped(self, down: &[Placed<'a>], scope: &Placed<'a>) -> Vec<InstanceEnd> {
         let instance = &scope.call.instance;
-        self.of_value(
-            down,
-            instance.receiver_value.as_ref(),
-            instance.receiver_held.as_ref(),
-        )
+        self.of_value(down, instance.receiver_value.as_ref(), &instance.receiver)
     }
 
     /// The instance ends of what `placed`'s call is handed at `arg`
@@ -620,38 +900,55 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
         let value = placed.call.args.get(arg);
         let held = placed.call.instance.args.get(arg);
         let (value, held) = match key {
-            None => (value, held.and_then(|held| held.whole.as_ref())),
+            None => (value, held.map(|held| held.whole.as_slice())),
             Some(key) => (
                 match value {
                     Some(Value::Obj(object)) => object.fields.get(key),
                     _ => None,
                 },
-                held.and_then(|held| held.keys.get(key)),
+                held.and_then(|held| held.keys.get(key)).map(Vec::as_slice),
             ),
         };
-        self.of_value(&[placed], value, held)
+        self.of_value(&[placed], value, held.unwrap_or_default())
+    }
+
+    /// Whether a name-less mount label stands at `placed`'s call (K1
+    /// ruling): it applies only where the call's first argument cannot be
+    /// a path. A string, a template, or any value the walk does not read as
+    /// an instance (a library instance or a scope) could be one, and a
+    /// router served past an unread path would be served at its parent's
+    /// address. There only a named scope, whose name slot reads the path,
+    /// applies; with none, what is handed there is a mount the trace cannot
+    /// place (`mount_unverified`), never the parent's address. An object or
+    /// a function written in place is no path.
+    pub(super) fn name_less_stands(self, placed: Placed<'a>) -> bool {
+        match placed.call.args.first() {
+            Some(Value::Obj(_) | Value::Callback(_)) => return true,
+            None if placed.call.instance.args.is_empty() => return true,
+            Some(Value::Str(_)) | None => {}
+        }
+        self.of_arg(placed, 0, None)
+            .iter()
+            .any(|end| matches!(end.end, InstanceAt::Root { .. } | InstanceAt::Scope { .. }))
     }
 
     fn of_value(
         mut self,
         down: &[Placed<'a>],
         value: Option<&Value>,
-        held: Option<&HeldInstance>,
+        held: &[ValueAt],
     ) -> Vec<InstanceEnd> {
         let last = down[down.len() - 1];
         let Some(value) = value else {
-            if let Some(held) = held {
-                let at = self.at(&last);
-                self.held(held, last.file, at);
-            }
+            let at = self.at(&last);
+            self.value(held, last.file, at);
             return self.ends;
         };
         let mut pieces = value.pieces();
         if !holds_parameter(&pieces) {
             let at = self.at(&last);
-            match held {
-                Some(held) => self.held(held, last.file, at),
-                None => self.hole(at, InstanceHole::Unread, opaque_text(&pieces)),
+            if !self.value(held, last.file, at.clone()) && !self.field(last.file, &pieces) {
+                self.hole(at, InstanceHole::Unread, opaque_text(&pieces));
             }
             return self.ends;
         }
@@ -686,41 +983,48 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
             self.hole(at, InstanceHole::Unread, None);
             return;
         };
-        let here = (placed.file.to_path_buf(), key.to_string());
+        let at = self.at(&placed);
+        self.up_from(placed.file, key, own, at);
+    }
+
+    /// Walk up every caller of the definition `key` of `file`, whose
+    /// receiver, as its own body reads it, is `own`; `at` names the walk's
+    /// position for its ends.
+    fn up_from(&mut self, file: &Path, key: &str, own: Vec<Piece>, at: String) {
+        let here = (file.to_path_buf(), key.to_string());
         if self.passing.contains(&here) {
             return;
         }
         if !self
             .walked
-            .insert((placed.file.to_path_buf(), key.to_string(), own.clone()))
+            .insert((file.to_path_buf(), key.to_string(), own.clone()))
         {
             return;
         }
-        let callers = self.calls.callers_of(placed.file, key);
+        let callers = self.calls.callers_of(file, key);
         // A library member may run the function as well as code calling
         // it: each scope a labelled member opens for it is an end too
         // (carrick#2474 R2b).
-        let hosts = self.hosts_of(placed.file, key);
-        let at = self.at(&placed);
+        let hosts = self.hosts_of(file, key);
         let param = match own.as_slice() {
             [Piece::Param(index, _)] => Some(*index),
             _ => None,
         };
         let mut scoped = false;
         for (host, arg) in &hosts {
-            scoped |= self.scope(host, *arg, param, at.clone());
+            scoped |= self.scope(host, *arg, param, at.clone())
+                || self.handed_by(host.file, host.call, param, at.clone());
         }
         if callers.is_empty() {
             match (hosts.is_empty(), scoped) {
                 (true, _) => {
                     // Another service may call it (carrick#2474 R5a).
-                    let boundary =
-                        param
-                            .zip(self.fn_at(placed.file, key))
-                            .map(|(param, function)| Boundary::EntryParam {
-                                function,
-                                param: param as u32,
-                            });
+                    let boundary = param.zip(self.fn_at(file, key)).map(|(param, function)| {
+                        Boundary::EntryParam {
+                            function,
+                            param: param as u32,
+                        }
+                    });
                     self.boundary_hole(at, InstanceHole::EntryPoint, boundary);
                 }
                 (false, false) => self.hole(at, InstanceHole::RunsByLibrary, None),
@@ -730,14 +1034,20 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
         }
         self.passing.push(here);
         for caller in callers {
-            let value = filled(&own, caller.call);
-            if holds_parameter(&value) {
-                self.up(*caller, value);
-            } else {
-                self.handed(caller, &own, &value);
-            }
+            self.filled_by(*caller, &own);
         }
         self.passing.pop();
+    }
+
+    /// What `caller` hands in at the parameter `own` reads: walked up when
+    /// it is the caller's own parameter, else the instance it holds.
+    fn filled_by(&mut self, caller: Placed<'a>, own: &[Piece]) {
+        let value = filled(own, caller.call);
+        if holds_parameter(&value) {
+            self.up(caller, value);
+        } else {
+            self.handed(&caller, own, &value);
+        }
     }
 
     /// The receiver is a parameter of the function `placed` is written in,
@@ -748,6 +1058,23 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
     /// (carrick#2474 R2b); one written under a key of an object literal is
     /// a callback option.
     fn callback(&mut self, placed: &Placed<'a>, pieces: &[Piece]) {
+        // Every parameter the receiver holds belongs to a callback that
+        // encloses this one: read it where it was declared, from that
+        // callback's own host, one callback out at a time. `up` refuses
+        // again at the next callback in when the pieces are still captured.
+        if !pieces
+            .iter()
+            .any(|piece| matches!(piece, Piece::Param(..) | Piece::ParamKey(..)))
+            && pieces.iter().any(|piece| matches!(piece, Piece::Outer(..)))
+            && let Some(host) = placed.host
+            && let Some(outer) =
+                self.calls
+                    .at_span(placed.file, host.site.span_start, host.site.span_end)
+        {
+            let lifted = pieces.iter().map(Piece::lifted).collect();
+            self.up(outer, lifted);
+            return;
+        }
         let at = self.at(placed);
         let written = placed.written_in;
         if let Some(written) = written.filter(|written| !written.path.is_empty()) {
@@ -789,12 +1116,16 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
                     [Piece::Param(index, _)] => Some(*index),
                     _ => None,
                 };
+                let host_call = host;
                 let host =
                     self.calls
                         .at_span(placed.file, host.site.span_start, host.site.span_end);
                 if let (Some(host), Some(written)) = (host, written)
                     && self.scope(&host, written.arg, param, at.clone())
                 {
+                    return;
+                }
+                if self.handed_by(placed.file, host_call, param, at.clone()) {
                     return;
                 }
                 InstanceHole::RunsByLibrary
@@ -824,10 +1155,47 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
         self.open(host, labels, at)
     }
 
+    /// The instance a socket library's call hands the function it runs
+    /// (carrick#1670): an end at `call`, written in `file`, where the store
+    /// labels `call` as a socket op and states the side the instance it
+    /// hands is on. The op's `yields` states it for the parameter `param`
+    /// (a different parameter is not the instance); an op that names no
+    /// `yields` hands in the instance of its own export, on that export's
+    /// side. False where the call is no labelled socket call, or states no
+    /// side (a `by_origin` export hands in nothing of its own).
+    fn handed_by(&mut self, file: &Path, call: &CallIr, param: Option<usize>, at: String) -> bool {
+        let span = (file.to_path_buf(), call.site.span_start, call.site.span_end);
+        let Some(host) = self.index.socket_hosts.get(&span) else {
+            return false;
+        };
+        let (export, side) = match (&host.yields, &host.side) {
+            (Some(yields), _) if param == Some(yields.param as usize) => {
+                (yields.export.clone(), yields.side.clone())
+            }
+            (Some(_), _) => return false,
+            (None, Some(side)) => (host.export.clone(), side.clone()),
+            (None, None) => return false,
+        };
+        if !matches!(side.as_str(), "client" | "server") {
+            return false;
+        }
+        self.push(
+            at,
+            InstanceAt::Handed {
+                file: relative(self.root, file),
+                line: call.site.line,
+                package: host.package.clone(),
+                export,
+                side,
+            },
+        );
+        true
+    }
+
     /// The value of the call at `span` in `file`: the scope a member a
     /// `returns` label names opens (`app.basePath("/v2")`), or a hole.
     fn returned(&mut self, file: &Path, span: (u32, u32), at: String) {
-        let host = self.inputs.files.get(file).and_then(|ir| {
+        let host = self.calls.inputs_for(file).files.get(file).and_then(|ir| {
             self.calls
                 .at_span(file, ir.swc_start(span.0), ir.swc_start(span.1))
         });
@@ -838,9 +1206,13 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
         self.returned_at(host, at);
     }
 
-    /// The value of `host`'s call: the scope a member a `returns` label
+    /// The value of `host`'s call: its receiver, where a pass-through
+    /// label names the member (K1), the scope a member a `returns` label
     /// names opens there, or a hole.
     fn returned_at(&mut self, host: Placed<'a>, at: String) {
+        if self.library_call(host.file, host.call) && self.passes(&host) {
+            return;
+        }
         let labels: Vec<&'w ScopeLabel> = self
             .scopes
             .iter()
@@ -852,6 +1224,63 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
                 InstanceHole::Unread,
                 Some(host.call.callee_text.clone()),
             );
+        }
+    }
+
+    /// The value of a pass-through member's call at `host` (K1): each of
+    /// its receiver's ends a pass-through label of the member applies to,
+    /// as the receiver's own walk reads it, so `parent.use("/v1",
+    /// sub.routes())` serves `sub` under `/v1`. Where every end above is a
+    /// hole (a router handed in), those holes, when the member declaration
+    /// the call resolves to is one a pass-through label was verified at.
+    /// False where no label applies.
+    fn passes(&mut self, host: &Placed<'a>) -> bool {
+        let labels: Vec<&'w ScopeLabel> = self
+            .scopes
+            .iter()
+            .filter(|label| label.member == host.call.callee && label.binds == ScopeBinds::Passes)
+            .collect();
+        if labels.is_empty() {
+            return false;
+        }
+        let here = (
+            host.file.to_path_buf(),
+            host.call.site.span_start,
+            host.call.site.span_end,
+        );
+        if self.hosts.contains(&here) {
+            return false;
+        }
+        let parents = self.parents(host, here);
+        if !parents.is_empty() && parents.iter().all(|end| end.hole().is_some()) {
+            let Some(declared) = self.declaration_of(host) else {
+                return false;
+            };
+            if !labels
+                .iter()
+                .any(|label| label.verified_at(&declared).next().is_some())
+            {
+                return false;
+            }
+            self.pass(parents);
+            return true;
+        }
+        let applying: Vec<InstanceEnd> = self
+            .applying(host, &labels, &parents)
+            .into_iter()
+            .flatten()
+            .collect();
+        let passed = !applying.is_empty();
+        self.pass(applying);
+        passed
+    }
+
+    /// The receiver's own `ends`, as its walk read them, as this value's.
+    fn pass(&mut self, ends: Vec<InstanceEnd>) {
+        for end in ends {
+            if !self.ends.contains(&end) {
+                self.ends.push(end);
+            }
         }
     }
 
@@ -886,11 +1315,13 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
             let [(label, receiver)] = matched.as_slice() else {
                 return false;
             };
+            let prefix = self.prefix_of(host, &label.name, None);
             let scope = InstanceAt::Scope {
                 file: relative(self.root, host.file),
                 line: host.call.site.line,
                 member: label.member.clone(),
-                prefix: self.prefix_of(host, &label.name, None),
+                value: self.value_of(host, &label.name, &prefix),
+                prefix,
                 package: label.package.clone(),
                 export: label.export.clone(),
                 receiver: receiver.to_string(),
@@ -899,13 +1330,9 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
             self.push(at, scope);
             return true;
         }
+        let applying = self.applying(host, &labels, &parents);
         let mut opened = false;
-        for label in labels {
-            let applies: Vec<InstanceEnd> = parents
-                .iter()
-                .filter(|end| label.applies_to(end))
-                .cloned()
-                .collect();
+        for (label, applies) in labels.into_iter().zip(applying) {
             let Some((package, export, receiver)) = applies.first().and_then(identity) else {
                 continue;
             };
@@ -918,7 +1345,9 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
             // read the same share one scope end (carrick#2635).
             let origin_of = |parent: &InstanceEnd| match &parent.end {
                 InstanceAt::Scope { file, line, .. } => format!("{file}:{line}"),
-                InstanceAt::Root { .. } | InstanceAt::Hole { .. } => parent.at.clone(),
+                InstanceAt::Root { .. } | InstanceAt::Hole { .. } | InstanceAt::Handed { .. } => {
+                    parent.at.clone()
+                }
             };
             let handers = self.handers(host);
             let paired = !handers.is_empty()
@@ -941,6 +1370,7 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
                         file: relative(self.root, host.file),
                         line: host.call.site.line,
                         member: label.member.clone(),
+                        value: self.value_of(host, &label.name, &prefix),
                         prefix,
                         package: package.clone(),
                         export: export.clone(),
@@ -960,8 +1390,9 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
     /// argument (with that argument); for a call of the repository's own
     /// code, the callee (carrick#2474 R5a).
     fn runs_of(&self, file: &Path, host: &CallIr) -> Option<(FnAt, Option<u32>)> {
-        let positions = self.inputs.positions.as_ref()?;
-        let ir = self.inputs.files.get(file)?;
+        let holder = self.calls.inputs_for(file);
+        let positions = holder.positions.as_ref()?;
+        let ir = holder.files.get(file)?;
         let named = |row: &crate::position_rows::Row| {
             if !super::super::discovery::in_repo(row) {
                 return None;
@@ -1007,11 +1438,71 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
         parents
     }
 
+    /// For each of `labels` (the labels of `host`'s member), the `ends` of
+    /// `host`'s receiver it applies to: those of the export it names, else,
+    /// for an end of an export no label names (the app `default` makes,
+    /// where the store labels the scope on the named export of the same
+    /// factory), the one label of the end's package whose verdict names the
+    /// member declaration the call resolves to, where every label verified
+    /// there binds the same way (carrick#3185, carrick#3207). Every gate
+    /// that reads a scope label against a call's receiver (the scope a call
+    /// opens, the call-ins at a join point, mount edges, adapter mounts)
+    /// asks here, so none keeps its own copy of the rule.
+    pub(super) fn applying(
+        &self,
+        host: &Placed<'_>,
+        labels: &[&ScopeLabel],
+        ends: &[InstanceEnd],
+    ) -> Vec<Vec<InstanceEnd>> {
+        let declared = self.declaration_of(host);
+        // Per end, the labels it applies by declaration: the first of each
+        // binding verified there, where every two bindings agree (K1: a
+        // path-first and a path-less mount read different slots).
+        let by_declaration: Vec<Vec<usize>> = ends
+            .iter()
+            .map(|end| {
+                if labels.iter().any(|label| label.applies_to(end)) {
+                    return Vec::new();
+                }
+                let (Some((package, _, _)), Some(declared)) = (identity(end), declared.as_ref())
+                else {
+                    return Vec::new();
+                };
+                let mut kept: Vec<usize> = Vec::new();
+                for at in (0..labels.len()).filter(|&at| {
+                    labels[at].package == package
+                        && labels[at].verified_at(declared).next().is_some()
+                }) {
+                    if !kept.iter().any(|&known| labels[known].binds_as(labels[at])) {
+                        kept.push(at);
+                    }
+                }
+                let agree = kept.iter().all(|&one| {
+                    kept.iter()
+                        .all(|&other| labels[one].agrees_with(labels[other]))
+                });
+                if agree { kept } else { Vec::new() }
+            })
+            .collect();
+        labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                ends.iter()
+                    .zip(&by_declaration)
+                    .filter(|(end, declared)| label.applies_to(end) || declared.contains(&index))
+                    .map(|(end, _)| end.clone())
+                    .collect()
+            })
+            .collect()
+    }
+
     /// The member declaration (`decl_file`, `decl_line`) `host`'s call
     /// resolves to, as the compiler's call row names it.
     fn declaration_of(&self, host: &Placed<'_>) -> Option<(String, u32)> {
-        let positions = self.inputs.positions.as_ref()?;
-        let ir = self.inputs.files.get(host.file)?;
+        let holder = self.calls.inputs_for(host.file);
+        let positions = holder.positions.as_ref()?;
+        let ir = holder.files.get(host.file)?;
         let row = positions
             .lookup(
                 host.file,
@@ -1048,23 +1539,211 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
         let at = self.at(caller);
         let args = &caller.call.instance.args;
         let held = match own {
-            [Piece::Param(index, _)] => args.get(*index).and_then(|arg| arg.whole.as_ref()),
-            [Piece::ParamKey(index, key, _)] => args.get(*index).and_then(|arg| arg.keys.get(key)),
+            [Piece::Param(index, _)] => args.get(*index).map(|arg| arg.whole.as_slice()),
+            [Piece::ParamKey(index, key, _)] => args
+                .get(*index)
+                .and_then(|arg| arg.keys.get(key))
+                .map(Vec::as_slice),
             _ => None,
         };
-        match held {
-            Some(held) => self.held(held, caller.file, at),
-            None => self.hole(at, InstanceHole::Unread, opaque_text(value)),
+        if !self.value(held.unwrap_or_default(), caller.file, at.clone())
+            && !self.field(caller.file, value)
+        {
+            self.hole(at, InstanceHole::Unread, opaque_text(value));
         }
     }
 
-    /// What `held`, read in `file`, ends at.
-    fn held(&mut self, held: &HeldInstance, file: &Path, at: String) {
-        match held {
-            HeldInstance::Client(client) => self.client(client, file, at),
-            HeldInstance::Imported(lo, hi) => self.imported(file, (*lo, *hi), at),
-            HeldInstance::Returned(lo, hi) => self.returned(file, (*lo, *hi), at),
+    /// A field of a class of `file` that is one constructor parameter, and
+    /// nothing else (carrick#1670 T3, [`FieldOrigin::parameter`]), is that
+    /// parameter: the instance is what each `new` of the class hands in
+    /// there, walked as a call hands in a parameter. A field read any other
+    /// way, or of a class not read through its constructions, ends nothing
+    /// here: `false`.
+    ///
+    /// [`FieldOrigin::parameter`]: super::super::constructions::FieldOrigin
+    fn field(&mut self, file: &Path, pieces: &[Piece]) -> bool {
+        let [
+            Piece::Opaque {
+                link: Some(link), ..
+            },
+        ] = pieces
+        else {
+            return false;
+        };
+        let Link::Field(link) = &**link else {
+            return false;
+        };
+        self.field_parameter(file, link.class, &link.field)
+    }
+
+    /// [`Self::field`] for the field `field` of the class `class`.
+    fn field_parameter(&mut self, file: &Path, class: u32, field: &str) -> bool {
+        let Some(position) = self
+            .calls
+            .inputs_for(file)
+            .files
+            .get(file)
+            .and_then(|ir| ir.class_origins.get(&class))
+            .and_then(|origin| origin.fields.get(field))
+            .and_then(|from| from.parameter)
+        else {
+            return false;
+        };
+        let index = self.index;
+        let Some(built) = index
+            .constructions(file, class)
+            .filter(|built| !built.is_empty())
+        else {
+            return false;
+        };
+        let here = (file.to_path_buf(), class, field.to_string());
+        if self.fielding.contains(&here) {
+            return true;
         }
+        self.fielding.push(here);
+        let own = [Piece::Param(position, field.to_string())];
+        for construction in built {
+            // The call graph's own entry for it: where a function it is
+            // written in sits, which the construction index does not keep.
+            let construction = self
+                .calls
+                .at_span(
+                    construction.file,
+                    construction.call.site.span_start,
+                    construction.call.site.span_end,
+                )
+                .unwrap_or(*construction);
+            self.filled_by(construction, &own);
+        }
+        self.fielding.pop();
+        true
+    }
+
+    /// What `values`, the value resolver's lowering of an expression read in
+    /// `file`, ends at (carrick#3504 S3): a maker or own factory's instance,
+    /// a name whose declaration the compiler names, a scope a labelled
+    /// member returns, or a field of the class. `false` where it names no
+    /// instance, and the caller reads on (a field the pieces link, then a
+    /// hole).
+    fn value(&mut self, values: &[ValueAt], file: &Path, at: String) -> bool {
+        match one_reading(values) {
+            Some(
+                ValueAt::Read {
+                    holds: Holds::Made(client),
+                    ..
+                }
+                | ValueAt::Returned {
+                    made: Some(client), ..
+                }
+                | ValueAt::New { made: client, .. },
+            ) => self.client(client, file, at),
+            Some(ValueAt::Read {
+                lo,
+                hi,
+                member: false,
+                holds: Holds::Declared,
+            }) => self.imported(file, (*lo, *hi), at),
+            Some(ValueAt::Returned {
+                lo,
+                hi,
+                member: Some(_),
+                made: None,
+                ..
+            }) => self.returned(file, (*lo, *hi), at),
+            Some(ValueAt::Field { class, field, .. }) => self.class_field(file, *class, field, at),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The instance a field of a class of `file` holds (carrick#3489 W1): the
+    /// maker every write in the class sets it to
+    /// ([`FileIr::field_receivers`], carrick#1665), else the constructor
+    /// parameter it is ([`Self::field_parameter`]), else no instance the
+    /// syntax names.
+    ///
+    /// [`FileIr::field_receivers`]: super::super::FileIr
+    fn class_field(&mut self, file: &Path, class: u32, field: &str, at: String) {
+        let made = self
+            .calls
+            .inputs_for(file)
+            .files
+            .get(file)
+            .and_then(|ir| ir.field_receivers.get(&(class, field.to_string())))
+            .cloned();
+        if let Some(client) = made {
+            self.client(&client, file, at);
+        } else if !self.field_parameter(file, class, field) && !self.getter(file, class, field, &at)
+        {
+            self.hole(at, InstanceHole::Unread, Some(format!("this.{field}")));
+        }
+    }
+
+    /// The getter `field` names in the class (carrick#3489 W4): what it
+    /// returns is the instance. An own factory's makers are read as a call's
+    /// are; any other return is read where it is written (a name the
+    /// compiler declares, or a field of the class), and a return nothing
+    /// reads is a hole. `false` where the class has no such getter.
+    fn getter(&mut self, file: &Path, class: u32, field: &str, at: &str) -> bool {
+        let Some(key) = self
+            .calls
+            .inputs_for(file)
+            .files
+            .get(file)
+            .and_then(|ir| ir.class_getters.get(&(class, field.to_string())))
+            .cloned()
+        else {
+            return false;
+        };
+        self.returns(file, key, at, Some(format!("this.{field}")));
+        true
+    }
+
+    /// What the function `key` of `file` returns is the instance at `at`
+    /// (carrick#3504 S3c): an own factory's makers are read as a call's are;
+    /// any other return is read where it is written (a name the compiler
+    /// declares, or a field of the class), and a return nothing reads is a
+    /// hole carrying `unread`. A function already being followed ends
+    /// nothing again.
+    fn returns(&mut self, file: &Path, key: String, at: &str, unread: Option<String>) {
+        let here = (file.to_path_buf(), key.clone());
+        if !self.factories.insert(here.clone()) {
+            return;
+        }
+        let function = self
+            .calls
+            .inputs_for(file)
+            .files
+            .get(file)
+            .and_then(|ir| ir.functions.get(&key));
+        let (makers, values) = match function {
+            Some(function) => (
+                function
+                    .returned
+                    .as_ref()
+                    .map(|returned| returned.makers.clone()),
+                function.returned_values.clone(),
+            ),
+            None => (None, Vec::new()),
+        };
+        if let Some(makers) = makers {
+            for maker in makers {
+                self.client(&maker, file, at.to_string());
+            }
+        } else if values.is_empty() {
+            self.hole(at.to_string(), InstanceHole::Unread, unread);
+        } else {
+            for value in values {
+                match value {
+                    ValueAt::Read { lo, hi, .. } => self.imported(file, (lo, hi), at.to_string()),
+                    ValueAt::Field { class, field, .. } => {
+                        self.class_field(file, class, &field, at.to_string())
+                    }
+                    _ => self.hole(at.to_string(), InstanceHole::Unread, None),
+                }
+            }
+        }
+        self.factories.remove(&here);
     }
 
     /// The maker of `client`, an instance read in `file`: a labelled maker
@@ -1098,6 +1777,12 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
                                 new,
                                 instance.member.as_deref(),
                             ),
+                            made: Some(MakerCall {
+                                form: instance.form,
+                                args: instance.args.clone(),
+                                span: (instance.site.span_start, instance.site.span_end),
+                                via: vec![self.via.iter().rev().cloned().collect()],
+                            }),
                         },
                     );
                 } else {
@@ -1118,27 +1803,19 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
                     self.returned_at(placed, at);
                     return;
                 }
-                let returned = target.as_ref().and_then(|(target_file, key)| {
-                    self.inputs
-                        .files
-                        .get(target_file)?
-                        .functions
-                        .get(key)?
-                        .returned
-                        .as_ref()
-                });
-                let (Some((target_file, key)), Some(returned)) = (target.clone(), returned) else {
-                    self.hole(at, InstanceHole::Unread, None);
-                    return;
-                };
-                let here = (target_file.clone(), key);
-                if !self.factories.insert(here.clone()) {
-                    return;
+                match (target, placed) {
+                    (Some((target_file, key)), Some(placed)) => {
+                        self.via.push(super::super::resolve::CallAt {
+                            file: placed.file.to_path_buf(),
+                            lo: placed.call.site.lo,
+                            hi: placed.call.site.hi,
+                            fills: (target_file.clone(), key.clone()),
+                        });
+                        self.returns(&target_file, key, &at, None);
+                        self.via.pop();
+                    }
+                    _ => self.hole(at, InstanceHole::Unread, None),
                 }
-                for maker in returned.makers.clone() {
-                    self.client(&maker, &target_file, at.clone());
-                }
-                self.factories.remove(&here);
             }
         }
     }
@@ -1146,11 +1823,12 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
     /// The name an import binds at `span` in `file`: the module-scope
     /// instance the declaration the compiler names holds.
     fn imported(&mut self, file: &Path, span: (u32, u32), at: String) {
-        let Some(positions) = self.inputs.positions.as_ref() else {
+        let holder = self.calls.inputs_for(file);
+        let Some(positions) = holder.positions.as_ref() else {
             self.hole(at, InstanceHole::Unread, None);
             return;
         };
-        let Some(ir) = self.inputs.files.get(file) else {
+        let Some(ir) = holder.files.get(file) else {
             self.hole(at, InstanceHole::Unread, None);
             return;
         };
@@ -1186,7 +1864,7 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
             return;
         };
         let declaring = positions.path_of(decl_file);
-        let Some(declared) = self.inputs.files.get(&declaring) else {
+        let Some(declared) = self.calls.inputs_for(&declaring).files.get(&declaring) else {
             self.hole(
                 at,
                 InstanceHole::OutsideService,
@@ -1202,22 +1880,84 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
             .cloned();
         match client {
             Some(client) => self.client(&client, &declaring, at),
+            None if self.module_binding(&declaring, line, symbol, &at) => {}
             None => self.hole(at, InstanceHole::Unread, Some(symbol.to_string())),
         }
+    }
+
+    /// The instances the module binding `symbol`, declared on `line` of
+    /// `file`, holds (carrick#3489 W5, carrick#3504 S1): each value written
+    /// to it, its initialiser and every assignment, is an end (the walk's
+    /// per-end rule). A write of the writing function's parameter walks up
+    /// that function's callers; a write the census cannot place, or whose
+    /// value names no instance, is a hole. `false` where the file declares
+    /// no such binding.
+    fn module_binding(&mut self, file: &Path, line: u32, symbol: &str, at: &str) -> bool {
+        let inputs = self.calls.inputs_for(file);
+        let Some(ir) = inputs.files.get(file) else {
+            return false;
+        };
+        // A function's own `let` (carrick#3504 S1b) is read for callees
+        // only: a receiver held in one is the walk's other readers' until
+        // the resolver owns receivers (S4).
+        let Some(binding) = ir
+            .module_bindings
+            .get(&(line, symbol.to_string()))
+            .filter(|binding| binding.declared.module_scope() && binding.values_read())
+        else {
+            return false;
+        };
+        let here = (file.to_path_buf(), format!("{line}:{symbol}"));
+        if !self.factories.insert(here.clone()) {
+            return true;
+        }
+        let unread = Some(symbol.to_string());
+        if binding.unplaceable {
+            self.hole(at.to_string(), InstanceHole::Unread, unread);
+        } else {
+            // An initialiser that names no instance is a hole; with none, the
+            // binding holds nothing until written.
+            if !self.value(&binding.init, file, at.to_string()) && !binding.init.is_empty() {
+                self.hole(at.to_string(), InstanceHole::Unread, unread.clone());
+            }
+            for start in &binding.writes {
+                let placed = super::super::resolve::placed_write(ir, *start);
+                let own = placed.and_then(|(key, write)| {
+                    let key = key?;
+                    let function = ir.functions.get(key)?;
+                    let own = super::super::resolve::written_param(function, &write.values)?;
+                    Some((key, own))
+                });
+                // A write of the writing function's parameter: walk up its
+                // callers.
+                if let Some((key, own)) = own {
+                    self.up_from(file, key, own, at.to_string());
+                    continue;
+                }
+                let ended = placed
+                    .is_some_and(|(_, write)| self.value(&write.values, file, at.to_string()));
+                if !ended {
+                    self.hole(at.to_string(), InstanceHole::Unread, unread.clone());
+                }
+            }
+        }
+        self.factories.remove(&here);
+        true
     }
 
     /// Whether `call`, written in `file`, is a library call
     /// ([`library_call`]).
     pub(super) fn library_call(&self, file: &Path, call: &CallIr) -> bool {
-        library_call(self.inputs, file, call)
+        library_call(self.calls.inputs_for(file), file, call)
     }
 
     /// The library calls that may run the function `key` of `file`, each
-    /// with the argument it is handed at, in file and source order: those
-    /// in `file` handed it by name (`server.register(plugin)`), then the
-    /// calls of a `runs` scope member in another file handed a name the
-    /// compiler resolves to it (`app.register(items)`, `items` imported;
-    /// carrick#2474 R2b).
+    /// with the argument it is handed at, each once: those handed it by
+    /// name (`server.register(plugin)`, carrick#4176), and the calls of a
+    /// `runs` scope member in another file handed a name the compiler
+    /// resolves to it (`app.register(items)`, `items` imported;
+    /// carrick#2474 R2b). Those in `file` come first, then the rest in file
+    /// and source order.
     pub(super) fn hosts_of(&self, file: &Path, key: &str) -> Vec<Host<'a>> {
         let mut hosts: Vec<Host<'a>> = self
             .index
@@ -1244,7 +1984,21 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
                     .copied(),
             );
         }
+        sort_hosts(&mut hosts);
+        hosts.sort_by_key(|(placed, _)| placed.file != file);
+        hosts.dedup_by(|a, b| same_call(&a.0, &b.0) && a.1 == b.1);
         hosts
+    }
+}
+
+/// The one value an expression's lowering holds, or `None` where it holds
+/// several (`a ?? b`, a local written two ways): such a receiver or argument
+/// reads as naming no instance until the walk ends at each value
+/// (carrick#3504 S3b deletes this guard).
+pub(super) fn one_reading(values: &[ValueAt]) -> Option<&ValueAt> {
+    match values {
+        [one] => Some(one),
+        _ => None,
     }
 }
 
@@ -1286,8 +2040,39 @@ pub(super) fn identity(end: &InstanceEnd) -> Option<(String, String, String)> {
             receiver,
             ..
         } => Some((package.clone(), export.clone(), receiver.clone())),
-        InstanceAt::Hole { .. } => None,
+        InstanceAt::Hole { .. } | InstanceAt::Handed { .. } => None,
     }
+}
+
+/// The side of the connection a `by_origin` socket of `package` is on,
+/// from the instance ends of the site it is called at (carrick#1670; the rule
+/// is stated in docs/reference/client-semantics.md, "Message roles"): the
+/// side a socket library's call hands it in on, or the client's where a
+/// maker of the package made it. Every end must give the same side. A hole,
+/// an end of another package, a scope, or two sides: none, and the site
+/// states no direction.
+pub fn origin_side(ends: &[InstanceEnd], package: &str) -> Option<&'static str> {
+    let mut side: Option<&'static str> = None;
+    for end in ends {
+        let this = match &end.end {
+            InstanceAt::Handed {
+                package: handed,
+                side,
+                ..
+            } if handed == package => match side.as_str() {
+                "client" => "client",
+                "server" => "server",
+                _ => return None,
+            },
+            InstanceAt::Root { package: made, .. } if made == package => "client",
+            _ => return None,
+        };
+        if side.is_some_and(|known| known != this) {
+            return None;
+        }
+        side = Some(this);
+    }
+    side
 }
 
 /// The text of `pieces` where every piece is literal.
@@ -1386,6 +2171,29 @@ fn slot_alternatives<'p>(
     (!ways.is_empty()).then_some(ways)
 }
 
+/// The paths a route's own path slot `name` states where the source writes
+/// it through a conditional or a default (carrick#2386): each way the code
+/// writes whole. `apiPrefix + "/x"` with `apiPrefix = base ? \`${base}api\` :
+/// "/api"` is served at `/api/x` when `base` is unset; the way led by `base`
+/// is a path the scan cannot read and adds nothing. Empty where no way is
+/// written whole, or where more than [`MAX_PREFIX_VALUES`] are. Unlike a
+/// prefix ([`InstanceWalk::prefix_of`]), one unread way does not unread the
+/// rest: each value returned is a path the route is served at.
+pub(super) fn whole_ways(placed: &Placed<'_>, name: &(usize, Option<String>)) -> Vec<String> {
+    let Some(ways) = slot_alternatives(placed, name) else {
+        return Vec::new();
+    };
+    let values: BTreeSet<String> = ways
+        .iter()
+        .filter_map(|way| literal(&way.pieces))
+        .filter(|text| !text.is_empty())
+        .collect();
+    if values.len() > MAX_PREFIX_VALUES {
+        return Vec::new();
+    }
+    values.into_iter().collect()
+}
+
 /// The most values one prefix slot states: beyond it the slot reads as
 /// unread.
 const MAX_PREFIX_VALUES: usize = 16;
@@ -1415,9 +2223,13 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
     pub(super) fn prefix_of(
         &self,
         placed: &Placed<'a>,
-        name: &(usize, Option<String>),
+        name: &Option<(usize, Option<String>)>,
         origin: Option<&str>,
     ) -> Prefix {
+        // A scope with no name binds no prefix (K1).
+        let Some(name) = name else {
+            return Prefix::Unstated;
+        };
         let pieces = match slot_pieces(placed, name) {
             Ok(pieces) => pieces,
             Err(prefix) => return prefix,
@@ -1440,6 +2252,92 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
         Prefix::Unread {
             text: opaque_text(&pieces),
         }
+    }
+
+    /// What the slot `name` of `placed`'s call states as an address part's
+    /// value (`docs/reference/address-chain.md`), where `prefix` is what
+    /// [`Self::prefix_of`] read there: each stated value as its pieces, a
+    /// piece read through a constant with the module that declares it, and
+    /// a value not read as text as unknown pieces with why. A value read
+    /// through the callers of a parameter is stated as its text.
+    pub(super) fn value_of(
+        &self,
+        placed: &Placed<'a>,
+        name: &Option<(usize, Option<String>)>,
+        prefix: &Prefix,
+    ) -> address::Value {
+        let Some(name) = name else {
+            return address::Value::Unstated;
+        };
+        match prefix {
+            Prefix::Unstated => address::Value::Unstated,
+            Prefix::Stated { values } => address::Value::Text {
+                values: values
+                    .iter()
+                    .map(|value| {
+                        self.folded_pieces(placed, name, value).unwrap_or_else(|| {
+                            vec![address::Piece::Lit {
+                                text: value.clone(),
+                            }]
+                        })
+                    })
+                    .collect(),
+            },
+            Prefix::Unread { text } => {
+                let conditional = slot_alternatives(placed, name).is_some();
+                let pieces = match slot_pieces(placed, name) {
+                    Ok(pieces) if !pieces.is_empty() => pieces
+                        .iter()
+                        .map(|piece| address_piece(piece, conditional))
+                        .collect(),
+                    _ => vec![address::Piece::Unknown {
+                        written: text.clone().unwrap_or_default(),
+                        reason: address::UnknownReason::Unread,
+                        reads: Vec::new(),
+                    }],
+                };
+                address::Value::Text {
+                    values: vec![pieces],
+                }
+            }
+        }
+    }
+
+    /// The pieces of `value`, the text the slot `name` of `placed`'s call
+    /// states, where that text holds a piece read through a constant
+    /// ([`super::super::InstanceIr::folds`]); `None` where none does.
+    fn folded_pieces(
+        &self,
+        placed: &Placed<'a>,
+        name: &(usize, Option<String>),
+        value: &str,
+    ) -> Option<Vec<address::Piece>> {
+        let (arg, key) = name;
+        let fold = placed
+            .call
+            .instance
+            .folds
+            .iter()
+            .find(|fold| fold.arg == *arg && fold.key == *key)?;
+        let text: String = fold
+            .pieces
+            .iter()
+            .map(|piece| match piece {
+                FoldPiece::Lit(text) | FoldPiece::Folded { text, .. } => text.as_str(),
+            })
+            .collect();
+        (text == value).then(|| {
+            fold.pieces
+                .iter()
+                .map(|piece| match piece {
+                    FoldPiece::Lit(text) => address::Piece::Lit { text: text.clone() },
+                    FoldPiece::Folded { text, from } => address::Piece::Folded {
+                        text: text.clone(),
+                        from: relative(self.root, from),
+                    },
+                })
+                .collect()
+        })
     }
 
     /// Add the text each of `ways` (read in `placed`'s body) states to
@@ -1575,7 +2473,7 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
 
     /// Every call (`file:line`) that is a caller of the function `placed`
     /// is written in, or a member that runs it.
-    fn handers(&self, placed: &Placed<'a>) -> Vec<String> {
+    pub(super) fn handers(&self, placed: &Placed<'a>) -> Vec<String> {
         let Some(key) = placed.key else {
             return Vec::new();
         };
@@ -1600,6 +2498,53 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
     }
 }
 
+/// One piece of a prefix slot this pass does not read as text, as an
+/// address piece: text the call writes stays text, and anything else is
+/// unknown with why. `conditional` says the slot is written through a
+/// conditional or a default.
+fn address_piece(piece: &Piece, conditional: bool) -> address::Piece {
+    use address::UnknownReason;
+    let unknown =
+        |written: &str, reason: UnknownReason, reads: Vec<String>| address::Piece::Unknown {
+            written: written.to_string(),
+            reason,
+            reads,
+        };
+    match piece {
+        Piece::Lit(text) => address::Piece::Lit { text: text.clone() },
+        Piece::Opaque {
+            end: Root::Env { name, .. },
+            text,
+            ..
+        } => unknown(text, UnknownReason::RuntimeEnv, vec![name.clone()]),
+        _ if conditional => {
+            let written = match piece {
+                Piece::Opaque { text, .. } => text.as_str(),
+                _ => "",
+            };
+            unknown(written, UnknownReason::Conditional, Vec::new())
+        }
+        Piece::Param(_, name) | Piece::ParamKey(_, _, name) | Piece::ParamKeyOr(_, _, name, _) => {
+            unknown(name, UnknownReason::Parameter, Vec::new())
+        }
+        Piece::Outer(_, inner) => match &**inner {
+            Piece::Param(_, name)
+            | Piece::ParamKey(_, _, name)
+            | Piece::ParamKeyOr(_, _, name, _) => {
+                unknown(name, UnknownReason::Parameter, Vec::new())
+            }
+            _ => unknown("", UnknownReason::Parameter, Vec::new()),
+        },
+        Piece::Opaque {
+            end: Root::Param(..) | Root::Outer(..),
+            text,
+            ..
+        } => unknown(text, UnknownReason::Parameter, Vec::new()),
+        Piece::Opaque { text, .. } => unknown(text, UnknownReason::Unread, Vec::new()),
+        Piece::Query | Piece::Unknown => unknown("", UnknownReason::Unread, Vec::new()),
+    }
+}
+
 /// The text of a value that is one opaque piece, as written.
 fn opaque_text(pieces: &[Piece]) -> Option<String> {
     match pieces {
@@ -1612,9 +2557,85 @@ fn opaque_text(pieces: &[Piece]) -> Option<String> {
 mod tests {
     use std::collections::HashMap;
 
-    use super::super::super::discovery::AskedScope;
+    use super::super::super::discovery::{AskedScope, ScopeAnswer};
     use super::*;
     use crate::position_rows::Row;
+
+    fn handed(package: &str, side: &str) -> InstanceEnd {
+        InstanceEnd {
+            at: "src/a.ts:1".to_string(),
+            end: InstanceAt::Handed {
+                file: "src/a.ts".to_string(),
+                line: 1,
+                package: package.to_string(),
+                export: "Hub".to_string(),
+                side: side.to_string(),
+            },
+        }
+    }
+
+    fn made(package: &str) -> InstanceEnd {
+        InstanceEnd {
+            at: "src/b.ts:2".to_string(),
+            end: InstanceAt::Root {
+                file: "src/b.ts".to_string(),
+                line: 2,
+                package: package.to_string(),
+                export: "Peer".to_string(),
+                member: None,
+                receiver: "instance:new".to_string(),
+                made: None,
+            },
+        }
+    }
+
+    fn hole() -> InstanceEnd {
+        InstanceEnd {
+            at: "src/c.ts:3".to_string(),
+            end: InstanceAt::Hole {
+                reason: InstanceHole::EntryPoint,
+                text: None,
+                boundary: None,
+            },
+        }
+    }
+
+    /// carrick#1670: the side a `by_origin` socket is on is where its
+    /// instance came from.
+    #[test]
+    fn a_handed_instance_is_the_side_it_is_handed_in_on_and_a_made_one_is_the_client() {
+        assert_eq!(origin_side(&[handed("rt", "server")], "rt"), Some("server"));
+        assert_eq!(origin_side(&[handed("rt", "client")], "rt"), Some("client"));
+        assert_eq!(origin_side(&[made("rt")], "rt"), Some("client"));
+        // Ends that agree are one side.
+        assert_eq!(
+            origin_side(&[handed("rt", "server"), handed("rt", "server")], "rt"),
+            Some("server")
+        );
+        assert_eq!(
+            origin_side(&[handed("rt", "client"), made("rt")], "rt"),
+            Some("client")
+        );
+    }
+
+    /// carrick#1670: no end, a hole, an end of another package, a side the
+    /// store does not state as client or server, or two sides: no side.
+    #[test]
+    fn an_origin_that_is_not_one_side_of_the_same_package_is_no_side() {
+        assert_eq!(origin_side(&[], "rt"), None);
+        assert_eq!(origin_side(&[handed("rt", "server"), hole()], "rt"), None);
+        assert_eq!(origin_side(&[handed("other", "server")], "rt"), None);
+        assert_eq!(origin_side(&[made("other")], "rt"), None);
+        assert_eq!(origin_side(&[handed("rt", "both")], "rt"), None);
+        assert_eq!(
+            origin_side(&[handed("rt", "server"), made("rt")], "rt"),
+            None
+        );
+        assert_eq!(
+            origin_side(&[handed("rt", "server"), handed("other", "server")], "rt"),
+            None
+        );
+    }
 
     /// carrick#2474 R2b: a scope label is the claim the trace verified, by
     /// claim id: a sibling claim on the same member that the verifier
@@ -1643,19 +2664,26 @@ mod tests {
         assert_eq!(ids.len(), 2, "{ids:?}");
         // Only the claim that mounts the instance at 1 under the name at 0
         // is verified.
-        let verified: HashMap<AskedScope, Vec<(String, u32)>> = HashMap::from([(
+        let verified: HashMap<AskedScope, ScopeAnswer> = HashMap::from([(
             AskedScope {
                 package: "fixture-server".to_string(),
                 export: "default".to_string(),
                 claim_id: ids[0].clone(),
                 receiver: "instance:()".to_string(),
             },
-            Vec::new(),
+            ScopeAnswer::Verified(Vec::new()),
         )]);
         let labels = ScopeLabel::from_exports(&exports, &verified);
         assert_eq!(labels.len(), 1, "{labels:#?}");
-        assert_eq!(labels[0].name, (0, None));
-        assert_eq!(labels[0].binds, ScopeBinds::Mounts { arg: 1, key: None });
+        assert_eq!(labels[0].name, Some((0, None)));
+        assert_eq!(
+            labels[0].binds,
+            ScopeBinds::Mounts {
+                arg: 1,
+                key: None,
+                handle: false
+            }
+        );
     }
 
     /// carrick#2474 R2b: a call row whose declaration the rows could not
@@ -1663,7 +2691,7 @@ mod tests {
     /// declaration at all, or one in the repository, is not.
     #[test]
     fn a_call_row_with_an_unnamed_declaration_is_a_library_call() {
-        let row = |decl_file: Option<&str>, flags: u8| {
+        let row = |decl_file: Option<&str>, flags: u16| {
             Row(
                 Kind::Call,
                 0,
@@ -1683,5 +2711,65 @@ mod tests {
             0
         )));
         assert!(!library_row(&row(Some("src/server.ts"), 0)));
+    }
+
+    /// carrick#4176: the library calls that may run a function list a call
+    /// in another file that hands it by name (`app.get('/health', ping)`,
+    /// `ping` imported), each once, as they list a call in its own file;
+    /// a `runs` member's call the compiler resolves to the function
+    /// (`app.register(catalogPlugin, …)`) is listed once, though both
+    /// reads find it.
+    #[test]
+    fn the_receiver_scopes_hosts_list_an_imported_function_once() {
+        let on = super::super::super::fixture_walk::walked(
+            "receiver-scopes-aliased",
+            ".",
+            "web",
+            &[],
+            true,
+        )
+        .expect("the fixture walks with rows: a skipped test proves nothing");
+        let calls = Calls::index(&on.inputs);
+        let scopes = vec![ScopeLabel {
+            package: "fixture-aliased-server".into(),
+            export: "default".into(),
+            member: "register".into(),
+            verified_on: Vec::new(),
+            name: None,
+            binds: ScopeBinds::Runs {
+                arg: 0,
+                key: None,
+                param: 0,
+            },
+            open: false,
+        }];
+        let index = WalkIndex::of(&calls, &on.inputs, &scopes, Vec::new(), HashMap::new());
+        let walk = InstanceWalk::new(&calls, &on.inputs, &on.repo, &[], &scopes, &index);
+        let hosts = |file: &str, key: &str| -> Vec<String> {
+            walk.hosts_of(&on.repo.join(file), key)
+                .iter()
+                .map(|(placed, arg)| {
+                    format!(
+                        "{}:{} {} {arg}",
+                        relative(&on.repo, placed.file),
+                        placed.call.site.line,
+                        placed.call.callee_text
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            hosts("src/handlers.ts", "ping"),
+            vec![
+                "src/catalog.ts:11 instance.get 1",
+                "src/catalog.ts:14 inner.post 1",
+                "src/index.ts:7 app.get 1",
+                "src/index.ts:12 scope.get 1",
+            ]
+        );
+        assert_eq!(
+            hosts("src/catalog.ts", "catalogPlugin"),
+            vec!["src/index.ts:18 app.register 0"]
+        );
     }
 }

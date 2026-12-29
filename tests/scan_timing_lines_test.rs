@@ -38,6 +38,9 @@ fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/llm-mocked-api")
 }
 
+#[path = "support/fact_files.rs"]
+mod fact_files;
+
 fn guidance() -> FrameworkGuidance {
     FrameworkGuidance {
         mount_patterns: vec![PatternExample {
@@ -85,7 +88,11 @@ async fn analyze(
     root: &Path,
     cached: &HashMap<String, FileAnalysisResult>,
 ) -> FileCentricAnalysisResult {
+    // The fact layer's files, as a scan with `express` installed and
+    // answered hands them over (carrick#3711).
+    let facts = fact_files::walked_copy(root, &["express"], &["express", "lib-dom-fetch"]);
     FileOrchestrator::new(AgentService::new())
+        .with_fact_files(fact_files::source(&facts))
         .analyze_files(
             &files(root),
             cached,
@@ -93,6 +100,7 @@ async fn analyze(
             &detection(),
             root,
             root,
+            &carrick::workspace_resolver::WorkspaceIndex::build_with_aliases(root, None),
             &[],
             &Default::default(),
             &Default::default(),
@@ -179,7 +187,6 @@ async fn the_cache_check_states_its_decision_before_the_model_is_asked() {
     unsafe {
         std::env::set_var("CARRICK_MOCK_ALL", "1");
         std::env::set_var(carrick::progress::PROGRESS_ENV, "1");
-        std::env::remove_var(carrick::analysis_channel::ANSWERS_ENV);
     }
 
     // --- cold: nothing in hand, every candidate file goes to the model ------

@@ -6,7 +6,7 @@
 //! JSON and never re-parses prose.
 
 use crate::operation::EndpointProvenance;
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 
 /// Wire cap on `call_sites` entries per finding. Applied when serializing
 /// only — the in-memory finding keeps the full set so the terminal report
@@ -76,7 +76,7 @@ pub enum Severity {
 /// Absent on the wire when every row is held but one states no source (see
 /// [`EdgeSource::fold`]), which readers take as "not stated", never
 /// "candidate"; the cloud's PR check enforces it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeSource {
     Fact,
@@ -94,8 +94,7 @@ impl EdgeSource {
     /// - otherwise, every row stated by a deterministic pass (and at least one
     ///   row) -> `Fact`;
     /// - otherwise `None`: a row that recorded no source at all (an older
-    ///   peer blob, or a row built outside the emit/join phase — the GraphQL,
-    ///   socket and scanner-read pub/sub rows are in that set today) leaves
+    ///   peer blob, or a row built outside the emit/join phase) leaves
     ///   the fold unable to claim `Fact`, and claiming `Candidate` off a
     ///   silence would demote deterministic rows that simply do not carry the
     ///   field.
@@ -117,6 +116,19 @@ impl EdgeSource {
             }
         }
         (any_row && all_stated).then_some(EdgeSource::Fact)
+    }
+
+    /// Two folds of one edge into one, by [`EdgeSource::fold`]'s rule:
+    /// `Candidate` wins, then unstated, else `Fact`. For an edge several
+    /// outcomes (or several matches on one call site) were filed on.
+    pub fn combine(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(EdgeSource::Candidate), _) | (_, Some(EdgeSource::Candidate)) => {
+                Some(EdgeSource::Candidate)
+            }
+            (Some(EdgeSource::Fact), Some(EdgeSource::Fact)) => Some(EdgeSource::Fact),
+            _ => None,
+        }
     }
 }
 
@@ -169,6 +181,163 @@ pub enum OnMainUnknown {
     /// cannot be reached again from main's stored index, so main's stored
     /// verdict is the only answer, and it is missing or unresolved.
     MainTypesUnjudged,
+    /// A pairing main had was lost here, but the run cannot show that this
+    /// PR's diff removed the side that is gone (carrick#3092): the removal is
+    /// not placed in the diff and the removed side's service is not provably
+    /// untouched, or the two contradict each other, or the PR wrote a
+    /// registration whose name the scan cannot read that may still serve the
+    /// removed side (carrick#3224). Doubt lands here, never on
+    /// `on_main: false`.
+    RemovalUnplaced,
+    /// The pairing exists only at the PR's head, but the PR changed an input
+    /// other than source files that the producer's or consumer's service
+    /// reads (its manifest, lockfile, tsconfig chain or `carrick.json`,
+    /// carrick#1712). Those can move how the scanner reads code the PR never
+    /// touched, so a pairing that only head shows may be the same code read
+    /// differently, not one the PR wrote.
+    ReadingMoved,
+}
+
+/// The operation a PR removed or renamed away that another service still uses
+/// (carrick#3092): main's spelling of it and where main had it. `service` is
+/// the service that served (or sent) it; `place` is `file:line` on main.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemovedSide {
+    pub method: String,
+    pub path: String,
+    pub service: Option<String>,
+    pub place: String,
+}
+
+/// A `missing_endpoint` or `orphaned_endpoint` row that records a pairing main
+/// had and this PR run lost (carrick#3092). Present only on a PR run and only
+/// on a row that lost a pairing; its presence makes the row a `risk`. Every
+/// other row of both kinds serializes exactly as before.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Removal {
+    pub removed: RemovedSide,
+    /// Whether every row behind the pairing is one the source states.
+    pub edge_source: Option<EdgeSource>,
+    /// `NotChecked`: a lost pairing is a routing fact, not a type verdict.
+    pub verdict_state: Option<VerdictState>,
+    pub on_main: Option<bool>,
+    /// Why `on_main` is `None`. Never set alongside `on_main`.
+    pub on_main_unknown: Option<OnMainUnknown>,
+}
+
+/// Write a removal's fields beside the row's own (carrick#3092).
+fn serialize_removal<M: SerializeMap>(map: &mut M, removal: &Removal) -> Result<(), M::Error> {
+    map.serialize_entry("removed", &removal.removed)?;
+    if let Some(edge_source) = &removal.edge_source {
+        map.serialize_entry("edge_source", edge_source)?;
+    }
+    if let Some(verdict_state) = &removal.verdict_state {
+        map.serialize_entry("verdict_state", verdict_state)?;
+    }
+    serialize_on_main(map, &removal.on_main, &removal.on_main_unknown)
+}
+
+/// Whether a finding is a break, and how sure the scanner is (the one break
+/// answer; plan R2). Every surface that decides "does this fail / post / count"
+/// reads this instead of folding `edge_source`, `verdict_state` and `on_main`
+/// itself. A pure function of the finding, written on the wire as `break` and
+/// `break_reason` (see [`BreakStatus::wire_label`]); the PR comment, MCP and
+/// dashboard still carry their own copies until they read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BreakStatus {
+    /// Proven and introduced by the change: `fact` edge (or an SDK-mediated
+    /// one, which states no source by design and is enforced), a verdict that
+    /// was reached or needs none, and main did not have it.
+    Certain,
+    /// A fact the run could not place against main (`on_main_unknown`, or no
+    /// comparison was made).
+    Possible { reason: &'static str },
+    /// Not proven: a row the model stated, an unresolved type side (R4), or a
+    /// removal row with no source or main marking behind it.
+    Candidate { reason: &'static str },
+    /// Main already had it.
+    OnMain,
+    /// Not a break at all (a gap, an advisory, a dependency conflict).
+    NotABreak,
+}
+
+impl BreakStatus {
+    /// The `break` value on the wire: `certain`, `possible`, `candidate`,
+    /// `on_main` or `none`. Flat strings, not a derived enum, so the payload
+    /// carries one value and its reason beside it (`break_reason`).
+    pub fn wire_label(&self) -> &'static str {
+        match self {
+            BreakStatus::Certain => "certain",
+            BreakStatus::Possible { .. } => "possible",
+            BreakStatus::Candidate { .. } => "candidate",
+            BreakStatus::OnMain => "on_main",
+            BreakStatus::NotABreak => "none",
+        }
+    }
+
+    /// Why a `possible` or `candidate` status is not `certain`; `None` for
+    /// every other status. Written as `break_reason`, omitted when `None`.
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            BreakStatus::Possible { reason } | BreakStatus::Candidate { reason } => Some(reason),
+            BreakStatus::Certain | BreakStatus::OnMain | BreakStatus::NotABreak => None,
+        }
+    }
+}
+
+impl OnMainUnknown {
+    fn reason(self) -> &'static str {
+        match self {
+            OnMainUnknown::NoMainIndex => "no_main_index",
+            OnMainUnknown::MainIndexStale => "main_index_stale",
+            OnMainUnknown::MainIndexOtherScanner => "main_index_other_scanner",
+            OnMainUnknown::MainSideFailed => "main_side_failed",
+            OnMainUnknown::MainTypesUnjudged => "main_types_unjudged",
+            OnMainUnknown::RemovalUnplaced => "removal_unplaced",
+            OnMainUnknown::ReadingMoved => "reading_moved",
+        }
+    }
+}
+
+/// The break answer for a type or method mismatch, from its inputs. Shared by
+/// [`Finding::break_status`] and the local check, which holds the same inputs
+/// as strings read off the index and derives `on_main` from its own "before"
+/// instead of a baseline (so it passes that, and decides nothing itself).
+///
+/// An absent `edge_source` is the SDK-mediated case (no source by design,
+/// enforced today at `render_pr_comment.ts` `isCandidateRisk`); a caller that
+/// must not enforce an unstated source passes `Some(EdgeSource::Candidate)`.
+pub fn mismatch_break_status(
+    edge_source: Option<EdgeSource>,
+    verdict_state: Option<VerdictState>,
+    on_main: Option<bool>,
+    on_main_unknown: Option<OnMainUnknown>,
+) -> BreakStatus {
+    // Main already has it, whatever its proof: not this change's break
+    // (carrick#3895). Read before either candidate check.
+    if on_main == Some(true) {
+        return BreakStatus::OnMain;
+    }
+    if edge_source == Some(EdgeSource::Candidate) {
+        return BreakStatus::Candidate {
+            reason: "rests_on_a_model_stated_row",
+        };
+    }
+    if verdict_state == Some(VerdictState::Unresolved) {
+        return BreakStatus::Candidate {
+            reason: "type_side_unresolved",
+        };
+    }
+    match (on_main, on_main_unknown) {
+        (Some(true), _) => BreakStatus::OnMain,
+        (Some(false), _) => BreakStatus::Certain,
+        (None, Some(why)) => BreakStatus::Possible {
+            reason: why.reason(),
+        },
+        (None, None) => BreakStatus::Possible {
+            reason: "not_compared_with_main",
+        },
+    }
 }
 
 /// One repo's pinned version of a conflicting package.
@@ -273,6 +442,24 @@ pub enum Finding {
         /// Why `on_main` is `None` on a PR run (carrick-cloud#1408). Never set
         /// alongside `on_main`.
         on_main_unknown: Option<OnMainUnknown>,
+        /// The GraphQL selection read decided this break from the PR's own
+        /// diff of its schema: the PR's base copy declared what the operation
+        /// selects, so main had no break here and needs no type judgement for
+        /// it (carrick#4670). Scan-local, as `pair` is: never written to the
+        /// wire. The only reader is [`crate::pr_baseline::mark_on_main`].
+        decided_by_pr_diff: bool,
+        /// A model's answer is this mismatch's published verdict, so the
+        /// compiler did not check it (the pair judge's `Decided` effect).
+        /// Scan-local, as `pair` is: never written to the wire. The only
+        /// reader is the scan report, which labels the row as model-judged.
+        model_decided: bool,
+        /// The pair's protocol, carried from the pair outcome
+        /// (carrick#4770). A socket or pub/sub pair has no request or
+        /// response half, so `direction` alone cannot say which side sends;
+        /// the local join reads both. `None` where the caller states none,
+        /// which the join reads as the direction's rule. Scan-local, as
+        /// `direction` is: never written to the wire.
+        protocol: Option<crate::operation::Protocol>,
     },
     /// A consumer call matched a producer path but not its method. `method`
     /// is the consumer's attempt; `expected_method` is the producer's.
@@ -312,6 +499,9 @@ pub enum Finding {
         path: String,
         service: Option<String>,
         call_sites: Vec<String>,
+        /// Set when this row records a pairing main had and this PR lost
+        /// (carrick#3092).
+        removal: Option<Removal>,
     },
     /// A producer endpoint with no consumer in the index.
     OrphanedEndpoint {
@@ -327,6 +517,12 @@ pub enum Finding {
         /// own by design, so "nothing calls it" is not an observation about it
         /// and the unconsumed section leaves it out (cloud#599).
         view_module: bool,
+        /// The receiver's registration places, written only on a row that lost
+        /// a pairing (carrick#3092); empty on every other row.
+        sites: Vec<String>,
+        /// Set when this row records a pairing main had and this PR lost
+        /// (carrick#3092).
+        removal: Option<Removal>,
     },
     /// A call whose URL is built from an env var not classified in
     /// carrick.json (`internalEnvVars` / `externalEnvVars`).
@@ -433,6 +629,9 @@ impl Finding {
             pair: None,
             on_main: None,
             on_main_unknown: None,
+            decided_by_pr_diff: false,
+            model_decided: false,
+            protocol: None,
         }
     }
 
@@ -468,6 +667,7 @@ impl Finding {
             path: path.into(),
             service,
             call_sites,
+            removal: None,
         }
     }
 
@@ -482,6 +682,32 @@ impl Finding {
             service,
             provenance: EndpointProvenance::default(),
             view_module: false,
+            sites: Vec::new(),
+            removal: None,
+        }
+    }
+
+    /// Record that this row is a pairing main had and this PR lost
+    /// (carrick#3092), with the receiver's registration `sites` on an orphaned
+    /// endpoint. No-op for every kind but the two endpoint rows.
+    pub fn with_removal(mut self, marked: Removal, receiver_sites: Vec<String>) -> Self {
+        match &mut self {
+            Finding::MissingEndpoint { removal, .. } => *removal = Some(marked),
+            Finding::OrphanedEndpoint { removal, sites, .. } => {
+                *removal = Some(marked);
+                *sites = receiver_sites;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// The removal an endpoint row carries, when it lost a pairing.
+    pub fn removal(&self) -> Option<&Removal> {
+        match self {
+            Finding::MissingEndpoint { removal, .. }
+            | Finding::OrphanedEndpoint { removal, .. } => removal.as_ref(),
+            _ => None,
         }
     }
 
@@ -571,6 +797,58 @@ impl Finding {
         self
     }
 
+    /// State that the GraphQL selection read decided this type mismatch from
+    /// the PR's own schema diff (carrick#4670). No-op for every other kind.
+    pub fn with_decided_by_pr_diff(mut self, value: bool) -> Self {
+        if let Finding::TypeMismatch {
+            decided_by_pr_diff, ..
+        } = &mut self
+        {
+            *decided_by_pr_diff = value;
+        }
+        self
+    }
+
+    /// State that a model's answer is this type mismatch's verdict. No-op for
+    /// every other kind.
+    pub fn with_model_decided(mut self, value: bool) -> Self {
+        if let Finding::TypeMismatch { model_decided, .. } = &mut self {
+            *model_decided = value;
+        }
+        self
+    }
+
+    /// Whether a model decided this type mismatch rather than the compiler.
+    pub fn model_decided(&self) -> bool {
+        matches!(
+            self,
+            Finding::TypeMismatch {
+                model_decided: true,
+                ..
+            }
+        )
+    }
+
+    /// State the protocol a type mismatch's pair speaks (carrick#4770). No-op
+    /// for every other kind.
+    pub fn with_protocol(mut self, value: Option<crate::operation::Protocol>) -> Self {
+        if let Finding::TypeMismatch { protocol, .. } = &mut self {
+            *protocol = value;
+        }
+        self
+    }
+
+    /// Whether the PR's own schema diff proves this break (carrick#4670).
+    pub fn decided_by_pr_diff(&self) -> bool {
+        matches!(
+            self,
+            Finding::TypeMismatch {
+                decided_by_pr_diff: true,
+                ..
+            }
+        )
+    }
+
     /// The pairing a mismatch is about, when its emitter stated one.
     pub fn pair(&self) -> Option<&str> {
         match self {
@@ -632,6 +910,58 @@ impl Finding {
                 *on_main_unknown = Some(reason);
             }
             _ => {}
+        }
+    }
+
+    /// The one break answer for this finding (plan R2). See [`BreakStatus`].
+    pub fn break_status(&self) -> BreakStatus {
+        match self {
+            Finding::TypeMismatch {
+                edge_source,
+                verdict_state,
+                on_main,
+                on_main_unknown,
+                ..
+            }
+            | Finding::MethodMismatch {
+                edge_source,
+                verdict_state,
+                on_main,
+                on_main_unknown,
+                ..
+            } => mismatch_break_status(*edge_source, *verdict_state, *on_main, *on_main_unknown),
+            // A row that lost a pairing main had, of any protocol and either
+            // side (`missing_endpoint`, `orphaned_endpoint`). It is proven
+            // only with a fact edge, a verdict that was not withheld and a
+            // marking against main; anything less is a candidate.
+            Finding::MissingEndpoint { removal, .. }
+            | Finding::OrphanedEndpoint { removal, .. } => match removal {
+                None => BreakStatus::NotABreak,
+                Some(removal) if removal.on_main == Some(true) => BreakStatus::OnMain,
+                Some(removal) => {
+                    let marked = removal.on_main.is_some() || removal.on_main_unknown.is_some();
+                    if removal.edge_source != Some(EdgeSource::Fact)
+                        || removal.verdict_state == Some(VerdictState::Unresolved)
+                        || !marked
+                    {
+                        BreakStatus::Candidate {
+                            reason: "removal_not_proven",
+                        }
+                    } else {
+                        mismatch_break_status(
+                            removal.edge_source,
+                            removal.verdict_state,
+                            removal.on_main,
+                            removal.on_main_unknown,
+                        )
+                    }
+                }
+            },
+            Finding::EnvVarCall { .. }
+            | Finding::DispatchOperations { .. }
+            | Finding::DependencyConflict { .. }
+            | Finding::SharedExternalContract { .. }
+            | Finding::DegradedTypes { .. } => BreakStatus::NotABreak,
         }
     }
 
@@ -723,7 +1053,15 @@ impl Finding {
             Finding::TypeMismatch { .. }
             | Finding::MethodMismatch { .. }
             | Finding::DegradedTypes { .. } => Severity::Risk,
-            Finding::MissingEndpoint { .. } | Finding::OrphanedEndpoint { .. } => Severity::Gap,
+            // A row that lost a pairing main had is a break (carrick#3092).
+            Finding::MissingEndpoint { removal, .. }
+            | Finding::OrphanedEndpoint { removal, .. } => {
+                if removal.is_some() {
+                    Severity::Risk
+                } else {
+                    Severity::Gap
+                }
+            }
             Finding::EnvVarCall { .. }
             | Finding::SharedExternalContract { .. }
             | Finding::DispatchOperations { .. } => Severity::Advisory,
@@ -746,6 +1084,14 @@ impl Serialize for Finding {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("kind", self.kind())?;
         map.serialize_entry("severity", &self.severity())?;
+        // The one break answer (plan R2, B1), written on every kind so a
+        // reader never folds `edge_source`, `verdict_state` and `on_main`
+        // itself. Computed, not stored, like `severity`.
+        let status = self.break_status();
+        map.serialize_entry("break", status.wire_label())?;
+        if let Some(reason) = status.reason() {
+            map.serialize_entry("break_reason", reason)?;
+        }
         match self {
             Finding::TypeMismatch {
                 method,
@@ -765,6 +1111,14 @@ impl Serialize for Finding {
                 // Scan-local (carrick-cloud#1369): the comparison key, not a
                 // fact a reader needs.
                 pair: _,
+                // Scan-local (carrick#4670): read only by the comparison with
+                // main, whose answer `on_main` already carries.
+                decided_by_pr_diff: _,
+                // Scan-local: read only by the scan report.
+                model_decided: _,
+                // Scan-local (carrick#4770): read only by the local join, to
+                // say which side of a message pair sends.
+                protocol: _,
                 // Scan-local (carrick#1517): `detail` already names each read.
                 consumer_reads: _,
                 on_main,
@@ -818,11 +1172,15 @@ impl Serialize for Finding {
                 path,
                 service,
                 call_sites,
+                removal,
             } => {
                 map.serialize_entry("method", method)?;
                 map.serialize_entry("path", path)?;
                 map.serialize_entry("service", service)?;
                 map.serialize_entry("call_sites", wire_call_sites(call_sites))?;
+                if let Some(removal) = removal {
+                    serialize_removal(&mut map, removal)?;
+                }
             }
             Finding::OrphanedEndpoint {
                 method,
@@ -830,6 +1188,8 @@ impl Serialize for Finding {
                 service,
                 provenance,
                 view_module,
+                sites,
+                removal,
             } => {
                 map.serialize_entry("method", method)?;
                 map.serialize_entry("path", path)?;
@@ -838,6 +1198,10 @@ impl Serialize for Finding {
                 // Skipped when false, so the common row is unchanged.
                 if *view_module {
                     map.serialize_entry("view_module", view_module)?;
+                }
+                if let Some(removal) = removal {
+                    map.serialize_entry("sites", wire_call_sites(sites))?;
+                    serialize_removal(&mut map, removal)?;
                 }
             }
             Finding::EnvVarCall {
@@ -918,6 +1282,21 @@ pub struct EndpointRef {
     pub method: String,
     pub path: String,
     pub service: Option<String>,
+    /// Whether the operation's rows are facts or candidates, folded over the
+    /// `resolution_source` of every row of it by [`EdgeSource::fold`] (the
+    /// split is [`ResolutionSource::is_candidate`]): `fact` when a
+    /// deterministic pass (the trace, a library claim, a descriptor, a schema)
+    /// stated every row, `candidate` when the model stated any. A new
+    /// endpoint's rows are this run's; a removed endpoint's are main's stored
+    /// index's. Omitted when a row states no source, as on an index written
+    /// before the field existed. A removed HTTP route is `candidate` whatever
+    /// its rows were when the PR wrote a route site this run could not read a
+    /// path for that could serve it (carrick#3222; `docs/reference/runner.md`,
+    /// "The endpoint delta").
+    ///
+    /// [`ResolutionSource::is_candidate`]: crate::agents::file_analyzer_agent::ResolutionSource::is_candidate
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_source: Option<EdgeSource>,
 }
 
 /// What this PR changed relative to the repo's last-indexed (main) state.
@@ -926,6 +1305,64 @@ pub struct EndpointRef {
 pub struct PrDelta {
     pub new_endpoints: Vec<EndpointRef>,
     pub removed_endpoints: Vec<EndpointRef>,
+    /// The files whose operation changes this delta cannot list: a file the
+    /// PR added or edited that this scan could not read, or one where main's
+    /// index holds operations this scan does not state on lines the PR did
+    /// not change (carrick#3233). Sorted by (service, file). Absent from the
+    /// wire when empty, so a payload with nothing unread is unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files_not_read: Vec<FileNotRead>,
+}
+
+/// Why the delta cannot list a file's operation changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileNotReadReason {
+    /// The file does not parse, so no row of it is stated.
+    DoesNotParse,
+    /// The file is not UTF-8 text, so it was never read.
+    NotUtf8Text,
+    /// The file was read, and main's index holds operations in it that this
+    /// scan does not state, on lines the PR did not change: they are not
+    /// listed as removed, and other changes in that file may be missing.
+    OperationsMissing,
+}
+
+impl FileNotReadReason {
+    /// The reason as the wire spells it.
+    pub fn code(self) -> &'static str {
+        match self {
+            FileNotReadReason::DoesNotParse => "does_not_parse",
+            FileNotReadReason::NotUtf8Text => "not_utf8_text",
+            FileNotReadReason::OperationsMissing => "operations_missing",
+        }
+    }
+
+    /// The reason in words, for a line that says why a file was not read;
+    /// `None` when the reason is never shown. These are the PR check's own
+    /// phrases (carrick-cloud `lambdas/_shared/render_pr_comment.ts`,
+    /// `UNREAD_REASON_PHRASE`): keep them equal.
+    pub fn phrase(self) -> Option<&'static str> {
+        match self {
+            FileNotReadReason::DoesNotParse => Some("it does not parse"),
+            FileNotReadReason::NotUtf8Text => Some("it is not UTF-8 text"),
+            FileNotReadReason::OperationsMissing => None,
+        }
+    }
+}
+
+/// One file of [`PrDelta::files_not_read`]. A file both unread and holding
+/// main's lost operations takes the read failure as its reason.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FileNotRead {
+    /// Relative to the scan root, as a row's `file_path` names it.
+    pub file: String,
+    /// `null` when unattributed, as on [`EndpointRef`].
+    pub service: Option<String>,
+    pub reason: FileNotReadReason,
+    /// Main's operations in the file that this scan does not state, every
+    /// protocol, sorted as the delta's rows are. Empty when main held none.
+    pub operations: Vec<EndpointRef>,
 }
 
 impl PrDelta {
@@ -1054,6 +1491,20 @@ pub struct NamedFunctions {
     /// At most [`MAX_REMOVED_FUNCTIONS`], by file and name.
     pub removed: Vec<FunctionRef>,
     pub counts: FunctionCounts,
+    /// What the `similar` rows below were ranked against. Absent when the
+    /// run ranked nothing (no index, or no added function).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similar_index: Option<SimilarIndexSize>,
+}
+
+/// The size of the index an added function's `similar` rows were ranked
+/// against: the named functions given to the ranker after the PR's own
+/// changed and removed ones were left out and copies counted once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct SimilarIndexSize {
+    pub functions: usize,
+    /// Of those, how many carry body tokens.
+    pub with_tokens: usize,
 }
 
 /// Most entries `functions.changed` carries.
@@ -1097,6 +1548,14 @@ pub struct ChangedFunction {
     pub calls: Vec<FunctionRef>,
     /// The functions in this repo's services that call it.
     pub called_by: Vec<FunctionRef>,
+    /// Added functions only: the indexed functions this one looks like, as the
+    /// edit hook ranks them (`local_mode::similar`, carrick-cloud#3490), best
+    /// first. Ranked against main's copy of this repo and every peer, never
+    /// against functions this PR changed or removed, and never against the
+    /// function's own file. `[]` when no indexed function shares a word with
+    /// it; absent when the run ranked nothing or the function is edited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similar: Option<Vec<crate::local_mode::contract::SimilarFunction>>,
 }
 
 /// How many functions the PR changed. `added`, `edited` and `removed` count
@@ -1175,7 +1634,35 @@ pub struct Checked {
     /// when the run has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sdk_pairs: Option<PairCounts>,
+    /// This run's operation pairs whose verdict main stored as compatible or
+    /// incompatible and that this run reads `unverifiable` or `not_compared`:
+    /// comparisons main made that this run could not. Always written, so an
+    /// absent value is a scanner that predates it. Zero when main stored no
+    /// verdicts to compare with.
+    pub pairs_left_uncompared: usize,
+    /// Removals this PR's diff places that main's side could not be run
+    /// against, so no row says whether a caller broke (carrick#4292). Omitted
+    /// when zero, so a run whose main side held is unchanged.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub removals_not_checked: usize,
+    /// Rows of edited files a no-model carry did not carry, by reason code
+    /// (carrick#4768): the scanner's own tally over the services this run
+    /// read, `carried_untyped` included. Absent when no carry ran, which is
+    /// every model-asking PR check, so absent is never zero; `{}` when it ran
+    /// and dropped nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows_not_carried: Option<std::collections::BTreeMap<String, usize>>,
+    /// Component files (`.vue`, `.svelte`, `.astro`) this repo's services hold
+    /// that no scan opens (carrick#5824), so a caller this result names may
+    /// not be the only one. Absent when no service states the count: absent is
+    /// never zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component_files_unread: Option<usize>,
     pub dependencies: DependencyCounts,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Operation pairs (HTTP, GraphQL, socket, pub/sub) with a producer or a
@@ -1360,6 +1847,7 @@ mod tests {
             (MainIndexOtherScanner, "main_index_other_scanner"),
             (MainSideFailed, "main_side_failed"),
             (MainTypesUnjudged, "main_types_unjudged"),
+            (RemovalUnplaced, "removal_unplaced"),
         ] {
             let mut mismatch = Finding::type_mismatch("GET", "/x", None, vec![], "A", "B", "boom")
                 .with_pair(Some("api|GET|/x~web|src/a.ts|response".to_string()));
@@ -1489,12 +1977,15 @@ mod tests {
                     method: "GET".to_string(),
                     path: "/x".to_string(),
                     service: None,
+                    edge_source: None,
                 }],
                 removed_endpoints: vec![EndpointRef {
                     method: "GET".to_string(),
                     path: "/y".to_string(),
                     service: None,
+                    edge_source: None,
                 }],
+                files_not_read: Vec::new(),
             }),
             verified: vec![VerifiedEndpoint {
                 method: "GET".to_string(),
@@ -1546,6 +2037,8 @@ mod tests {
             json!({
                 "kind": "type_mismatch",
                 "severity": "risk",
+                "break": "possible",
+                "break_reason": "not_compared_with_main",
                 "method": "GET",
                 "path": "/api/users",
                 "service": null,
@@ -1561,6 +2054,8 @@ mod tests {
             json!({
                 "kind": "method_mismatch",
                 "severity": "risk",
+                "break": "possible",
+                "break_reason": "not_compared_with_main",
                 "method": "GET",
                 "path": "/api/orders",
                 "service": null,
@@ -1573,6 +2068,7 @@ mod tests {
             json!({
                 "kind": "missing_endpoint",
                 "severity": "gap",
+                "break": "none",
                 "method": "DELETE",
                 "path": "/api/sessions",
                 "service": null,
@@ -1584,6 +2080,7 @@ mod tests {
             json!({
                 "kind": "orphaned_endpoint",
                 "severity": "gap",
+                "break": "none",
                 "method": "GET",
                 "path": "/legacy/ping",
                 "service": "billing",
@@ -1595,6 +2092,7 @@ mod tests {
             json!({
                 "kind": "env_var_call",
                 "severity": "advisory",
+                "break": "none",
                 "method": "GET",
                 "path": "/orders",
                 "env_var": "ORDER_SERVICE_URL",
@@ -1606,6 +2104,7 @@ mod tests {
             json!({
                 "kind": "dependency_conflict",
                 "severity": "gap",
+                "break": "none",
                 "package_name": "zod",
                 "tier": "major",
                 "versions": [{ "repo": "billing", "version": "4.0.0", "source": "package.json" }],
@@ -1621,6 +2120,7 @@ mod tests {
             json!({
                 "kind": "shared_external_contract",
                 "severity": "advisory",
+                "break": "none",
                 "method": "POST",
                 "path": "/v2/widgets",
                 "repos": ["repo-alpha", "repo-beta"],
@@ -1649,10 +2149,10 @@ mod tests {
     #[test]
     fn a_dependency_conflict_writes_its_pr_fields_only_when_set() {
         let bytes = |finding: &Finding| serde_json::to_string(finding).unwrap();
-        const BARE: &str = r#"{"kind":"dependency_conflict","severity":"gap","package_name":"zod","tier":"major","versions":[{"repo":"api","version":"4.0.0","source":"services/api/package.json"}]}"#;
+        const BARE: &str = r#"{"kind":"dependency_conflict","severity":"gap","break":"none","package_name":"zod","tier":"major","versions":[{"repo":"api","version":"4.0.0","source":"services/api/package.json"}]}"#;
         assert_eq!(bytes(&zod_conflict("")), BARE);
 
-        const WRITTEN: &str = r#"{"kind":"dependency_conflict","severity":"gap","package_name":"zod","tier":"major","versions":[{"repo":"api","version":"4.0.0","source":"services/api/package.json","spec":"^4.0.0"}]"#;
+        const WRITTEN: &str = r#"{"kind":"dependency_conflict","severity":"gap","break":"none","package_name":"zod","tier":"major","versions":[{"repo":"api","version":"4.0.0","source":"services/api/package.json","spec":"^4.0.0"}]"#;
         let mut marked = zod_conflict("^4.0.0");
         assert_eq!(bytes(&marked), format!("{WRITTEN}}}"));
 
@@ -1854,6 +2354,10 @@ mod tests {
                 incompatible: 1,
                 not_compared: 2,
             }),
+            pairs_left_uncompared: 1,
+            removals_not_checked: 0,
+            rows_not_carried: None,
+            component_files_unread: None,
             dependencies: DependencyCounts {
                 shared: 41,
                 changed: Some(2),
@@ -1877,9 +2381,25 @@ mod tests {
             json!({
                 "pairs": { "compatible": 22, "unverifiable": 5, "incompatible": 1, "not_compared": 3 },
                 "sdk_pairs": { "compatible": 4, "unverifiable": 0, "incompatible": 1, "not_compared": 2 },
+                "pairs_left_uncompared": 1,
                 "dependencies": { "shared": 41, "changed": 2 },
-            })
+            }),
+            "no carry ran: the key is absent, never zero"
         );
+        payload.checked.as_mut().unwrap().rows_not_carried = Some(Default::default());
+        let v = serde_json::to_value(&payload).unwrap();
+        assert_eq!(v["checked"]["rows_not_carried"], json!({}));
+        payload.checked.as_mut().unwrap().rows_not_carried =
+            Some([("no_matching_call".to_string(), 2)].into_iter().collect());
+        let v = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            v["checked"]["rows_not_carried"],
+            json!({"no_matching_call": 2})
+        );
+        assert!(v["checked"].get("component_files_unread").is_none());
+        payload.checked.as_mut().unwrap().component_files_unread = Some(6);
+        let v = serde_json::to_value(&payload).unwrap();
+        assert_eq!(v["checked"]["component_files_unread"], 6);
 
         let Some(baseline) = &mut payload.baseline else {
             unreachable!()
@@ -1893,6 +2413,13 @@ mod tests {
         checked.sdk_pairs = None;
         let v = serde_json::to_value(&payload).unwrap();
         assert!(v["checked"].get("sdk_pairs").is_none(), "{v:#}");
+        assert!(v["checked"].get("removals_not_checked").is_none(), "{v:#}");
+        let Some(checked) = &mut payload.checked else {
+            unreachable!()
+        };
+        checked.removals_not_checked = 3;
+        let v = serde_json::to_value(&payload).unwrap();
+        assert_eq!(v["checked"]["removals_not_checked"], json!(3), "{v:#}");
         assert_eq!(v["baseline"]["base_sha"], serde_json::Value::Null);
         assert_eq!(v["baseline"]["copy"], "none");
         assert_eq!(v["checked"]["dependencies"], json!({ "shared": 41 }));
@@ -2006,6 +2533,27 @@ mod tests {
         assert_eq!(EdgeSource::fold([]), None, "no rows, nothing to state");
     }
 
+    /// carrick#3091: the pass-named sources of GraphQL, socket and bus rows are
+    /// facts; one model row among them still makes the pairing a candidate.
+    #[test]
+    fn protocol_pass_sources_fold_to_fact() {
+        use crate::agents::file_analyzer_agent::ResolutionSource::{
+            EventBus, GraphqlDocument, GraphqlSchema, Model, SocketCall,
+        };
+
+        for pair in [
+            [Some(GraphqlSchema), Some(GraphqlDocument)],
+            [Some(SocketCall), Some(SocketCall)],
+            [Some(EventBus), Some(EventBus)],
+        ] {
+            assert_eq!(EdgeSource::fold(pair), Some(EdgeSource::Fact));
+        }
+        assert_eq!(
+            EdgeSource::fold([Some(GraphqlSchema), Some(Model)]),
+            Some(EdgeSource::Candidate)
+        );
+    }
+
     /// `view_module` rides an orphaned endpoint only when true, so the common
     /// row is unchanged.
     #[test]
@@ -2033,5 +2581,311 @@ mod tests {
             finding,
             Finding::missing_endpoint("GET", "/a", None, vec![])
         );
+    }
+
+    fn mismatch(
+        source: Option<EdgeSource>,
+        verdict: Option<VerdictState>,
+        on_main: Option<bool>,
+    ) -> Finding {
+        let mut f = Finding::type_mismatch("GET", "/x", None, vec![], "A", "B", "boom")
+            .with_edge_source(source)
+            .with_verdict_state(verdict);
+        f.set_on_main(on_main);
+        f
+    }
+
+    fn removal(
+        source: Option<EdgeSource>,
+        verdict: Option<VerdictState>,
+        on_main: Option<bool>,
+        unknown: Option<OnMainUnknown>,
+    ) -> Removal {
+        Removal {
+            removed: RemovedSide {
+                method: "GET".into(),
+                path: "/x".into(),
+                service: None,
+                place: "a.ts:1".into(),
+            },
+            edge_source: source,
+            verdict_state: verdict,
+            on_main,
+            on_main_unknown: unknown,
+        }
+    }
+
+    #[test]
+    fn break_status_fact_resolved_introduced_is_certain() {
+        let f = mismatch(
+            Some(EdgeSource::Fact),
+            Some(VerdictState::Resolved),
+            Some(false),
+        );
+        assert_eq!(f.break_status(), BreakStatus::Certain);
+        let verb = Finding::method_mismatch("PUT", "/x", None, vec![], "POST")
+            .with_edge_source(Some(EdgeSource::Fact))
+            .with_verdict_state(Some(VerdictState::NotChecked));
+        let mut verb = verb;
+        verb.set_on_main(Some(false));
+        assert_eq!(verb.break_status(), BreakStatus::Certain);
+    }
+
+    #[test]
+    fn break_status_main_already_had_it() {
+        let f = mismatch(Some(EdgeSource::Fact), None, Some(true));
+        assert_eq!(f.break_status(), BreakStatus::OnMain);
+    }
+
+    #[test]
+    fn break_status_fact_with_main_unknown_is_possible() {
+        let mut f = mismatch(Some(EdgeSource::Fact), None, None);
+        f.set_on_main_unknown(OnMainUnknown::MainIndexStale);
+        assert_eq!(
+            f.break_status(),
+            BreakStatus::Possible {
+                reason: "main_index_stale"
+            }
+        );
+    }
+
+    #[test]
+    fn break_status_candidate_edge_is_a_candidate_even_when_introduced() {
+        let f = mismatch(Some(EdgeSource::Candidate), None, Some(false));
+        assert!(matches!(f.break_status(), BreakStatus::Candidate { .. }));
+    }
+
+    #[test]
+    fn break_status_mismatch_with_an_unresolved_side_is_a_candidate() {
+        let f = mismatch(
+            Some(EdgeSource::Fact),
+            Some(VerdictState::Unresolved),
+            Some(false),
+        );
+        assert_eq!(
+            f.break_status(),
+            BreakStatus::Candidate {
+                reason: "type_side_unresolved"
+            }
+        );
+    }
+
+    /// An SDK-mediated mismatch states no source by design and is enforced.
+    #[test]
+    fn break_status_sdk_mediated_mismatch_with_no_source_is_certain() {
+        let f = mismatch(None, None, Some(false));
+        assert_eq!(f.break_status(), BreakStatus::Certain);
+    }
+
+    #[test]
+    fn break_status_orphaned_removal_fact_introduced_is_certain() {
+        let f = Finding::orphaned_endpoint("CLIENT->SERVER", "evt", None).with_removal(
+            removal(
+                Some(EdgeSource::Fact),
+                Some(VerdictState::NotChecked),
+                Some(false),
+                None,
+            ),
+            vec![],
+        );
+        assert_eq!(f.break_status(), BreakStatus::Certain);
+        let g = Finding::missing_endpoint("GET", "/x", None, vec![]).with_removal(
+            removal(
+                Some(EdgeSource::Fact),
+                Some(VerdictState::NotChecked),
+                Some(false),
+                None,
+            ),
+            vec![],
+        );
+        assert_eq!(g.break_status(), BreakStatus::Certain);
+    }
+
+    #[test]
+    fn break_status_removal_without_proof_is_a_candidate() {
+        let unmarked = Finding::missing_endpoint("GET", "/x", None, vec![])
+            .with_removal(removal(Some(EdgeSource::Fact), None, None, None), vec![]);
+        assert!(matches!(
+            unmarked.break_status(),
+            BreakStatus::Candidate { .. }
+        ));
+        let nosource = Finding::missing_endpoint("GET", "/x", None, vec![])
+            .with_removal(removal(None, None, Some(false), None), vec![]);
+        assert!(matches!(
+            nosource.break_status(),
+            BreakStatus::Candidate { .. }
+        ));
+        let unknown = Finding::missing_endpoint("GET", "/x", None, vec![]).with_removal(
+            removal(
+                Some(EdgeSource::Fact),
+                None,
+                None,
+                Some(OnMainUnknown::RemovalUnplaced),
+            ),
+            vec![],
+        );
+        assert_eq!(
+            unknown.break_status(),
+            BreakStatus::Possible {
+                reason: "removal_unplaced"
+            }
+        );
+    }
+
+    /// carrick#3895: main already has the mismatch, so it reads `on_main`
+    /// whatever its proof; only a PR-introduced one stays a candidate.
+    #[test]
+    fn break_status_on_main_wins_over_candidate_checks() {
+        let on_main_candidate = mismatch(Some(EdgeSource::Candidate), None, Some(true));
+        assert_eq!(on_main_candidate.break_status(), BreakStatus::OnMain);
+        let on_main_unresolved = mismatch(
+            Some(EdgeSource::Fact),
+            Some(VerdictState::Unresolved),
+            Some(true),
+        );
+        assert_eq!(on_main_unresolved.break_status(), BreakStatus::OnMain);
+        let introduced_candidate = mismatch(Some(EdgeSource::Candidate), None, Some(false));
+        assert!(matches!(
+            introduced_candidate.break_status(),
+            BreakStatus::Candidate {
+                reason: "rests_on_a_model_stated_row"
+            }
+        ));
+        let introduced_unresolved = mismatch(
+            Some(EdgeSource::Fact),
+            Some(VerdictState::Unresolved),
+            Some(false),
+        );
+        assert_eq!(
+            introduced_unresolved.break_status(),
+            BreakStatus::Candidate {
+                reason: "type_side_unresolved"
+            }
+        );
+    }
+
+    #[test]
+    fn break_status_removal_on_main_wins_over_candidate_checks() {
+        let f = Finding::missing_endpoint("GET", "/x", None, vec![]).with_removal(
+            removal(
+                Some(EdgeSource::Candidate),
+                Some(VerdictState::Unresolved),
+                Some(true),
+                None,
+            ),
+            vec![],
+        );
+        assert_eq!(f.break_status(), BreakStatus::OnMain);
+        let introduced = Finding::missing_endpoint("GET", "/x", None, vec![]).with_removal(
+            removal(
+                Some(EdgeSource::Candidate),
+                Some(VerdictState::Unresolved),
+                Some(false),
+                None,
+            ),
+            vec![],
+        );
+        assert!(matches!(
+            introduced.break_status(),
+            BreakStatus::Candidate { .. }
+        ));
+    }
+
+    #[test]
+    fn break_status_gaps_and_advisories_are_not_breaks() {
+        assert_eq!(
+            Finding::missing_endpoint("GET", "/x", None, vec![]).break_status(),
+            BreakStatus::NotABreak
+        );
+        assert_eq!(
+            Finding::orphaned_endpoint("GET", "/x", None).break_status(),
+            BreakStatus::NotABreak
+        );
+        assert_eq!(
+            Finding::env_var_call("GET", "/x", "API", vec![]).break_status(),
+            BreakStatus::NotABreak
+        );
+    }
+
+    #[test]
+    fn an_unread_reason_has_the_pr_checks_words() {
+        assert_eq!(
+            FileNotReadReason::DoesNotParse.phrase(),
+            Some("it does not parse")
+        );
+        assert_eq!(
+            FileNotReadReason::NotUtf8Text.phrase(),
+            Some("it is not UTF-8 text")
+        );
+        assert_eq!(FileNotReadReason::OperationsMissing.phrase(), None);
+    }
+
+    /// The break answer rides on the wire (plan B1): every finding writes
+    /// `break`, and `break_reason` only when the status carries one.
+    #[test]
+    fn every_finding_carries_its_break_on_the_wire() {
+        let cases: Vec<(Finding, &str, Option<&str>)> = vec![
+            (
+                mismatch(
+                    Some(EdgeSource::Fact),
+                    Some(VerdictState::Resolved),
+                    Some(false),
+                ),
+                "certain",
+                None,
+            ),
+            (
+                {
+                    let mut f = mismatch(Some(EdgeSource::Fact), None, None);
+                    f.set_on_main_unknown(OnMainUnknown::MainIndexStale);
+                    f
+                },
+                "possible",
+                Some("main_index_stale"),
+            ),
+            (
+                mismatch(
+                    Some(EdgeSource::Fact),
+                    Some(VerdictState::Unresolved),
+                    Some(false),
+                ),
+                "candidate",
+                Some("type_side_unresolved"),
+            ),
+            (
+                mismatch(Some(EdgeSource::Fact), None, Some(true)),
+                "on_main",
+                None,
+            ),
+            (
+                Finding::env_var_call("GET", "/x", "API", vec![]),
+                "none",
+                None,
+            ),
+            (
+                Finding::orphaned_endpoint("CLIENT->SERVER", "evt", None).with_removal(
+                    removal(
+                        Some(EdgeSource::Fact),
+                        Some(VerdictState::NotChecked),
+                        Some(false),
+                        None,
+                    ),
+                    vec![],
+                ),
+                "certain",
+                None,
+            ),
+        ];
+        for (finding, want, reason) in cases {
+            let v = serde_json::to_value(&finding).unwrap();
+            assert_eq!(v["break"], json!(want), "got: {v}");
+            match reason {
+                Some(reason) => assert_eq!(v["break_reason"], json!(reason), "got: {v}"),
+                None => assert!(
+                    !v.as_object().unwrap().contains_key("break_reason"),
+                    "got: {v}"
+                ),
+            }
+        }
     }
 }

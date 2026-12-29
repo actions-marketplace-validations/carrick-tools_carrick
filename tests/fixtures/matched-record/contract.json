@@ -1,0 +1,202 @@
+{
+  "schema": "carrick.matched/2",
+  "repo": "example-org/shop",
+  "commit": "1111111111111111111111111111111111111111",
+  "run": {
+    "id": "run-0001",
+    "mode": "changed_files",
+    "base_commit": "0000000000000000000000000000000000000001",
+    "model": "model-under-test",
+    "brief_sha256": "0dc5d38f11c971ec376e5712138d070330da677073d544d8b5b3f1c99e215572",
+    "started_at": "2026-11-21T10:00:00Z",
+    "finished_at": "2026-11-21T10:03:00Z",
+    "coverage": {
+      "kinds": [
+        {
+          "kind": "event",
+          "endpoints": 0,
+          "calls": 1
+        },
+        {
+          "kind": "graphql_field",
+          "endpoints": 1,
+          "calls": 1
+        },
+        {
+          "kind": "procedure",
+          "endpoints": 0,
+          "calls": 1
+        },
+        {
+          "kind": "route",
+          "endpoints": 1,
+          "calls": 1
+        },
+        {
+          "kind": "table",
+          "endpoints": 1,
+          "calls": 0
+        },
+        {
+          "kind": "topic",
+          "endpoints": 0,
+          "calls": 1
+        }
+      ],
+      "stopped_by": "done",
+      "turns": 12,
+      "usd": 0.41
+    }
+  },
+  "engine": {
+    "status": "not_run",
+    "ms": 0,
+    "scanner_version": ""
+  },
+  "ends": [
+    {
+      "id": "120223b02ae64363",
+      "side": "endpoint",
+      "protocol": "http",
+      "kind": "table",
+      "method": "ALL",
+      "path": "/rest/v1/orders",
+      "file": "db/migrations/001_orders.sql",
+      "line": 1,
+      "line_sha256": "5bf08783523bedb2b2c1ce63c0e553c69d5a00884045924046d95e5dbdc0ab67",
+      "confidence": "stated",
+      "basis": "text",
+      "carried_from": "0000000000000000000000000000000000000001"
+    },
+    {
+      "id": "f940a9ac951b9249",
+      "side": "call",
+      "protocol": "http",
+      "kind": "route",
+      "method": "GET",
+      "path": "/v1/orders",
+      "file": "apps/web/src/lib/api.ts",
+      "line": 3,
+      "line_sha256": "c517e829fe03ec038a8869b0eb9f6164a1f64b5439e8a95cb39cf054478ec15f",
+      "confidence": "stated",
+      "basis": "text",
+      "carried_from": null,
+      "type": {
+        "basis": "compiler",
+        "type_kind": "response",
+        "alias": "Endpoint_call_GET_v1_orders_response",
+        "resolved_definition": "OrderList",
+        "expanded_definition": "{ orders: { id: string; total: number; }[]; }",
+        "read_at": {
+          "file": "apps/web/src/lib/api.ts",
+          "line": 3
+        }
+      }
+    },
+    {
+      "id": "04ede230ad1ba56e",
+      "side": "endpoint",
+      "protocol": "http",
+      "kind": "route",
+      "method": "GET",
+      "path": "/v1/orders",
+      "file": "apps/api/src/orders/orders.router.ts",
+      "line": 1,
+      "line_sha256": "c62e8fc2d2b62ca3669790df9f28acda28e4d16ccbf68dcaa3ab0862b2a8eb8d",
+      "confidence": "stated",
+      "basis": "text",
+      "carried_from": null,
+      "type": {
+        "basis": "compiler",
+        "type_kind": "response",
+        "alias": "Endpoint_endpoint_GET_v1_orders_response",
+        "resolved_definition": "{ orders: { id: string; total: number; }[]; }",
+        "read_at": {
+          "file": "apps/api/src/orders/orders.router.ts",
+          "line": 1
+        }
+      }
+    },
+    {
+      "id": "a3ce96735e2d5da7",
+      "side": "call",
+      "protocol": "http",
+      "kind": "procedure",
+      "method": "GET",
+      "path": "",
+      "procedure": {
+        "path": "order.byId"
+      },
+      "file": "apps/web/src/lib/api.ts",
+      "line": 4,
+      "line_sha256": "5f5f8d15a7d1404c8474187c4743fb2898c72ce4299faa2208d4cf91b73adef2",
+      "confidence": "inferred",
+      "basis": "symbol",
+      "carried_from": null
+    },
+    {
+      "id": "dda738ef379fa744",
+      "side": "endpoint",
+      "protocol": "graphql",
+      "kind": "graphql_field",
+      "name": "orders",
+      "gql_kind": "query",
+      "file": "apps/api/src/schema.graphql",
+      "line": 2,
+      "line_sha256": "faae004a144bab160f489894fc290d18f8afc3c03195185c8e54468517975362",
+      "confidence": "stated",
+      "basis": "text",
+      "carried_from": null
+    },
+    {
+      "id": "494364a570f12481",
+      "side": "call",
+      "protocol": "graphql",
+      "kind": "graphql_field",
+      "name": "orders",
+      "gql_kind": "query",
+      "base": "${API_URL}/graphql",
+      "base_at": {
+        "file": "apps/web/src/lib/api.ts",
+        "line": 6,
+        "line_sha256": "057996bd132aa58690aac582bb844367a43a67e4f7d39867a29be3618ee1ea52"
+      },
+      "file": "apps/web/src/lib/api.ts",
+      "line": 5,
+      "line_sha256": "b3e99eb3c317f3240a46ea48abeea3013ccc000ef02e6b4b5bf9d912d4b29bb7",
+      "confidence": "stated",
+      "basis": "text",
+      "carried_from": null
+    },
+    {
+      "id": "21edff8167f3ffe5",
+      "side": "call",
+      "protocol": "socket",
+      "kind": "event",
+      "name": "order:watch",
+      "direction": "client_to_server",
+      "file": "apps/web/src/live.ts",
+      "line": 1,
+      "line_sha256": "164d50b56a4f0c5785b2fdadaf7cdde48cf2279abf5a7a3c7e96bef3b1a9710d",
+      "confidence": "stated",
+      "basis": "text",
+      "carried_from": null
+    },
+    {
+      "id": "c286d661b63702e0",
+      "side": "call",
+      "protocol": "pubsub",
+      "kind": "topic",
+      "name": "orders.created",
+      "file": "apps/worker/src/publish.ts",
+      "line": 1,
+      "line_sha256": "2758785da12bf8780b3bdf47b085ad55dcb19032b1058204633174693b52d93d",
+      "confidence": "stated",
+      "basis": "config",
+      "carried_from": null
+    }
+  ],
+  "dropped": {
+    "line_missing": 1
+  }
+}

@@ -115,7 +115,10 @@
 //!   a value before it is a whole segment, and the row's target leaves it
 //!   out. The function must not be `async`, must end in a `return`, and must
 //!   not be one a subclass in the file overrides or the class assigns over.
-//!   Any other value glued after a segment still states no row.
+//!   A conditional whose every branch is the empty string or text starting
+//!   with a literal `?` (`flag ? "?a=1" : ""`) is read the same way
+//!   (carrick#5563). Any other value glued after a segment still states no
+//!   row.
 //! - **A callback counts only where it is invoked.** A function passed to a
 //!   callee this service defines contributes its requests when that callee
 //!   calls the parameter it arrives in. Passed to anything else, nothing says
@@ -178,31 +181,38 @@
 // Read by the message-role row writers (carrick#1662) and the library-store
 // reader (carrick#1664). Until they land, only tests call it, so the binary
 // sees it as unused.
-#[allow(dead_code)]
 mod library_sites;
 
 // What a conditional leaves a URL or a method able to read as (carrick#2050,
 // carrick#2051).
 mod alternatives;
-use alternatives::{Alternation, Alternatives};
+use alternatives::{Alternation, Alternatives, Verdict, WayGuard};
+
+// The requests a function builds and returns for a caller to send
+// (carrick#3470): stated as candidate rows where nothing in the service
+// calls the function.
+pub mod descriptors;
 
 // What each function compares a request value against, and where that value
 // comes from (carrick#2386): the receive side of the same IR. Only tests and
 // the offline census read it so far, so the binary sees it as unused.
-#[allow(dead_code)]
 mod guards;
 use guards::{GuardIr, Subject, Tested, WrittenIn};
+// `new URL(input, base)` by the URL standard: the one reader both the value
+// reader and the guards call (carrick#4124).
+mod new_url;
 
 // Where a discovered call's name is decided (carrick#2433), and the record
 // each decided site carries (carrick#2435): record-only, so only tests and
 // the offline census read them yet.
-#[allow(dead_code)]
 pub mod decided_sites;
 // The files the fact layer would send the file reader (carrick#2613): record-only.
 pub mod fact_files;
+// The one list of reasons a site was not read (carrick#3688).
+pub mod stop;
+pub use stop::{NoAnswer, Stop};
 #[cfg(test)]
 mod site_census;
-#[allow(dead_code)]
 pub mod site_record;
 
 // What each import binding reaches, read from the compiler's per-position
@@ -212,6 +222,7 @@ mod row_links;
 // The definition each call reaches, read from the compiler's per-position
 // rows when the run walks them (carrick#2413 slice D).
 mod row_calls;
+pub use row_calls::Unfollowed;
 pub(crate) use row_calls::{CallIntoFile, Reach as CallReach};
 
 // What binding the rows costs, and the budget that bounds it (carrick#2564).
@@ -221,17 +232,36 @@ pub use rows_join::ROWS_JOIN_BUDGET;
 // Every call that reaches a labelled library export, at any depth, read
 // from the rows (carrick#2431). Record-only: only tests and the offline
 // census read it so far, so the binary sees it as unused.
-#[allow(dead_code)]
 pub(crate) mod discovery;
+/// Method decorators that call an in-repo decorator factory
+/// (carrick#3688 C1): `src/request_summary/own_decorators.rs`.
+pub(crate) mod own_decorators;
+
+// The implementations of an interface member a call goes through, asked of
+// the analysis sidecar and read by discovery (carrick#2432 slice B).
+pub(crate) mod implementations;
+/// The implementations answers a writing scan saves, and when a pull
+/// request run may take one instead of asking.
+pub(crate) mod saved_implementations;
+/// The library verification answer a writing scan saves, and when a pull
+/// request run may take it instead of asking.
+pub(crate) mod saved_library_verdicts;
 
 // The routes a hand-written dispatch states (carrick#2474 R4a): record-only,
 // logged by a scan with the receiver trace on and dropped.
 pub(crate) mod dispatch;
 
-// What a callee that is a value may hold, read where each value is written,
-// for discovery's value walk (carrick#2432).
-mod values;
-use values::ValueAt;
+// The value resolver (carrick#3504): what a value may hold, lowered where
+// it is written and followed through callers, defaults, constructions and
+// returns. Discovery's value walk reads callees through it (carrick#2432).
+// Design: carrick-cloud docs/internal/decisions/2026-11-07-one-value-resolver.md
+mod resolve;
+pub(crate) use resolve::{DocumentEnd, DocumentLookup, document_calls};
+
+// What a kept house claim states at each site that waits on its definition
+// ([`crate::house_claims`], the model-built index plan's W2).
+pub(crate) mod house_apply;
+use resolve::{Holds, ValueAt};
 
 // What each construction of a class passes, across the service, for the
 // fields its constructor sets from a parameter (carrick#2452 slice 2).
@@ -248,17 +278,17 @@ pub(crate) mod fixture_walk;
 #[cfg(test)]
 mod rows_census;
 
-#[allow(unused_imports)]
 pub use guards::{
     Branch, CallChain, CallFunction, CallName, CallStart, ChainEnd, ChainSite, Conjoined, Constant,
     GuardChain, GuardPosition, GuardShape, HoleReason, Hop, HopArg, LibraryReceiver, NameFrom,
     NamedCall, Root, Within, compared_methods, guard_chains, named_calls,
 };
 
-#[allow(unused_imports)]
 pub use library_sites::{
-    Contest, Holder, LibrarySite, LibrarySites, MakerForm, MemberUse, MemberWire, On, Selector,
-    SiteArg, SiteMaker, SiteObject, SiteReceiver, library_sites, package_name,
+    CallerChain, Contest, Holder, KeyedSite, LibrarySite, LibrarySites, MakerForm, MemberUse,
+    MemberWire, NameFallback, NamePlace, On, PlacedName, RegistrySpecifier, Selector, SiteArg,
+    SiteMaker, SiteNames, SiteObject, SiteReceiver, SlotName, library_sites, package_name,
+    package_spelling, registry_specifier,
 };
 
 use std::borrow::Cow;
@@ -299,6 +329,13 @@ pub enum Piece {
     /// (`url` for `{ url }`, `options.url`). Filled in at each call site from
     /// the object the caller writes at that position.
     ParamKey(usize, String, String),
+    /// [`Piece::ParamKey`] with what it holds where the caller's object
+    /// leaves the key out (carrick#3608): the key's default, or the value a
+    /// caller wrote under it before spreading its own options (`{ version:
+    /// 'v2', ...options }`). Built only by the caller walk
+    /// (`decided_sites::filled_with`), which fills it at the next call up;
+    /// left open it reads as the parameter it names.
+    ParamKeyOr(usize, String, String, Vec<Piece>),
     /// A value the source names and this pass does not read, kept as written
     /// (`process.env.API_URL`, `config.apiEndpoint`), with where it comes
     /// from as the receive side reads it (carrick#2406): an environment
@@ -346,6 +383,12 @@ pub enum Link {
     Named(library_sites::NamedRef),
     /// A field of a class the file declares (carrick#2452).
     Field(FieldLink),
+    /// The parameters the arguments of a call the text reader cannot read
+    /// hand it (`signed(`${ROOT}${path}`)`, carrick#4022): the hole is still
+    /// one a caller chooses, so the request is open until a caller fills
+    /// them ([`Piece::refilled`]), and closed it is the plain hole again.
+    /// Nothing resolves it to text.
+    Through(Vec<Piece>),
 }
 
 impl Piece {
@@ -355,14 +398,57 @@ impl Piece {
     fn is_parameter(&self) -> bool {
         matches!(
             self,
-            Piece::Param(..) | Piece::ParamKey(..) | Piece::Outer(..)
+            Piece::Param(..) | Piece::ParamKey(..) | Piece::ParamKeyOr(..) | Piece::Outer(..)
         )
+    }
+
+    /// Whether a caller still chooses what the piece holds, for a name or a
+    /// URL: a parameter, or a hole of an unread call open on one
+    /// ([`Link::Through`], carrick#4022). Only the readers of a request's
+    /// name ask this; a receiver handed such a hole is no parameter.
+    fn waits_on_caller(&self) -> bool {
+        self.is_parameter()
+            || self
+                .through()
+                .is_some_and(|inner| inner.iter().any(Piece::waits_on_caller))
+    }
+
+    /// The parameters a hole made of an unread call holds ([`Link::Through`]).
+    fn through(&self) -> Option<&[Piece]> {
+        match self {
+            Piece::Opaque {
+                link: Some(link), ..
+            } => match &**link {
+                Link::Through(inner) => Some(inner),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A hole made of an unread call ([`Link::Through`]) with its parameters
+    /// replaced by `fill(inner)`: still open while one is left, else the
+    /// plain hole with its own text and end. `None` for any other piece.
+    fn refilled(&self, fill: &dyn Fn(&[Piece]) -> Vec<Piece>) -> Option<Piece> {
+        let inner = self.through()?;
+        let Piece::Opaque { text, end, .. } = self else {
+            return None;
+        };
+        let inner = fill(inner);
+        let open = inner.iter().any(Piece::waits_on_caller);
+        Some(Piece::Opaque {
+            text: text.clone(),
+            end: end.clone(),
+            link: open.then(|| Box::new(Link::Through(inner))),
+        })
     }
 
     /// The text a parameter is read by where it is written.
     fn parameter_name(&self) -> Option<&str> {
         match self {
-            Piece::Param(_, name) | Piece::ParamKey(_, _, name) => Some(name),
+            Piece::Param(_, name)
+            | Piece::ParamKey(_, _, name)
+            | Piece::ParamKeyOr(_, _, name, _) => Some(name),
             Piece::Outer(_, inner) => inner.parameter_name(),
             _ => None,
         }
@@ -372,9 +458,13 @@ impl Piece {
     /// function out (carrick#1949).
     fn enclosed(&self) -> Piece {
         match self {
-            Piece::Param(..) | Piece::ParamKey(..) => Piece::Outer(1, Box::new(self.clone())),
+            Piece::Param(..) | Piece::ParamKey(..) | Piece::ParamKeyOr(..) => {
+                Piece::Outer(1, Box::new(self.clone()))
+            }
             Piece::Outer(depth, inner) => Piece::Outer(depth.saturating_add(1), inner.clone()),
-            other => other.clone(),
+            other => other
+                .refilled(&|inner| inner.iter().map(Piece::enclosed).collect())
+                .unwrap_or_else(|| other.clone()),
         }
     }
 
@@ -384,9 +474,26 @@ impl Piece {
         match self {
             Piece::Outer(1, inner) => (**inner).clone(),
             Piece::Outer(depth, inner) => Piece::Outer(depth - 1, inner.clone()),
-            other => other.clone(),
+            other => other
+                .refilled(&|inner| inner.iter().map(Piece::lifted).collect())
+                .unwrap_or_else(|| other.clone()),
         }
     }
+}
+
+/// `pieces` with each parameter piece `param` answers replaced by its
+/// answer, and the holes of unread calls in them refilled the same way
+/// ([`Piece::refilled`], carrick#4022).
+fn substituted(pieces: &[Piece], param: &dyn Fn(&Piece) -> Option<Vec<Piece>>) -> Vec<Piece> {
+    concat(pieces.iter().map(|piece| {
+        param(piece).unwrap_or_else(|| {
+            vec![
+                piece
+                    .refilled(&|inner| substituted(inner, param))
+                    .unwrap_or_else(|| piece.clone()),
+            ]
+        })
+    }))
 }
 
 /// Where a value renamed into one opaque piece comes from (carrick#2406): a
@@ -411,10 +518,14 @@ fn end_of(pieces: &[Piece]) -> Root {
         [Piece::Lit(text)] => Root::Literal(text.clone()),
         [Piece::Opaque { end, .. }] => end.clone(),
         [Piece::Param(index, name)] => Root::Param(*index, name.clone()),
-        [Piece::ParamKey(index, ..)] => Root::Param(*index, String::new()),
+        [Piece::ParamKey(index, ..) | Piece::ParamKeyOr(index, ..)] => {
+            Root::Param(*index, String::new())
+        }
         [Piece::Outer(depth, inner)] => match &**inner {
             Piece::Param(index, name) => Root::Outer(*depth, *index, name.clone()),
-            Piece::ParamKey(index, ..) => Root::Outer(*depth, *index, String::new()),
+            Piece::ParamKey(index, ..) | Piece::ParamKeyOr(index, ..) => {
+                Root::Outer(*depth, *index, String::new())
+            }
             _ => Root::Hole(HoleReason::UnreadExpression),
         },
         _ => Root::Hole(HoleReason::UnreadExpression),
@@ -688,10 +799,11 @@ impl RequestShape {
         let path_first =
             |url: &[Piece]| matches!(url.first(), Some(Piece::Lit(text)) if text.starts_with('/'));
         match &self.alternation {
-            Alternation::Rows(rows) if rows.len() > 1 => {
-                rows.iter().all(|(_, url)| path_first(url))
-            }
-            Alternation::Rows(_) | Alternation::Single | Alternation::Nothing => {
+            // A way a caller's test decides is the caller's to state.
+            Alternation::Rows(rows, _) if rows.len() > 1 => rows
+                .iter()
+                .all(|(_, url, guards)| path_first(url) && guards.is_empty()),
+            Alternation::Rows(..) | Alternation::Single | Alternation::Nothing => {
                 !self.declared_methods.is_empty() && path_first(&self.url)
             }
         }
@@ -746,13 +858,21 @@ struct ClientRef {
 
 impl ClientRef {
     /// This client, held by a binding the file uses as `used`.
-    fn used_as(mut self, used: &BindingUse) -> Self {
-        self.contested |= used.contests_client();
-        self.called = used.called.keys().cloned().collect();
-        self.called_computed = used.called_computed;
-        self.contested_message |= used.contests_message();
-        self.member_uses = used.member_uses().collect();
-        self.returned.extend(used.returned_at.iter().copied());
+    fn used_as(self, used: &BindingUse) -> Self {
+        self.used_apart(used, used)
+    }
+
+    /// This client, held by a binding the file uses as `own`, among the
+    /// uses of every binding of its name, `by_name` (carrick#3547 S2). The
+    /// HTTP reading's fields read `by_name`, as the old path always has
+    /// (R4); the message roles' fields read `own`.
+    fn used_apart(mut self, by_name: &BindingUse, own: &BindingUse) -> Self {
+        self.contested |= by_name.contests_client();
+        self.called = by_name.called.keys().cloned().collect();
+        self.called_computed = by_name.called_computed;
+        self.contested_message |= own.contests_message();
+        self.member_uses = own.member_uses().collect();
+        self.returned.extend(own.returned_at.iter().copied());
         self
     }
 
@@ -916,10 +1036,9 @@ struct CallIr {
     /// a name from a parameter (carrick#1562). `None` when an argument is
     /// spread: it moves every position after it.
     site_args: Option<Vec<SiteArg>>,
-    /// The position of the first spread argument, when the receiver trace is
-    /// on (carrick#2662): a decided site reads the arguments before it as
-    /// written, and every position from it on as unread. `None` without a
-    /// spread, and with the trace off.
+    /// The position of the first spread argument (carrick#2662): a decided
+    /// site reads the arguments before it as written, and every position
+    /// from it on as unread. `None` without a spread.
     spread_from: Option<usize>,
     /// The line of the member the call names, or of the callee: where a
     /// library call a caller fills is placed ([`LibrarySite::line`]).
@@ -942,16 +1061,39 @@ struct CallIr {
     /// rows' call target reads (carrick#2432): a parameter, a key of one, a
     /// local holding one, each side of a fallback. Read by discovery alone.
     callee_values: Vec<ValueAt>,
+    /// The member the callee reads, `object.key`, when the object is no
+    /// parameter alone ([`ValueAt::KeyOf`], carrick#2448). Read by
+    /// discovery where the rows name no definition for the call.
+    callee_key: Option<ValueAt>,
     /// What each argument may hold, by position (carrick#2432): the values a
     /// parameter of the callee is handed. A spread is an empty entry, and
     /// the last ([`values`]). Read by discovery alone.
     arg_values: Vec<Vec<ValueAt>>,
+    /// Each argument as the text it states ([`resolve::args_text`],
+    /// carrick#3504 B10-1a): the terms a caller hands a parameter, read by
+    /// position through [`Self::passed_texts`]. `None` at the first spread,
+    /// which ends the list; empty for a JSX element, whose props are no
+    /// positional argument. Read by the text reader's caller mode (B10-1b).
+    arg_texts: Vec<Option<ValueAt>>,
+    /// What each argument after the first spread may hold, a spread an
+    /// empty entry ([`Reader::rest_values`]): a member that merges every
+    /// argument from a slot on reads them past a spread (carrick#3538).
+    /// Read by the procedures walk alone.
+    rest_values: Vec<Vec<ValueAt>>,
+    /// Each argument's span before the first spread, read past parentheses,
+    /// type assertions and an `await` ([`arg_spans`]): which expression is
+    /// written in place at a position. Read by the procedures walk alone
+    /// (carrick#3538).
+    arg_spans: Vec<(u32, u32)>,
     /// The call is what an `if`, a ternary or a `&&` tests: the branch its
     /// result guards.
     tested: Option<Tested>,
     /// Each name of a function this module declares that an argument hands
-    /// on, by position, with the keys down to it inside the argument.
-    handed: Vec<(usize, Vec<String>, String)>,
+    /// on, by position, with the keys down to it inside the argument, as
+    /// the syntax reads it. Read only by [`decided_sites::Calls`]'s build,
+    /// where the compiler's rows give no read at that argument and key
+    /// (carrick#4176): every other reader reads that one record.
+    handed_names: Vec<(usize, Vec<String>, String)>,
     /// The text each argument before any spread states, or a field of an
     /// object-literal argument does, as the value flow reads names
     /// (carrick#2386): what a call that names an operation names. Read by
@@ -964,55 +1106,233 @@ struct CallIr {
     /// as its span (discovery numbering) and whether it is a member access
     /// rather than a name (`this.child` then nothing for
     /// `this.child.send()`): where a compiler row names the receiver's type
-    /// (carrick#2431). Read by discovery alone.
-    receiver_spans: Vec<(u32, u32, bool)>,
+    /// (carrick#2431), and the key a member access reads as written
+    /// ([`discovery::receiver_spans`]). Read by discovery alone.
+    receiver_spans: Vec<(u32, u32, bool, Option<String>)>,
     /// The object the callee's member is read on, whatever it is written
     /// as: its span (discovery numbering) and form. `None` when the callee
     /// is no member access. Read by the receiver trace alone (carrick#2474).
     receiver_object: Option<(u32, u32, discovery::ObjectForm)>,
+    /// The key an element access reads, when that access is the object the
+    /// callee's member is read on (`channels[kind].send(…)`), as its span
+    /// and form. Read by the rows' answer for the call alone
+    /// ([`RequestSummaryInputs::untyped_key_reach`]).
+    receiver_key: Option<(u32, u32, discovery::ObjectForm)>,
     /// What the receiver trace walks an instance from (carrick#2474 R2a).
     /// Read by the trace alone.
     instance: InstanceIr,
+    /// A `new C(…)` or a `super(…)`: the call runs the constructor of the
+    /// class its row names (carrick#3527, [`FileIr::constructor_at`]).
+    constructs: bool,
+    /// `f.call(t, a)` or `f.apply(t, [a])`: the call runs `f` with the
+    /// arguments shifted past `this`, once the compiler's row names the
+    /// member as the language library's ([`LanguageCall::decided`],
+    /// carrick#3504 S4d). `None` for any other callee.
+    language_call: Option<Box<LanguageCall>>,
+    /// The arguments a `bind` the call's callee was read through bound ahead
+    /// of the call's own (carrick#3504 S4d-b). Empty as written; set on the
+    /// copy the decided step reads a discovery site's chain through
+    /// ([`Self::with_bound`]).
+    bound: Vec<Value>,
+    /// The tests of the body's parameters every path to the call takes, as
+    /// a caller decides them (carrick#4093, [`Reader::path_guards`]): a
+    /// request stated through the call is sent only where each goes the
+    /// path's way ([`Effect::path_guards`]).
+    path_guards: Vec<WayGuard>,
 }
 
-/// The instance an expression holds where it is written, as the syntax
-/// names one (carrick#2474 R2a): where the receiver trace's walk ends.
+/// A call written as a function's `call` or `apply` member: what the
+/// function may hold and the arguments it is handed (carrick#3504 S4d).
+/// Read as a call of the function only where [`Self::decided`] is set:
+/// a user object's own `call` method is a member call like any other.
 #[derive(Debug, Clone)]
-enum HeldInstance {
-    /// What the library-site reader reads a holder as: a maker's instance,
-    /// or what an own factory call returns ([`Reader::written_instance`]).
-    Client(Box<ClientRef>),
-    /// A name an import binds, or a module-scope instance's name a scope
-    /// below declares again (carrick#2474 R2b), at its span (discovery
-    /// numbering): which declaration it reaches is the compiler's to say.
-    Imported(u32, u32),
-    /// A call of a member that is no maker's and no own factory's, or a
-    /// module-scope binding such a call initialises, at the call's span
-    /// (discovery numbering): a scope a labelled member returns, which the
-    /// walk reads (carrick#2474 R2b).
-    Returned(u32, u32),
+struct LanguageCall {
+    /// What the function the member is read on may hold.
+    callee: Vec<ValueAt>,
+    /// `apply`'s arguments, the elements of the array written as its
+    /// second argument; `None` for `call`, whose arguments are the call's
+    /// own from position 1.
+    applied: Option<Applied>,
+    /// The compiler's row at the call names the language library's `call`
+    /// or `apply` ([`RequestSummaryInputs::read_language_calls`]).
+    decided: bool,
 }
 
-/// A call of a member (`app.basePath("/v2")`), as the scope it may return
-/// ([`HeldInstance::Returned`]).
-fn returned_call(expr: &Expr) -> Option<HeldInstance> {
-    match unwrap_value(expr) {
-        Expr::Call(call) => match &call.callee {
-            Callee::Expr(callee) if matches!(unwrap_value(callee), Expr::Member(_)) => {
-                Some(HeldInstance::Returned(call.span.lo.0, call.span.hi.0))
-            }
+/// What `f.apply(t, [a, b])` hands `f`, by position, as [`CallIr::args`]
+/// and [`CallIr::arg_values`] hold a call's own: the array literal's
+/// elements, every position from a spread or a hole on unread. Anything
+/// but an array literal hands nothing the scan reads.
+#[derive(Debug, Clone, Default)]
+struct Applied {
+    args: Vec<Value>,
+    /// The first position no element states (a spread, a hole, or `0` for
+    /// no array literal): it and every one after it are unread.
+    open_from: Option<usize>,
+    /// What each element may hold; an empty entry from `open_from` on.
+    arg_values: Vec<Vec<ValueAt>>,
+    /// What each element states as text; `None` at `open_from`, where the
+    /// list ends, and for an array literal that is no literal.
+    arg_texts: Vec<Option<ValueAt>>,
+}
+
+impl CallIr {
+    /// The argument the function this call runs receives at `index`, read
+    /// the way the call writes it: shifted past `this` for a decided
+    /// `call`, an element for a decided `apply`. `None` where no argument
+    /// is written there or a spread before it moves it.
+    fn passed_arg(&self, index: usize) -> Option<&Value> {
+        // Bound arguments fill the leading parameters, the call's own the
+        // rest (carrick#3504 S4d-b).
+        if let Some(bound) = self.bound.get(index) {
+            return Some(bound);
+        }
+        let index = index.saturating_sub(self.bound.len());
+        match self.language_call.as_deref() {
+            Some(LanguageCall {
+                decided: true,
+                applied: Some(applied),
+                ..
+            }) => match applied.open_from {
+                Some(from) if index >= from => None,
+                _ => applied.args.get(index),
+            },
+            Some(LanguageCall {
+                decided: true,
+                applied: None,
+                ..
+            }) => self.own_arg(index + 1),
+            _ => self.own_arg(index),
+        }
+    }
+
+    /// Whether the arguments of this `f.bind(this, a, …)` call after `this`
+    /// are all written, as text no parameter of the function that writes the
+    /// call changes: no spread, no function, no object. Those are the
+    /// arguments the call bound ahead of the calls of its result
+    /// (carrick#3504 S4d-b); anything else is not read.
+    fn args_are_closed_text(&self) -> bool {
+        self.site_args.is_some()
+            && self.args.len() > 1
+            && self.args[1..].iter().all(|arg| match arg {
+                Value::Str(pieces) => pieces.iter().all(|piece| !piece.is_parameter()),
+                _ => false,
+            })
+    }
+
+    /// This call as one whose callee was read through `bind`: the `bind`
+    /// call's arguments after `this` fill the parameters ahead of its own
+    /// ([`Self::passed_arg`]). Only for a `bind` that
+    /// [`Self::args_are_closed_text`] holds for.
+    ///
+    /// The bound copy keeps the call's own [`Self::path_guards`].
+    fn with_bound(&self, bind: &CallIr) -> CallIr {
+        CallIr {
+            bound: bind.args.iter().skip(1).cloned().collect(),
+            ..self.clone()
+        }
+    }
+
+    /// The argument this call writes at `index`, unless a spread before it
+    /// moves every position. With the receiver trace on, a spread leaves
+    /// the arguments before it as written ([`CallIr::spread_from`]).
+    fn own_arg(&self, index: usize) -> Option<&Value> {
+        match (&self.site_args, self.spread_from) {
+            (Some(_), _) => self.args.get(index),
+            (None, Some(from)) if index < from => self.args.get(index),
             _ => None,
-        },
-        _ => None,
+        }
+    }
+
+    /// Whether the call leaves position `index` out: it writes fewer
+    /// arguments, and no spread may fill it. The callee's default is what
+    /// it holds there (carrick#3504 S2b-2).
+    fn omits(&self, index: usize) -> bool {
+        self.args.len() <= index && self.spread_from.is_none()
+    }
+
+    /// What each argument the function this call runs receives may hold,
+    /// by position, as [`CallIr::arg_values`] states a call's own, shifted
+    /// as [`Self::passed_arg`] shifts them.
+    fn passed_values(&self) -> &[Vec<ValueAt>] {
+        self.passed_by_position(
+            &self.arg_values,
+            |applied| applied.arg_values.as_slice(),
+            Vec::is_empty,
+        )
+    }
+
+    /// What each argument the function this call runs receives states as
+    /// text, by position, as [`CallIr::arg_texts`] states a call's own and
+    /// shifted as [`Self::passed_values`] shifts them (carrick#3504 B10-1a).
+    /// `None` is a spread, which ends the list.
+    fn passed_texts(&self) -> &[Option<ValueAt>] {
+        self.passed_by_position(
+            &self.arg_texts,
+            |applied| applied.arg_texts.as_slice(),
+            Option::is_none,
+        )
+    }
+
+    /// The text the function this call runs receives at `index`, as
+    /// [`Self::passed_arg`] reads the value there: past the arguments a
+    /// `bind` filled, shifted past `this` for a decided `call`, an element
+    /// of a decided `apply`. `None` where nothing is written there, a spread
+    /// moves it, or a `bind` filled it (its text is no term of this call).
+    fn passed_text(&self, index: usize) -> Option<&ValueAt> {
+        let index = index.checked_sub(self.bound.len())?;
+        let texts = self.passed_texts();
+        if texts.iter().take(index + 1).any(Option::is_none) {
+            return None;
+        }
+        texts.get(index)?.as_ref()
+    }
+
+    /// One per-argument list of this call, `own`, as the function a decided
+    /// `call` or `apply` runs receives it: an `apply`'s elements, or a
+    /// `call`'s own past `this`. `spread` says an entry is a spread, which
+    /// moves every position from it on.
+    fn passed_by_position<'s, T>(
+        &'s self,
+        own: &'s [T],
+        applied: impl Fn(&'s Applied) -> &'s [T],
+        spread: impl Fn(&T) -> bool,
+    ) -> &'s [T] {
+        match self.language_call.as_deref() {
+            Some(LanguageCall {
+                decided: true,
+                applied: Some(from_array),
+                ..
+            }) => applied(from_array),
+            Some(LanguageCall {
+                decided: true,
+                applied: None,
+                ..
+            }) => match own.first() {
+                // `f.call(...args)`: the spread moves every position.
+                Some(this) if spread(this) => &own[..1],
+                _ => own.get(1..).unwrap_or_default(),
+            },
+            _ => own,
+        }
+    }
+
+    /// The function a decided `call` or `apply` runs, as what it may hold.
+    fn language_callee(&self) -> Option<&[ValueAt]> {
+        self.language_call
+            .as_deref()
+            .filter(|language| language.decided)
+            .map(|language| language.callee.as_slice())
     }
 }
 
 /// What one argument holds, whole, and what each plain key of an object
-/// literal written there holds (`{ app }`).
+/// literal written there holds (`{ app }`), as the value resolver lowers
+/// them ([`Reader::value_of`], carrick#3504 S3): the receiver trace's walk
+/// ends where a value names an instance.
 #[derive(Debug, Clone, Default)]
 struct ArgHeld {
-    whole: Option<HeldInstance>,
-    keys: BTreeMap<String, HeldInstance>,
+    whole: Vec<ValueAt>,
+    keys: BTreeMap<String, Vec<ValueAt>>,
     /// The argument's span (discovery numbering), where no spread comes
     /// before it: where a compiler row names what a name there declares
     /// (carrick#2474 R2b).
@@ -1061,13 +1381,37 @@ impl Way {
 
 /// What the receiver trace reads at one call (carrick#2474 R2a): the
 /// receiver object's value as the body reads it (a parameter, a key of
-/// one, an enclosing function's), the instance the receiver holds where
-/// the syntax names one, and each argument's.
+/// one, an enclosing function's), what the receiver holds as the value
+/// resolver lowers it (carrick#3504 S3), and each argument's.
 #[derive(Debug, Clone, Default)]
 struct InstanceIr {
     receiver_value: Option<Value>,
-    receiver_held: Option<HeldInstance>,
+    receiver: Vec<ValueAt>,
     args: Vec<ArgHeld>,
+    /// The argument slots whose text [`RequestSummaryInputs::linked`] read
+    /// through a module-scope constant, piece by piece as they read before
+    /// the read made them one text (address chain S1): where a prefix is
+    /// read from, the trace stores each such piece with the module that
+    /// declares it. Read by the trace alone.
+    folds: Vec<SlotFold>,
+}
+
+/// One argument slot (an argument, or a key of an object-literal one) whose
+/// text holds a piece read through a module-scope constant
+/// ([`InstanceIr::folds`]).
+#[derive(Debug, Clone)]
+struct SlotFold {
+    arg: usize,
+    key: Option<String>,
+    pieces: Vec<FoldPiece>,
+}
+
+/// A piece of a [`SlotFold`]: text written at the call, or text read
+/// through a constant, with the module that declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FoldPiece {
+    Lit(String),
+    Folded { text: String, from: PathBuf },
 }
 
 /// What a call's argument puts in place of the callee's spread of that
@@ -1095,8 +1439,24 @@ struct FnIr {
     /// the message-role field rule (carrick#1665). Taken out by the class
     /// that reads them ([`library_sites::take_field_writes`]).
     field_writes: Vec<FieldWriteIr>,
+    /// Each write `this.<field> = value` an instance member makes, with
+    /// what the value may hold: the class's field reader takes them out
+    /// (carrick#3504 S4c, [`library_sites::take_field_values`]).
+    field_values: Vec<resolve::FieldWrite>,
+    /// Each plain assignment of a name written directly in this body, with
+    /// what the value may hold read in its scope: a module binding's writes
+    /// the value resolver reads (carrick#3504 S1).
+    binding_writes: Vec<resolve::BindingWrite>,
+    /// Each `let` or `var` this body declares once and writes again, with
+    /// its initialiser read in its scope: the binding table takes it under
+    /// this function's key (carrick#3504 S1b).
+    local_bindings: Vec<resolve::LocalBinding>,
     /// Parameters the body calls (`produce()`), by position.
     invoked_params: BTreeSet<usize>,
+    /// The decorators on this method that call a name no library export
+    /// answers to, written as the call `@Name(…)`
+    /// ([`own_decorators::OwnDecorator`], carrick#3688 C1).
+    own_decorators: Vec<own_decorators::OwnDecorator>,
     /// Function expressions passed as call arguments, referenced from a
     /// [`Value::Callback`] argument.
     nested: Vec<FnIr>,
@@ -1126,10 +1486,15 @@ struct FnIr {
     /// anew, of one of its makers, each handed its own arguments
     /// (carrick#1689).
     returned: Option<Returned>,
-    /// What each `return` hands back, an arrow's expression body included,
-    /// as far as it is a request's parsed body or another call's value
-    /// ([`BodyReturn`], carrick#1601). Empty when the body returns nothing.
-    body_returns: Vec<BodyReturn>,
+    /// What the function returns when that is one call's value read one way
+    /// ([`crate::return_flow::return_reads`], carrick#1601, carrick#3823):
+    /// the one reader of whether it hands back its request's parsed body.
+    /// Where it is no shape, why: a value of its own, or one not followed
+    /// (carrick#4513 P2).
+    return_read: crate::return_flow::ReturnRead,
+    /// The calls whose value the function may hand back, whole or held
+    /// inside its value ([`crate::return_flow::held_returns`], carrick#4270).
+    held_return: crate::return_flow::HeldReturn,
     /// Each parameter by position, as a body sent through it is read
     /// (carrick#1782): where its name is written, whether its declaration
     /// states a type, and whether the body assigns it again. `None` for a
@@ -1164,6 +1529,20 @@ struct FnIr {
     /// its position, the keys down to it and what it may hold, read in the
     /// function's own scope (carrick#2432). Read by discovery alone.
     param_defaults: Vec<(usize, Vec<String>, Vec<ValueAt>)>,
+    /// The same defaults as the text they state, for the caller walk to fill
+    /// an omitted argument with (carrick#3504 S2b-2), with the keys down to
+    /// each (empty for a whole parameter's).
+    param_default_texts: Vec<(usize, Vec<String>, ValueAt)>,
+    /// Every plain name the parameters bind, where each is declared
+    /// ([`resolve::param_bindings`] keys the file's parameter table from
+    /// these, carrick#3504 B10-1a).
+    param_names: Vec<resolve::ParamName>,
+    /// Each key of a parameter with a default whose text the function's own
+    /// scope reads (`{ version = 'v1' }`, `const { method = 'POST' } =
+    /// options || {}`), by position and key: what a request the function
+    /// sends reads where a caller's object leaves the key out
+    /// ([`Effect::key_defaults`], carrick#3608).
+    key_defaults: BTreeMap<(usize, String), Vec<Piece>>,
     /// Each function written as a parameter's default, read with this
     /// function's own captures (carrick#2813). A value that is one reaches it
     /// here, by where it starts. Discovery's value walk enters it; no site
@@ -1173,6 +1552,15 @@ struct FnIr {
     /// back, for a callee an own factory returns (carrick#2432). Read by
     /// discovery alone.
     returned_values: Vec<ValueAt>,
+    /// Each request this body builds and returns for a caller to send
+    /// (carrick#3470, [`descriptors`]). Read by that pass alone.
+    built_requests: Vec<descriptors::BuiltRequest>,
+    /// A class constructor's body, keyed `<Class>.constructor` in
+    /// [`FileIr::functions`] (carrick#3527): read by discovery and the
+    /// decided sites, which reach it from a `new` or a `super(...)` through
+    /// [`FileIr::constructor_keys`]. The old path's summaries and the
+    /// construction reader skip it.
+    constructor: bool,
 }
 
 impl FnIr {
@@ -1185,80 +1573,6 @@ impl FnIr {
             .map(|call| (call, false))
             .chain(self.constructions.iter().map(|call| (call, true)))
             .chain(self.optional_calls.iter().map(|call| (call, false)))
-    }
-}
-
-/// What one `return` hands back, read for whether a call of the function is
-/// worth its request's parsed body (carrick#1601). Calls are named by their
-/// span start in the discovery source map ([`Site`]'s `lo`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyReturn {
-    /// The body the response of the call at this span parses into, unchanged
-    /// (`(await res.json()) as T` with `res` that call's value, or
-    /// `(await fetch(url)).json()`).
-    Parsed(u32),
-    /// The value of the call at this span, unchanged.
-    Value(u32),
-    /// Anything else: a value the function computes from the body, a
-    /// literal, a binding this pass cannot follow.
-    Other,
-}
-
-/// What a local binding holds, for [`BodyReturn`]: a call's value or the
-/// body that call's response parses into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodySource {
-    Response(u32),
-    Parsed(u32),
-}
-
-/// What `expr` hands back as a [`BodyReturn`], reading bindings through
-/// `bodies`. Types, parentheses and `await` change nothing it holds.
-fn body_return(expr: &Expr, bodies: &HashMap<BindingKey, BodySource>) -> BodyReturn {
-    let parsed = |response: &Expr| match unwrap_value(response) {
-        Expr::Call(call) => Some(call.span.lo.0),
-        Expr::Ident(ident) => match bodies.get(&ident_key(ident)) {
-            Some(BodySource::Response(at)) => Some(*at),
-            _ => None,
-        },
-        _ => None,
-    };
-    match unwrap_value(expr) {
-        Expr::Call(call) => match parse_call_object(call) {
-            Some(response) => parsed(response).map_or(BodyReturn::Other, BodyReturn::Parsed),
-            None => BodyReturn::Value(call.span.lo.0),
-        },
-        Expr::Ident(ident) => match bodies.get(&ident_key(ident)) {
-            Some(BodySource::Parsed(at)) => BodyReturn::Parsed(*at),
-            Some(BodySource::Response(at)) => BodyReturn::Value(*at),
-            None => BodyReturn::Other,
-        },
-        _ => BodyReturn::Other,
-    }
-}
-
-/// What a binding initialised with `init` holds, for [`body_return`].
-fn body_source(init: &Expr, bodies: &HashMap<BindingKey, BodySource>) -> Option<BodySource> {
-    match body_return(init, bodies) {
-        BodyReturn::Parsed(at) => Some(BodySource::Parsed(at)),
-        BodyReturn::Value(at) => Some(BodySource::Response(at)),
-        BodyReturn::Other => None,
-    }
-}
-
-/// The response a `<response>.json()` call parses: the Fetch body read the
-/// platform's `fetch` answers with. No arguments, no optional chain.
-fn parse_call_object(call: &CallExpr) -> Option<&Expr> {
-    let Callee::Expr(callee) = &call.callee else {
-        return None;
-    };
-    match &**callee {
-        Expr::Member(member)
-            if call.args.is_empty() && member_prop(member).as_deref() == Some("json") =>
-        {
-            Some(&member.obj)
-        }
-        _ => None,
     }
 }
 
@@ -1369,6 +1683,11 @@ impl FnIr {
 /// [`CallSiteTargets`] entry names them directly.
 #[derive(Debug, Default)]
 pub struct FileIr {
+    /// Some module builder's top-level call took more steps than
+    /// [`BUILDER_FUEL`] and read as refused (carrick#3766).
+    pub(crate) builder_fuel_spent: bool,
+    /// The most steps any top-level builder call of this file took.
+    pub(crate) builder_fuel_max: usize,
     functions: HashMap<String, FnIr>,
     /// What this module's module-scope bindings hold, for this file's own
     /// calls and for every module that imports one (carrick#1568): each
@@ -1379,7 +1698,14 @@ pub struct FileIr {
     /// a scope below declares its name again holds (carrick#2474 R2b): read
     /// only by the receiver trace, through the declaration the compiler
     /// names at a use, which tells the two bindings apart.
+    /// Published or not: a published one stays dropped for library sites
+    /// (carrick#3559 R3).
     shadowed_clients: HashMap<String, ClientRef>,
+    /// The dropped module-scope clients a library site may read at a use that
+    /// names no declaration below ([`Scope::site_binding`], carrick#3559),
+    /// with the uses of their own binding. Linked beside `module_clients`,
+    /// which the old path reads and this never joins.
+    dropped_clients: HashMap<String, ClientRef>,
     /// Each module-scope `const` whose initialiser is only a name
     /// (`export const alias = web`), by binding, with that name: read only
     /// by the receiver trace, which follows an import of `alias` to the
@@ -1416,6 +1742,10 @@ pub struct FileIr {
     /// reads it (carrick#1665), keyed by its class (the class's span start)
     /// and the field. An HTTP reading reads the class's own field table.
     field_receivers: HashMap<(u32, String), ClientRef>,
+    /// Each getter an instance member of a class declares, by the class's span
+    /// start and the member's name: the key of its function in
+    /// [`Self::functions`] (carrick#3489 W4).
+    class_getters: HashMap<(u32, String), String>,
     /// What each module-scope binding a name may read through holds
     /// (carrick#1562): a `const` whose initialiser is text, a constant
     /// object this module keeps ([`BindingUse::keeps_entries`]), or a
@@ -1428,6 +1758,38 @@ pub struct FileIr {
     /// `share_lazy_clients`). A class member that returns one is no binding
     /// a call names, so it is not here.
     getters: HashMap<String, OwnGetter>,
+    /// Each module-scope binding a plain name declares, by the 1-based line
+    /// its name is declared on and the name, as a compiler row names it:
+    /// its initialiser and every write (the value resolver's binding table,
+    /// carrick#3504 S1).
+    module_bindings: HashMap<(u32, String), resolve::ModuleBinding>,
+    /// Each name a parameter of any function of the file binds, by the
+    /// 1-based line its name is declared on and the name, as
+    /// [`Self::module_bindings`] is keyed: its function, position and keys
+    /// (carrick#3504 B10-1a). A table of its own, never read by a value
+    /// reader; the text reader reads a parameter through its callers from it.
+    param_bindings: HashMap<(u32, String), resolve::ParamAt>,
+    /// The pieces [`Reader::eval`] read each expression as while it read a
+    /// call's arguments (a call's, an optional call's, a construction's and
+    /// an `apply`'s elements) and the initialiser of each local a body
+    /// declares, by the expression's span (discovery numbering, as
+    /// [`CallIr::arg_texts`] spans its terms; carrick#3504 B10-2a1). An
+    /// expression read as no text has none. Linked as every other list of
+    /// pieces is ([`Self::visit_pieces`]). No reader reads it yet: it is how
+    /// a part of a name the resolver reads is spelled as the summaries spell
+    /// it.
+    arg_pieces: HashMap<(u32, u32), Vec<Piece>>,
+    /// Each import (by its local name) this module only reads a member of
+    /// and never changes ([`resolve::module_bindings`], carrick#2448).
+    kept_imports: HashSet<String>,
+    /// Where each name of a binding this module writes through starts
+    /// (`api.defaults.baseURL = u` names `api`), from the one write census
+    /// ([`resolve::module_bindings`], carrick#3504 S5b).
+    written_through_at: HashSet<(u32, u32)>,
+    /// The write census's verdict on every binding of the module, for a
+    /// local the binding table does not hold ([`resolve::PlacedWrites`],
+    /// carrick#3504 S7b-1).
+    placed_writes: resolve::PlacedWrites,
     /// Where this file starts in the discovery source map
     /// ([`Self::swc_start`]).
     source_start: u32,
@@ -1447,6 +1809,10 @@ pub struct FileIr {
     /// those tables key it by ([`module_declarations`]): where a compiler
     /// row's declaration joins this file (carrick#2413 slice B).
     declared_at: HashMap<String, (u32, String)>,
+    /// Each module-scope function's span (`span_start`, `span_end`, in the
+    /// file's own SWC numbering), by binding: where a decorator factory's
+    /// body is ([`own_decorators`], carrick#3688 C1).
+    function_spans: HashMap<String, (u32, u32)>,
     /// The file loads a module by a specifier it computes (`require(name)`,
     /// `import(name)`), which may be any module of the service
     /// ([`module_loads`]).
@@ -1478,6 +1844,30 @@ pub struct FileIr {
     /// Every `new` the file writes, wherever it is, and every class it
     /// extends ([`constructions::NewsAndBases`], carrick#2452).
     news: constructions::NewsAndBases,
+    /// Each line a class with a constructor body is declared on (its
+    /// decorators, the class and its name) and the constructor's own line,
+    /// with the class's name and the key of its constructor in
+    /// [`Self::functions`]: where a compiler `call` row for `new C(…)` or
+    /// `super(…)`, which names the class, joins the constructor it runs
+    /// (carrick#3527, [`Self::constructor_at`]).
+    constructor_keys: HashMap<u32, Vec<(String, String)>>,
+    /// Each function-local binding [`Scope::held`] holds, by its
+    /// initialiser's span (discovery numbering, the initialiser read past
+    /// an `await`): a use of the name is read as the initialiser's values,
+    /// so these say which binding a value the procedures walk reaches is
+    /// held in (carrick#3538 M1). Read by that walk alone.
+    held_inits: HashMap<(u32, u32), HeldInit>,
+    /// FALLBACK (carrick#3794, deleted when block-scoped and nested-function
+    /// locals are in the one binding table): each plain declarator written
+    /// in a nested block, by the line its name is declared on and the name,
+    /// which [`Self::module_bindings`] does not hold. Read by the
+    /// procedures walk alone, and each read is counted.
+    block_bindings: HashMap<(u32, String), BlockBinding>,
+    /// FALLBACK (carrick#3794): what each named function of the file returns
+    /// (a declaration, or a declarator whose initialiser is a function), by
+    /// the line its name is declared on and the name: for a function no
+    /// definition key joins. Read by the procedures walk alone, counted.
+    block_returns: HashMap<(u32, String), Vec<ValueAt>>,
 }
 
 /// Text a link resolves to, and what a binding hands an importer where it
@@ -1485,6 +1875,8 @@ pub struct FileIr {
 type LinkedReads = (
     HashMap<(PathBuf, library_sites::NamedRef), String>,
     HashMap<(PathBuf, library_sites::NamedRef), Held>,
+    // The module that declares each linked binding (address chain S1).
+    HashMap<(PathBuf, library_sites::NamedRef), PathBuf>,
 );
 
 /// What a module-scope binding hands an importer where its text cannot be
@@ -1502,22 +1894,24 @@ enum Held {
     SeveralPaths,
 }
 
-/// Every expression-position identifier among `names`, by name, with its
-/// span: the positions a compiler row is written at. Type positions hold
-/// none.
-struct ExpressionIdents<'a> {
-    names: &'a HashMap<String, BindingUse>,
+/// Every expression-position identifier that names one of the import
+/// bindings in `keys`, with its span: the positions a compiler row is
+/// written at. An identifier that shares an import's name but names another
+/// binding (a local declared again in an inner scope) is not one of them
+/// (carrick#4590). Type positions hold none.
+struct ExpressionIdents {
+    keys: HashMap<String, BindingKey>,
     spans: HashMap<String, Vec<(u32, u32)>>,
 }
 
-impl Visit for ExpressionIdents<'_> {
+impl Visit for ExpressionIdents {
     fn visit_ts_type(&mut self, _: &TsType) {}
     fn visit_ts_interface_body(&mut self, _: &TsInterfaceBody) {}
     fn visit_ts_expr_with_type_args(&mut self, _: &TsExprWithTypeArgs) {}
 
     fn visit_expr(&mut self, expr: &Expr) {
         if let Expr::Ident(ident) = expr
-            && self.names.contains_key(ident.sym.as_ref())
+            && self.keys.get(ident.sym.as_ref()) == Some(&ident_key(ident))
         {
             self.spans
                 .entry(ident.sym.to_string())
@@ -1566,6 +1960,13 @@ impl FileIr {
     /// numbering) in SWC numbering, as [`Site::span_start`] is.
     pub(crate) fn swc_start(&self, lo: u32) -> u32 {
         lo.saturating_sub(self.source_start) + SWC_SPAN_BASE
+    }
+
+    /// A span start in SWC numbering (a fresh parse of this file's source,
+    /// as the records' reader makes) in discovery numbering: the inverse of
+    /// [`Self::swc_start`].
+    pub(crate) fn discovery_start(&self, lo: u32) -> u32 {
+        lo.saturating_sub(SWC_SPAN_BASE) + self.source_start
     }
 
     /// The import bindings whose declaring module the summaries read, the
@@ -1634,18 +2035,39 @@ pub fn extract_file_ir(
     source_map: &Lrc<SourceMap>,
     definition_keys: &HashSet<String>,
 ) -> FileIr {
+    extract_file_ir_with_fuel(module, source_map, definition_keys, BUILDER_FUEL)
+}
+
+/// How many builder entries one top-level builder call may take before the
+/// whole call reads as the depth cap reads (carrick#3766). Real code needs a
+/// few (the fixture census peaks at 9); the exponential read of a function
+/// whose returns call each other needs millions.
+const BUILDER_FUEL: usize = 50_000;
+
+/// [`extract_file_ir`] with the builder step budget named.
+fn extract_file_ir_with_fuel(
+    module: &Module,
+    source_map: &Lrc<SourceMap>,
+    definition_keys: &HashSet<String>,
+    fuel_limit: usize,
+) -> FileIr {
     let jsx = jsx_names(module);
     let mut uses = BindingUses::default();
     module.visit_with(&mut uses);
     uses.settle_aliases(&jsx);
     let (imports, bound_requires) = import_bindings(module);
     // Every import the file uses, however it uses it: a module that declares
-    // one holds what these uses may change (carrick#1568). Kept whether or
-    // not the name is declared again below, since nothing here says which
-    // of its uses mean the import.
+    // one holds what these uses may change (carrick#1568). A use belongs to
+    // the binding its identifier names (`binding_scope::ident_key`), so a
+    // name declared again in an inner scope adds nothing to the import.
     let imported: HashMap<String, BindingUse> = imports
-        .keys()
-        .filter_map(|name| Some((name.clone(), uses.uses.get(name)?.clone())))
+        .iter()
+        .filter_map(|(name, import)| {
+            Some((
+                name.clone(),
+                binding_uses_of(&uses.bindings, &uses.unbound, &import.key)?,
+            ))
+        })
         .collect();
     // Names the module assigns again: a function declaration one of them
     // names may be replaced by the time it is called.
@@ -1662,10 +2084,23 @@ pub fn extract_file_ir(
         query_builders: module_query_builders(module, &reassigned),
         receivers: HashMap::new(),
         lazy_clients: HashMap::new(),
-        shadowed_clients: HashSet::new(),
-        returned_consts: HashMap::new(),
+        dropped: HashMap::new(),
+        destructured: HashSet::new(),
+        lets: module
+            .body
+            .iter()
+            .filter_map(module_var_decl)
+            .filter(|var| var.kind != VarDeclKind::Const)
+            .flat_map(|var| &var.decls)
+            .filter_map(|declarator| match &declarator.name {
+                Pat::Ident(ident) => Some(ident_key(&ident.id)),
+                _ => None,
+            })
+            .collect(),
         imports: HashSet::new(),
         uses: uses.uses,
+        binding_uses: uses.bindings,
+        unbound_uses: uses.unbound,
         object_consts: object_consts(module),
         object_lits: HashMap::new(),
         subclass_fields: subclass_members(&classes, |class| &class.fields),
@@ -1684,11 +2119,12 @@ pub fn extract_file_ir(
         },
         guards: guards::ModuleGuards::default(),
     };
-    module_scope.receivers = import_receivers(&imports)
-        .into_iter()
+    let package_clients = import_receivers(&imports);
+    module_scope.receivers = package_clients
+        .iter()
         .map(|(name, client)| {
-            let client = module_scope.with_uses(client, &name);
-            (name, client)
+            let client = module_scope.with_uses(client.clone(), name, None);
+            (name.clone(), client)
         })
         .collect();
     // A name some function or block declares again means something else
@@ -1705,11 +2141,40 @@ pub fn extract_file_ir(
         })
         .map(|(name, _)| name.clone())
         .collect();
+    // The imports that table leaves out, for library sites: each is read at
+    // a use that names no declaration below, with the uses of its own
+    // binding (carrick#3559).
+    let dropped_imports: Vec<(String, Dropped)> = imports
+        .iter()
+        .filter(|(name, import)| {
+            !import.namespace && !import.reassignable && redeclared.declares_name(name)
+        })
+        .map(|(name, import)| {
+            let package = package_clients
+                .get(name)
+                .map(|client| module_scope.with_uses(client.clone(), name, Some(&import.key)));
+            let site = ClientBinding::Imported {
+                local: name.clone(),
+                package,
+            };
+            (
+                name.clone(),
+                Dropped {
+                    site: Some(site),
+                    import: true,
+                },
+            )
+        })
+        .collect();
+    module_scope.dropped.extend(dropped_imports);
     let value_specifiers = value_specifiers(module, |name| {
         module_scope.uses.contains_key(name) || jsx.contains(name)
     });
     let mut idents = ExpressionIdents {
-        names: &imported,
+        keys: imported
+            .keys()
+            .filter_map(|name| Some((name.clone(), imports.get(name)?.key.clone())))
+            .collect(),
         spans: HashMap::new(),
     };
     module.visit_with(&mut idents);
@@ -1741,6 +2206,26 @@ pub fn extract_file_ir(
     let reader = Reader {
         source_map,
         builder_depth: std::cell::Cell::new(0),
+        fuel: std::cell::Cell::new(None),
+        fuel_max: std::cell::Cell::new(0),
+        fuel_limit,
+        fuel_out: std::cell::Cell::new(false),
+        over_budget: Default::default(),
+        returned_objects: crate::return_flow::returned_objects(module),
+        return_reads: crate::return_flow::return_reads(module)
+            .into_iter()
+            .map(|(node, read)| ((node.lo.0, node.hi.0), read))
+            .collect(),
+        held_returns: crate::return_flow::held_returns(module)
+            .into_iter()
+            .map(|(node, held)| ((node.lo.0, node.hi.0), held))
+            .collect(),
+        recording_depth: std::cell::Cell::new(0),
+        arg_pieces: std::cell::RefCell::new(HashMap::new()),
+        held_inits: Default::default(),
+        block_bindings: Default::default(),
+        function_returns: Default::default(),
+        way_tests: Default::default(),
     };
     module_scope.guards = guards::ModuleGuards::of(module, &imports, definition_keys, &reader);
 
@@ -1761,10 +2246,65 @@ pub fn extract_file_ir(
     // Module constants first, in source order, so a later one can read an
     // earlier one (`const BASE = ...; const USERS = `${BASE}/users``).
     for item in &module.body {
+        // `export const …` publishes the bindings it declares.
+        let declared_exported = matches!(item, ModuleItem::ModuleDecl(_));
         if let Some(decl) = module_var_decl(item)
             && decl.kind == VarDeclKind::Const
         {
             for declarator in &decl.decls {
+                if let (Pat::Object(pattern), Some(init)) = (&declarator.name, &declarator.init) {
+                    // `const { key: alias } = object`: each alias holds what
+                    // `const alias = <the key's value>` would
+                    // (carrick#3489 W2).
+                    let found: Vec<(String, BindingKey, Option<ClientRef>, Option<String>)> = {
+                        let scope = Scope::module(&module_scope);
+                        destructured_keys(pattern, init, &module_scope)
+                            .into_iter()
+                            .map(|(alias, value)| {
+                                (
+                                    alias.0.to_string(),
+                                    alias.clone(),
+                                    reader.written_instance(value, &scope),
+                                    match crate::graphql_document_sites::unwrap_expression(value) {
+                                        Expr::Ident(target) => Some(target.sym.to_string()),
+                                        _ => None,
+                                    },
+                                )
+                            })
+                            .collect()
+                    };
+                    for (name, key, client, target) in found {
+                        module_scope.destructured.insert(name.clone());
+                        match (client, target) {
+                            (Some(client), _) => {
+                                if redeclared.declares_name(&name) {
+                                    let by_name =
+                                        module_scope.with_uses(client.clone(), &name, None);
+                                    let own = module_scope.with_uses(client, &name, Some(&key));
+                                    let published =
+                                        declared_exported || module_scope.published(&name);
+                                    record_dropped(
+                                        &mut module_scope.dropped,
+                                        &mut file,
+                                        name,
+                                        by_name,
+                                        own,
+                                        published,
+                                    );
+                                } else {
+                                    let client = module_scope.with_uses(client, &name, None);
+                                    file.module_clients.insert(name.clone(), client.clone());
+                                    module_scope.receivers.insert(name, client);
+                                }
+                            }
+                            (None, Some(target)) => {
+                                file.module_aliases.insert(name, target);
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    continue;
+                }
                 let (Pat::Ident(ident), Some(init)) = (&declarator.name, &declarator.init) else {
                     continue;
                 };
@@ -1828,12 +2368,6 @@ pub fn extract_file_ir(
                     // held none before held no HTTP instance a specifier
                     // could take away.
                     if client.is_none()
-                        && !redeclared.declares_name(&name)
-                        && let Some(HeldInstance::Returned(lo, hi)) = returned_call(init)
-                    {
-                        module_scope.returned_consts.insert(name.clone(), (lo, hi));
-                    }
-                    if client.is_none()
                         && let Expr::Ident(target) =
                             crate::graphql_document_sites::unwrap_expression(init)
                     {
@@ -1841,11 +2375,21 @@ pub fn extract_file_ir(
                             .insert(name.clone(), target.sym.to_string());
                     }
                     if let Some(client) = client {
-                        let client = module_scope.with_uses(client, &name);
                         if redeclared.declares_name(&name) {
-                            module_scope.shadowed_clients.insert(name.clone());
-                            file.shadowed_clients.insert(name, client);
+                            let by_name = module_scope.with_uses(client.clone(), &name, None);
+                            let own =
+                                module_scope.with_uses(client, &name, Some(&ident_key(&ident.id)));
+                            let published = declared_exported || module_scope.published(&name);
+                            record_dropped(
+                                &mut module_scope.dropped,
+                                &mut file,
+                                name,
+                                by_name,
+                                own,
+                                published,
+                            );
                         } else {
+                            let client = module_scope.with_uses(client, &name, None);
                             file.module_clients.insert(name.clone(), client.clone());
                             module_scope.receivers.insert(name, client);
                         }
@@ -1945,6 +2489,9 @@ pub fn extract_file_ir(
     // Each function a module-scope binding names, and whether the statement
     // that declares it publishes it (carrick#1798).
     let mut bound: HashMap<String, bool> = HashMap::new();
+    // The span starts of the object members read as functions above, which
+    // module scope does not read again (carrick#3356).
+    let mut lifted_members: HashSet<u32> = HashSet::new();
     for item in &module.body {
         let declared_exported = matches!(item, ModuleItem::ModuleDecl(_));
         match module_decl(item) {
@@ -1952,6 +2499,9 @@ pub fn extract_file_ir(
                 let ir = reader.function(&fn_decl.function, None, module_scope, &none);
                 let name = fn_decl.ident.sym.to_string();
                 bound.insert(name.clone(), declared_exported);
+                let at = reader.site(fn_decl.function.span);
+                file.function_spans
+                    .insert(name.clone(), (at.span_start, at.span_end));
                 file.functions.insert(name, ir);
             }
             Some(Decl::Var(var)) => {
@@ -1963,15 +2513,56 @@ pub fn extract_file_ir(
                     // A wrapper that only states a type (`(async () => {})
                     // satisfies ActionFunction`, `as`, `!`, parentheses) still
                     // binds the function itself (carrick#2740).
+                    let span;
                     let ir = match crate::graphql_document_sites::unwrap_expression(init) {
-                        Expr::Arrow(arrow) => reader.arrow(arrow, None, module_scope, &none),
+                        Expr::Arrow(arrow) => {
+                            span = arrow.span;
+                            reader.arrow(arrow, None, module_scope, &none)
+                        }
                         Expr::Fn(fn_expr) => {
+                            span = fn_expr.function.span;
                             reader.function(&fn_expr.function, None, module_scope, &none)
+                        }
+                        // The functions a constant object holds (carrick#3356).
+                        Expr::Object(object) => {
+                            let name = ident.id.sym.as_ref();
+                            if var.kind != VarDeclKind::Const
+                                || !module_scope.object_consts.contains(name)
+                                || module_scope.written_through(name)
+                            {
+                                continue;
+                            }
+                            lift_object_members(
+                                &reader,
+                                name,
+                                object,
+                                module_scope,
+                                definition_keys,
+                                &mut lifted_members,
+                                &mut file,
+                            );
+                            continue;
+                        }
+                        // `const Api = class {…}` is the class `Api`; a named
+                        // expression keeps its own name.
+                        Expr::Class(class) => {
+                            let own = class.ident.as_ref().unwrap_or(&ident.id);
+                            reader.class(
+                                own,
+                                &class.class,
+                                module_scope,
+                                definition_keys,
+                                &mut file,
+                            );
+                            continue;
                         }
                         _ => continue,
                     };
                     let name = ident.id.sym.to_string();
                     bound.insert(name.clone(), declared_exported);
+                    let at = reader.site(span);
+                    file.function_spans
+                        .insert(name.clone(), (at.span_start, at.span_end));
                     file.functions.insert(name, ir);
                 }
             }
@@ -2008,6 +2599,23 @@ pub fn extract_file_ir(
                 _ => {}
             }
         }
+        // `export default { async fetch() {} }`: the extractor keys its
+        // members `default.<member>` (carrick#830). No binding names the
+        // object, so nothing writes through it (carrick#3370).
+        if let ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) = item
+            && let Expr::Object(object) =
+                crate::graphql_document_sites::unwrap_expression(&export.expr)
+        {
+            lift_object_members(
+                &reader,
+                "default",
+                object,
+                module_scope,
+                definition_keys,
+                &mut lifted_members,
+                &mut file,
+            );
+        }
     }
     // A getter of a lazily built client (carrick#1790), with how this module
     // uses its binding, so that every call of it can be accounted for
@@ -2034,7 +2642,18 @@ pub fn extract_file_ir(
         for item in &module.body {
             match item {
                 ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => {
-                    reader.walk(&*export.expr, &scope, &mut module_level);
+                    match crate::graphql_document_sites::unwrap_expression(&export.expr) {
+                        Expr::Object(object) if !lifted_members.is_empty() => {
+                            walk_object_except(
+                                &reader,
+                                object,
+                                &lifted_members,
+                                &scope,
+                                &mut module_level,
+                            );
+                        }
+                        _ => reader.walk(&*export.expr, &scope, &mut module_level),
+                    }
                 }
                 // `export default function () {}`: no name keys it, so it is
                 // read here, as a detached function.
@@ -2052,13 +2671,21 @@ pub fn extract_file_ir(
                 _ => match module_decl(item) {
                     Some(Decl::Var(var)) => {
                         for declarator in &var.decls {
-                            if let Some(init) = &declarator.init
-                                && !matches!(
-                                    crate::graphql_document_sites::unwrap_expression(init),
-                                    Expr::Arrow(_) | Expr::Fn(_)
-                                )
-                            {
-                                reader.walk(&**init, &scope, &mut module_level);
+                            let Some(init) = &declarator.init else {
+                                continue;
+                            };
+                            match crate::graphql_document_sites::unwrap_expression(init) {
+                                Expr::Arrow(_) | Expr::Fn(_) => {}
+                                Expr::Object(object) if !lifted_members.is_empty() => {
+                                    walk_object_except(
+                                        &reader,
+                                        object,
+                                        &lifted_members,
+                                        &scope,
+                                        &mut module_level,
+                                    );
+                                }
+                                _ => reader.walk(&**init, &scope, &mut module_level),
                             }
                         }
                     }
@@ -2073,7 +2700,61 @@ pub fn extract_file_ir(
             }
         }
         file.module_level = module_level;
+        (
+            file.module_bindings,
+            file.kept_imports,
+            file.written_through_at,
+            file.placed_writes,
+        ) = resolve::module_bindings(
+            module,
+            source_map,
+            &reader,
+            &scope,
+            &file.functions,
+            &file.module_level,
+            &file.constructor_defaults,
+        );
+        file.param_bindings = resolve::param_bindings(
+            &file.functions,
+            &file.module_level,
+            &file.constructor_defaults,
+            &file.module_bindings,
+            &file.placed_writes,
+        );
+        // A request read through a local written more than once keeps its
+        // ways only where the census places every write of it (carrick#3679).
+        let placed = &file.placed_writes;
+        for body in file
+            .functions
+            .values_mut()
+            .chain(std::iter::once(&mut file.module_level))
+        {
+            body.visit_calls(&mut |call| {
+                if let Some(request) = &mut call.request {
+                    request.alternation.census_checked(placed);
+                }
+            });
+        }
     }
+    file.builder_fuel_max = reader.fuel_max.get();
+    file.builder_fuel_spent = !reader.over_budget.borrow().is_empty();
+    if file.builder_fuel_spent {
+        tracing::debug!(
+            "{} module builder(s) read past {} steps and refused as a whole",
+            reader.over_budget.borrow().len(),
+            reader.fuel_limit
+        );
+    }
+    file.arg_pieces = reader.arg_pieces.take();
+    file.held_inits = reader.held_inits.take();
+    file.block_bindings = reader.block_bindings.take();
+    // FALLBACK (carrick#3794): each named function's returns, by its name's
+    // line and its name.
+    let returns = reader.function_returns.take();
+    file.block_returns = named_functions(module, source_map)
+        .into_iter()
+        .filter_map(|(start, at)| Some((at, returns.get(&start)?.clone())))
+        .collect();
     // What a row stated in another module needs to say about a client's
     // base the way this module's own rows say it (carrick#1568). Any file
     // that imports a package's client may build one.
@@ -2084,6 +2765,200 @@ pub fn extract_file_ir(
             .collect();
     }
     file
+}
+
+/// Each argument's span (discovery numbering) before the first spread, read
+/// past parentheses, type assertions and an `await` ([`CallIr::arg_spans`]).
+fn arg_spans(args: &[ExprOrSpread]) -> Vec<(u32, u32)> {
+    args.iter()
+        .take_while(|arg| arg.spread.is_none())
+        .map(|arg| {
+            let span = unwrap_value(&arg.expr).span();
+            (span.lo.0, span.hi.0)
+        })
+        .collect()
+}
+
+/// FALLBACK (carrick#3794): every function declaration, and every plain
+/// declarator whose initialiser is a function, at any depth, by where its
+/// function node starts, with the line its name is declared on and the name.
+fn named_functions(module: &Module, source_map: &Lrc<SourceMap>) -> HashMap<u32, (u32, String)> {
+    struct Find<'s> {
+        source_map: &'s Lrc<SourceMap>,
+        found: HashMap<u32, (u32, String)>,
+    }
+    impl Find<'_> {
+        fn line(&self, span: Span) -> u32 {
+            self.source_map.lookup_char_pos(span.lo).line as u32
+        }
+    }
+    impl Visit for Find<'_> {
+        fn visit_fn_decl(&mut self, decl: &FnDecl) {
+            let at = (self.line(decl.ident.span), decl.ident.sym.to_string());
+            self.found.insert(decl.function.span.lo.0, at);
+            decl.visit_children_with(self);
+        }
+        fn visit_var_declarator(&mut self, declarator: &VarDeclarator) {
+            if let Pat::Ident(binding) = &declarator.name {
+                let start = match declarator.init.as_deref().map(unwrap_value) {
+                    Some(Expr::Arrow(arrow)) => Some(arrow.span.lo.0),
+                    Some(Expr::Fn(function)) => Some(function.function.span.lo.0),
+                    _ => None,
+                };
+                if let Some(start) = start {
+                    let at = (self.line(binding.id.span), binding.id.sym.to_string());
+                    self.found.insert(start, at);
+                }
+            }
+            declarator.visit_children_with(self);
+        }
+    }
+    let mut find = Find {
+        source_map,
+        found: HashMap::new(),
+    };
+    module.visit_with(&mut find);
+    find.found
+}
+
+/// A function an object literal holds as one of its entries.
+#[derive(Clone, Copy)]
+enum ObjectMember<'o> {
+    Function(&'o Function),
+    Arrow(&'o ArrowExpr),
+}
+
+impl ObjectMember<'_> {
+    fn span(&self) -> Span {
+        match self {
+            ObjectMember::Function(function) => function.span,
+            ObjectMember::Arrow(arrow) => arrow.span,
+        }
+    }
+}
+
+/// Each function `object` holds, keyed `owner.member` (`owner.v1.member` one
+/// object down) the way the function extractor keys an exported object's
+/// members (`FunctionDefinitionExtractor::collect_exported_object_members`
+/// in `visitor.rs`, carrick#830), to the same depth: a method, or an entry
+/// whose value is an arrow or a function expression (carrick#3356). An entry
+/// naming a function declared elsewhere is that function already.
+fn object_members<'o>(
+    owner: &str,
+    object: &'o ObjectLit,
+    depth: usize,
+    out: &mut Vec<(String, ObjectMember<'o>)>,
+) {
+    const MAX_DEPTH: usize = 3;
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for prop in &object.props {
+        let PropOrSpread::Prop(prop) = prop else {
+            continue;
+        };
+        match &**prop {
+            Prop::Method(method) => {
+                if let Some(key) = prop_name(&method.key) {
+                    out.push((
+                        format!("{owner}.{key}"),
+                        ObjectMember::Function(&method.function),
+                    ));
+                }
+            }
+            Prop::KeyValue(kv) => {
+                let Some(key) = prop_name(&kv.key) else {
+                    continue;
+                };
+                let name = format!("{owner}.{key}");
+                match &*kv.value {
+                    Expr::Arrow(arrow) => out.push((name, ObjectMember::Arrow(arrow))),
+                    Expr::Fn(fn_expr) => {
+                        out.push((name, ObjectMember::Function(&fn_expr.function)))
+                    }
+                    Expr::Object(nested) => object_members(&name, nested, depth + 1, out),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read each function `object` holds that the extractor keys (under
+/// `owner`) as a function of the module under that key, and note its span
+/// so module scope does not read its body again (carrick#3356, #3370).
+#[allow(clippy::too_many_arguments)]
+fn lift_object_members(
+    reader: &Reader<'_>,
+    owner: &str,
+    object: &ObjectLit,
+    module_scope: &ModuleScope,
+    definition_keys: &HashSet<String>,
+    lifted: &mut HashSet<u32>,
+    file: &mut FileIr,
+) {
+    let none = Captured::default();
+    let mut members = Vec::new();
+    object_members(owner, object, 0, &mut members);
+    for (key, member) in members {
+        if !definition_keys.contains(&key) {
+            continue;
+        }
+        let ir = match member {
+            ObjectMember::Function(function) => {
+                reader.function(function, None, module_scope, &none)
+            }
+            ObjectMember::Arrow(arrow) => reader.arrow(arrow, None, module_scope, &none),
+        };
+        lifted.insert(member.span().lo.0);
+        file.functions.insert(key, ir);
+    }
+}
+
+/// Read the calls `object` makes where the module is loaded, as a walk of
+/// the whole literal would, less the bodies of the members read as functions
+/// of the module (`lifted`, by span start): each is read once, as its own
+/// function (carrick#3356).
+fn walk_object_except(
+    reader: &Reader<'_>,
+    object: &ObjectLit,
+    lifted: &HashSet<u32>,
+    scope: &Scope<'_>,
+    ir: &mut FnIr,
+) {
+    for prop in &object.props {
+        let prop = match prop {
+            PropOrSpread::Spread(spread) => {
+                reader.walk(&*spread.expr, scope, ir);
+                continue;
+            }
+            PropOrSpread::Prop(prop) => &**prop,
+        };
+        match prop {
+            Prop::Method(method) if lifted.contains(&method.function.span.lo.0) => {}
+            Prop::KeyValue(kv) => {
+                let value = &*kv.value;
+                let kept = match value {
+                    Expr::Arrow(arrow) => !lifted.contains(&arrow.span.lo.0),
+                    Expr::Fn(fn_expr) => !lifted.contains(&fn_expr.function.span.lo.0),
+                    Expr::Object(_) => false,
+                    _ => true,
+                };
+                if kept {
+                    reader.walk(prop, scope, ir);
+                    continue;
+                }
+                if let PropName::Computed(key) = &kv.key {
+                    reader.walk(&*key.expr, scope, ir);
+                }
+                if let Expr::Object(nested) = value {
+                    walk_object_except(reader, nested, lifted, scope, ir);
+                }
+            }
+            _ => reader.walk(prop, scope, ir),
+        }
+    }
 }
 
 fn module_decl(item: &ModuleItem) -> Option<&Decl> {
@@ -2158,6 +3033,43 @@ fn module_declarations(
     declared
 }
 
+/// A module-scope binding a scope below declares the name of again
+/// (carrick#3559).
+struct Dropped {
+    /// What a library site reads it as at a use that names no declaration
+    /// below ([`Scope::site_binding`]). `None`: a `const` the module
+    /// publishes, whose importers' uses do not reach a dropped client.
+    site: Option<ClientBinding>,
+    /// An import, not a `const` or a destructured name.
+    import: bool,
+}
+
+/// Record a `const` or destructured name that holds an instance and that a
+/// scope below declares again: for the receiver trace (`file.shadowed_clients`,
+/// read as before) and for library sites (`dropped`, `file.dropped_clients`),
+/// unless the module publishes it (carrick#3559).
+fn record_dropped(
+    dropped: &mut HashMap<String, Dropped>,
+    file: &mut FileIr,
+    name: String,
+    by_name: ClientRef,
+    own: ClientRef,
+    published: bool,
+) {
+    let site = (!published && own.instance.is_some()).then(|| ClientBinding::Module(name.clone()));
+    if site.is_some() {
+        file.dropped_clients.insert(name.clone(), own);
+    }
+    dropped.insert(
+        name.clone(),
+        Dropped {
+            site,
+            import: false,
+        },
+    );
+    file.shadowed_clients.insert(name, by_name);
+}
+
 /// What module scope holds for every function in the file: its constants,
 /// and the bindings that name a library client (carrick#1564).
 #[derive(Default)]
@@ -2194,19 +3106,31 @@ struct ModuleScope {
     /// [`Reader::lazy_clients`]). Read only where a function returns it: no
     /// call is read through the `let`, for any role.
     lazy_clients: HashMap<BindingKey, ClientRef>,
-    /// The module-scope bindings that hold an instance a scope below
-    /// declares the name of again ([`FileIr::shadowed_clients`]).
-    shadowed_clients: HashSet<String>,
-    /// Each module-scope `const` a member call that is no maker's
-    /// initialises, by name, at the call's span (discovery numbering):
-    /// [`HeldInstance::Returned`] (carrick#2474 R2b).
-    returned_consts: HashMap<String, (u32, u32)>,
+    /// Every module-scope binding the by-name tables drop because a scope
+    /// below declares the name again, by name: the `const`s that hold an
+    /// instance ([`FileIr::shadowed_clients`]) and the imports a client may
+    /// be read through (carrick#3559).
+    dropped: HashMap<String, Dropped>,
+    /// Each module-scope `const` a destructuring of a module object literal
+    /// binds ([`destructured_keys`], carrick#3489 W2): a module name whose
+    /// instance [`FileIr::module_instance`] follows.
+    destructured: HashSet<String>,
+    /// Each module-scope `let` or `var` a plain name declares: the instance
+    /// it holds is each value written to it, read through the binding table
+    /// (carrick#3489 W5, carrick#3504 S1).
+    lets: HashSet<BindingKey>,
     /// Import bindings no scope below declares again, other than namespace
     /// imports: each may hold an instance the module it names declares
     /// (carrick#1568).
     imports: HashSet<String>,
-    /// [`BindingUses`] over the whole file.
+    /// [`BindingUses`] over the whole file, by name.
     uses: HashMap<String, BindingUse>,
+    /// The same uses by the binding each identifier names
+    /// ([`BindingUses::bindings`], carrick#3547 S2).
+    binding_uses: HashMap<BindingKey, BindingUse>,
+    /// The uses recorded with no binding of their own, by name
+    /// ([`BindingUses::unbound`]).
+    unbound_uses: HashMap<String, BindingUse>,
     /// Names declared once in the file, by `const <name> = { … }`.
     object_consts: HashSet<String>,
     /// The literal of each module-scope `const` object the file never writes
@@ -2243,13 +3167,32 @@ struct ModuleScope {
 }
 
 impl ModuleScope {
-    /// `client`, contested when the file uses `binding` other than to call
-    /// through it or export it (carrick#1564 re-review, R6).
-    fn with_uses(&self, client: ClientRef, binding: &str) -> ClientRef {
-        match self.uses.get(binding) {
-            Some(used) => client.used_as(used),
-            None => client,
+    /// `client`, contested when the file uses `name` other than to call
+    /// through it or export it (carrick#1564 re-review, R6). Given the
+    /// `binding` that holds it, a message role reads that binding's own
+    /// uses, and an HTTP reading still every use of the name
+    /// ([`ClientRef::used_apart`], carrick#3547 S2).
+    fn with_uses(&self, client: ClientRef, name: &str, binding: Option<&BindingKey>) -> ClientRef {
+        let Some(by_name) = self.uses.get(name) else {
+            return client;
+        };
+        match binding {
+            Some(key) => client.used_apart(by_name, &self.uses_of(key)),
+            None => client.used_as(by_name),
         }
+    }
+
+    /// The uses of the binding `key`, with every use of its name recorded
+    /// with no binding of its own (an alias root), so that one fails closed
+    /// (carrick#3547 S2).
+    fn uses_of(&self, key: &BindingKey) -> BindingUse {
+        binding_uses_of(&self.binding_uses, &self.unbound_uses, key).unwrap_or_default()
+    }
+
+    /// Whether the module exports `name` by name (`export { name }`,
+    /// `export default name`, `module.exports = name`).
+    fn published(&self, name: &str) -> bool {
+        self.uses.get(name).is_some_and(|used| used.exported)
     }
 
     /// Whether the file writes through `name` (`name.key = …`, `delete
@@ -2347,7 +3290,11 @@ impl Builder {
 /// `throw`, blocks and `if` / `else`, and every path through it must end in a
 /// `return` or a `throw`. Any other statement (a loop, a `let`, a call that
 /// may change what a later line reads) states no value, and nor does a body
-/// with no `return`. The caller reads several different returns together
+/// with no `return`. One call statement is let through: a method call on a
+/// body-local `const` (`query.set(k, v)`), when every return reads that
+/// local only after the `?` that starts the query (see [`only_in_query`]). The
+/// query is never part of the route (carrick#1950), so the call changes
+/// nothing the route reads. The caller reads several different returns together
 /// ([`shared_written_tail`]). A local is replaced by its
 /// binding ([`ident_key`]), never by name, and a `const` a block or a branch
 /// declares is read only inside it, so a block that declares the name again
@@ -2364,15 +3311,20 @@ fn returned_values(stmts: &[Stmt]) -> Option<Vec<Expr>> {
         })
     }
 
-    /// Replaces each local `const`'s identifier by its initialiser.
-    struct Inline<'a>(&'a HashMap<BindingKey, Expr>);
+    /// Replaces each local `const`'s identifier by its initialiser, except
+    /// the locals a call statement acted on (`.1`): those stay names until
+    /// the return has been checked.
+    struct Inline<'a>(&'a HashMap<BindingKey, Expr>, &'a HashSet<BindingKey>);
     impl swc_ecma_visit::VisitMut for Inline<'_> {
         fn visit_mut_expr(&mut self, expr: &mut Expr) {
-            if let Expr::Ident(ident) = expr
-                && let Some(init) = self.0.get(&ident_key(ident))
-            {
-                *expr = init.clone();
-                return;
+            if let Expr::Ident(ident) = expr {
+                let key = ident_key(ident);
+                if !self.1.contains(&key)
+                    && let Some(init) = self.0.get(&key)
+                {
+                    *expr = init.clone();
+                    return;
+                }
             }
             swc_ecma_visit::VisitMutWith::visit_mut_children_with(expr, self);
         }
@@ -2381,6 +3333,7 @@ fn returned_values(stmts: &[Stmt]) -> Option<Vec<Expr>> {
     fn walk(
         stmts: &[Stmt],
         locals: &mut HashMap<BindingKey, Expr>,
+        touched: &mut HashSet<BindingKey>,
         returns: &mut Vec<Expr>,
     ) -> Option<()> {
         for stmt in stmts {
@@ -2394,28 +3347,71 @@ fn returned_values(stmts: &[Stmt]) -> Option<Vec<Expr>> {
                         let mut init = (**init).clone();
                         swc_ecma_visit::VisitMutWith::visit_mut_with(
                             &mut init,
-                            &mut Inline(locals),
+                            &mut Inline(locals, touched),
                         );
                         locals.insert(ident_key(&name.id), init);
                     }
                 }
                 Stmt::Return(ReturnStmt { arg: Some(arg), .. }) => {
                     let mut value = (**arg).clone();
-                    swc_ecma_visit::VisitMutWith::visit_mut_with(&mut value, &mut Inline(locals));
+                    swc_ecma_visit::VisitMutWith::visit_mut_with(
+                        &mut value,
+                        &mut Inline(locals, touched),
+                    );
+                    if !touched.is_empty() {
+                        if !only_in_query(&value, touched) {
+                            return None;
+                        }
+                        swc_ecma_visit::VisitMutWith::visit_mut_with(
+                            &mut value,
+                            &mut Inline(locals, &HashSet::new()),
+                        );
+                    }
                     returns.push(value);
                 }
                 Stmt::Throw(_) => {}
+                // `query.set(k, v)` on a body-local `const`: the local may
+                // change, so it is read only where the return puts it after
+                // the `?` (checked at each return).
+                Stmt::Expr(ExprStmt { expr, .. }) => {
+                    let Expr::Call(CallExpr {
+                        callee: Callee::Expr(callee),
+                        ..
+                    }) = &**expr
+                    else {
+                        return None;
+                    };
+                    let Expr::Member(MemberExpr { obj, .. }) =
+                        crate::graphql_document_sites::unwrap_expression(callee)
+                    else {
+                        return None;
+                    };
+                    let Expr::Ident(receiver) = &**obj else {
+                        return None;
+                    };
+                    let key = ident_key(receiver);
+                    if !locals.contains_key(&key) {
+                        return None;
+                    }
+                    touched.insert(key);
+                }
                 // A block's or a branch's `const` is visible only inside it:
                 // each walks its own copy of the locals declared so far.
-                Stmt::Block(block) => walk(&block.stmts, &mut locals.clone(), returns)?,
+                Stmt::Block(block) => walk(&block.stmts, &mut locals.clone(), touched, returns)?,
                 Stmt::If(branch) => {
                     walk(
                         std::slice::from_ref(&branch.cons),
                         &mut locals.clone(),
+                        touched,
                         returns,
                     )?;
                     if let Some(alt) = &branch.alt {
-                        walk(std::slice::from_ref(alt), &mut locals.clone(), returns)?;
+                        walk(
+                            std::slice::from_ref(alt),
+                            &mut locals.clone(),
+                            touched,
+                            returns,
+                        )?;
                     }
                 }
                 _ => return None,
@@ -2428,7 +3424,12 @@ fn returned_values(stmts: &[Stmt]) -> Option<Vec<Expr>> {
         return None;
     }
     let mut returns = Vec::new();
-    walk(stmts, &mut HashMap::new(), &mut returns)?;
+    walk(
+        stmts,
+        &mut HashMap::new(),
+        &mut HashSet::new(),
+        &mut returns,
+    )?;
     let mut distinct: Vec<Expr> = Vec::new();
     for value in returns {
         if !distinct
@@ -2439,6 +3440,51 @@ fn returned_values(stmts: &[Stmt]) -> Option<Vec<Expr>> {
         }
     }
     (!distinct.is_empty()).then_some(distinct)
+}
+
+/// Whether every mention of a local in `touched` in a returned value sits
+/// after a literal `?`: in a template after a quasi that holds one, or in a
+/// `+` chain after a string that does. Anything else (the local in the path,
+/// or a shape this does not read) is `false`, so the builder stands down.
+fn only_in_query(value: &Expr, touched: &HashSet<BindingKey>) -> bool {
+    struct Mentions<'a>(&'a HashSet<BindingKey>, bool);
+    impl swc_ecma_visit::Visit for Mentions<'_> {
+        fn visit_ident(&mut self, ident: &Ident) {
+            self.1 |= self.0.contains(&ident_key(ident));
+        }
+    }
+    fn mentions(expr: &Expr, touched: &HashSet<BindingKey>) -> bool {
+        let mut found = Mentions(touched, false);
+        swc_ecma_visit::VisitWith::visit_with(expr, &mut found);
+        found.1
+    }
+    fn clean(expr: &Expr, touched: &HashSet<BindingKey>, in_query: &mut bool) -> bool {
+        match crate::graphql_document_sites::unwrap_expression(expr) {
+            Expr::Lit(Lit::Str(text)) => {
+                *in_query |= text.value.to_string_lossy().contains('?');
+                true
+            }
+            Expr::Tpl(template) => {
+                for (index, quasi) in template.quasis.iter().enumerate() {
+                    *in_query |= quasi.raw.contains('?');
+                    if let Some(part) = template.exprs.get(index)
+                        && !clean(part, touched, in_query)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            Expr::Bin(BinExpr {
+                op: BinaryOp::Add,
+                left,
+                right,
+                ..
+            }) => clean(left, touched, in_query) && clean(right, touched, in_query),
+            other => *in_query || !mentions(other, touched),
+        }
+    }
+    clean(value, touched, &mut false)
 }
 
 /// The written path every value ends in, when what comes before it is only
@@ -2496,7 +3542,8 @@ fn held_by(values: &[Value]) -> Option<Held> {
     let linked = |value: &Value| {
         matches!(value, Value::Str(pieces) if pieces
             .iter()
-            .any(|piece| matches!(piece, Piece::Opaque { link: Some(_), .. })))
+            .any(|piece| piece.through().is_none()
+                && matches!(piece, Piece::Opaque { link: Some(_), .. })))
     };
     if !values.iter().any(linked)
         && let Some(tail) = shared_written_tail(values)
@@ -2535,6 +3582,66 @@ fn writes_a_path_segment(value: &Value) -> bool {
         }
     }
     false
+}
+
+/// A builder's returns that are each the caller's own parameter `index`,
+/// whole (`init ?? {}`) or spread first into an object (`{ ...init, keepalive:
+/// true }`, [`ObjValue::under_param`] with nothing written before it): the
+/// caller's options, with each key any return writes after the spread
+/// unread. Such a key is held before the spread, as an unknown, and
+/// unsettled, so the option-key readers (a decided site's method and payload
+/// slot, [`Effect::read_key`]) refuse it, and every other key is
+/// the one the caller's caller writes (carrick#1561 C11). `None`
+/// where the returns are all one value (that value is the answer), and
+/// unless at least one return spreads the parameter and every return is one
+/// of those two forms of the same parameter.
+fn passed_options(values: &[Value]) -> Option<Value> {
+    if values.iter().all(|value| *value == values[0]) {
+        return None;
+    }
+    let mut index: Option<usize> = None;
+    let mut written: BTreeSet<String> = BTreeSet::new();
+    let mut spread = false;
+    for value in values {
+        let position = match value {
+            Value::Str(pieces) => match pieces.as_slice() {
+                [Piece::Param(position, _)] => *position,
+                _ => return None,
+            },
+            Value::Obj(object) => match &object.under_param {
+                Some((position, before))
+                    if before.is_empty()
+                        && object.under_rest.is_none()
+                        && object.functions.is_empty() =>
+                {
+                    spread = true;
+                    written.extend(object.fields.keys().cloned());
+                    written.extend(object.unsettled.iter().cloned());
+                    *position
+                }
+                _ => return None,
+            },
+            Value::Callback(_) => return None,
+        };
+        if index.is_some_and(|index| index != position) {
+            return None;
+        }
+        index = Some(position);
+    }
+    let index = index.filter(|_| spread)?;
+    let before = written
+        .iter()
+        .map(|key| (key.clone(), Value::Str(vec![Piece::Unknown])))
+        .collect();
+    Some(Value::Obj(ObjValue {
+        fields: BTreeMap::new(),
+        open: true,
+        under_param: Some((index, before)),
+        under_rest: None,
+        unsettled: written,
+        functions: BTreeSet::new(),
+        wide: true,
+    }))
 }
 
 /// A value that is one of `values`: a builder's returns, a conditional's
@@ -2814,11 +3921,49 @@ impl BindingUse {
 /// Every binding's uses over a subtree ([`BindingUse`]). Calls through a
 /// binding (`api.get(…)`, `api(…)`) and `export default api` record nothing;
 /// a bare reassignment is left to the declaration rules.
+///
+/// Every use is recorded by name in [`Self::uses`], and beside it by the
+/// binding its identifier names in [`Self::bindings`], or in
+/// [`Self::unbound`] when it names none (carrick#3547 S2), as
+/// [`crate::binding_scope::Declarations`] keeps names and bindings.
 #[derive(Default)]
 struct BindingUses {
     uses: HashMap<String, BindingUse>,
+    /// The same uses by the binding each identifier names. A file parsed
+    /// without the resolver gives every binding of a name one key, which
+    /// is the name's uses.
+    bindings: HashMap<BindingKey, BindingUse>,
+    /// The uses with no binding of their own: a field of `this` and the
+    /// root of an `import alias = root.a.b`. Every binding of the name
+    /// reads them ([`ModuleScope::uses_of`]).
+    unbound: HashMap<String, BindingUse>,
     /// `import alias = root.a.b` declarations, settled after the walk.
     aliases: Vec<EntityAlias>,
+}
+
+/// The key a use is recorded under ([`binding_key`]): the name, and the
+/// binding an identifier names. A field of `this` names none.
+struct UseKey {
+    name: String,
+    binding: Option<BindingKey>,
+}
+
+impl UseKey {
+    /// The binding `ident` names.
+    fn of(ident: &Ident) -> Self {
+        Self {
+            name: ident.sym.to_string(),
+            binding: Some(ident_key(ident)),
+        }
+    }
+
+    /// `name`, with no binding of its own.
+    fn unbound(name: String) -> Self {
+        Self {
+            name,
+            binding: None,
+        }
+    }
 }
 
 /// `import alias = root.a.b` (`export import` when `exported`).
@@ -2831,12 +3976,24 @@ struct EntityAlias {
 }
 
 impl BindingUses {
-    fn mark(&mut self, key: String, record: impl FnOnce(&mut BindingUse)) {
-        record(self.uses.entry(key).or_default());
+    /// Records one use under `key`'s name and under its binding, or with
+    /// no binding. [`BindingUse::merge`] adds every field `record` sets.
+    fn mark(&mut self, key: UseKey, record: impl FnOnce(&mut BindingUse)) {
+        let mut used = BindingUse::default();
+        record(&mut used);
+        match key.binding {
+            Some(binding) => self.bindings.entry(binding).or_default().merge(&used),
+            None => self
+                .unbound
+                .entry(key.name.clone())
+                .or_default()
+                .merge(&used),
+        }
+        self.uses.entry(key.name).or_default().merge(&used);
     }
 
     /// `key` is used as a value, at `at`.
-    fn mark_other(&mut self, key: String, at: u32) {
+    fn mark_other(&mut self, key: UseKey, at: u32) {
         self.mark(key, |used| {
             used.other = true;
             used.other_at.insert(at);
@@ -2958,14 +4115,15 @@ impl BindingUses {
     }
 
     /// `new Client(…)`, `new lib.Worker(…)`, `new lib.a.Worker(…)`: the
-    /// binding is constructed (carrick#1661). Any other callee is read as
-    /// before.
-    fn constructed(&mut self, callee: &Expr) {
+    /// binding is constructed (carrick#1661), or, in the decorate `form`,
+    /// called as a decorator (`@lib.on(…)`, carrick#3043). Any other callee
+    /// is read as before.
+    fn constructed(&mut self, callee: &Expr, form: MakerForm) {
         let callee = crate::graphql_document_sites::unwrap_expression(callee);
         if let Some(key) = binding_key(callee) {
             self.mark(key, |used| {
                 used.library_calls.insert(MemberUse {
-                    form: MakerForm::New,
+                    form,
                     path: Vec::new(),
                     member: None,
                 });
@@ -2982,7 +4140,7 @@ impl BindingUses {
             if let Some((key, path)) = held {
                 self.mark(key, |used| {
                     used.library_calls.insert(MemberUse {
-                        form: MakerForm::New,
+                        form,
                         path,
                         member: Some(name.sym.to_string()),
                     });
@@ -2996,7 +4154,7 @@ impl BindingUses {
 
 /// The binding a member chain is read off, through any hops, plain,
 /// computed or optional.
-fn chain_root(expr: &Expr) -> Option<String> {
+fn chain_root(expr: &Expr) -> Option<UseKey> {
     let mut at = crate::graphql_document_sites::unwrap_expression(expr);
     loop {
         if let Some(key) = binding_key(at) {
@@ -3008,7 +4166,7 @@ fn chain_root(expr: &Expr) -> Option<String> {
 
 /// `root.a.b`, with every hop a plain name and `root` a binding
 /// ([`binding_key`]): the root's key and the hops in order.
-fn member_path(expr: &Expr) -> Option<(String, Vec<String>)> {
+fn member_path(expr: &Expr) -> Option<(UseKey, Vec<String>)> {
     let mut path: Vec<String> = Vec::new();
     let mut at = crate::graphql_document_sites::unwrap_expression(expr);
     loop {
@@ -3084,8 +4242,24 @@ impl Visit for BindingUses {
     }
 
     fn visit_new_expr(&mut self, new: &NewExpr) {
-        self.constructed(&new.callee);
+        self.constructed(&new.callee, MakerForm::New);
         new.args.visit_with(self);
+    }
+
+    /// `@m(…)`: the binding called is used as a decorator (carrick#3043),
+    /// which the caller classifies as it does a construction.
+    fn visit_decorator(&mut self, decorator: &Decorator) {
+        match crate::graphql_document_sites::unwrap_expression(&decorator.expr) {
+            Expr::Call(CallExpr {
+                callee: Callee::Expr(callee),
+                args,
+                ..
+            }) => {
+                self.constructed(callee, MakerForm::Decorate);
+                args.visit_with(self);
+            }
+            _ => decorator.visit_children_with(self),
+        }
     }
 
     fn visit_opt_chain_expr(&mut self, chain: &OptChainExpr) {
@@ -3217,7 +4391,7 @@ impl Visit for BindingUses {
                 && !named.is_type_only
                 && let ModuleExportName::Ident(ident) = &named.orig
             {
-                self.mark(ident.sym.to_string(), |used| used.exported = true);
+                self.mark(UseKey::of(ident), |used| used.exported = true);
             }
         }
     }
@@ -3253,7 +4427,7 @@ impl Visit for BindingUses {
 
     fn visit_prop(&mut self, prop: &Prop) {
         if let Prop::Shorthand(ident) = prop {
-            self.mark_other(ident.sym.to_string(), ident.span.lo.0);
+            self.mark_other(UseKey::of(ident), ident.span.lo.0);
             return;
         }
         prop.visit_children_with(self);
@@ -3329,7 +4503,9 @@ impl BindingUses {
                 settled.insert(index);
                 let root = self.aliases[index].root.clone();
                 let at = self.aliases[index].at;
-                self.mark_other(root, at);
+                // The root is a name the declaration's entity names, with
+                // no binding read here: every binding of it is contested.
+                self.mark_other(UseKey::unbound(root), at);
             }
         }
     }
@@ -3404,13 +4580,16 @@ impl BindingUses {
     }
 }
 
-/// The key a binding is tracked by: an identifier's name, or `this.<field>`.
-fn binding_key(expr: &Expr) -> Option<String> {
+/// The key a binding is tracked by: an identifier's name and binding, or
+/// `this.<field>`, which names no binding.
+fn binding_key(expr: &Expr) -> Option<UseKey> {
     match expr {
-        Expr::Ident(ident) => Some(ident.sym.to_string()),
+        Expr::Ident(ident) => Some(UseKey::of(ident)),
         Expr::Member(member) if matches!(&*member.obj, Expr::This(_)) => match &member.prop {
-            MemberProp::Ident(ident) => Some(format!("this.{}", ident.sym)),
-            MemberProp::PrivateName(private) => Some(format!("this.#{}", private.name)),
+            MemberProp::Ident(ident) => Some(UseKey::unbound(format!("this.{}", ident.sym))),
+            MemberProp::PrivateName(private) => {
+                Some(UseKey::unbound(format!("this.#{}", private.name)))
+            }
             MemberProp::Computed(_) => None,
         },
         _ => None,
@@ -3735,6 +4914,27 @@ struct Captured {
     held: HashMap<BindingKey, Vec<ValueAt>>,
 }
 
+/// The uses of the binding `key` with every use of its name recorded with no
+/// binding of its own merged in (carrick#3547 S2); `None` when neither holds
+/// one.
+fn binding_uses_of(
+    bindings: &HashMap<BindingKey, BindingUse>,
+    unbound: &HashMap<String, BindingUse>,
+    key: &BindingKey,
+) -> Option<BindingUse> {
+    let own = bindings.get(key);
+    let shared = unbound.get(&key.0);
+    match (own, shared) {
+        (None, None) => None,
+        (Some(own), None) => Some(own.clone()),
+        (own, Some(shared)) => {
+            let mut used = own.cloned().unwrap_or_default();
+            used.merge(shared);
+            Some(used)
+        }
+    }
+}
+
 /// One module-scope binding an import introduces.
 #[derive(Debug, Clone)]
 struct ImportBinding {
@@ -3748,6 +4948,8 @@ struct ImportBinding {
     /// its uses count against what it was bound to, and no call through it is
     /// read as that (carrick#1568).
     reassignable: bool,
+    /// The binding the local identifier names ([`ident_key`]).
+    key: BindingKey,
 }
 
 /// Every module-scope binding an import introduces, with the export it names:
@@ -3763,14 +4965,15 @@ fn import_bindings(module: &Module) -> (HashMap<String, ImportBinding>, HashSet<
     let mut bindings = HashMap::new();
     let mut require_calls = HashSet::new();
     let mut add =
-        |local: String, specifier: String, export: String, namespace: bool, reassignable: bool| {
+        |local: &Ident, specifier: String, export: String, namespace: bool, reassignable: bool| {
             bindings.insert(
-                local,
+                local.sym.to_string(),
                 ImportBinding {
                     specifier,
                     export,
                     namespace,
                     reassignable,
+                    key: ident_key(local),
                 },
             );
         };
@@ -3782,7 +4985,7 @@ fn import_bindings(module: &Module) -> (HashMap<String, ImportBinding>, HashSet<
                     match import_specifier {
                         ImportSpecifier::Default(default) => {
                             add(
-                                default.local.sym.to_string(),
+                                &default.local,
                                 specifier.clone(),
                                 DEFAULT_EXPORT.to_string(),
                                 false,
@@ -3797,17 +5000,11 @@ fn import_bindings(module: &Module) -> (HashMap<String, ImportBinding>, HashSet<
                                 }
                                 None => named.local.sym.to_string(),
                             };
-                            add(
-                                named.local.sym.to_string(),
-                                specifier.clone(),
-                                export,
-                                false,
-                                false,
-                            );
+                            add(&named.local, specifier.clone(), export, false, false);
                         }
                         ImportSpecifier::Namespace(namespace) => {
                             add(
-                                namespace.local.sym.to_string(),
+                                &namespace.local,
                                 specifier.clone(),
                                 DEFAULT_EXPORT.to_string(),
                                 true,
@@ -3821,7 +5018,7 @@ fn import_bindings(module: &Module) -> (HashMap<String, ImportBinding>, HashSet<
             ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(decl)) if !decl.is_type_only => {
                 if let TsModuleRef::TsExternalModuleRef(external) = &decl.module_ref {
                     add(
-                        decl.id.sym.to_string(),
+                        &decl.id,
                         external.expr.value.to_string_lossy().into_owned(),
                         DEFAULT_EXPORT.to_string(),
                         false,
@@ -3845,7 +5042,7 @@ fn import_bindings(module: &Module) -> (HashMap<String, ImportBinding>, HashSet<
                     {
                         require_calls.insert(member.obj.span().lo.0);
                         add(
-                            local.id.sym.to_string(),
+                            &local.id,
                             specifier,
                             property.sym.to_string(),
                             false,
@@ -3863,7 +5060,7 @@ fn import_bindings(module: &Module) -> (HashMap<String, ImportBinding>, HashSet<
                             SymbolKind::Named | SymbolKind::Default => bound.imported,
                         };
                         add(
-                            bound.local.id.sym.to_string(),
+                            &bound.local.id,
                             specifier.clone(),
                             export,
                             false,
@@ -4160,6 +5357,15 @@ fn redeclared_names(module: &Module) -> Declarations {
     names
 }
 
+/// What a body says of its names ([`Scope::body_names`]).
+#[derive(Debug, Clone, Default)]
+struct BodyNames {
+    /// Declared once ([`Reassigned::declared_once`]).
+    once: HashSet<String>,
+    /// Assigned again anywhere in the body.
+    written: HashSet<String>,
+}
+
 /// What an expression can read: the function's parameters and constants, the
 /// enclosing class's fields, and the module's constants, each by the binding
 /// an identifier resolves to (carrick#1648).
@@ -4173,6 +5379,18 @@ struct Scope<'a> {
     /// nested pattern: each may hold something other than what the caller
     /// wrote under that key.
     keyed: HashMap<BindingKey, (usize, String)>,
+    /// Each binding that holds one key of an object parameter or, where the
+    /// caller's object leaves it out, the key's default (`{ version = 'v1' }`,
+    /// `const { version = 'v1' } = options || {}`, carrick#3608), with the
+    /// parameter's position and the key: read as that key by the values a
+    /// request is composed of, and the default by the caller walk from
+    /// [`FnIr::param_default_texts`]. Kept apart from `keyed`, whose
+    /// readers (the guards) compare what the caller wrote under the key.
+    defaulted: HashMap<BindingKey, (usize, String)>,
+    /// The default each of [`Self::defaulted`] is given, as written, by the
+    /// parameter's position and the key: what a request reads where the
+    /// caller's object leaves the key out ([`FnIr::key_defaults`]).
+    key_defaults: HashMap<(usize, String), Expr>,
     /// Each parameter, or key of an object parameter, the function gives a
     /// default (`prefix = '/api'`, `{ prefix = '/api' } = {}`): the
     /// parameter's position, the key (`None`: the parameter itself) and the
@@ -4191,6 +5409,13 @@ struct Scope<'a> {
     /// assigns again, nor one whose name the file writes through, nor one the
     /// function hands to `Object.assign` as its target (carrick#2674).
     key_objects: HashSet<BindingKey>,
+    /// A builder's parameters the call hands one of the caller's
+    /// [`Self::key_objects`] whole (`withDefaults(init)`), by the caller's
+    /// position ([`Reader::builder_call`]): a spread of one in the builder's
+    /// return is a spread of the caller's parameter ([`Reader::own_param`]),
+    /// so the keys the caller's caller writes there stay read. Empty in
+    /// every scope but a builder's.
+    passed_params: HashMap<BindingKey, usize>,
     /// [`Captured::objects`]: an enclosing function's parameter whose keys
     /// this body reads (`props.endpoint` in a closure), read as
     /// [`Piece::Outer`] keys (carrick#1949).
@@ -4209,9 +5434,6 @@ struct Scope<'a> {
     /// [`Reader::let_makers`]). Read only where they are returned: no call
     /// is read through one, for any role.
     let_makers: HashMap<BindingKey, Vec<ClientRef>>,
-    /// Locals set once to a call's value or to the body its response parses
-    /// into ([`body_source`], carrick#1601).
-    bodies: HashMap<BindingKey, BodySource>,
     /// Parameters, the enclosing function's included, that hold the
     /// platform's `fetch` unless a caller hands another (`fetchImpl =
     /// fetch`, `{ fetchImpl = fetch } = {}`), and that the body never
@@ -4225,6 +5447,10 @@ struct Scope<'a> {
     /// of the conditionals it holds (carrick#2050): only a local whose
     /// initialiser holds one is here.
     alts: HashMap<BindingKey, Alternatives>,
+    /// Each `let` the body declares at its top level and writes again, with
+    /// the ways the value resolver's flow says reach each of its reads
+    /// (carrick#3679 S8): what [`Reader::alternatives`] reads it as.
+    written_locals: HashMap<BindingKey, alternatives::WrittenLocal>,
     /// The names the function assigns again, anywhere in it: a test that
     /// reads one is not the same test twice (carrick#2051).
     reassigned: HashSet<String>,
@@ -4235,12 +5461,13 @@ struct Scope<'a> {
     /// What each key of a destructured parameter, and each local the body
     /// declares once and never assigns again, may hold, the enclosing
     /// functions' included (carrick#2432). Read by discovery's value walk
-    /// alone ([`values::ValueAt`]).
+    /// alone ([`resolve::ValueAt`]).
     held: HashMap<BindingKey, Vec<ValueAt>>,
-    /// The functions the body declares once and never assigns again, by where
-    /// each node starts, for what a `return` of the name hands back
-    /// (carrick#2432 slice A2).
-    declared_fns: HashMap<BindingKey, u32>,
+    /// The names the body declares once, and those it assigns again, for the
+    /// call walker's block declarators (carrick#3794): the same rule
+    /// [`Reader::body`] reads its own top-level locals by. `None` at module
+    /// scope, whose bindings the write census keys by binding.
+    body_names: Option<BodyNames>,
     /// The names the function writes a member of (`url.pathname = …`),
     /// anywhere in it: a guard reads no such binding as what it was declared
     /// with (carrick#2386). The send side never reads it.
@@ -4250,27 +5477,36 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
+    /// Where the class this scope is a member of starts: what
+    /// `this.<field>` is read by ([`ValueAt::Field`]).
+    fn class(&self) -> Option<u32> {
+        self.fields.map(|fields| fields.class)
+    }
+
     fn module(module: &'a ModuleScope) -> Self {
         Self {
             params: Vec::new(),
             keyed: HashMap::new(),
+            defaulted: HashMap::new(),
+            key_defaults: HashMap::new(),
             defaults: HashMap::new(),
             rest_of: HashMap::new(),
             key_objects: HashSet::new(),
+            passed_params: HashMap::new(),
             outer_objects: HashMap::new(),
             locals: HashMap::new(),
             texts: HashMap::new(),
             local_receivers: HashMap::new(),
             let_makers: HashMap::new(),
-            bodies: HashMap::new(),
             fetches: HashSet::new(),
             param_verbs: HashMap::new(),
             alts: HashMap::new(),
+            written_locals: HashMap::new(),
             reassigned: HashSet::new(),
             written_through: HashSet::new(),
             subjects: HashMap::new(),
             held: HashMap::new(),
-            declared_fns: HashMap::new(),
+            body_names: None,
             fields: None,
             module,
         }
@@ -4350,6 +5586,15 @@ impl<'a> Scope<'a> {
                         self.keyed.insert(binding, (index, key));
                     }
                 }
+                // `{ version = 'v1' }`: the caller's key, or the default
+                // (`ParamValues::default_texts` holds its text).
+                for (binding, key, default) in defaulted_names(object) {
+                    if settled(&binding) {
+                        self.key_defaults
+                            .insert((index, key.clone()), default.clone());
+                        self.defaulted.insert(binding, (index, key));
+                    }
+                }
                 for prop in &object.props {
                     if let ObjectPatProp::Assign(assign) = prop
                         && let Some(default) = &assign.value
@@ -4416,6 +5661,31 @@ impl<'a> Scope<'a> {
                 }),
         }
     }
+
+    /// [`call_binding`](Self::call_binding) for a library site, which also
+    /// reads a module binding that table dropped because a scope below
+    /// declares its name again (carrick#3559). A use that names a binding a
+    /// scope below declares is that binding's, so it reads nothing: the
+    /// count is the rule the `fetch` check uses, and without the resolver
+    /// every key is `(name, empty)`, so the count is not zero and the name
+    /// stays dropped. Separate from `call_binding` because that feeds the
+    /// old path's request summaries, which stay as they are.
+    fn site_binding(&self, ident: &Ident) -> Option<ClientBinding> {
+        self.call_binding(ident).or_else(|| {
+            if self.param_index(ident).is_some() {
+                return None;
+            }
+            let key = ident_key(ident);
+            if self.local_receivers.contains_key(&key) || self.locals.contains_key(&key) {
+                return None;
+            }
+            let dropped = self.module.dropped.get(ident.sym.as_ref())?;
+            if self.module.declared_below.binding_count(&key) != 0 {
+                return None;
+            }
+            dropped.site.clone()
+        })
+    }
 }
 
 struct Reader<'a> {
@@ -4423,45 +5693,72 @@ struct Reader<'a> {
     /// How many builder calls deep [`Reader::eval`] is reading
     /// (carrick#1562): a builder that calls itself stops at the cap.
     builder_depth: std::cell::Cell<usize>,
+    /// How many builder calls the top-level call being read has entered so
+    /// far, or `None` while none is open (carrick#3766).
+    fuel: std::cell::Cell<Option<usize>>,
+    /// The most entries any top-level builder call of this file has taken.
+    fuel_max: std::cell::Cell<usize>,
+    /// How many entries one top-level builder call may take
+    /// ([`BUILDER_FUEL`], or less in a test).
+    fuel_limit: usize,
+    /// Set when an entry was refused for want of fuel, until the top-level
+    /// call that spent it returns.
+    fuel_out: std::cell::Cell<bool>,
+    /// The builders whose top-level call ran out of fuel: each reads as
+    /// refused, whole, wherever it is called from. Keyed like
+    /// [`ModuleScope::builders`], so the answer depends on the builder and
+    /// never on which one the walk reached first.
+    over_budget: std::cell::RefCell<HashSet<(BindingKey, Vec<String>)>>,
+    /// The object literals some function of the module returns, by span
+    /// ([`crate::return_flow::returned_objects`], carrick#3470).
+    returned_objects: HashSet<(u32, u32)>,
+    /// What each function of the module returns, by the span `(lo, hi)` of
+    /// its node ([`crate::return_flow::return_reads`], carrick#3823,
+    /// carrick#4513 P2).
+    return_reads: HashMap<(u32, u32), crate::return_flow::ReturnRead>,
+    /// The calls whose value each function of the module may hand back, by
+    /// the span `(lo, hi)` of its node ([`crate::return_flow::held_returns`],
+    /// carrick#4270).
+    held_returns: HashMap<(u32, u32), crate::return_flow::HeldReturn>,
+    /// While above 0, [`Reader::eval`] keeps the pieces it reads each
+    /// expression as in [`Self::arg_pieces`] ([`Reader::recording`]).
+    recording_depth: std::cell::Cell<usize>,
+    /// What [`FileIr::arg_pieces`] keeps, gathered as the file is read.
+    arg_pieces: std::cell::RefCell<HashMap<(u32, u32), Vec<Piece>>>,
+    /// Each function-local binding the scope holds ([`Scope::held`]), by
+    /// its initialiser's span ([`FileIr::held_inits`], carrick#3538 M1).
+    held_inits: std::cell::RefCell<HashMap<(u32, u32), HeldInit>>,
+    /// Each declarator a nested block writes ([`FileIr::block_bindings`],
+    /// carrick#3794).
+    block_bindings: std::cell::RefCell<HashMap<(u32, String), BlockBinding>>,
+    /// What each function returns, by where its node starts
+    /// ([`FileIr::block_returns`], carrick#3794).
+    function_returns: std::cell::RefCell<HashMap<u32, Vec<ValueAt>>>,
+    /// The first guard read at each comparison, by its site `(lo, hi)`, as
+    /// the walk records it ([`FnIr::guards`]): what a test on a written
+    /// local's way reads as at a send further down ([`Reader::way_guard`],
+    /// carrick#3679).
+    way_tests: std::cell::RefCell<HashMap<(u32, u32), GuardIr>>,
+}
+
+/// The binding a function-local value is held in, for the procedures walk
+/// (carrick#3538 M1): the name, and whether it is a `const` (one that is
+/// not is never named a router's key path from).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldInit {
+    name: String,
+    constant: bool,
+}
+
+/// A declarator no binding table row holds (carrick#3794): what its
+/// initialiser may hold and whether it is a `const`.
+#[derive(Debug, Clone)]
+struct BlockBinding {
+    init: Vec<ValueAt>,
+    constant: bool,
 }
 
 impl Reader<'_> {
-    /// The instance `expr` holds where it is written (carrick#2474 R2a): a
-    /// name the scope holds an instance in, a maker or own factory call
-    /// ([`Reader::written_instance`]), or a name an import binds, whose
-    /// declaration the compiler names. A parameter is the walk's to fill,
-    /// and anything else holds nothing the syntax names.
-    fn held(&self, expr: &Expr, scope: &Scope<'_>) -> Option<HeldInstance> {
-        match unwrap_value(expr) {
-            Expr::Ident(ident) => {
-                if scope.param_index(ident).is_some() {
-                    return None;
-                }
-                if let Some(client) = scope.receiver(ident)
-                    && client.instance.is_some()
-                {
-                    return Some(HeldInstance::Client(Box::new(client.clone())));
-                }
-                let key = ident_key(ident);
-                let name = ident.sym.as_ref();
-                if scope.locals.contains_key(&key) || scope.local_receivers.contains_key(&key) {
-                    return None;
-                }
-                if let Some((lo, hi)) = scope.module.returned_consts.get(name) {
-                    return Some(HeldInstance::Returned(*lo, *hi));
-                }
-                (scope.module.imports.contains(name)
-                    || scope.module.shadowed_clients.contains(name))
-                .then_some(HeldInstance::Imported(ident.span.lo.0, ident.span.hi.0))
-            }
-            call @ (Expr::Call(_) | Expr::New(_)) => self
-                .written_instance(call, scope)
-                .map(|client| HeldInstance::Client(Box::new(client)))
-                .or_else(|| returned_call(call)),
-            _ => None,
-        }
-    }
-
     /// Every way `expr` reads, one list of pieces each, where it holds a
     /// default or a conditional (carrick#2635); empty where it reads one
     /// way. `eval` reads the same expressions as one opaque value, which
@@ -4476,7 +5773,16 @@ impl Reader<'_> {
             _ => false,
         };
         if !branching {
-            return Vec::new();
+            // A conditional reached through a local or joined with text
+            // (`apiPrefix + "/x"`, `apiPrefix = base ? … : "/api"`): each
+            // reading the send side reads it as (carrick#2386).
+            return self
+                .alternatives(expr, scope)
+                .map(|alts| alts.chosen_texts())
+                .unwrap_or_default()
+                .into_iter()
+                .map(Way::stated)
+                .collect();
         }
         let ways = self.ways(expr, scope);
         if ways.len() > 1 { ways } else { Vec::new() }
@@ -4539,7 +5845,12 @@ impl Reader<'_> {
         let receiver_value = object
             .filter(|object| matches!(unwrap_value(object), Expr::Ident(_) | Expr::Member(_)))
             .map(|object| self.eval(unwrap_value(object), scope));
-        let receiver_held = object.and_then(|object| self.held(object, scope));
+        let bound = guards::Bound::default();
+        let receiver = object
+            .map(|object| self.value_of(object, scope, &bound))
+            .unwrap_or_default();
+        // Each argument is lowered on its own: one after a spread is still
+        // the one written there (`app.use(...middleware, router)`).
         let args = args
             .iter()
             .map(|arg| {
@@ -4547,31 +5858,11 @@ impl Reader<'_> {
                     return ArgHeld::default();
                 }
                 let span = unwrap_value(&arg.expr).span();
-                let keys = match unwrap_value(&arg.expr) {
-                    Expr::Object(object) => object
-                        .props
-                        .iter()
-                        .filter_map(|prop| match prop {
-                            PropOrSpread::Prop(prop) => match &**prop {
-                                Prop::Shorthand(ident) => {
-                                    let held = self.held(&Expr::Ident(ident.clone()), scope)?;
-                                    Some((ident.sym.to_string(), held))
-                                }
-                                Prop::KeyValue(entry) => {
-                                    let name = match &entry.key {
-                                        PropName::Ident(name) => name.sym.to_string(),
-                                        PropName::Str(text) => {
-                                            text.value.to_string_lossy().into_owned()
-                                        }
-                                        _ => return None,
-                                    };
-                                    Some((name, self.held(&entry.value, scope)?))
-                                }
-                                _ => None,
-                            },
-                            PropOrSpread::Spread(_) => None,
-                        })
-                        .collect(),
+                let whole = self.value_of(&arg.expr, scope, &bound);
+                // An object literal's plain keys (`{ app }`), as its
+                // lowering states them.
+                let keys = match whole.as_slice() {
+                    [ValueAt::Object { fields, .. }] => fields.clone(),
                     _ => BTreeMap::new(),
                 };
                 let alts = match unwrap_value(&arg.expr) {
@@ -4611,7 +5902,7 @@ impl Reader<'_> {
                     },
                 };
                 ArgHeld {
-                    whole: self.held(&arg.expr, scope),
+                    whole,
                     keys,
                     span: Some((span.lo.0, span.hi.0)),
                     alts,
@@ -4620,8 +5911,9 @@ impl Reader<'_> {
             .collect();
         InstanceIr {
             receiver_value,
-            receiver_held,
+            receiver,
             args,
+            folds: Vec::new(),
         }
     }
 
@@ -4629,6 +5921,34 @@ impl Reader<'_> {
         self.source_map
             .span_to_snippet(span)
             .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    }
+
+    /// The text of the `new` expression `expr` is, when it is one: the text
+    /// the reading of an unread construction stops at ([`Self::new_url`]),
+    /// which a binding holding it keeps ([`bound`]).
+    fn construction_text(&self, expr: &Expr) -> Option<String> {
+        match crate::graphql_document_sites::unwrap_expression(expr) {
+            Expr::New(new) => Some(self.text(new.span)),
+            _ => None,
+        }
+    }
+
+    /// What the function whose node is `span` returns
+    /// ([`Reader::return_reads`]).
+    fn return_read(&self, span: Span) -> crate::return_flow::ReturnRead {
+        self.return_reads
+            .get(&(span.lo.0, span.hi.0))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The calls whose value the function whose node is `span` may hand back
+    /// ([`Reader::held_returns`]).
+    fn held_return(&self, span: Span) -> crate::return_flow::HeldReturn {
+        self.held_returns
+            .get(&(span.lo.0, span.hi.0))
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -4641,6 +5961,52 @@ impl Reader<'_> {
             span_start: local + SWC_SPAN_BASE,
             span_end: local_hi + SWC_SPAN_BASE,
             line: self.source_map.lookup_char_pos(span.lo).line as u32,
+        }
+    }
+
+    /// The library sites a method's decorators write (carrick#3043): each
+    /// decorator that calls an export (`@OnMessage("x")`) is a site of it in
+    /// the decorate form, read in the module's scope, where a decorator is
+    /// evaluated, and placed at the method's name, `name`, as a route
+    /// decorator's row is. The method is the decorated handler, so the
+    /// site is the method's own. `decorated` is the method's name when its
+    /// key is an identifier or a string literal: what a decorator that names
+    /// nothing leaves the method to name (SB1).
+    fn decorator_sites(
+        &self,
+        decorators: &[Decorator],
+        name: Span,
+        decorated: Option<&str>,
+        module: &ModuleScope,
+        ir: &mut FnIr,
+    ) {
+        let scope = Scope::module(module);
+        for decorator in decorators {
+            let Expr::Call(call) =
+                crate::graphql_document_sites::unwrap_expression(&decorator.expr)
+            else {
+                continue;
+            };
+            let Callee::Expr(callee) = &call.callee else {
+                continue;
+            };
+            if let Some(mut site) =
+                self.library_site(call.span, MakerForm::Decorate, callee, &call.args, &scope)
+            {
+                site.op_line = self.line(name);
+                site.decorated = decorated.map(str::to_string);
+                ir.library.push(site);
+            } else if let Expr::Ident(factory) =
+                crate::graphql_document_sites::unwrap_expression(callee)
+            {
+                // No export answers to the name: it may be a function of
+                // the service that composes one ([`own_decorators`]).
+                ir.own_decorators.push(own_decorators::OwnDecorator {
+                    callee: factory.sym.to_string(),
+                    call: self.site(call.span),
+                    line: self.line(name),
+                });
+            }
         }
     }
 
@@ -4684,6 +6050,9 @@ impl Reader<'_> {
         // (carrick#1665): the initialisers' and the constructor's here, each
         // member's as it is read.
         let mut field_writes = self.initialiser_and_constructor_writes(class, &fields, module);
+        // Every value written to a field of an instance (carrick#3504 S4c):
+        // the initialisers' here, each member's as it is read.
+        let mut placed = self.initialiser_values(class, &fields, module);
         for member in &class.body {
             match member {
                 ClassMember::Method(method) if !matches!(method.kind, MethodKind::Setter) => {
@@ -4692,7 +6061,21 @@ impl Reader<'_> {
                     };
                     let mut ir =
                         self.function(&method.function, table(method.is_static), module, &none);
+                    self.decorator_sites(
+                        &method.function.decorators,
+                        method.key.span(),
+                        Some(&member_name),
+                        module,
+                        &mut ir,
+                    );
                     library_sites::take_field_writes(&mut ir, &mut field_writes);
+                    library_sites::take_field_values(&mut ir, false, &mut placed);
+                    if method.kind == MethodKind::Getter && !method.is_static {
+                        file.class_getters.insert(
+                            (fields.class, member_name.clone()),
+                            key(&member_name, false),
+                        );
+                    }
                     file.functions
                         .insert(key(&member_name, method.is_static), in_class(ir));
                 }
@@ -4702,7 +6085,21 @@ impl Reader<'_> {
                     let member_name = format!("#{}", method.key.name);
                     let mut ir =
                         self.function(&method.function, table(method.is_static), module, &none);
+                    self.decorator_sites(
+                        &method.function.decorators,
+                        method.key.span,
+                        None,
+                        module,
+                        &mut ir,
+                    );
                     library_sites::take_field_writes(&mut ir, &mut field_writes);
+                    library_sites::take_field_values(&mut ir, false, &mut placed);
+                    if method.kind == MethodKind::Getter && !method.is_static {
+                        file.class_getters.insert(
+                            (fields.class, member_name.clone()),
+                            key(&member_name, false),
+                        );
+                    }
                     file.functions
                         .insert(key(&member_name, method.is_static), in_class(ir));
                 }
@@ -4724,32 +6121,115 @@ impl Reader<'_> {
                         module,
                         &none,
                     ));
+                    // The body, read as a member's is, under its own key
+                    // (carrick#3527): what a `new` or a `super(…)` runs. Its
+                    // field writes are already counted from the constructor
+                    // above.
+                    if let Some(body) = &ctor.body {
+                        let function = Function {
+                            params: pats
+                                .into_iter()
+                                .map(|pat| Param {
+                                    span: pat.span(),
+                                    decorators: Vec::new(),
+                                    pat,
+                                })
+                                .collect(),
+                            decorators: Vec::new(),
+                            span: ctor.span,
+                            ctxt: ctor.ctxt,
+                            body: Some(body.clone()),
+                            is_generator: false,
+                            is_async: false,
+                            type_params: None,
+                            return_type: None,
+                            this_param: None,
+                        };
+                        let mut ir = self.function(&function, table(false), module, &none);
+                        library_sites::take_field_writes(&mut ir, &mut Vec::new());
+                        library_sites::take_field_values(&mut ir, true, &mut placed);
+                        ir.constructor = true;
+                        let constructor = format!("{name}.constructor");
+                        let mut lines: Vec<u32> = class
+                            .decorators
+                            .iter()
+                            .map(|decorator| decorator.span)
+                            .chain([class.span, ident.span, ctor.span])
+                            .map(|span| self.site(span).line)
+                            .collect();
+                        lines.sort_unstable();
+                        lines.dedup();
+                        for line in lines {
+                            file.constructor_keys
+                                .entry(line)
+                                .or_default()
+                                .push((name.to_string(), constructor.clone()));
+                        }
+                        file.functions.insert(constructor, in_class(ir));
+                    }
                 }
                 ClassMember::ClassProp(prop) => {
                     let (Some(member_name), Some(init)) = (prop_name(&prop.key), &prop.value)
                     else {
                         continue;
                     };
-                    let mut ir = match &**init {
-                        Expr::Arrow(arrow) => {
-                            self.arrow(arrow, table(prop.is_static), module, &none)
+                    let (mut ir, at) = match &**init {
+                        Expr::Arrow(arrow) => (
+                            self.arrow(arrow, table(prop.is_static), module, &none),
+                            key(&member_name, prop.is_static),
+                        ),
+                        Expr::Fn(fn_expr) => (
+                            self.function(&fn_expr.function, table(prop.is_static), module, &none),
+                            key(&member_name, prop.is_static),
+                        ),
+                        // Any other initialiser is a body that runs when the
+                        // class is built (carrick#3614 A4): read as the
+                        // expression of a function no one calls, under a key
+                        // no callee can name, so the calls it writes and the
+                        // functions written inside it are read as any body's.
+                        _ => {
+                            let body = ArrowExpr {
+                                span: init.span(),
+                                ctxt: Default::default(),
+                                params: Vec::new(),
+                                body: Box::new(ArrowFunctionBody::Expr(init.clone())),
+                                is_async: false,
+                                is_generator: false,
+                                type_params: None,
+                                return_type: None,
+                            };
+                            (
+                                self.arrow(&body, table(prop.is_static), module, &none),
+                                initialiser_key(name, &member_name, prop.is_static),
+                            )
                         }
-                        Expr::Fn(fn_expr) => {
-                            self.function(&fn_expr.function, table(prop.is_static), module, &none)
-                        }
-                        _ => continue,
                     };
                     library_sites::take_field_writes(&mut ir, &mut field_writes);
-                    file.functions
-                        .insert(key(&member_name, prop.is_static), in_class(ir));
+                    library_sites::take_field_values(&mut ir, false, &mut placed);
+                    file.functions.insert(at, in_class(ir));
                 }
                 _ => {}
             }
         }
+        library_sites::place_field_values(
+            &ident_key(ident),
+            &module.class_this,
+            placed,
+            &mut fields.origins,
+        );
         let receivers =
             library_sites::field_receivers(&ident_key(ident), &module.class_this, field_writes);
         for (field, client) in receivers {
             file.field_receivers.insert((fields.class, field), client);
+        }
+        // A field is its constructor parameter, for the instance walk, only
+        // where nothing else may set it (carrick#1670 T3).
+        for (field, from) in &mut fields.origins {
+            if from.parameter.is_some()
+                && !library_sites::constructor_only(&ident_key(ident), &module.class_this, field)
+            {
+                from.parameter = None;
+            }
         }
         if !fields.origins.is_empty() {
             let mut lines: Vec<u32> = class
@@ -4913,6 +6393,9 @@ impl Reader<'_> {
         // constructions once every module is (carrick#2452).
         let mut origins: HashMap<String, constructions::FieldOrigin> = HashMap::new();
         let mut ctor_defaults = Vec::new();
+        // The `new` expression each field is set to, where it is set to one
+        // ([`bound`]).
+        let mut constructions: HashMap<String, String> = HashMap::new();
         let mut assign = |name: String,
                           value: Value,
                           client: Option<ClientRef>,
@@ -4934,6 +6417,9 @@ impl Reader<'_> {
                         if platform_fetch(init, module) {
                             fetches.insert(name.clone());
                         }
+                        if let Some(text) = self.construction_text(init) {
+                            constructions.insert(name.clone(), text);
+                        }
                         let scope = Scope::module(module);
                         let value = self.eval(init, &scope);
                         let client = self.factory_call(init, &scope);
@@ -4946,6 +6432,9 @@ impl Reader<'_> {
                         if platform_fetch(init, module) {
                             fetches.insert(name.clone());
                         }
+                        if let Some(text) = self.construction_text(init) {
+                            constructions.insert(name.clone(), text);
+                        }
                         let scope = Scope::module(module);
                         let value = self.eval(init, &scope);
                         let client = self.factory_call(init, &scope);
@@ -4953,7 +6442,7 @@ impl Reader<'_> {
                     }
                 }
                 ClassMember::Constructor(ctor) => {
-                    (origins, ctor_defaults) = self.ctor_origins(ctor, module);
+                    (origins, ctor_defaults) = self.ctor_origins(ctor, class.span.lo.0, module);
                     let mut scope = Scope::module(module);
                     let mut fetch_params: HashSet<BindingKey> = HashSet::new();
                     for (position, param) in ctor.params.iter().enumerate() {
@@ -5031,6 +6520,9 @@ impl Reader<'_> {
                                     fetches.insert(name.clone());
                                 }
                                 let client = self.factory_call(value, &scope);
+                                if let Some(text) = self.construction_text(value) {
+                                    constructions.insert(name.clone(), text);
+                                }
                                 let value = self.eval(value, &scope);
                                 assign(name, value, client, &mut fields);
                             }
@@ -5071,7 +6563,7 @@ impl Reader<'_> {
         let receivers = receivers
             .into_iter()
             .map(|(name, client)| {
-                let client = module.with_uses(client, &format!("this.{name}"));
+                let client = module.with_uses(client, &format!("this.{name}"), None);
                 (name, client)
             })
             .collect();
@@ -5084,7 +6576,11 @@ impl Reader<'_> {
         let values = fields
             .into_iter()
             .map(|(name, value)| {
-                let mut value = bound(format!("this.{name}"), value);
+                let mut value = bound(
+                    format!("this.{name}"),
+                    value,
+                    constructions.get(&name).map(String::as_str),
+                );
                 if origins.get(&name).is_some_and(|from| from.text.is_some())
                     && let Value::Str(pieces) = &mut value
                     && let [Piece::Opaque { text, link, .. }] = pieces.as_mut_slice()
@@ -5124,23 +6620,26 @@ impl Reader<'_> {
         let mut scope = Scope {
             params: Vec::new(),
             keyed: HashMap::new(),
+            defaulted: HashMap::new(),
+            key_defaults: HashMap::new(),
             defaults: HashMap::new(),
             rest_of: captured.rests.clone(),
             key_objects: HashSet::new(),
+            passed_params: HashMap::new(),
             outer_objects: captured.objects.clone(),
             locals: captured.values.clone(),
             texts: captured.texts.clone(),
             local_receivers: inherited_receivers(captured, function),
             let_makers: HashMap::new(),
-            bodies: HashMap::new(),
             fetches,
             param_verbs: HashMap::new(),
             alts: HashMap::new(),
+            written_locals: HashMap::new(),
             reassigned: HashSet::new(),
             written_through: HashSet::new(),
             subjects: captured.subjects.clone(),
             held: captured.held.clone(),
-            declared_fns: HashMap::new(),
+            body_names: None,
             fields,
             module,
         };
@@ -5166,7 +6665,12 @@ impl Reader<'_> {
             ),
             type_params: type_param_names(function.type_params.as_deref()),
             site: Some(self.site(function.span)),
+            return_read: self.return_read(function.span),
+            held_return: self.held_return(function.span),
             param_defaults: values.defaults,
+            param_default_texts: values.default_texts,
+            param_names: values.names,
+            local_bindings: values.defaulted_names,
             param_functions,
             ..FnIr::default()
         };
@@ -5174,8 +6678,38 @@ impl Reader<'_> {
             Some(body) => self.body(&body.stmts, &mut scope, &mut ir),
             None => ir.bodyless = true,
         }
+        ir.key_defaults = self.key_defaults(&scope);
         ir.settle_returned(function.is_async, function.is_generator);
+        self.keep_returns(function.span.lo.0, &ir);
         ir
+    }
+
+    /// FALLBACK (carrick#3794): what the function starting at `start`
+    /// returns, for [`FileIr::block_returns`].
+    fn keep_returns(&self, start: u32, ir: &FnIr) {
+        if !ir.returned_values.is_empty() {
+            self.function_returns
+                .borrow_mut()
+                .insert(start, ir.returned_values.clone());
+        }
+    }
+
+    /// The text each default of [`Scope::key_defaults`] states, where it is
+    /// text alone (carrick#3608).
+    fn key_defaults(&self, scope: &Scope<'_>) -> BTreeMap<(usize, String), Vec<Piece>> {
+        scope
+            .key_defaults
+            .iter()
+            .filter_map(|(at, default)| match self.eval(default, scope) {
+                Value::Str(pieces)
+                    if !pieces.is_empty()
+                        && pieces.iter().all(|piece| matches!(piece, Piece::Lit(_))) =>
+                {
+                    Some((at.clone(), pieces))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn arrow(
@@ -5192,23 +6726,26 @@ impl Reader<'_> {
         let mut scope = Scope {
             params: Vec::new(),
             keyed: HashMap::new(),
+            defaulted: HashMap::new(),
+            key_defaults: HashMap::new(),
             defaults: HashMap::new(),
             rest_of: captured.rests.clone(),
             key_objects: HashSet::new(),
+            passed_params: HashMap::new(),
             outer_objects: captured.objects.clone(),
             locals: captured.values.clone(),
             texts: captured.texts.clone(),
             local_receivers: inherited_receivers(captured, arrow),
             let_makers: HashMap::new(),
-            bodies: HashMap::new(),
             fetches,
             param_verbs: HashMap::new(),
             alts: HashMap::new(),
+            written_locals: HashMap::new(),
             reassigned: HashSet::new(),
             written_through: HashSet::new(),
             subjects: captured.subjects.clone(),
             held: captured.held.clone(),
-            declared_fns: HashMap::new(),
+            body_names: None,
             fields,
             module,
         };
@@ -5225,7 +6762,12 @@ impl Reader<'_> {
             params: ParamDecl::all(&arrow.params, Some(&*arrow.body), self.source_map),
             type_params: type_param_names(arrow.type_params.as_deref()),
             site: Some(self.site(arrow.span)),
+            return_read: self.return_read(arrow.span),
+            held_return: self.held_return(arrow.span),
             param_defaults: values.defaults,
+            param_default_texts: values.default_texts,
+            param_names: values.names,
+            local_bindings: values.defaulted_names,
             param_functions,
             ..FnIr::default()
         };
@@ -5236,15 +6778,46 @@ impl Reader<'_> {
             ArrowFunctionBody::Expr(expr) => {
                 let returned = self.returned_instances(expr, &scope);
                 ir.returns.push((expr.span().lo.0, returned));
-                ir.body_returns.push(body_return(expr, &scope.bodies));
                 ir.returned_values
                     .extend(self.value_of(expr, &scope, &guards::Bound::default()));
                 ir.returns_tests.push(guards::is_test(expr));
                 self.walk_returned(expr, &scope, &mut ir);
             }
         }
+        ir.key_defaults = self.key_defaults(&scope);
         ir.settle_returned(arrow.is_async, arrow.is_generator);
+        self.keep_returns(arrow.span.lo.0, &ir);
         ir
+    }
+
+    /// The table entry for a function the body declares, where the body
+    /// declares its name once: the one value both the `return` reader and
+    /// the call walker's declaration read (carrick#3794, carrick#4555).
+    fn fn_decl_entry(
+        &self,
+        decl: &FnDecl,
+        names: Option<&BodyNames>,
+        block: bool,
+    ) -> Option<resolve::LocalBinding> {
+        let name = decl.ident.sym.as_ref();
+        if !names.is_none_or(|names| names.once.contains(name)) {
+            return None;
+        }
+        Some(resolve::LocalBinding {
+            key: ident_key(&decl.ident),
+            line: self.source_map.lookup_char_pos(decl.ident.span.lo).line as u32,
+            init: vec![ValueAt::Function(decl.function.span.lo.0)],
+            kind: resolve::BindingKind::Function,
+            text: None,
+            reassigned: names.is_some_and(|names| names.written.contains(name)),
+            plain: false,
+            block,
+            defaulted: false,
+            flow: None,
+            elements: None,
+            list_frozen: false,
+            element_tests: BTreeMap::new(),
+        })
     }
 
     /// A function body, statement by statement, so a constant is readable
@@ -5268,20 +6841,27 @@ impl Reader<'_> {
         scope
             .fetches
             .retain(|(name, _)| !reassigned.names.contains(name));
-        // A function declared in the body, once and never assigned again, is
-        // the function a `return` of its name hands back, wherever the
-        // declaration sits: it is hoisted (carrick#2432 slice A2). Only a
+        scope.body_names = Some(BodyNames {
+            once: declared
+                .names()
+                .filter(|name| reassigned.declared_once(&declared, name))
+                .map(str::to_string)
+                .collect(),
+            written: reassigned.names.clone(),
+        });
+        // A function declared at the top of the body is in the table before
+        // the walk, wherever the declaration sits: it is hoisted, so a
+        // `return` above it reads it (carrick#2432 slice A2). One answerer:
+        // [`CallWalker::visit_return_stmt`] reads this entry, and
+        // [`CallWalker::visit_fn_decl`] finds it already pushed. Only a
         // `return` reads it: a call of it in the body is a call of code this
         // pass does not read.
         for stmt in stmts {
             if let Stmt::Decl(Decl::Fn(declared_fn)) = stmt
-                && !reassigned.names.contains(declared_fn.ident.sym.as_ref())
-                && declared.binding_count(&ident_key(&declared_fn.ident)) == 1
+                && let Some(entry) =
+                    self.fn_decl_entry(declared_fn, scope.body_names.as_ref(), false)
             {
-                scope.declared_fns.insert(
-                    ident_key(&declared_fn.ident),
-                    declared_fn.function.span.lo.0,
-                );
+                ir.local_bindings.push(entry);
             }
         }
         for (index, stmt) in stmts.iter().enumerate() {
@@ -5306,15 +6886,75 @@ impl Reader<'_> {
                         && declared.binding_count(&ident_key(&ident.id)) == 1
                     {
                         let values = self.value_of(init, scope, &guards::Bound::default());
-                        if values.iter().any(|value| *value != ValueAt::Unread) {
+                        // Another `new` holds nothing these readers state
+                        // (only the guards read it, carrick#3504 S7b-2): the
+                        // name stays a read the rows answer.
+                        if values.iter().any(|value| {
+                            !matches!(value, ValueAt::Unread | ValueAt::Constructed { .. })
+                        }) {
                             scope.held.insert(ident_key(&ident.id), values);
+                            // Which binding a value read through the name
+                            // is held in (carrick#3538 M1).
+                            let at = unwrap_value(init).span();
+                            self.held_inits.borrow_mut().insert(
+                                (at.lo.0, at.hi.0),
+                                HeldInit {
+                                    name: ident.id.sym.to_string(),
+                                    constant: var.kind == VarDeclKind::Const,
+                                },
+                            );
+                        }
+                    }
+                    // One the body writes again is every value written to
+                    // it: the value resolver's binding table reads it, with
+                    // the module's write census (carrick#3504 S1b). Every
+                    // other local the body declares once is in the table for
+                    // the text reader (S2): the scope holds it for the value
+                    // readers (`values_in` returns `held` first, and a local
+                    // not held has an initialiser that is all `Unread`), so
+                    // they do not read this entry (`text_only`). A local in a
+                    // block of this body is the call walker's
+                    // ([`CallWalker::visit_var_decl`]), and one in a function
+                    // written inside it is that function's own. Read only
+                    // where the body declares the name once: the census keys
+                    // writes by binding, the table by line and name; never
+                    // `binding_count`, which counts assignment targets too.
+                    let start = ir.local_bindings.len();
+                    ir.local_bindings.extend(self.local_entries(
+                        var,
+                        declarator,
+                        scope,
+                        |name| reassigned.declared_once(&declared, name),
+                        |name| reassigned.names.contains(name),
+                        false,
+                    ));
+                    // A `let` written again: which writes reach each read
+                    // (carrick#3679 S8), computed here, where the body is in
+                    // hand. One computation answers both readers: its span
+                    // projection goes to the binding table for the text
+                    // reader, and the send side reads its ways at each send.
+                    // A `var` is hoisted and stays the census's set.
+                    if var.kind == VarDeclKind::Let
+                        && let Pat::Ident(ident) = &declarator.name
+                        && reassigned.names.contains(ident.id.sym.as_ref())
+                        && let Some(entry) = ir.local_bindings[start..]
+                            .iter_mut()
+                            .find(|entry| entry.key == ident_key(&ident.id))
+                    {
+                        let found = resolve::flow::reaching(stmts, &entry.key);
+                        entry.flow = found.as_ref().map(resolve::flow::Reaching::table);
+                        if let Some(found) = &found {
+                            scope
+                                .written_locals
+                                .insert(entry.key.clone(), alternatives::WrittenLocal::of(found));
                         }
                     }
                     // A `let` set again on every path to one of a few makers'
                     // instances, read where it is returned (carrick#1689).
                     // One never set again is a local receiver, below. Its
-                    // uses are kept by name, so it is read only where the
-                    // body declares the name once; a `var` declared twice
+                    // reassignments are kept by name, so it is read only
+                    // where the body declares the name once; its uses are
+                    // its own binding's (carrick#3547 S2). A `var` declared twice
                     // is set by each declaration too, and a destructuring or
                     // a `for (x of …)` head declares it again.
                     if let Pat::Ident(ident) = &declarator.name
@@ -5329,11 +6969,12 @@ impl Reader<'_> {
                         )
                     {
                         let name = ident.id.sym.as_ref();
+                        let key = ident_key(&ident.id);
                         let makers = makers
                             .into_iter()
-                            .map(|client| scope.module.with_uses(client, name))
+                            .map(|client| scope.module.with_uses(client, name, Some(&key)))
                             .collect();
-                        scope.let_makers.insert(ident_key(&ident.id), makers);
+                        scope.let_makers.insert(key, makers);
                     }
                     // `const { url } = options`: each name holds one key of
                     // the parameter it is unpacked from (carrick#1950), where
@@ -5353,17 +6994,35 @@ impl Reader<'_> {
                     {
                         scope.rest_of.insert(rest, (0, index, taken));
                     }
+                    // `const { version = 'v1' } = options || {}`: a key with
+                    // a default holds the caller's key or, where the caller's
+                    // object leaves it out, the default, whose text the
+                    // function keeps for the caller walk (carrick#3608).
                     if let (Pat::Object(object), Some(init)) = (&declarator.name, &declarator.init)
-                        && let Expr::Ident(source) =
-                            crate::graphql_document_sites::unwrap_expression(init)
+                        && let Some(source) = param_or_empty(init)
                         && scope.key_objects.contains(&ident_key(source))
                         && let Some(index) = scope.param_index(source)
                     {
+                        let settled = |binding: &BindingKey| {
+                            !reassigned.names.contains(&binding.0)
+                                && declared.binding_count(binding) == 1
+                        };
                         for (binding, key) in keyed_names(object) {
-                            if !reassigned.names.contains(&binding.0)
-                                && declared.binding_count(&binding) == 1
-                            {
+                            if settled(&binding) {
                                 scope.keyed.insert(binding, (index, key));
+                            }
+                        }
+                        for (binding, key, default) in defaulted_names(object) {
+                            if settled(&binding) {
+                                ir.param_default_texts.push((
+                                    index,
+                                    vec![key.clone()],
+                                    resolve::text_of(default, &|lo| lo),
+                                ));
+                                scope
+                                    .key_defaults
+                                    .insert((index, key.clone()), default.clone());
+                                scope.defaulted.insert(binding, (index, key));
                             }
                         }
                     }
@@ -5383,7 +7042,11 @@ impl Reader<'_> {
                         let value = if unsettled {
                             Value::hole(name.clone(), HoleReason::Reassigned)
                         } else {
-                            bound(name.clone(), self.eval(init, scope))
+                            bound_local(
+                                name.clone(),
+                                self.recording(|| self.eval(init, scope)),
+                                self.construction_text(init).as_deref(),
+                            )
                         };
                         if !unsettled && let Some(pieces) = library_sites::text_pieces(init, scope)
                         {
@@ -5391,7 +7054,8 @@ impl Reader<'_> {
                         }
                         // What a conditional in it leaves it able to read as
                         // (carrick#2050): a request built from it states
-                        // one row per branch.
+                        // one row per branch. One written again is read
+                        // through [`Scope::written_locals`] (carrick#3679).
                         let alts = if unsettled {
                             None
                         } else {
@@ -5406,20 +7070,11 @@ impl Reader<'_> {
                                 scope.alts.remove(&key);
                             }
                         }
-                        // What a call or its parsed response leaves in it,
-                        // for what a `return` of it hands back (carrick#1601).
-                        match (!unsettled)
-                            .then(|| body_source(init, &scope.bodies))
-                            .flatten()
-                        {
-                            Some(source) => scope.bodies.insert(key.clone(), source),
-                            None => scope.bodies.remove(&key),
-                        };
                         scope.local_receivers.remove(&key);
                         if let Some(client) = client
                             && declared.name_count(&name) == 1
                         {
-                            let client = scope.module.with_uses(client, &name);
+                            let client = scope.module.with_uses(client, &name, Some(&key));
                             scope.local_receivers.insert(key, client);
                         }
                     }
@@ -5428,6 +7083,96 @@ impl Reader<'_> {
             }
             self.walk(stmt, scope, ir);
         }
+        // The tests of parameters every path to each call takes, read once
+        // the walk has recorded every comparison (carrick#4093): a request
+        // after `if (verb === "GET") return;` is sent by no caller that
+        // passes `"GET"`.
+        let points: Vec<u32> = ir.calls.iter().map(|call| call.site.lo).collect();
+        let tests = resolve::flow::tests_at(stmts, &points);
+        for call in &mut ir.calls {
+            if let Some(tests) = tests.get(&call.site.lo) {
+                call.path_guards = self.path_guards(tests, scope);
+            }
+        }
+    }
+
+    /// The binding table entries one declarator states, read in `scope`:
+    /// a plain name, and each plain key of an object pattern
+    /// (`const { a, b: name } = init`, carrick#3504 S2b-3). Only a name the
+    /// body declares once has one (`once`); `written` says the body assigns
+    /// it again. `block` marks a declarator written in a block of the body,
+    /// which [`Self::body`] never reads (carrick#3794).
+    fn local_entries(
+        &self,
+        var: &VarDecl,
+        declarator: &VarDeclarator,
+        scope: &Scope<'_>,
+        once: impl Fn(&str) -> bool,
+        written: impl Fn(&str) -> bool,
+        block: bool,
+    ) -> Vec<resolve::LocalBinding> {
+        let mut out = Vec::new();
+        if let Pat::Ident(ident) = &declarator.name
+            && once(ident.id.sym.as_ref())
+        {
+            out.push(resolve::LocalBinding {
+                key: ident_key(&ident.id),
+                line: self.source_map.lookup_char_pos(ident.id.span.lo).line as u32,
+                init: declarator
+                    .init
+                    .as_deref()
+                    .map(|init| self.value_of(init, scope, &guards::Bound::default()))
+                    .unwrap_or_default(),
+                kind: var.kind.into(),
+                text: declarator
+                    .init
+                    .as_deref()
+                    .map(|init| resolve::text_of(init, &|lo| lo)),
+                reassigned: written(ident.id.sym.as_ref()),
+                plain: declarator.init.is_some(),
+                block,
+                defaulted: false,
+                flow: None,
+                elements: declarator
+                    .init
+                    .as_deref()
+                    .and_then(|init| resolve::list_of(init, &|lo| lo)),
+                list_frozen: declarator
+                    .init
+                    .as_deref()
+                    .is_some_and(resolve::written_as_const),
+                element_tests: BTreeMap::new(),
+            });
+        }
+        // `const { a, b: name } = init`: each plain key is a local of its own
+        // for the text reader, under the same once-declared rule.
+        if let (Pat::Object(pattern), Some(init)) = (&declarator.name, declarator.init.as_deref()) {
+            for member in resolve::pattern_members(pattern) {
+                let name = member.bound.id.sym.as_ref();
+                if !once(name) {
+                    continue;
+                }
+                out.push(resolve::LocalBinding {
+                    key: ident_key(&member.bound.id),
+                    line: self
+                        .source_map
+                        .lookup_char_pos(member.bound.id.span.lo)
+                        .line as u32,
+                    init: self.value_of(&member.read(init), scope, &guards::Bound::default()),
+                    kind: var.kind.into(),
+                    text: Some(member.text(init, &|lo| lo)),
+                    reassigned: written(name),
+                    plain: false,
+                    block,
+                    defaulted: false,
+                    flow: None,
+                    elements: None,
+                    list_frozen: false,
+                    element_tests: BTreeMap::new(),
+                });
+            }
+        }
+        out
     }
 
     /// Every call under `node`, stopping at nested functions: a function
@@ -5443,6 +7188,8 @@ impl Reader<'_> {
             ir,
             waited: HashSet::new(),
             guard: guards::WalkState::default(),
+            in_head: false,
+            depth: 0,
         };
         node.visit_with(&mut walker);
     }
@@ -5456,12 +7203,50 @@ impl Reader<'_> {
             ir,
             waited: HashSet::new(),
             guard: guards::WalkState::returned(),
+            in_head: false,
+            depth: 0,
         };
         expr.visit_with(&mut walker);
     }
 
-    /// The value of an expression, as far as the source states it.
+    /// The value of an expression, as far as the source states it. While
+    /// [`Self::recording`], the pieces of a text value are kept by the
+    /// expression's span ([`FileIr::arg_pieces`]), once the whole value is
+    /// read (an environment read's fallback is set at the `??`).
     fn eval(&self, expr: &Expr, scope: &Scope<'_>) -> Value {
+        let value = self.eval_value(expr, scope);
+        if self.recording_depth.get() > 0
+            && let Value::Str(pieces) = &value
+        {
+            let span = expr.span();
+            self.arg_pieces
+                .borrow_mut()
+                .insert((span.lo.0, span.hi.0), pieces.clone());
+        }
+        value
+    }
+
+    /// `read` with [`Self::eval`] keeping the pieces it reads
+    /// (carrick#3504 B10-2a1): a call's arguments and a local's initialiser.
+    fn recording<T>(&self, read: impl FnOnce() -> T) -> T {
+        let depth = &self.recording_depth;
+        depth.set(depth.get() + 1);
+        let out = read();
+        depth.set(depth.get() - 1);
+        out
+    }
+
+    /// `read` with [`Self::eval`] keeping nothing: a builder's return read
+    /// with a caller's arguments in its parameters is no reading of the
+    /// expressions it is written as.
+    fn unrecorded<T>(&self, read: impl FnOnce() -> T) -> T {
+        let before = self.recording_depth.replace(0);
+        let out = read();
+        self.recording_depth.set(before);
+        out
+    }
+
+    fn eval_value(&self, expr: &Expr, scope: &Scope<'_>) -> Value {
         match expr {
             Expr::Lit(Lit::Str(s)) => {
                 Value::Str(vec![Piece::Lit(s.value.to_string_lossy().into_owned())])
@@ -5536,8 +7321,11 @@ impl Reader<'_> {
                     return Value::Str(vec![Piece::Param(index, name.to_string())]);
                 }
                 let key = ident_key(ident);
-                // One key of an object parameter (carrick#1950).
-                if let Some((index, param_key)) = scope.keyed.get(&key) {
+                // One key of an object parameter (carrick#1950), or its
+                // default (carrick#3608).
+                if let Some((index, param_key)) =
+                    scope.keyed.get(&key).or_else(|| scope.defaulted.get(&key))
+                {
                     return Value::Str(vec![Piece::ParamKey(
                         *index,
                         param_key.clone(),
@@ -5593,15 +7381,11 @@ impl Reader<'_> {
                     return Value::Str(vec![Piece::Query]);
                 }
                 if let Some(value) = built {
-                    return value;
+                    return self.through(value, call, scope);
                 }
                 // `url.toString()` is the URL.
-                if let Callee::Expr(callee) = &call.callee
-                    && let Expr::Member(member) = &**callee
-                    && member_prop(member).as_deref() == Some("toString")
-                    && call.args.is_empty()
-                {
-                    let inner = self.eval(&member.obj, scope);
+                if let Some(object) = to_string_object(call) {
+                    let inner = self.eval(object, scope);
                     if matches!(inner, Value::Str(_)) {
                         return inner;
                     }
@@ -5617,7 +7401,9 @@ impl Reader<'_> {
                         },
                     ),
                     None => {
-                        self.linked(Value::hole(text, HoleReason::UnreadExpression), expr, scope)
+                        let hole = Value::hole(text, HoleReason::UnreadExpression);
+                        let hole = self.linked(hole, expr, scope);
+                        self.through(hole, call, scope)
                     }
                 }
             }
@@ -5629,6 +7415,14 @@ impl Reader<'_> {
             Expr::TsSatisfies(e) => self.eval(&e.expr, scope),
             Expr::TsTypeAssertion(e) => self.eval(&e.expr, scope),
             Expr::Await(e) => self.eval(&e.arg, scope),
+            // A query a conditional adds or leaves out (`flag ? "?a=1" :
+            // ""`), as a query builder's call reads (carrick#5563): it
+            // states no part of the path. Not in a builder's return: whether
+            // a call yields a query is the query-builder rule's to say
+            // ([`Self::is_query_call`]), which refuses an `async` one.
+            Expr::Cond(_) if self.builder_depth.get() == 0 && is_query_text(expr) => {
+                Value::Str(vec![Piece::Query])
+            }
             // The branches read as a builder's returns do (carrick#2541).
             Expr::Cond(cond) => {
                 let (cons, alt) = (self.eval(&cond.cons, scope), self.eval(&cond.alt, scope));
@@ -5737,6 +7531,60 @@ impl Reader<'_> {
         value
     }
 
+    /// `value`, the hole a call reads as (a body the builder rule cannot
+    /// read, or returns that state no one path), keeping the parameters its
+    /// arguments read (carrick#4022): a caller still chooses the path, so the
+    /// request stays open until one fills them ([`Link::Through`]). A
+    /// parameter that is a whole path segment of its argument is a path
+    /// parameter, chosen by no caller, and is not kept. Only a call of a
+    /// function by its name: a method's arguments act on its receiver
+    /// (`'/items/:id'.replace(':id', id)` is the receiver's route). A hole
+    /// that already links elsewhere, and any other value, is `value` as it
+    /// is.
+    fn through(&self, mut value: Value, call: &CallExpr, scope: &Scope<'_>) -> Value {
+        let by_name = matches!(&call.callee, Callee::Expr(callee)
+            if matches!(crate::graphql_document_sites::unwrap_expression(callee), Expr::Ident(_)));
+        let Value::Str(pieces) = &mut value else {
+            return value;
+        };
+        if !by_name {
+            return value;
+        }
+        let [
+            Piece::Opaque {
+                end: Root::Hole(_),
+                link: link @ None,
+                ..
+            },
+        ] = pieces.as_mut_slice()
+        else {
+            return value;
+        };
+        if call.args.iter().any(|arg| arg.spread.is_some()) {
+            return value;
+        }
+        let kept: Vec<Piece> = self.unrecorded(|| {
+            call.args
+                .iter()
+                .flat_map(|arg| {
+                    let pieces = self.eval(&arg.expr, scope).pieces();
+                    pieces
+                        .iter()
+                        .enumerate()
+                        .filter(|(position, piece)| {
+                            piece.waits_on_caller() && !is_whole_segment(&pieces, *position)
+                        })
+                        .map(|(_, piece)| piece.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        });
+        if !kept.is_empty() {
+            *link = Some(Box::new(Link::Through(kept)));
+        }
+        value
+    }
+
     /// Whether `call` is a call of a query builder the enclosing class or
     /// the module declares ([`function_builds_query`], carrick#1950): `this.query(…)`
     /// on a method of the class, or `pageQuery(…)` on a function the module
@@ -5768,7 +7616,6 @@ impl Reader<'_> {
     /// argument moves every position, so such a call reads as no builder's;
     /// a missing argument holds nothing the source states.
     fn builder_call(&self, call: &CallExpr, scope: &Scope<'_>) -> Option<Value> {
-        const MAX_BUILDER_DEPTH: usize = 8;
         let Callee::Expr(callee) = &call.callee else {
             return None;
         };
@@ -5780,7 +7627,40 @@ impl Reader<'_> {
         if scope.param_index(root).is_some() {
             return None;
         }
-        let builder = scope.module.builders.get(&(ident_key(root), path))?;
+        let key = (ident_key(root), path);
+        let builder = scope.module.builders.get(&key)?;
+        let top = self.fuel.get().is_none();
+        if top {
+            if self.over_budget.borrow().contains(&key) {
+                return None;
+            }
+            self.fuel.set(Some(0));
+        }
+        let read = self.builder_read(call, scope, builder);
+        if !top {
+            return read;
+        }
+        let spent = self.fuel.take().unwrap_or(0);
+        self.fuel_max.set(self.fuel_max.get().max(spent));
+        if self.fuel_out.take() {
+            // Ran out of steps: the depth cap's reading, for the whole call.
+            self.over_budget.borrow_mut().insert(key);
+            return None;
+        }
+        read
+    }
+
+    /// One entry of [`Self::builder_call`]: the builder read with the
+    /// parameters the call passes.
+    fn builder_read(&self, call: &CallExpr, scope: &Scope<'_>, builder: &Builder) -> Option<Value> {
+        const MAX_BUILDER_DEPTH: usize = 8;
+        if let Some(spent) = self.fuel.get() {
+            if spent >= self.fuel_limit {
+                self.fuel_out.set(true);
+                return None;
+            }
+            self.fuel.set(Some(spent + 1));
+        }
         let depth = self.builder_depth.get();
         if depth >= MAX_BUILDER_DEPTH || call.args.iter().any(|arg| arg.spread.is_some()) {
             return None;
@@ -5791,22 +7671,33 @@ impl Reader<'_> {
                 continue;
             };
             let value = match call.args.get(index) {
-                Some(arg) => self.eval(&arg.expr, scope),
+                Some(arg) => {
+                    // `withDefaults(init)`: the caller's own options, whole.
+                    // A spread of the parameter in the return keeps the keys
+                    // the caller's caller writes there (carrick#1561 C11).
+                    if let Some(passed) = self.own_param(&arg.expr, scope) {
+                        inner.passed_params.insert(param.clone(), passed);
+                    }
+                    self.eval(&arg.expr, scope)
+                }
                 None => Value::Str(vec![Piece::Unknown]),
             };
             inner.locals.insert(param.clone(), value);
         }
         self.builder_depth.set(depth + 1);
-        let values: Vec<Value> = builder
-            .returned
-            .iter()
-            .map(|returned| self.eval(returned, &inner))
-            .collect();
+        let values: Vec<Value> = self.unrecorded(|| {
+            builder
+                .returned
+                .iter()
+                .map(|returned| self.eval(returned, &inner))
+                .collect()
+        });
         self.builder_depth.set(depth);
-        several_values(values, self.text(call.span))
+        passed_options(&values).or_else(|| several_values(values, self.text(call.span)))
     }
 
-    /// `new URL(path, base)`: the base is opaque and leads, the path follows.
+    /// `new URL(input, base)`: the URL [`new_url::resolve_new_url`] reads
+    /// (carrick#4124).
     fn new_url(&self, new: &NewExpr, scope: &Scope<'_>) -> Value {
         // FROZEN (old path, 2026-10-21): the by-name `URL` test on the next
         // line only. Deletions and safety fixes only. Fixes for wrong or
@@ -5820,17 +7711,20 @@ impl Reader<'_> {
             return Value::hole(self.text(new.span), HoleReason::UnreadExpression);
         }
         match args {
-            [path] => self.eval(&path.expr, scope),
-            // Only the path is asserted, as everywhere a `new URL` is read
-            // (carrick#610): the base is an opaque value the URL resolves
-            // against, and a path starting with `/` replaces whatever path it
-            // carries.
-            [path, _base] => {
-                let path = self.eval(&path.expr, scope).pieces();
-                if !matches!(path.first(), Some(Piece::Lit(text)) if text.starts_with('/')) {
-                    return Value::hole(self.text(new.span), HoleReason::UnreadExpression);
+            [input] => self.eval(&input.expr, scope),
+            [input, base] => {
+                let input = self.eval(&input.expr, scope).pieces();
+                // The base is read only where the input does not name the
+                // URL on its own, and only for the text it writes: nothing
+                // read in it is a site of its own here.
+                let url = new_url::resolve_new_url(&input, Some(&[Piece::Unknown])).or_else(|| {
+                    let base = self.unrecorded(|| self.eval(&base.expr, scope)).pieces();
+                    new_url::resolve_new_url(&input, Some(&base))
+                });
+                match url {
+                    Some(url) => Value::Str(url),
+                    None => Value::hole(self.text(new.span), HoleReason::UnreadExpression),
                 }
-                Value::Str(path)
             }
             _ => Value::hole(self.text(new.span), HoleReason::UnreadExpression),
         }
@@ -5958,12 +7852,15 @@ impl Reader<'_> {
     }
 
     /// The position of the function's own parameter `expr` names, when its
-    /// keys are the ones the caller wrote ([`Scope::key_objects`]).
+    /// keys are the ones the caller wrote ([`Scope::key_objects`]); in a
+    /// builder, the caller's parameter one of its own holds whole
+    /// ([`Scope::passed_params`]).
     fn own_param(&self, expr: &Expr, scope: &Scope<'_>) -> Option<usize> {
         match crate::graphql_document_sites::unwrap_expression(expr) {
             Expr::Ident(ident) if scope.key_objects.contains(&ident_key(ident)) => {
                 scope.param_index(ident)
             }
+            Expr::Ident(ident) => scope.passed_params.get(&ident_key(ident)).copied(),
             _ => None,
         }
     }
@@ -6434,7 +8331,13 @@ const COLLECTIONS: &[&str] = &[
 /// the request itself writes it. An environment read and a construction keep
 /// their text: the first names where the value comes from, the second what the
 /// binding is.
-fn bound(name: String, value: Value) -> Value {
+///
+/// `construction` is the text of the `new` expression the binding's
+/// initialiser is, when it is one ([`Reader::construction_text`]): the value
+/// keeps its text only where reading stopped at that construction. A value
+/// read off one (`new URL(next, origin).searchParams.get("k")`) is not a
+/// construction and is written by the binding's name.
+fn bound(name: String, value: Value, construction: Option<&str>) -> Value {
     let Value::Str(pieces) = &value else {
         return value;
     };
@@ -6449,7 +8352,11 @@ fn bound(name: String, value: Value) -> Value {
         [Piece::ParamKey(index, key, _)] => {
             Value::Str(vec![Piece::ParamKey(*index, key.clone(), name)])
         }
-        [Piece::Opaque { text, .. }] if renders_as_written(text) => value,
+        [Piece::Opaque { text, .. }]
+            if construction == Some(text.as_str()) || renders_as_written(text) =>
+        {
+            value
+        }
         // Written by the binding's name, ending where the value it holds
         // does (carrick#2406).
         _ => {
@@ -6457,6 +8364,27 @@ fn bound(name: String, value: Value) -> Value {
             Value::opaque(name, end)
         }
     }
+}
+
+/// [`bound`] for a local variable. A URL written once into a local out of
+/// several pieces with no text and a parameter among them (`const target =
+/// (opts.base ?? this.base) + path`, `getBase() + path`) keeps its pieces,
+/// as the same expression written inline in the call does: the parameter is
+/// the caller's to fill in, and collapsing the value into one piece named by
+/// the local would drop it and the request with it. A class field is not
+/// read this way (its own call is `bound`, where a constructor parameter
+/// collapses and links through the field).
+fn bound_local(name: String, value: Value, construction: Option<&str>) -> Value {
+    if let Value::Str(pieces) = &value
+        && pieces.len() > 1
+        && !pieces.iter().any(|piece| matches!(piece, Piece::Lit(_)))
+        && pieces
+            .iter()
+            .any(|piece| matches!(piece, Piece::Param(..) | Piece::ParamKey(..)))
+    {
+        return value;
+    }
+    bound(name, value, construction)
 }
 
 /// The value a construction passes, bound to the names `pat` introduces: a
@@ -6500,13 +8428,12 @@ fn states_a_value(value: &Value) -> bool {
 }
 
 /// Whether a binding holding only `text` is written by that text rather than
-/// by its own name ([`bound`]): a construction, or anything spelled from a
-/// runtime's environment object. A rendering rule, not the decision that a
-/// value is an environment read: it keeps `Deno.env.get(variable)` and
-/// `Deno.env.toObject()`, which [`crate::env_alias::env_read_name`] refuses.
+/// by its own name ([`bound`]): anything spelled from a runtime's environment
+/// object. A rendering rule, not the decision that a value is an environment
+/// read: it keeps `Deno.env.get(variable)` and `Deno.env.toObject()`, which
+/// [`crate::env_alias::env_read_name`] refuses.
 fn renders_as_written(text: &str) -> bool {
-    text.starts_with("new ")
-        || text.starts_with("process.env.")
+    text.starts_with("process.env.")
         || text.starts_with("import.meta.env.")
         || text.starts_with("Deno.env.")
 }
@@ -6702,6 +8629,78 @@ fn keyed_names(object: &ObjectPat) -> Vec<(BindingKey, String)> {
         .collect()
 }
 
+/// The bindings an object pattern introduces that hold one key of the object
+/// it unpacks or, where the object leaves the key out, a default
+/// (carrick#3608): `{ version = 'v1' }` and `{ version: v = 'v1' }`, each
+/// with its key and the default as written. [`keyed_names`] gives the keys
+/// with no default.
+fn defaulted_names(object: &ObjectPat) -> Vec<(BindingKey, String, &Expr)> {
+    object
+        .props
+        .iter()
+        .filter_map(|prop| match prop {
+            ObjectPatProp::Assign(assign) => Some((
+                ident_key(&assign.key.id),
+                assign.key.id.sym.to_string(),
+                assign.value.as_deref()?,
+            )),
+            ObjectPatProp::KeyValue(kv) => match &*kv.value {
+                Pat::Assign(assign) => match &*assign.left {
+                    Pat::Ident(binding) => {
+                        Some((ident_key(&binding.id), prop_name(&kv.key)?, &*assign.right))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            ObjectPatProp::Rest(_) => None,
+        })
+        .collect()
+}
+
+/// The bindings `const <pattern> = init` binds to one key of a module object
+/// literal, each with the key's value expression (carrick#3489 W2): `init`
+/// names a module `const` object literal that nothing writes through, and the
+/// literal has no spread and states the key once. A binding with a default,
+/// a rest element, a computed key or a nested pattern is left out.
+fn destructured_keys<'o>(
+    pattern: &ObjectPat,
+    init: &Expr,
+    module: &'o ModuleScope,
+) -> Vec<(BindingKey, &'o Expr)> {
+    let Expr::Ident(source) = crate::graphql_document_sites::unwrap_expression(init) else {
+        return Vec::new();
+    };
+    let Some(object) = module.object_lits.get(&ident_key(source)) else {
+        return Vec::new();
+    };
+    if module.written_through(&source.sym) {
+        return Vec::new();
+    }
+    let mut stated: HashMap<String, Vec<Option<&Expr>>> = HashMap::new();
+    for prop in &object.props {
+        let PropOrSpread::Prop(prop) = prop else {
+            return Vec::new();
+        };
+        match &**prop {
+            Prop::KeyValue(kv) => match prop_name(&kv.key) {
+                Some(key) => stated.entry(key).or_default().push(Some(&kv.value)),
+                None => return Vec::new(),
+            },
+            // A shorthand key states a name, not an expression to take.
+            Prop::Shorthand(ident) => stated.entry(ident.sym.to_string()).or_default().push(None),
+            _ => return Vec::new(),
+        }
+    }
+    keyed_names(pattern)
+        .into_iter()
+        .filter_map(|(binding, key)| match stated.get(&key)?.as_slice() {
+            [Some(value)] => Some((binding, *value)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether a call of `function` yields nothing or a query, whatever it is
 /// handed (carrick#1950): it is neither `async` nor a generator, its body
 /// ends in a `return`, and every `return` in it hands back the empty string
@@ -6717,6 +8716,15 @@ fn function_builds_query(function: &Function) -> bool {
             .body
             .as_ref()
             .is_some_and(|body| returns_only_queries(&body.stmts))
+}
+
+/// The key a class field's initialiser that is not a function is lowered
+/// under, beside the class's `Class.member` / `Class.static.member` keys
+/// (carrick#3614 A4). It holds `<` and `>`, so no callee name spells it:
+/// `this.field()` enters an arrow-valued field and never this body.
+fn initialiser_key(class: &str, member: &str, is_static: bool) -> String {
+    let statik = if is_static { "static " } else { "" };
+    format!("{class}.<{statik}initialiser {member}>")
 }
 
 /// [`function_builds_query`] for an arrow, whose expression body is what it
@@ -6802,6 +8810,14 @@ struct CallWalker<'r, 's, 'i> {
     /// The test being read and where functions written in an argument sit,
     /// for the guards (carrick#2386).
     guard: guards::WalkState,
+    /// Reading a `for` loop's head: its declarators are bound again by each
+    /// iteration and state no initialiser, so they are no block entry
+    /// (carrick#3794). A `for…of` or `for…in` head's names are loop
+    /// entries instead ([`Self::push_loop_entries`], carrick#2093).
+    in_head: bool,
+    /// How many blocks deep the walk is, a `switch` case included: a
+    /// function declared at depth 0 is the body's own.
+    depth: u32,
 }
 
 impl CallWalker<'_, '_, '_> {
@@ -6861,43 +8877,7 @@ impl Visit for CallWalker<'_, '_, '_> {
             Callee::Expr(callee) => self.reader.text(callee.span()),
             _ => String::new(),
         };
-        let mut args: Vec<Value> = Vec::with_capacity(call.args.len());
-        for (index, arg) in call.args.iter().enumerate() {
-            let written_in = WrittenIn::argument(call_site, &callee_text, index);
-            let value = match &*arg.expr {
-                Expr::Arrow(arrow) => {
-                    let mut nested = self.reader.arrow(
-                        arrow,
-                        self.scope.fields,
-                        self.scope.module,
-                        &self.captured(),
-                    );
-                    nested.written_in = Some(written_in);
-                    self.ir.nested.push(nested);
-                    Value::Callback(self.ir.nested.len() - 1)
-                }
-                Expr::Fn(fn_expr) => {
-                    // A `function` expression binds its own `this`.
-                    let mut nested = self.reader.function(
-                        &fn_expr.function,
-                        None,
-                        self.scope.module,
-                        &self.captured(),
-                    );
-                    nested.written_in = Some(written_in);
-                    self.ir.nested.push(nested);
-                    Value::Callback(self.ir.nested.len() - 1)
-                }
-                expr => {
-                    // A function written inside the argument (`{ plugins:
-                    // [{ configureServer() {} }] }`) sits at a key path in it.
-                    self.guard.place_functions_in(expr, &written_in);
-                    expr.visit_with(self);
-                    self.reader.eval(expr, self.scope)
-                }
-            };
-            args.push(value);
-        }
+        let args = self.read_args(call_site, &callee_text, &call.args);
         if let Callee::Expr(callee) = &call.callee {
             callee.visit_with(self);
         }
@@ -6965,14 +8945,25 @@ impl Visit for CallWalker<'_, '_, '_> {
             Callee::Expr(callee) => Some(self.reader.subject(callee, self.scope, bound)),
             _ => None,
         };
-        let handed = self.reader.handed(&call.args, self.scope, bound);
+        let handed_names = self.reader.handed(&call.args, self.scope, bound);
         let names = self.reader.arg_names(&call.args, self.scope);
         let spread_args = self.reader.spread_args(&call.args, self.scope);
         let callee_values = match &call.callee {
             Callee::Expr(callee) => self.reader.callee_values(callee, self.scope, bound),
             _ => Vec::new(),
         };
+        let callee_key = match &call.callee {
+            Callee::Expr(callee) => self.reader.callee_key(callee, self.scope, bound),
+            _ => None,
+        };
         let arg_values = self.reader.arg_values(&call.args, self.scope, bound);
+        let arg_texts = resolve::args_text(&call.args, &|lo| lo, self.scope.class());
+        let language_call = match &call.callee {
+            Callee::Expr(callee) => self
+                .reader
+                .language_call(callee, &call.args, self.scope, bound),
+            _ => None,
+        };
         self.ir.calls.push(CallIr {
             site: call_site,
             callee,
@@ -6990,9 +8981,13 @@ impl Visit for CallWalker<'_, '_, '_> {
             callee_subject,
             callee_text,
             callee_values,
+            callee_key,
             arg_values,
+            arg_texts,
+            rest_values: self.reader.rest_values(&call.args, self.scope, bound),
+            arg_spans: arg_spans(&call.args),
             tested: self.guard.tested(call.span),
-            handed,
+            handed_names,
             names,
             spread_args,
             receiver_spans: match &call.callee {
@@ -7003,6 +8998,10 @@ impl Visit for CallWalker<'_, '_, '_> {
                 Callee::Expr(callee) => discovery::receiver_object(callee),
                 _ => None,
             },
+            receiver_key: match &call.callee {
+                Callee::Expr(callee) => discovery::receiver_key(callee),
+                _ => None,
+            },
             instance: self.reader.instance_ir(
                 match &call.callee {
                     Callee::Expr(callee) => Some(&**callee),
@@ -7011,6 +9010,10 @@ impl Visit for CallWalker<'_, '_, '_> {
                 &call.args,
                 self.scope,
             ),
+            constructs: matches!(call.callee, Callee::Super(_)),
+            language_call,
+            bound: Vec::new(),
+            path_guards: Vec::new(),
         });
     }
 
@@ -7072,14 +9075,23 @@ impl Visit for CallWalker<'_, '_, '_> {
                 callee_subject: None,
                 callee_text: String::new(),
                 callee_values: Vec::new(),
+                callee_key: None,
                 arg_values: Vec::new(),
+                arg_texts: Vec::new(),
+                rest_values: Vec::new(),
+                arg_spans: Vec::new(),
                 tested: None,
-                handed: Vec::new(),
+                handed_names: Vec::new(),
                 names: Vec::new(),
                 spread_args: Vec::new(),
                 receiver_spans: Vec::new(),
                 receiver_object: None,
+                receiver_key: None,
                 instance: InstanceIr::default(),
+                constructs: false,
+                language_call: None,
+                bound: Vec::new(),
+                path_guards: Vec::new(),
             });
         }
         element.visit_children_with(self);
@@ -7168,23 +9180,29 @@ impl Visit for CallWalker<'_, '_, '_> {
             .unwrap_or_default();
         if let Some(arg) = ret.arg.as_deref() {
             // `return request`: a function this body declares is that
-            // function (carrick#2432 slice A2).
+            // function (carrick#2432 slice A2), read from its table entry.
             let declared = match crate::graphql_document_sites::unwrap_expression(arg) {
-                Expr::Ident(ident) => self.scope.declared_fns.get(&ident_key(ident)).copied(),
+                Expr::Ident(ident) => {
+                    let key = ident_key(ident);
+                    self.ir
+                        .local_bindings
+                        .iter()
+                        .find(|entry| {
+                            entry.key == key
+                                && entry.kind == resolve::BindingKind::Function
+                                && !entry.reassigned
+                        })
+                        .map(|entry| entry.init.clone())
+                }
                 _ => None,
             };
             let values = match declared {
-                Some(start) => vec![ValueAt::Function(start)],
+                Some(init) => init,
                 None => self.reader.value_of(arg, self.scope, &self.guard.bound),
             };
             self.ir.returned_values.extend(values);
         }
         self.ir.returns.push((ret.span.lo.0, returned));
-        self.ir
-            .body_returns
-            .push(ret.arg.as_deref().map_or(BodyReturn::Other, |arg| {
-                body_return(arg, &self.scope.bodies)
-            }));
         // A predicate's guard is read where it is returned (carrick#2386).
         self.ir
             .returns_tests
@@ -7250,9 +9268,118 @@ impl Visit for CallWalker<'_, '_, '_> {
         member.visit_children_with(self);
     }
 
+    // A declarator a block of the body writes (carrick#3794): a binding
+    // table entry, with its initialiser read in the body's scope as a
+    // top-level local's is ([`Reader::local_entries`]). A body's own
+    // top-level declarators are read by `body`, never visited here, and a
+    // module's by `module_bindings`; a `for` head's are no block entry (a
+    // `for…of` or `for…in` head's are loop entries, carrick#2093).
+    //
+    // FALLBACK (carrick#3794): also the declarator the procedures walk reads
+    // while the table's entries are refused, which no binding table row
+    // held. Delete the fallback once block-scoped and nested-function locals
+    // are read through the table.
+    fn visit_var_decl(&mut self, var: &VarDecl) {
+        if !self.in_head {
+            for declarator in &var.decls {
+                self.push_block_entries(var, declarator);
+            }
+        }
+        for declarator in &var.decls {
+            if let (Pat::Ident(ident), Some(init)) = (&declarator.name, &declarator.init) {
+                let line = self
+                    .reader
+                    .source_map
+                    .lookup_char_pos(ident.id.span.lo)
+                    .line as u32;
+                let init = self
+                    .reader
+                    .value_of(init, self.scope, &guards::Bound::default());
+                self.reader.block_bindings.borrow_mut().insert(
+                    (line, ident.id.sym.to_string()),
+                    BlockBinding {
+                        init,
+                        constant: var.kind == VarDeclKind::Const,
+                    },
+                );
+            }
+        }
+        var.visit_children_with(self);
+    }
+
+    // A function declared in a body (carrick#3794): an entry holding the
+    // function, which a reader reaches through where its node starts.
+    fn visit_fn_decl(&mut self, decl: &FnDecl) {
+        if let Some(entry) =
+            self.reader
+                .fn_decl_entry(decl, self.scope.body_names.as_ref(), self.depth > 0)
+        {
+            self.push_entry(entry);
+        }
+        decl.visit_children_with(self);
+    }
+
+    fn visit_block_stmt(&mut self, block: &BlockStmt) {
+        self.depth += 1;
+        block.visit_children_with(self);
+        self.depth -= 1;
+    }
+
+    fn visit_switch_case(&mut self, case: &SwitchCase) {
+        self.depth += 1;
+        case.visit_children_with(self);
+        self.depth -= 1;
+    }
+
+    fn visit_for_stmt(&mut self, stmt: &ForStmt) {
+        let in_head = std::mem::replace(&mut self.in_head, true);
+        stmt.init.visit_with(self);
+        self.in_head = in_head;
+        stmt.test.visit_with(self);
+        stmt.update.visit_with(self);
+        stmt.body.visit_with(self);
+    }
+
+    fn visit_for_in_stmt(&mut self, stmt: &ForInStmt) {
+        self.push_loop_entries(&stmt.left, None, &stmt.body, stmt.span.lo.0);
+        let in_head = std::mem::replace(&mut self.in_head, true);
+        stmt.left.visit_with(self);
+        self.in_head = in_head;
+        stmt.right.visit_with(self);
+        stmt.body.visit_with(self);
+    }
+
+    fn visit_for_of_stmt(&mut self, stmt: &ForOfStmt) {
+        // Only a `const` head holds each element unchanged; an `await` loop
+        // takes what the list's iterator settles to.
+        let list = (!stmt.is_await
+            && matches!(&stmt.left, ForHead::VarDecl(var) if var.kind == VarDeclKind::Const))
+        .then_some(&*stmt.right);
+        self.push_loop_entries(&stmt.left, list, &stmt.body, stmt.span.lo.0);
+        let in_head = std::mem::replace(&mut self.in_head, true);
+        stmt.left.visit_with(self);
+        self.in_head = in_head;
+        stmt.right.visit_with(self);
+        stmt.body.visit_with(self);
+    }
+
     fn visit_var_declarator(&mut self, declarator: &VarDeclarator) {
         declarator.visit_children_with(self);
         self.bind_block(declarator);
+    }
+
+    // A request the body builds and returns (carrick#3470), read with the
+    // scope the literal is written in.
+    fn visit_object_lit(&mut self, object: &ObjectLit) {
+        if self
+            .reader
+            .returned_objects
+            .contains(&(object.span.lo.0, object.span.hi.0))
+            && let Some(built) = descriptors::BuiltRequest::read(self.reader, object, self.scope)
+        {
+            self.ir.built_requests.push(built);
+        }
+        object.visit_children_with(self);
     }
 
     // `this.queue = new Queue("emails")`: a maker write, as the message-role
@@ -7261,13 +9388,86 @@ impl Visit for CallWalker<'_, '_, '_> {
         if let Some(write) = self.reader.field_write(assign, self.scope) {
             self.ir.field_writes.push(write);
         }
+        // `this.f = value` in an instance member: a write the class's field
+        // reads (carrick#3504 S4c).
+        if self.scope.fields.is_some()
+            && resolve::is_placed_assign(assign.op)
+            && let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left
+            && matches!(
+                crate::graphql_document_sites::unwrap_expression(&member.obj),
+                Expr::This(_)
+            )
+            && let Some(field) = this_field(member)
+        {
+            self.ir.field_values.push(resolve::FieldWrite {
+                field,
+                at: assign.span.lo.0,
+                values: self
+                    .reader
+                    .value_of(&assign.right, self.scope, &guards::Bound::default()),
+            });
+        }
+        // `name = value`, `name ??= value`, `name ||= value`: a write the
+        // value resolver reads for a module binding (carrick#3504 S1, S2b-4).
+        if resolve::is_placed_assign(assign.op)
+            && matches!(
+                assign.left,
+                AssignTarget::Simple(SimpleAssignTarget::Ident(_))
+            )
+        {
+            self.ir.binding_writes.push(resolve::BindingWrite {
+                at: assign.span.lo.0,
+                values: self
+                    .reader
+                    .value_of(&assign.right, self.scope, &guards::Bound::default()),
+                text: resolve::text_of(&assign.right, &|lo| lo),
+            });
+        }
+        // `({ a } = obj)`: each plain key writes the member `obj.a`, placed
+        // at the property (carrick#3504 S2b-5).
+        if let AssignTarget::Pat(target) = &assign.left
+            && let Some(object) = resolve::plain_object_target(target)
+        {
+            for member in resolve::pattern_members(object) {
+                // A key with a default writes no placed value: the values
+                // readers read the member alone (carrick#3504 S2b-5).
+                if member.default.is_some() {
+                    continue;
+                }
+                let read = member.read(&assign.right);
+                self.ir.binding_writes.push(resolve::BindingWrite {
+                    at: member.span.lo.0,
+                    values: self
+                        .reader
+                        .value_of(&read, self.scope, &guards::Bound::default()),
+                    text: member.text(&assign.right, &|lo| lo),
+                });
+            }
+        }
         assign.visit_children_with(self);
     }
 
     fn visit_opt_call(&mut self, call: &OptCall) {
         self.ir.unfollowed = true;
-        self.record_optional_call(call);
-        call.visit_children_with(self);
+        // The arguments are read as a call's are (carrick#3389): a
+        // listener written in place is a function of its own, and a name
+        // is a value the site can state.
+        let call_site = self.reader.site(call.span);
+        let callee_text = self.reader.text(call.callee.span());
+        let args = self.read_args(call_site, &callee_text, &call.args);
+        call.callee.visit_with(self);
+        self.record_optional_call(call, args);
+        // The same call as a message role reads it, as a plain call is
+        // (carrick#3389): `sock?.on(…)` is the site `sock.on(…)` is.
+        if let Some(site) = self.reader.library_site(
+            call.span,
+            MakerForm::Call,
+            &call.callee,
+            &call.args,
+            self.scope,
+        ) {
+            self.ir.library.push(site);
+        }
     }
 
     fn visit_tagged_tpl(&mut self, tagged: &TaggedTpl) {
@@ -7277,6 +9477,194 @@ impl Visit for CallWalker<'_, '_, '_> {
 }
 
 impl CallWalker<'_, '_, '_> {
+    /// The binding table entries of a declarator written in a block here: a
+    /// name the body declares once, as [`Reader::body`] reads its own. At
+    /// module scope, which has no body, the write census keys every entry
+    /// by binding and none is refused here.
+    fn push_block_entries(&mut self, var: &VarDecl, declarator: &VarDeclarator) {
+        let names = self.scope.body_names.as_ref();
+        let entries = self.reader.local_entries(
+            var,
+            declarator,
+            self.scope,
+            |name| names.is_none_or(|names| names.once.contains(name)),
+            |name| names.is_some_and(|names| names.written.contains(name)),
+            true,
+        );
+        for entry in entries {
+            self.push_entry(entry);
+        }
+    }
+
+    /// The binding table entries of a `for…of` or `for…in` head written
+    /// here (carrick#2093): each name it binds, holding each element of
+    /// `list` (a `const` head's list; `None` reads no list) at the position
+    /// or key the pattern reads. Keyed by its declaration line, as every
+    /// entry is: two loops that reuse a name are two entries. Each entry
+    /// keeps the tests of the head's names on the way to each of its reads
+    /// in `body` (carrick#4265, [`Self::element_test`]).
+    fn push_loop_entries(
+        &mut self,
+        head: &ForHead,
+        list: Option<&Expr>,
+        body: &Stmt,
+        loop_at: u32,
+    ) {
+        let kind = match head {
+            ForHead::VarDecl(var) => var.kind,
+            _ => return,
+        };
+        let names = resolve::loop_head_names(head, list, loop_at, &|lo| lo);
+        let keys: Vec<BindingKey> = names
+            .iter()
+            .map(|(bound, _)| ident_key(&bound.id))
+            .collect();
+        let mut element_tests: Vec<BTreeMap<u32, Vec<resolve::ElementTest>>> =
+            vec![BTreeMap::new(); names.len()];
+        for (read, index, path) in resolve::flow::loop_body_tests(body, &keys) {
+            let tests: Vec<resolve::ElementTest> = path
+                .iter()
+                .filter_map(|(test, holds)| self.element_test(test, *holds, &keys, &names))
+                .collect();
+            if !tests.is_empty() {
+                element_tests[index].insert(read, tests);
+            }
+        }
+        for ((bound, text), element_tests) in names.into_iter().zip(element_tests) {
+            let entry = resolve::LocalBinding {
+                key: ident_key(&bound.id),
+                line: self
+                    .reader
+                    .source_map
+                    .lookup_char_pos(bound.id.span.lo)
+                    .line as u32,
+                init: Vec::new(),
+                kind: resolve::BindingKind::LoopElement,
+                text: Some(text),
+                // A `let` or `var` head the body may write again.
+                reassigned: kind != VarDeclKind::Const,
+                plain: false,
+                block: true,
+                defaulted: false,
+                flow: None,
+                elements: None,
+                list_frozen: false,
+                element_tests,
+            };
+            self.push_entry(entry);
+        }
+    }
+
+    /// An `if` test on the way to a read in a loop body as one each element
+    /// decides (carrick#4265): a comparison by `===`, `==`, `!==` or `!=`,
+    /// under any number of `!`, of a name the loop's head binds (`keys`,
+    /// `names` in the same order) with text, as the guards read its sides
+    /// ([`Self::comparison_sides`]). `holds` is the branch the path takes.
+    /// `None` for any other test: it decides no element, which keeps it.
+    fn element_test(
+        &self,
+        test: &Expr,
+        holds: bool,
+        keys: &[BindingKey],
+        names: &[(&BindingIdent, ValueAt)],
+    ) -> Option<resolve::ElementTest> {
+        let mut holds = holds;
+        let mut inner = test;
+        let bin = loop {
+            match inner {
+                Expr::Paren(paren) => inner = &paren.expr,
+                Expr::Unary(unary) if unary.op == UnaryOp::Bang => {
+                    holds = !holds;
+                    inner = &unary.arg;
+                }
+                Expr::Bin(bin) => break bin,
+                _ => return None,
+            }
+        };
+        let negated = match bin.op {
+            BinaryOp::EqEq | BinaryOp::EqEqEq => false,
+            BinaryOp::NotEq | BinaryOp::NotEqEq => true,
+            _ => return None,
+        };
+        let (guards::GuardLiteral::Text(text), subject) =
+            self.comparison_sides(&bin.left, &bin.right)?
+        else {
+            return None;
+        };
+        let Expr::Ident(name) = crate::graphql_document_sites::unwrap_expression(subject) else {
+            return None;
+        };
+        let index = keys.iter().position(|key| *key == ident_key(name))?;
+        Some(resolve::ElementTest {
+            of: names[index].1.clone(),
+            test: alternatives::WayTest::Equals(text),
+            holds: holds != negated,
+        })
+    }
+
+    /// Adds an entry to the walked body, once: a declaration the walk reaches
+    /// twice would otherwise read as two on one line.
+    fn push_entry(&mut self, entry: resolve::LocalBinding) {
+        if !self
+            .ir
+            .local_bindings
+            .iter()
+            .any(|held| held.key == entry.key && held.line == entry.line)
+        {
+            self.ir.local_bindings.push(entry);
+        }
+    }
+
+    /// What each argument of a call written here holds. A function written
+    /// as an argument is read as a function of its own (nested), the rest as
+    /// values; both a call (`send(…)`) and an optional call (`sock?.on(…)`,
+    /// carrick#3389) read them so.
+    fn read_args(
+        &mut self,
+        call_site: Site,
+        callee_text: &str,
+        args: &[ExprOrSpread],
+    ) -> Vec<Value> {
+        let mut values: Vec<Value> = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            let written_in = WrittenIn::argument(call_site, callee_text, index);
+            let value = match &*arg.expr {
+                Expr::Arrow(arrow) => {
+                    let mut nested = self.reader.arrow(
+                        arrow,
+                        self.scope.fields,
+                        self.scope.module,
+                        &self.captured(),
+                    );
+                    nested.written_in = Some(written_in);
+                    self.ir.nested.push(nested);
+                    Value::Callback(self.ir.nested.len() - 1)
+                }
+                Expr::Fn(fn_expr) => {
+                    // A `function` expression binds its own `this`.
+                    let mut nested = self.reader.function(
+                        &fn_expr.function,
+                        None,
+                        self.scope.module,
+                        &self.captured(),
+                    );
+                    nested.written_in = Some(written_in);
+                    self.ir.nested.push(nested);
+                    Value::Callback(self.ir.nested.len() - 1)
+                }
+                expr => {
+                    // A function written inside the argument (`{ plugins:
+                    // [{ configureServer() {} }] }`) sits at a key path in it.
+                    self.guard.place_functions_in(expr, &written_in);
+                    expr.visit_with(self);
+                    self.reader.recording(|| self.reader.eval(expr, self.scope))
+                }
+            };
+            values.push(value);
+        }
+        values
+    }
+
     /// What a callback written here can read: this body's constants, its
     /// parameters and the keys it reads of them, and the library instances
     /// this body holds.
@@ -7301,7 +9689,7 @@ impl CallWalker<'_, '_, '_> {
                 );
             }
         }
-        for (key, (index, param_key)) in &self.scope.keyed {
+        for (key, (index, param_key)) in self.scope.keyed.iter().chain(&self.scope.defaulted) {
             values.insert(
                 key.clone(),
                 Value::Str(vec![
@@ -7457,6 +9845,20 @@ fn prop_name(key: &PropName) -> Option<String> {
     }
 }
 
+/// The object of a `x.toString()` call: a member call named `toString` with
+/// no arguments. The one rule for reading `url.toString()` as the URL; `eval`
+/// and `Reader::alternatives` both read through it.
+pub(super) fn to_string_object(call: &CallExpr) -> Option<&Expr> {
+    let Callee::Expr(callee) = &call.callee else {
+        return None;
+    };
+    let Expr::Member(member) = &**callee else {
+        return None;
+    };
+    (member_prop(member).as_deref() == Some("toString") && call.args.is_empty())
+        .then_some(&*member.obj)
+}
+
 fn member_prop(member: &MemberExpr) -> Option<String> {
     match &member.prop {
         MemberProp::Ident(ident) => Some(ident.sym.to_string()),
@@ -7516,14 +9918,103 @@ struct Effect {
     base_scope: Option<PathBuf>,
     /// The library-semantics claim ids the request was read through.
     semantics: BTreeSet<String>,
+    /// What each key of the function's own parameter the URL or the method
+    /// reads holds where the caller's object leaves it out (carrick#3608):
+    /// the key's default ([`FnIr::key_defaults`]), or, once a caller hands
+    /// its own options on, the key it wrote before spreading them.
+    key_defaults: BTreeMap<(usize, String), Vec<Piece>>,
+    /// The tests of parameters the request is sent this way under, each
+    /// decided at the call that fills its parameter with text
+    /// (carrick#3679): one decided the way's way is spent, one decided the
+    /// other way rules the effect out ([`Self::ruled_out`]).
+    guards: Vec<WayGuard>,
+    /// The tests of parameters on every path to the call that states the
+    /// request (carrick#4093, [`CallIr::path_guards`]), decided like
+    /// [`Self::guards`] at each call that fills the parameter. Unlike those,
+    /// an open one holds no request open ([`Self::has_params`]): the URL is
+    /// one, and the line that sends it still states it for the callers
+    /// nothing here decides.
+    path_guards: Vec<WayGuard>,
+    /// A guard was decided against this way: no call of the function sends
+    /// it.
+    ruled_out: bool,
+}
+
+/// What a caller's argument holds under one key of the callee's parameter
+/// ([`Effect::read_key`], carrick#3608).
+enum KeyRead<'v> {
+    /// The value the caller's object writes under the key.
+    Written(&'v Value),
+    /// The callee's fallback: the caller omits the argument, or writes a
+    /// closed object without the key.
+    Fallback(Vec<Piece>),
+    /// A closed object without the key, and no fallback.
+    Missing,
+    /// The caller's own parameter at this position holds it (its options,
+    /// passed on whole or spread), with what it holds where that leaves
+    /// the key out.
+    Passed(usize, Option<Vec<Piece>>),
+    /// Anything else.
+    Unread,
 }
 
 impl Effect {
+    /// What `args` (with `omitted` true for a position a call leaves out)
+    /// hold under key `key` of the parameter at `index` ([`KeyRead`]).
+    fn read_key<'v>(
+        &self,
+        args: &'v [Value],
+        omitted: &dyn Fn(usize) -> bool,
+        index: usize,
+        key: &str,
+    ) -> KeyRead<'v> {
+        let fallback = self.key_defaults.get(&(index, key.to_string())).cloned();
+        match args.get(index) {
+            Some(Value::Obj(object)) => match object.fields.get(key) {
+                Some(value) => KeyRead::Written(value),
+                None if object.unsettled.contains(key) || object.functions.contains(key) => {
+                    KeyRead::Unread
+                }
+                None => match &object.under_param {
+                    Some((position, before)) => match before.get(key) {
+                        Some(Value::Str(pieces)) => {
+                            KeyRead::Passed(*position, Some(pieces.clone()))
+                        }
+                        Some(_) => KeyRead::Unread,
+                        None if fallback.is_some() => KeyRead::Passed(*position, fallback),
+                        None => KeyRead::Unread,
+                    },
+                    None if !object.open && object.under_rest.is_none() => match fallback {
+                        Some(fallback) => KeyRead::Fallback(fallback),
+                        None => KeyRead::Missing,
+                    },
+                    None => KeyRead::Unread,
+                },
+            },
+            Some(Value::Str(pieces)) => match pieces.as_slice() {
+                [Piece::Param(outer, _)] => KeyRead::Passed(*outer, fallback),
+                _ => KeyRead::Unread,
+            },
+            None if omitted(index) => match fallback {
+                Some(fallback) => KeyRead::Fallback(fallback),
+                None => KeyRead::Unread,
+            },
+            _ => KeyRead::Unread,
+        }
+    }
+
     /// The requests a shape sends: one, or one per way a conditional in its
     /// URL or method can go (carrick#2050, carrick#2051), or one that states
     /// no row where the source does not say which goes out
     /// ([`Alternation::Nothing`]).
-    fn from_shape(shape: &RequestShape, file: &Path, call: Site) -> Vec<Self> {
+    ///
+    /// `key_defaults` are the sending function's ([`FnIr::key_defaults`]).
+    fn from_shape(
+        shape: &RequestShape,
+        file: &Path,
+        call: Site,
+        key_defaults: &BTreeMap<(usize, String), Vec<Piece>>,
+    ) -> Vec<Self> {
         let (body, body_param) = match &shape.body {
             BodyValue::Fields(obj) => (string_fields(obj), None),
             BodyValue::Param(index) => (BTreeMap::new(), Some((*index, None))),
@@ -7535,19 +10026,16 @@ impl Effect {
             _ => None,
         };
         let readings = match &shape.alternation {
-            Alternation::Single => vec![(shape.method.clone(), shape.url.clone())],
-            Alternation::Rows(rows) => rows
-                .iter()
-                .map(|(method, url)| (method.clone(), url.clone()))
-                .collect(),
+            Alternation::Single => vec![(shape.method.clone(), shape.url.clone(), Vec::new())],
+            Alternation::Rows(rows, _) => rows.clone(),
             // The request goes out; which one is not stated. It is still a
             // request the function sends, so a call of the function is not
             // one that sends nothing.
-            Alternation::Nothing => vec![(MethodValue::Unknown, vec![Piece::Unknown])],
+            Alternation::Nothing => vec![(MethodValue::Unknown, vec![Piece::Unknown], Vec::new())],
         };
         readings
             .into_iter()
-            .map(|(method, url)| {
+            .map(|(method, url, guards)| {
                 let mut effect = Effect {
                     site: RequestSite {
                         file: file.to_path_buf(),
@@ -7563,6 +10051,10 @@ impl Effect {
                     base: shape.base.clone(),
                     base_scope: shape.base_scope.clone(),
                     semantics: shape.semantics.clone(),
+                    key_defaults: key_defaults.clone(),
+                    guards,
+                    path_guards: Vec::new(),
+                    ruled_out: false,
                 };
                 effect.settle_keys();
                 effect.settle_outer();
@@ -7699,7 +10191,41 @@ impl Effect {
             base: lift(&self.base),
             base_scope: self.base_scope.clone(),
             semantics: self.semantics.clone(),
+            // The closure's own defaults are no key of the enclosing one.
+            key_defaults: BTreeMap::new(),
+            guards: self
+                .guards
+                .iter()
+                .map(|guard| WayGuard {
+                    subject: lift(&guard.subject),
+                    ..guard.clone()
+                })
+                .collect(),
+            path_guards: self
+                .path_guards
+                .iter()
+                .map(|guard| WayGuard {
+                    subject: lift(&guard.subject),
+                    ..guard.clone()
+                })
+                .collect(),
+            ruled_out: self.ruled_out,
         }
+    }
+
+    /// This effect as stated through a call the tests `guards` lie on the
+    /// path to (carrick#4093): each joins [`Self::path_guards`], and one the
+    /// effect already holds taken the other way rules it out.
+    fn on_path(mut self, guards: &[WayGuard]) -> Effect {
+        for guard in guards {
+            let held = self.guards.iter().chain(&self.path_guards);
+            if held.clone().any(|other| other.contradicts(guard)) {
+                self.ruled_out = true;
+            } else if !held.clone().any(|other| other == guard) {
+                self.path_guards.push(guard.clone());
+            }
+        }
+        self
     }
 
     /// Whether any piece is still one of the summarised function's parameters.
@@ -7711,28 +10237,47 @@ impl Effect {
         matches!(
             self.method,
             MethodValue::Param(_) | MethodValue::ParamKey(..)
-        ) || self
-            .url
-            .iter()
-            .enumerate()
-            .any(|(position, piece)| piece.is_parameter() && !is_whole_segment(&self.url, position))
-            || self.base.iter().any(Piece::is_parameter)
+        ) || self.url.iter().enumerate().any(|(position, piece)| {
+            piece.waits_on_caller()
+                && !is_whole_segment(&self.url, position)
+                // A hole of an unread call (carrick#4022) in a URL that
+                // states a route all the same is no caller's to choose, as
+                // the site walk reads it (`decided_sites::decides`).
+                && (piece.through().is_none() || render_target(&self.url).is_none())
+        }) || self.base.iter().any(Piece::is_parameter)
+            // A test a caller decides is the caller's (carrick#3679).
+            || self.guards.iter().any(WayGuard::is_open)
     }
 
     /// This effect as seen from a call passing `args`, which `spread_args`
     /// reads as a spread of the parameter at each position puts them in
     /// place.
     fn instantiate(&self, args: &[Value], spread_args: &[SpreadArg]) -> Effect {
+        self.instantiate_omitting(args, spread_args, &|_| false)
+    }
+
+    /// [`Self::instantiate`], where `omitted` is true for a position the
+    /// call leaves out ([`CallIr::omits`]), which holds its default.
+    fn instantiate_omitting(
+        &self,
+        args: &[Value],
+        spread_args: &[SpreadArg],
+        omitted: &dyn Fn(usize) -> bool,
+    ) -> Effect {
         // What the caller wrote where the callee reads `name`, at `position`
         // of the URL. An opaque value standing for a path segment is a path
         // parameter, and keeps the name the callee gives it. Leading the URL
         // it is the base, and the caller's own expression is what says where
         // the request goes.
         let written = |arg: &[Piece], position: usize, name: &str| match arg {
-            [Piece::Opaque { end, .. }] if position > 0 => vec![Piece::Opaque {
+            // A hole of an unread call keeps the parameters it is open on
+            // (carrick#4022).
+            [piece @ Piece::Opaque { end, .. }] if position > 0 => vec![Piece::Opaque {
                 text: name.to_string(),
                 end: end.clone(),
-                link: None,
+                link: piece
+                    .through()
+                    .map(|inner| Box::new(Link::Through(inner.to_vec()))),
             }],
             _ => arg.to_vec(),
         };
@@ -7757,6 +10302,26 @@ impl Effect {
                     _ => hole,
                 },
                 _ => hole,
+            }
+        };
+        // What the caller writes for one parameter piece, as plain text: the
+        // parameters a hole of an unread call holds (carrick#4022).
+        let param_fill = |piece: &Piece| -> Option<Vec<Piece>> {
+            match piece {
+                Piece::Param(index, _) => {
+                    Some(args.get(*index).map_or(vec![Piece::Unknown], Value::pieces))
+                }
+                Piece::ParamKey(index, key, name) => {
+                    Some(match self.read_key(args, omitted, *index, key) {
+                        KeyRead::Written(value) => value.pieces(),
+                        KeyRead::Fallback(fallback) => fallback,
+                        KeyRead::Passed(outer, _) => {
+                            vec![Piece::ParamKey(outer, key.clone(), name.clone())]
+                        }
+                        KeyRead::Missing | KeyRead::Unread => vec![Piece::Unknown],
+                    })
+                }
+                _ => None,
             }
         };
         let fill = |pieces: &[Piece]| -> Vec<Piece> {
@@ -7787,21 +10352,26 @@ impl Effect {
                         // spread or a computed key may hold it, or nothing
                         // does) and one holding anything but text say
                         // nothing. A caller that passes its own parameter on
-                        // leaves the key to its own caller.
-                        Piece::ParamKey(index, key, name) => match args.get(*index) {
-                            Some(Value::Obj(object)) => match object.fields.get(key) {
-                                Some(Value::Str(arg)) => written(arg, position, name),
-                                _ => vec![Piece::Unknown],
-                            },
-                            Some(Value::Str(arg)) => match arg.as_slice() {
-                                [Piece::Param(outer, _)] => {
-                                    vec![Piece::ParamKey(*outer, key.clone(), name.clone())]
+                        // leaves the key to its own caller. A key the object
+                        // leaves out that the callee gives a default is that
+                        // default (carrick#3608).
+                        Piece::ParamKey(index, key, name) => {
+                            match self.read_key(args, omitted, *index, key) {
+                                KeyRead::Written(Value::Str(arg)) => written(arg, position, name),
+                                KeyRead::Fallback(fallback) => fallback,
+                                KeyRead::Passed(outer, _) => {
+                                    vec![Piece::ParamKey(outer, key.clone(), name.clone())]
                                 }
                                 _ => vec![Piece::Unknown],
-                            },
-                            _ => vec![Piece::Unknown],
-                        },
-                        other => vec![other.clone()],
+                            }
+                        }
+                        // A hole of an unread call (carrick#4022): its
+                        // parameters take what the caller writes, as text.
+                        other => vec![
+                            other
+                                .refilled(&|inner| substituted(inner, &param_fill))
+                                .unwrap_or_else(|| other.clone()),
+                        ],
                     }),
             )
         };
@@ -7810,23 +10380,45 @@ impl Effect {
                 Some(Value::Str(pieces)) => method_of(pieces),
                 _ => MethodValue::Unknown,
             },
-            MethodValue::ParamKey(index, key) => match args.get(*index) {
-                Some(Value::Obj(obj)) => match obj.fields.get(key) {
-                    Some(Value::Str(pieces)) => method_of(pieces),
-                    Some(_) => MethodValue::Unknown,
-                    // Options stating no method and no body: the GET every
-                    // fetch-shaped client defaults to.
-                    None if obj.fields.contains_key("body") || obj.open => MethodValue::Unknown,
-                    None => MethodValue::Lit("GET".to_string()),
+            MethodValue::ParamKey(index, key) => match self.read_key(args, omitted, *index, key) {
+                KeyRead::Written(Value::Str(pieces)) => method_of(pieces),
+                KeyRead::Written(_) | KeyRead::Unread => MethodValue::Unknown,
+                // The callee's own default (carrick#3608).
+                KeyRead::Fallback(fallback) => method_of(&fallback),
+                // Options stating no method and no body: the GET every
+                // fetch-shaped client defaults to.
+                KeyRead::Missing => match args.get(*index) {
+                    Some(Value::Obj(obj)) if obj.fields.contains_key("body") => {
+                        MethodValue::Unknown
+                    }
+                    _ => MethodValue::Lit("GET".to_string()),
                 },
-                Some(Value::Str(pieces)) => match pieces.as_slice() {
-                    [Piece::Param(outer, _)] => MethodValue::ParamKey(*outer, key.clone()),
-                    _ => MethodValue::Unknown,
-                },
-                _ => MethodValue::Unknown,
+                KeyRead::Passed(outer, _) => MethodValue::ParamKey(outer, key.clone()),
             },
             other => other.clone(),
         };
+        // What each key the caller's own parameter now holds falls back to,
+        // a key a way's test reads among them.
+        let mut key_defaults: BTreeMap<(usize, String), Vec<Piece>> = BTreeMap::new();
+        let read_keys = self
+            .url
+            .iter()
+            .chain(&self.base)
+            .chain(self.guards.iter().flat_map(|guard| &guard.subject))
+            .filter_map(|piece| match piece {
+                Piece::ParamKey(index, key, _) => Some((*index, key.as_str())),
+                _ => None,
+            })
+            .chain(match &self.method {
+                MethodValue::ParamKey(index, key) => Some((*index, key.as_str())),
+                _ => None,
+            });
+        for (index, key) in read_keys {
+            if let KeyRead::Passed(outer, Some(fallback)) = self.read_key(args, omitted, index, key)
+            {
+                key_defaults.insert((outer, key.to_string()), fallback);
+            }
+        }
         let fill_keys = |keys: &BTreeMap<String, Vec<Piece>>| -> BTreeMap<String, Vec<Piece>> {
             keys.iter()
                 .map(|(key, pieces)| (key.clone(), fill(pieces)))
@@ -7894,7 +10486,48 @@ impl Effect {
             base: fill(&self.base),
             base_scope: self.base_scope.clone(),
             semantics: self.semantics.clone(),
+            key_defaults,
+            guards: Vec::new(),
+            path_guards: Vec::new(),
+            ruled_out: self.ruled_out,
         };
+        // Each test of a parameter against what the caller wrote there
+        // (carrick#3679), a test on the path to the request's call too
+        // (carrick#4093): text decides it, the caller's own parameter leaves
+        // it to the caller's callers, and anything else leaves the way.
+        let tests = (self.guards.iter().map(|guard| (guard, false)))
+            .chain(self.path_guards.iter().map(|guard| (guard, true)));
+        for (guard, on_path) in tests {
+            let subject = concat(guard.subject.iter().map(|piece| match piece {
+                Piece::Param(index, _) => match args.get(*index) {
+                    Some(Value::Str(arg)) => arg.clone(),
+                    _ => vec![Piece::Unknown],
+                },
+                // The key as the URL and the method read it: a key the
+                // caller leaves out is the callee's default (carrick#3608).
+                Piece::ParamKey(index, key, name) => {
+                    match self.read_key(args, omitted, *index, key) {
+                        KeyRead::Written(Value::Str(arg)) => arg.clone(),
+                        KeyRead::Fallback(fallback) => fallback,
+                        KeyRead::Passed(outer, _) => {
+                            vec![Piece::ParamKey(outer, key.clone(), name.clone())]
+                        }
+                        _ => vec![Piece::Unknown],
+                    }
+                }
+                other => vec![other.clone()],
+            }));
+            let filled = WayGuard {
+                subject,
+                ..guard.clone()
+            };
+            match filled.verdict() {
+                Verdict::Open if on_path => instantiated.path_guards.push(filled),
+                Verdict::Open => instantiated.guards.push(filled),
+                Verdict::RuledOut => instantiated.ruled_out = true,
+                Verdict::Kept | Verdict::Undecided => {}
+            }
+        }
         // A key of the caller's own parameter may have arrived in what it
         // wrote (`get(`${options.base}/users`)`), and so may an enclosing
         // function's.
@@ -7908,7 +10541,8 @@ impl Effect {
     /// is stated, and it is the request line everything further up reaches.
     fn at_call(&self, call: &CallIr, file: &Path) -> Effect {
         let site = call.site;
-        let mut instantiated = self.instantiate(&call.args, &call.spread_args);
+        let mut instantiated =
+            self.instantiate_omitting(&call.args, &call.spread_args, &|index| call.omits(index));
         if self.has_params() && !instantiated.has_params() {
             instantiated.site = RequestSite {
                 file: file.to_path_buf(),
@@ -7954,16 +10588,47 @@ fn held_strings(obj: &ObjValue) -> Option<(usize, BTreeMap<String, Vec<Piece>>)>
 #[derive(Debug, Clone, Default)]
 struct Summary {
     effects: BTreeSet<Effect>,
+    /// The calls each effect was composed through, as `(file, line)`: the
+    /// request's own call and every call between it and this body (C11 T1).
+    /// Kept out of [`Effect`], which is compared and deduplicated: two
+    /// chains to one request are one effect, and their lines are joined.
+    /// A row stated from the effect passes through these lines
+    /// ([`RequestSummaryIndex::placements`]), which is what a decided site
+    /// on one of them yields to ([`decided_sites::Decided::yield_to_summaries`]).
+    through: BTreeMap<Effect, BTreeSet<(PathBuf, u32)>>,
     /// Every call in the body resolved, every callee is complete, and every
     /// callback went to a callee that says what it does with it.
     complete: bool,
     /// Parameters the function invokes.
     invokes: BTreeSet<usize>,
-    /// The function sends one request and every `return` hands back that
-    /// request's parsed body unchanged, here or through a call to a function
-    /// that does the same (carrick#1601). A call of it is worth the body,
-    /// so a row stated at that call can be typed by the call's value.
+    /// The function sends one request and what it returns
+    /// ([`crate::return_flow::return_shapes`], the reader model rows use
+    /// too, carrick#3823) is that request's parsed body unchanged, here or
+    /// through a call to a function that does the same (carrick#1601). A
+    /// call of it is worth the body, so a row stated at that call can be
+    /// typed by the call's value.
     passes_body: bool,
+    /// The function sends one request and returns that request's own value
+    /// unread, as the request resolves (`return http.post<T>(url, body)`),
+    /// here or through a call to a function that does the same
+    /// ([`crate::return_flow::return_shapes`], carrick#3961). What a call of
+    /// it receives is what the request line's call is worth, so the response
+    /// read there is the response its callers hold. The platform's `fetch`
+    /// resolves to a `Response`, not the body, so returning it is not this.
+    returns_request_value: bool,
+    /// The function may hand back its request's transport response whole
+    /// (carrick#4270): what it returns is the value of the call that makes
+    /// the request, the platform's `fetch` included, or of a call to a
+    /// function that does the same ([`crate::return_flow::return_shapes`]).
+    hands_back_transport: bool,
+    /// The function may hand back its request's transport response held
+    /// inside its value, not as the whole of it (carrick#4270): a call whose
+    /// value it holds ([`crate::return_flow::held_returns`]) makes the
+    /// request, or is to a function that hands it back whole or holds it,
+    /// or a call it hands back whole is to a function that holds it. Only a
+    /// call of such a function is worth asking for the body member its value
+    /// names: the compiler engine keeps no answer at any other.
+    holds_transport: bool,
     /// The function hands out a function that may send (carrick#2281): its
     /// body writes one it does not call whose own summary is incomplete or
     /// states a request, or a callee it calls (or a callback that callee
@@ -7971,6 +10636,30 @@ struct Summary {
     /// route into what it hands out, so that call is never silent
     /// ([`is_silent`]).
     hands_out: bool,
+}
+
+impl Summary {
+    /// Add `effect`, composed through the calls at `through` ([`Self::through`]).
+    fn state(&mut self, effect: Effect, through: BTreeSet<(PathBuf, u32)>) {
+        self.through
+            .entry(effect.clone())
+            .or_default()
+            .extend(through);
+        self.effects.insert(effect);
+    }
+
+    /// The calls `effect` was composed through; empty for one never stated.
+    fn through_of(&self, effect: &Effect) -> BTreeSet<(PathBuf, u32)> {
+        self.through.get(effect).cloned().unwrap_or_default()
+    }
+
+    /// The calls `effect` was composed through, and the call at `line` of
+    /// `file` that reaches it.
+    fn through_call(&self, effect: &Effect, file: &Path, line: u32) -> BTreeSet<(PathBuf, u32)> {
+        let mut through = self.through_of(effect);
+        through.insert((file.to_path_buf(), line));
+        through
+    }
 }
 
 /// A row this pass states at one call site.
@@ -7997,6 +10686,18 @@ pub struct SummaryRow {
     /// whatever the function returns (a boolean, a token, a mapped object)
     /// and says nothing about the response body.
     pub at_caller: bool,
+    /// A row at a caller whose function hands back the request's own value
+    /// unread (carrick#3961): the call is worth what the request line's call
+    /// is, so the response read at the request line is the one this call
+    /// holds. Every other row at a caller holds the function's own value
+    /// (an envelope, a field, a `Response`), which is no wire response.
+    pub returns_request_value: bool,
+    /// A row at a caller whose function can hand back its request's
+    /// transport response held inside its value ([`Summary::holds_transport`],
+    /// carrick#4270): the call's value may name a member the body was read
+    /// into beside it, so its own call is worth asking about. Every other
+    /// caller row's value holds no wire response.
+    pub holds_transport: bool,
     /// What the request body is at a row stated at a call to a function the
     /// service declares (carrick#1782): what that function does with its
     /// parameters says whether the call's arguments are the body. `None` on
@@ -8033,8 +10734,8 @@ pub struct RequestSummaryInputs {
     pub sites: CallSiteTargets,
     pub bindings: ImportedBindings,
     /// The compiler's rows for the service's positions, bound to the bytes
-    /// discovery parsed, when the run walks them (`CARRICK_POSITION_ROWS=1`,
-    /// carrick#2413); `None` otherwise.
+    /// discovery parsed (carrick#2413); `None` when the service's walk left
+    /// no rows or binding them ran past the budget.
     pub positions: Option<crate::position_rows::PositionIndex>,
     /// What each import binding reaches, read from [`Self::positions`] by
     /// [`Self::linked`] (carrick#2413 slice B): where the module-scope
@@ -8056,6 +10757,10 @@ pub struct RequestSummaryInputs {
     /// ([`crate::test_only_files`], carrick#2775), as walked: the trace
     /// ignores the router mounts made in them. Empty with it off.
     pub(crate) test_only: HashSet<PathBuf>,
+    /// With rows, the member calls that took no call edge and say why
+    /// (carrick#813), paths as walked; set by discovery after the row edges
+    /// are added. Written on the blob by [`crate::unfollowed_calls::attach`].
+    pub(crate) unfollowed: Vec<crate::unfollowed_calls::UnfollowedMemberCall>,
 }
 
 impl RequestSummaryInputs {
@@ -8088,6 +10793,7 @@ impl RequestSummaryInputs {
                 // here.
                 let mut linked = self.read_through(reads);
                 linked.read_fields();
+                linked.read_language_calls();
                 return linked;
             }
             self.positions = None;
@@ -8097,6 +10803,43 @@ impl RequestSummaryInputs {
         }
         let reads = self.linked_reads(None).unwrap_or_default();
         self.read_through(reads)
+    }
+
+    /// Each call written as `f.call(…)` or `f.apply(…)` whose row names the
+    /// language library's `call` or `apply` reads as a call of `f`
+    /// (carrick#3504 S4d): the compiler's row decides it, so a user
+    /// object's own `call` method (declared in the repo) stays a member
+    /// call. Without rows nothing is decided.
+    fn read_language_calls(&mut self) {
+        let Some(positions) = self.positions.as_ref() else {
+            return;
+        };
+        for (path, ir) in &mut self.files {
+            ir.visit_calls(&mut |call| {
+                let Some(language) = call.language_call.as_deref_mut() else {
+                    return;
+                };
+                let member = if language.applied.is_some() {
+                    "apply"
+                } else {
+                    "call"
+                };
+                language.decided = positions
+                    .lookup(
+                        path,
+                        call.site.span_start,
+                        call.site.span_end,
+                        crate::position_rows::Kind::Call,
+                    )
+                    .ok()
+                    .is_some_and(|row| {
+                        row.symbol() == Some(member)
+                            && row
+                                .decl_file()
+                                .is_some_and(|declared| declared.starts_with("lib:"))
+                    });
+            });
+        }
     }
 
     /// The rows bound to the import links and the calls, and what the
@@ -8152,9 +10895,13 @@ impl RequestSummaryInputs {
         let past = || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
         let mut resolved = HashMap::new();
         let mut held = HashMap::new();
+        let mut declared = HashMap::new();
         for (file, named) in wanted {
             if past() {
                 return None;
+            }
+            if let Some(at) = names.declared_in(&file, &named) {
+                declared.insert((file.clone(), named.clone()), at);
             }
             let piece = library_sites::TextPiece::Named(Box::new(named.clone()));
             if let Some(text) = names.text(&file, &[piece]) {
@@ -8164,13 +10911,41 @@ impl RequestSummaryInputs {
             }
         }
         // A read the deadline cut short is no reading.
-        (!past()).then_some((resolved, held))
+        (!past()).then_some((resolved, held, declared))
     }
 
-    /// The files with each linked piece read as `reads` says.
-    fn read_through(mut self, (resolved, held): LinkedReads) -> Self {
+    /// The files with each linked piece read as `reads` says. First, each
+    /// call's argument slot that holds a piece read whole as text records
+    /// its pieces with the module that declares each such one
+    /// ([`InstanceIr::folds`]), since the read joins them into one text.
+    fn read_through(mut self, (resolved, held, declared): LinkedReads) -> Self {
         if resolved.is_empty() && held.is_empty() {
             return self;
+        }
+        let folded = |scope: &Path, piece: &Piece| -> Option<FoldPiece> {
+            let Piece::Opaque {
+                link: Some(link), ..
+            } = piece
+            else {
+                return None;
+            };
+            let Link::Named(named) = &**link else {
+                return None;
+            };
+            let key = (scope.to_path_buf(), named.clone());
+            let text = match (resolved.get(&key), held.get(&key)) {
+                (Some(text), _) | (None, Some(Held::Text(text))) => text,
+                _ => return None,
+            };
+            Some(FoldPiece::Folded {
+                text: text.clone(),
+                from: declared.get(&key)?.clone(),
+            })
+        };
+        for (path, ir) in &mut self.files {
+            ir.visit_calls(&mut |call| {
+                call.instance.folds = slot_folds(&call.args, &|piece| folded(path, piece));
+            });
         }
         for (path, ir) in &mut self.files {
             ir.visit_pieces(path, &mut |scope, pieces| {
@@ -8266,6 +11041,15 @@ impl FnIr {
             for arg in &mut call.args {
                 visit_value_pieces(scope, arg, visit);
             }
+            if let Some(applied) = call
+                .language_call
+                .as_deref_mut()
+                .and_then(|language| language.applied.as_mut())
+            {
+                for arg in &mut applied.args {
+                    visit_value_pieces(scope, arg, visit);
+                }
+            }
             for spread in &mut call.spread_args {
                 if let SpreadArg::Keys(objects) = spread {
                     for object in objects {
@@ -8291,8 +11075,8 @@ impl FnIr {
                 if let BodyValue::Fields(object) = &mut request.body {
                     visit_object_pieces(scope, object, visit);
                 }
-                if let Alternation::Rows(rows) = &mut request.alternation {
-                    for (_, url) in rows {
+                if let Alternation::Rows(rows, _) = &mut request.alternation {
+                    for (_, url, _) in rows {
                         visit(scope, url);
                     }
                 }
@@ -8302,9 +11086,77 @@ impl FnIr {
             nested.visit_pieces(scope, visit);
         }
     }
+
+    /// Calls `visit` with each call of this body, nested functions included.
+    fn visit_calls(&mut self, visit: &mut dyn FnMut(&mut CallIr)) {
+        for call in &mut self.calls {
+            visit(call);
+        }
+        for nested in self.nested.iter_mut().chain(&mut self.detached) {
+            nested.visit_calls(visit);
+        }
+    }
+}
+
+/// Each argument slot of `args` (an argument, or a key of an object-literal
+/// one) whose text is pieces written at the call and at least one `folded`
+/// reads as text through a constant ([`InstanceIr::folds`]).
+fn slot_folds(args: &[Value], folded: &dyn Fn(&Piece) -> Option<FoldPiece>) -> Vec<SlotFold> {
+    let pieces_of = |pieces: &[Piece]| -> Option<Vec<FoldPiece>> {
+        let mut out = Vec::new();
+        let mut any = false;
+        for piece in pieces {
+            match (folded(piece), piece) {
+                (Some(fold), _) => {
+                    any = true;
+                    out.push(fold);
+                }
+                (None, Piece::Lit(text)) => out.push(FoldPiece::Lit(text.clone())),
+                (None, _) => return None,
+            }
+        }
+        any.then_some(out)
+    };
+    let mut out = Vec::new();
+    for (arg, value) in args.iter().enumerate() {
+        match value {
+            Value::Str(pieces) => {
+                if let Some(pieces) = pieces_of(pieces) {
+                    out.push(SlotFold {
+                        arg,
+                        key: None,
+                        pieces,
+                    });
+                }
+            }
+            Value::Obj(object) => {
+                for (key, value) in &object.fields {
+                    if let Value::Str(pieces) = value
+                        && let Some(pieces) = pieces_of(pieces)
+                    {
+                        out.push(SlotFold {
+                            arg,
+                            key: Some(key.clone()),
+                            pieces,
+                        });
+                    }
+                }
+            }
+            Value::Callback(_) => {}
+        }
+    }
+    out
 }
 
 impl FileIr {
+    /// Calls `visit` with each call the file's bodies make.
+    fn visit_calls(&mut self, visit: &mut dyn FnMut(&mut CallIr)) {
+        for ir in self.functions.values_mut() {
+            ir.visit_calls(visit);
+        }
+        self.module_level.visit_calls(visit);
+    }
+
     /// Calls `visit` with each list of pieces the file keeps, with the file
     /// they were read in.
     fn visit_pieces(&mut self, path: &Path, visit: &mut dyn FnMut(&Path, &mut Vec<Piece>)) {
@@ -8318,6 +11170,9 @@ impl FileIr {
             .chain(self.field_receivers.values_mut())
         {
             visit_client_pieces(path, client, visit);
+        }
+        for pieces in self.arg_pieces.values_mut() {
+            visit(path, pieces);
         }
     }
 }
@@ -8384,6 +11239,15 @@ impl LinkedClients {
         let mut linked = LinkedClients::default();
         for (file, ir) in files {
             for (name, client) in &ir.module_clients {
+                linked
+                    .clients
+                    .insert((file.clone(), name.clone()), client.clone());
+            }
+            // A dropped `const` is no module client for another module
+            // (`imports` link through `module_clients` only), so this entry
+            // is read only by a library site in its own file
+            // ([`Scope::site_binding`], carrick#3559).
+            for (name, client) in &ir.dropped_clients {
                 linked
                     .clients
                     .insert((file.clone(), name.clone()), client.clone());
@@ -8604,17 +11468,45 @@ fn declared_client(
     Declared::Unfollowable
 }
 
+/// Each file's calls by span, and what each reaches.
+type ReachedByFile = HashMap<PathBuf, BTreeMap<(u32, u32), ReachedCallee>>;
+
+/// [`RequestSummaryIndex::ruled_out`]: per file, by a call's span start.
+type RuledOutByFile = HashMap<PathBuf, BTreeMap<u32, BTreeSet<(PathBuf, u32)>>>;
+
+/// The function a call reaches by the compiler's rows, and the requests that
+/// function sends (carrick#4120). Paths are as walked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachedCallee {
+    /// The file that declares the function.
+    pub file: PathBuf,
+    /// Each request the function sends, directly or through what it calls:
+    /// the file it is written in and the span start of its call, in the same
+    /// numbering as `RequestMember::request_start`.
+    pub requests: BTreeSet<(PathBuf, u32)>,
+}
+
 /// Everything the pass states, per file (keyed by the file as walked).
 #[derive(Debug, Default)]
 pub struct RequestSummaryIndex {
     rows: HashMap<PathBuf, BTreeMap<u32, Vec<SummaryRow>>>,
     silent: HashMap<PathBuf, BTreeSet<u32>>,
-    /// Every function that hands back its one request's parsed body
-    /// ([`Summary::passes_body`]), by its file's canonical path and the name
-    /// the file declares it under.
-    passes_body: HashSet<(PathBuf, String)>,
+    /// The requests a call's text rules out and the call sends no other
+    /// way (carrick#3679, carrick#4093), by the call's span start: the file
+    /// each is written in and the span start of its call, as
+    /// [`ReachedCallee::requests`] names them. Read by the imported-member
+    /// join, which drops a member whose request is one of them.
+    ruled_out: Box<RuledOutByFile>,
+    /// The function each call of the service's files reaches by the
+    /// compiler's rows, keyed by the call's span. Read by the imported-member
+    /// join, which drops a member the compiler says the call does not reach
+    /// (carrick#4120).
+    reached: Box<ReachedByFile>,
     /// Requests this pass reached whose URL it could not state.
     pub undetermined: usize,
+    /// The callers among them whose request is closed and does not render
+    /// ([`CallerStop`]).
+    caller_stops: Vec<CallerStop>,
     /// The call sites the call graph follows into a function of the
     /// repository that the compiler's rows cannot say the callee of, by the
     /// rows' reason (carrick#2557). Each is read as no request: neither a
@@ -8627,6 +11519,134 @@ pub struct RequestSummaryIndex {
     /// What the requests whose method is a parameter declared as a set of
     /// verbs wait on (carrick#2049).
     methods: Box<DeclaredMethods>,
+    /// The calls the rows and stops were composed through (C11 T1). Read
+    /// by [`Self::placements`].
+    chains: Box<Chains>,
+    /// What says whether a request its own line leaves open is stated by its
+    /// callers alone (carrick#3961), gathered while the rows are.
+    ledger: Box<CallerLedger>,
+    /// What each function hands its caller ([`ReturnChain`], carrick#4371).
+    returned: Box<ReturnChains>,
+}
+
+/// What the callers of the requests whose own line leaves the path open
+/// tell about them (carrick#3961): whether every call of every function
+/// holding such a request open is one this pass read.
+#[derive(Debug, Default)]
+struct CallerLedger {
+    /// The requests a caller closed and no row states there: a caller stop,
+    /// or a row that did not render.
+    stops: HashSet<(PathBuf, u32)>,
+    /// The requests a function no key names holds open (a function written
+    /// inside another, which its callers reach through a value).
+    open: HashSet<(PathBuf, u32)>,
+    /// The functions some call this pass composed reaches.
+    seen: HashSet<(PathBuf, String)>,
+    /// The functions some call this pass did not compose reaches and that
+    /// has no call site of its own to check: a call through a parameter, or
+    /// one whose callee only the call graph names.
+    unseen: HashSet<(PathBuf, String)>,
+    /// The calls this pass states no row for (a call made where a module is
+    /// loaded, an optional call, a construction, a call in a constructor or
+    /// in a callback), per function they reach, as `(file, line, span
+    /// start)` (carrick#4121, carrick#4127). The fact layer may state a row
+    /// at each.
+    fact_calls: HashMap<(PathBuf, String), FactCalls>,
+    /// The requests, by file and span start, whose every caller this pass
+    /// read and stated ([`RequestSummaryIndex::answered_at_callers`]).
+    closed: HashSet<(PathBuf, u32)>,
+    /// The requests, by file and span start, whose every caller this pass
+    /// read or is a call it states no row for, with at least one such call
+    /// ([`RequestSummaryIndex::held_at_fact_calls`]).
+    held: HashMap<(PathBuf, u32), HeldAtFactCalls>,
+}
+
+/// A request whose own line leaves the path open, and whose callers this
+/// pass read save the calls it states no row for (carrick#4121,
+/// carrick#4127): the fact layer may state those calls as rows of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldAtFactCalls {
+    /// The request's own line.
+    pub line: u32,
+    /// The calls the fact layer may state, as `(file, line, span start)`.
+    pub fact_calls: FactCalls,
+}
+
+/// Calls this pass states no row for, as `(file, line, span start)`
+/// ([`HeldAtFactCalls::fact_calls`]).
+pub type FactCalls = BTreeSet<(PathBuf, u32, u32)>;
+
+/// The calls the summaries' rows and stops were composed through (C11 T1,
+/// [`Summary::through`]).
+#[derive(Debug, Default)]
+struct Chains {
+    /// Per row at a caller, the row's own call included: keyed by the
+    /// row's request ([`SummaryRow::request_at`]) and the row's file and
+    /// line.
+    rows: HashMap<RowAt, BTreeSet<(PathBuf, u32)>>,
+    /// The chains to callers saved as a stop ([`CallerStop`]): the request
+    /// was closed there and does not render.
+    stopped: Vec<StoppedChain>,
+}
+
+/// A chain to a caller the summaries saved as a stop ([`CallerStop`]).
+#[derive(Debug)]
+struct StoppedChain {
+    /// The request's file and span start ([`SummaryRow::request_at`]).
+    request_at: (PathBuf, u32),
+    /// The calls the request was composed through to the caller, the
+    /// caller's own call included ([`Summary::through`]).
+    through: BTreeSet<(PathBuf, u32)>,
+}
+
+/// A summary row by its request ([`SummaryRow::request_at`]) and its own
+/// file and line.
+type RowAt = ((PathBuf, u32), (PathBuf, u32));
+
+/// The verb a call settles for the requests it reaches, where none of their
+/// URLs is closed at the call (carrick#2676): `openPoll({ url, request })`
+/// into `fetch(options.url, { ...options.request, method: "GET" })`, with
+/// the URL left to a caller this pass does not see.
+///
+/// It is no row of its own: the URL is not the source's to state here. It
+/// says only what the request's verb is, so the model's row at the same
+/// call takes it and keeps its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatedVerb {
+    pub span_start: u32,
+    pub span_end: u32,
+    pub line: u32,
+    pub method: String,
+}
+
+/// The verbs one call settles for the requests whose URL it leaves open.
+///
+/// One verb only where every request the call reaches is still open, none
+/// is a verb call (whose role nothing here states), and every one of them
+/// has a literal verb at the call, the same one. Anything else states none.
+#[derive(Debug, Default)]
+struct OpenVerbs {
+    verbs: BTreeSet<String>,
+    unread: bool,
+    closed: bool,
+}
+
+impl OpenVerbs {
+    fn read(&mut self, effect: &Effect, method: &MethodValue) {
+        match method {
+            MethodValue::Lit(verb) if !effect.verb && is_http_method(&verb.to_uppercase()) => {
+                self.verbs.insert(verb.to_uppercase());
+            }
+            _ => self.unread = true,
+        }
+    }
+
+    fn verb(self) -> Option<String> {
+        if self.unread || self.closed || self.verbs.len() != 1 {
+            return None;
+        }
+        self.verbs.into_iter().next()
+    }
 }
 
 /// What the requests whose method is a parameter declared as a set of verbs
@@ -8642,6 +11662,9 @@ struct DeclaredMethods {
     /// The rows a request line states for a method declared as a set of
     /// verbs, kept until every call of it has been read.
     pending: Vec<DeclaredRows>,
+    /// The calls whose every request has its verb settled at the call but
+    /// its URL still open ([`StatedVerb`], carrick#2676), by file.
+    stated: HashMap<PathBuf, Vec<StatedVerb>>,
 }
 
 /// One row per verb a request's method parameter is declared with.
@@ -8654,16 +11677,6 @@ struct DeclaredRows {
 }
 
 impl RequestSummaryIndex {
-    /// Whether a call of `function`, declared at top level in the file whose
-    /// canonical path is `file`, is worth its one request's parsed body
-    /// (carrick#1601): the function sends one request and every `return`
-    /// hands back that request's body unchanged. False for a function this
-    /// pass did not read.
-    pub fn passes_body(&self, file: &Path, function: &str) -> bool {
-        self.passes_body
-            .contains(&(file.to_path_buf(), function.to_string()))
-    }
-
     /// Rows read through library semantics (carrick#1564).
     pub fn library_row_count(&self) -> usize {
         self.rows
@@ -8678,18 +11691,27 @@ impl RequestSummaryIndex {
         self.rows.get(file)
     }
 
+    /// What each function of the service hands its caller ([`ReturnChain`],
+    /// carrick#4371), for the site pass.
+    pub fn returned_records(&self) -> ReturnChains {
+        (*self.returned).clone()
+    }
+
     /// Where the rows of each request stand (carrick#2524): the request's
     /// file and span start ([`SummaryRow::request_at`]) to the file and line
-    /// of every row stated for it.
+    /// of every row stated for it, with the calls each row at a caller was
+    /// composed through, and the chains to callers saved as a stop (C11 T1).
     pub fn placements(&self) -> decided_sites::SummaryPlacements {
-        let mut placed = decided_sites::SummaryPlacements::new();
+        let mut placed = decided_sites::SummaryPlacements::default();
         for (file, sites) in &self.rows {
             for row in sites.values().flatten() {
-                placed
-                    .entry(row.request_at.clone())
-                    .or_default()
-                    .insert((file.clone(), row.line));
+                let at = (file.clone(), row.line);
+                let through = self.chains.rows.get(&(row.request_at.clone(), at.clone()));
+                placed.place(row.request_at.clone(), at, through);
             }
+        }
+        for chain in &self.chains.stopped {
+            placed.stop(chain.request_at.clone(), &chain.through);
         }
         placed
     }
@@ -8727,10 +11749,201 @@ impl RequestSummaryIndex {
         withdrawn
     }
 
+    /// Give every row whose request is made by a call the store's label
+    /// states a method for that method (carrick#4373). `labelled` holds the
+    /// repo-relative file, span start and method of each such call
+    /// ([`fact_files::FactFiles::label_methods`]), matched against
+    /// [`SummaryRow::request_at`] as [`Self::withdraw_registrations`]
+    /// matches. The label answers what the call sends; the method these
+    /// rows read from the call's written shape does not. Returns how many
+    /// rows changed, per `(from, to)`. A site's rows are merged again where
+    /// one changed ([`merge_rows`]), so two rows that now agree are one.
+    pub fn take_label_methods(
+        &mut self,
+        labelled: &[(String, u32, String)],
+    ) -> BTreeMap<(String, String), usize> {
+        let mut changed: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for rows in self.rows.values_mut().flat_map(|sites| sites.values_mut()) {
+            let mut relabelled = false;
+            for row in rows.iter_mut() {
+                let Some((_, _, method)) = labelled.iter().find(|(file, start, _)| {
+                    row.request_at.0.ends_with(Path::new(file)) && row.request_at.1 == *start
+                }) else {
+                    continue;
+                };
+                if row.method != *method {
+                    *changed
+                        .entry((row.method.clone(), method.clone()))
+                        .or_default() += 1;
+                    row.method = method.clone();
+                    relabelled = true;
+                }
+            }
+            if relabelled {
+                merge_rows(rows);
+            }
+        }
+        changed
+    }
+
+    /// The requests written in `file` that their callers' rows state, by
+    /// span start (carrick#3961): the request's own line leaves its path to
+    /// the callers, so it states no row, and every call of every function
+    /// holding it open was read and stated a row (no caller stop, no caller
+    /// out of this pass's sight). A row stated at the request's own line by
+    /// any other source is the same request stated once more.
+    pub fn answered_at_callers(&self, file: &Path) -> BTreeSet<u32> {
+        self.ledger
+            .closed
+            .iter()
+            .filter(|(at_file, _)| at_file == file)
+            .filter(|(at_file, start)| {
+                !self
+                    .rows
+                    .get(at_file)
+                    .is_some_and(|sites| sites.contains_key(start))
+            })
+            .filter(|at| {
+                self.rows
+                    .values()
+                    .flat_map(|sites| sites.values().flatten())
+                    .any(|row| row.request_at == **at && row.reaches_request.is_none())
+            })
+            .map(|(_, start)| *start)
+            .collect()
+    }
+
+    /// The requests written in `file`, by span start, that leave their path
+    /// open and whose every caller this pass read and stated, save direct
+    /// calls this pass states no row for, of which there is at least one
+    /// (carrick#4121, carrick#4127). Whether the request line's row goes is
+    /// the site fold's to decide, once it knows whether a fact row stands at
+    /// each call. A row stated at the request's own line by any other source
+    /// keeps it out, as in [`Self::answered_at_callers`].
+    pub fn held_at_fact_calls(&self, file: &Path) -> BTreeMap<u32, HeldAtFactCalls> {
+        self.ledger
+            .held
+            .iter()
+            .filter(|((at_file, _), _)| at_file == file)
+            .filter(|((at_file, start), _)| {
+                !self
+                    .rows
+                    .get(at_file)
+                    .is_some_and(|sites| sites.contains_key(start))
+            })
+            .map(|((_, start), held)| (*start, held.clone()))
+            .collect()
+    }
+
+    /// The call sites, by file and span start, whose rows state the request
+    /// at `request_at` (its file and span start) as a request their callee
+    /// leaves open ([`Self::answered_at_callers`], carrick#3961).
+    pub fn stating_callers(&self, request_at: &(PathBuf, u32)) -> BTreeSet<(PathBuf, u32)> {
+        self.rows
+            .iter()
+            .flat_map(|(file, sites)| {
+                sites
+                    .iter()
+                    .filter(|(_, rows)| {
+                        rows.iter().any(|row| {
+                            row.request_at == *request_at && row.reaches_request.is_none()
+                        })
+                    })
+                    .map(move |(start, _)| (file.clone(), *start))
+            })
+            .collect()
+    }
+
+    /// The one row the call at `caller` (its file and span start) states for
+    /// the request at `request_at` as a request its callee leaves open
+    /// ([`Self::stating_callers`], carrick#3961): `None` where it states
+    /// none, or two (a method declared as a set of verbs). Other rows at the
+    /// same call, for the callee's other requests, do not count
+    /// (carrick#4532). The one test the withdrawal of a request line asks of
+    /// each stating call.
+    pub fn row_for(
+        &self,
+        caller: &(PathBuf, u32),
+        request_at: &(PathBuf, u32),
+    ) -> Option<&SummaryRow> {
+        let rows = self.rows.get(&caller.0)?.get(&caller.1)?;
+        let mut stating = rows
+            .iter()
+            .filter(|row| row.request_at == *request_at && row.reaches_request.is_none());
+        let row = stating.next()?;
+        stating.next().is_none().then_some(row)
+    }
+
+    /// Whether the type anchors of a request line can go to `row` at
+    /// `caller` (carrick#4532): no other row at that call has its verb.
+    /// A call's rows share one manifest entry per line, verb and side, so
+    /// anchors carried to a row whose verb another row there shares would
+    /// type that other request too. Where they cannot go, the line is not
+    /// withdrawn: it keeps the model's row and anchors as before.
+    pub fn anchors_fit(&self, caller: &(PathBuf, u32), row: &SummaryRow) -> bool {
+        self.rows
+            .get(&caller.0)
+            .and_then(|sites| sites.get(&caller.1))
+            .is_some_and(|rows| {
+                rows.iter()
+                    .filter(|other| other.method == row.method)
+                    .count()
+                    == 1
+            })
+    }
+
     /// Call sites of `file` whose callee provably sends nothing, by span
     /// start.
     pub fn silent(&self, file: &Path) -> Option<&BTreeSet<u32>> {
         self.silent.get(file)
+    }
+
+    /// The requests each call of `file` rules out ([`Self::ruled_out`]),
+    /// by the call's span start.
+    pub fn ruled_out(&self, file: &Path) -> Option<&BTreeMap<u32, BTreeSet<(PathBuf, u32)>>> {
+        self.ruled_out.get(file)
+    }
+
+    /// The function each call of `file` reaches by the compiler's rows,
+    /// keyed by the call's `(span_start, span_end)`. A call the rows do not
+    /// answer (no rows, or read from the call graph) has no entry.
+    pub fn reached(&self, file: &Path) -> Option<&BTreeMap<(u32, u32), ReachedCallee>> {
+        self.reached.get(file)
+    }
+
+    /// Record what the call reaches, when the rows say it.
+    fn record_reach(
+        &mut self,
+        inputs: &RequestSummaryInputs,
+        file: &Path,
+        call: &CallIr,
+        callee_file: &Path,
+        callee: &Summary,
+    ) {
+        if call.jsx || !inputs.rows_answer(file, call.site.lo, call.site.hi) {
+            return;
+        }
+        self.reached.entry(file.to_path_buf()).or_default().insert(
+            (call.site.span_start, call.site.span_end),
+            ReachedCallee {
+                file: callee_file.to_path_buf(),
+                requests: callee
+                    .effects
+                    .iter()
+                    .map(|effect| (effect.site.file.clone(), effect.site.span_start))
+                    .collect(),
+            },
+        );
+    }
+
+    /// The verbs the calls of `file` settle for requests whose URL they
+    /// leave open ([`StatedVerb`], carrick#2676).
+    pub fn verbs(&self, file: &Path) -> &[StatedVerb] {
+        self.methods
+            .stated
+            .get(file)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub fn row_count(&self) -> usize {
@@ -8752,6 +11965,12 @@ impl RequestSummaryIndex {
         &self.unfollowed
     }
 
+    /// The callers of a function of the service whose request the send side
+    /// could not compose, in the order the pass met them (carrick#3688 F).
+    pub fn caller_stops(&self) -> Vec<CallerStop> {
+        self.caller_stops.clone()
+    }
+
     pub fn unfollowed_count(&self) -> usize {
         self.unfollowed.values().sum()
     }
@@ -8770,9 +11989,241 @@ struct Composer<'a> {
     clients: LinkedClients,
     memo: HashMap<(PathBuf, String), Summary>,
     in_progress: HashSet<(PathBuf, String)>,
+    /// Each function's [`ReturnChain`], once read, or why it has none.
+    returned: HashMap<(PathBuf, String), Chained>,
+    returning: HashSet<(PathBuf, String)>,
+}
+
+/// A function's [`ReturnChain`], or why its returns are none
+/// ([`crate::return_flow::NoChain`], carrick#4513 P2).
+pub type Chained = Result<ReturnChain, crate::return_flow::NoChain>;
+
+/// The call a chain of returns ends at ([`ReturnChain::end`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnEnd {
+    /// The file as walked (a key of [`RequestSummaryInputs::files`]).
+    pub file: PathBuf,
+    pub line: u32,
+    /// SWC's span of the call.
+    pub span_start: u32,
+    pub span_end: u32,
+}
+
+/// What a function hands its caller, read down its returns (carrick#4371,
+/// READY-4371 R1): the returned call is followed while its callee is a
+/// function this pass reads, each parse or member read on the way is a step
+/// (in the order made, the end's value first), and the call the chain stops
+/// at is the end. [`crate::return_flow::hands_back_body`] says whether the
+/// steps hand back the end's body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnChain {
+    pub steps: Vec<crate::return_flow::Step>,
+    pub end: ReturnEnd,
+}
+
+/// Every function's [`ReturnChain`], by its file as walked and its key.
+#[derive(Debug, Clone, Default)]
+pub struct ReturnChains {
+    by_function: HashMap<(PathBuf, String), Chained>,
+    /// The calls this pass reads as the platform's own `fetch`
+    /// ([`RequestKind::Fetch`]), by file as walked and SWC span.
+    fetches: HashSet<(PathBuf, u32, u32)>,
+}
+
+/// The labelled call a site's request is made at, as
+/// [`ReturnChains::hands_back`] reads it.
+pub struct LabelledCall<'a> {
+    /// The file as the site names it (walked or repo-relative).
+    pub file: &'a Path,
+    pub line: u32,
+    /// SWC's span of the call.
+    pub span: (u32, u32),
+}
+
+impl ReturnChains {
+    /// `None` for a function this pass did not read (another service's);
+    /// `Some(Err(_))` for one whose return is no chain of returned calls,
+    /// with why ([`crate::return_flow::NoChain`]).
+    pub fn of(
+        &self,
+        file: &Path,
+        key: &str,
+    ) -> Option<Result<&ReturnChain, crate::return_flow::NoChain>> {
+        self.by_function
+            .get(&(file.to_path_buf(), key.to_string()))
+            .map(|chained| chained.as_ref().map_err(|why| *why))
+    }
+
+    /// Where the caller holds the response body when it calls through its
+    /// own wrapper (carrick#4513 P2, READY-4513-finish §2 Q1): the one
+    /// answer the site pass reads. `deciding` is the function the deciding
+    /// call runs (its file as walked and its key), `labelled` the call the
+    /// request is made at, `above_labelled` each call on the site's own chain
+    /// above the labelled call (its repo-relative file and SWC span).
+    ///
+    /// | The wrapper hands back | Answer |
+    /// |---|---|
+    /// | the labelled call's body, as its label reads it, down a chain of returns ([`crate::return_flow::hands_back_body`]), with or without a literal default (`body ?? []`, `c ? body : []`, a second `return []`) | [`HandBack::Body`]: read at the deciding call, whole |
+    /// | a value of its own (a literal, an operator, an object, a function, nothing, `.catch` with its own value, a callee's own value: `return isUp(p)`, `return toDomain(res.data)`), a member the label does not name, or another request's value | [`HandBack::Other`]: read at the labelled call |
+    /// | a member of an unlabelled call's value, the platform `fetch` whole, or a value it does not follow: a `new` expression, several calls (`c ? a() : b()` too), a call of a function this pass does not read (`schema.parse(body)`, `retry(run)`, `.then(fn)`, a library call holding the chain in its callback), a callee whose returns are not followed | [`HandBack::Undecided`]: read at the deciding call, whole |
+    /// | a chain that leaves the functions this pass reads, at a call above the labelled one (carrick#4755 T0, told by span), or a function this pass did not read | `None`: read at the deciding call, whole |
+    ///
+    /// [`HandBack::Body`]: crate::return_flow::HandBack::Body
+    /// [`HandBack::Other`]: crate::return_flow::HandBack::Other
+    /// [`HandBack::Undecided`]: crate::return_flow::HandBack::Undecided
+    pub fn hands_back(
+        &self,
+        root: &Path,
+        deciding: (&Path, &str),
+        labelled: &LabelledCall<'_>,
+        above_labelled: &[decided_sites::Via],
+        results: &crate::result_shapes::ResultIndex,
+    ) -> Option<crate::return_flow::HandBack> {
+        use crate::return_flow::{EndRead, HandBack, NoChain, hands_back_body};
+        let record = self.of(deciding.0, deciding.1)?;
+        let root_text = root.to_string_lossy();
+        let relative = |file: &Path| {
+            crate::utils::repo_relative_source_path(&file.to_string_lossy(), &root_text).to_string()
+        };
+        // What the store says the call at `span` of `file` resolves to. The
+        // index is keyed by the repo-relative file, whatever form the file
+        // takes (carrick#2974).
+        let read_at = |file: &Path, line: u32, span: (u32, u32)| {
+            let file = relative(file);
+            match results.at(&file, Some(span), line) {
+                Some(label) => EndRead::Labelled(label.clone()),
+                None if self.is_platform_fetch(&root.join(&file), span) => EndRead::PlatformFetch,
+                None => EndRead::Unlabelled,
+            }
+        };
+        let record = match record {
+            Ok(record) => record,
+            Err(NoChain::Own) => return Some(HandBack::Other),
+            Err(NoChain::Unfollowed) => return Some(HandBack::Undecided),
+        };
+        let end_span = (record.end.span_start, record.end.span_end);
+        if relative(&record.end.file) == relative(labelled.file) && end_span == labelled.span {
+            let read = read_at(labelled.file, labelled.line, labelled.span);
+            return Some(hands_back_body(&record.steps, &read));
+        }
+        // The record ends at a call on the site's own chain, above the
+        // labelled call: the function that call runs is one this pass did not
+        // read (another service's), so the record stops where the walk went
+        // on. No answer (carrick#4755 T0). Told by span, as the labelled
+        // call is: another call on the same line is not that call.
+        let end_file = relative(&record.end.file);
+        if above_labelled.iter().any(|via| {
+            let file = via
+                .at
+                .rsplit_once(':')
+                .map_or(via.at.as_str(), |(file, _)| file);
+            file == end_file && via.span == end_span
+        }) {
+            return None;
+        }
+        // The record ends at another request: what the wrapper hands back is
+        // that request's value, not this one's.
+        if read_at(&record.end.file, record.end.line, end_span) != EndRead::Unlabelled {
+            return Some(HandBack::Other);
+        }
+        // A call this pass does not follow, around or over the chain.
+        Some(HandBack::Undecided)
+    }
+
+    /// Whether the call at `span` of `file` (as walked) is the platform's
+    /// own `fetch`, as this pass reads a request.
+    pub fn is_platform_fetch(&self, file: &Path, span: (u32, u32)) -> bool {
+        self.fetches.contains(&(file.to_path_buf(), span.0, span.1))
+    }
+
+    /// [`Self::of`] for the function `key` of the file ending in `file`.
+    #[cfg(test)]
+    pub(crate) fn find(
+        &self,
+        file: &str,
+        key: &str,
+    ) -> Option<Result<&ReturnChain, crate::return_flow::NoChain>> {
+        self.by_function
+            .iter()
+            .find(|((path, name), _)| path.ends_with(file) && name == key)
+            .map(|(_, chained)| chained.as_ref().map_err(|why| *why))
+    }
 }
 
 impl Composer<'_> {
+    /// `key`'s [`ReturnChain`] in `file`, memoised. `None` for a function this
+    /// pass does not read; not followed on a cycle.
+    fn returned(&mut self, file: &Path, key: &str) -> Option<Chained> {
+        let id = (file.to_path_buf(), key.to_string());
+        if let Some(known) = self.returned.get(&id) {
+            return Some(known.clone());
+        }
+        let files = self.files;
+        let ir = files.get(file)?.functions.get(key)?;
+        if !self.returning.insert(id.clone()) {
+            return Some(Err(crate::return_flow::NoChain::Unfollowed));
+        }
+        let record = self.returned_of(file, ir);
+        self.returning.remove(&id);
+        self.returned.insert(id, record.clone());
+        Some(record)
+    }
+
+    fn returned_of(&mut self, file: &Path, ir: &FnIr) -> Chained {
+        use crate::return_flow::NoChain;
+        // A literal default beside the value is the value's chain: the caller
+        // holds the body's type or the default's (carrick#4513 P2).
+        let shape = ir.return_read.chain()?;
+        // `call.catch(() => [])` with a literal default: the value `.catch`
+        // is called on, or the default.
+        let shape = shape.caught.as_deref().unwrap_or(shape);
+        let call = ir
+            .calls
+            .iter()
+            .find(|call| call.site.lo == shape.base.lo.0 && call.site.hi == shape.base.hi.0)
+            .ok_or(NoChain::Unfollowed)?;
+        let files = self.files;
+        // A call of a parameter runs whatever a caller hands in: the chain
+        // ends there.
+        let callee = match call.invokes_param {
+            Some(_) => None,
+            None => self.target(file, call),
+        };
+        let mut record = match callee {
+            Some((callee_file, key))
+                if files
+                    .get(&callee_file)
+                    .is_some_and(|read| read.functions.contains_key(&key)) =>
+            {
+                // A callee that hands back a value of its own (`return
+                // isUp(p)` where `isUp` returns `r.v > 0`, a mapper, a
+                // maker) makes this function's value its own too, as calling
+                // the callee directly does (carrick#4513 P2). A callee whose
+                // returns are not followed is not followed (READY-4513-finish
+                // D2).
+                match self.returned(&callee_file, &key) {
+                    Some(Ok(record)) => record,
+                    Some(Err(NoChain::Own)) => return Err(NoChain::Own),
+                    _ => return Err(NoChain::Unfollowed),
+                }
+            }
+            // `call.catch(() => [])`: the call's value or one of the
+            // function's own.
+            _ if shape.caught_own => return Err(NoChain::Own),
+            _ => ReturnChain {
+                steps: Vec::new(),
+                end: ReturnEnd {
+                    file: file.to_path_buf(),
+                    line: call.site.line,
+                    span_start: call.site.span_start,
+                    span_end: call.site.span_end,
+                },
+            },
+        };
+        record.steps.extend(shape.step());
+        Ok(record)
+    }
+
     fn summary(&mut self, file: &Path, key: &str) -> Option<Summary> {
         let id = (file.to_path_buf(), key.to_string());
         if let Some(summary) = self.memo.get(&id) {
@@ -8879,15 +12330,19 @@ impl Composer<'_> {
     fn compose(&mut self, file: &Path, ir: &FnIr) -> Summary {
         let mut summary = Summary {
             effects: BTreeSet::new(),
+            through: BTreeMap::new(),
             complete: !ir.bodyless && !ir.unfollowed,
             invokes: ir.invoked_params.clone(),
             passes_body: false,
+            returns_request_value: false,
+            hands_back_transport: false,
+            holds_transport: false,
             hands_out: false,
         };
         // What the functions written in this body send through its
         // parameters (carrick#1949), kept apart until `passes_body` is read:
         // that is a statement about the body's own request.
-        let mut lifted: BTreeSet<Effect> = BTreeSet::new();
+        let mut lifted: Lifted = BTreeMap::new();
         for call in &ir.calls {
             if call.invokes_param.is_some() {
                 continue;
@@ -8899,18 +12354,30 @@ impl Composer<'_> {
                 // were while an element read as nothing (carrick#1949).
                 Some((_, callee)) if call.jsx => {
                     for effect in callee.effects.iter().filter(|effect| effect.has_params()) {
-                        summary
-                            .effects
-                            .insert(ir.settle_forward(effect.at_call(call, file)));
+                        let sent = effect.at_call(call, file).on_path(&call.path_guards);
+                        if !sent.ruled_out {
+                            summary.state(
+                                ir.settle_forward(sent),
+                                callee.through_call(effect, file, call.site.line),
+                            );
+                        }
                     }
                 }
                 Some((_, callee)) => {
                     summary.complete &= callee.complete;
                     summary.hands_out |= callee.hands_out;
                     for effect in &callee.effects {
-                        summary
-                            .effects
-                            .insert(ir.settle_forward(effect.at_call(call, file)));
+                        // A way this call's text rules out is never sent
+                        // from here (carrick#3679). Nor is one a test on the
+                        // path to the call already took the other way
+                        // (carrick#4093).
+                        let sent = effect.at_call(call, file).on_path(&call.path_guards);
+                        if !sent.ruled_out {
+                            summary.state(
+                                ir.settle_forward(sent),
+                                callee.through_call(effect, file, call.site.line),
+                            );
+                        }
                     }
                     for (index, arg) in call.args.iter().enumerate() {
                         match arg {
@@ -8918,15 +12385,19 @@ impl Composer<'_> {
                                 let callback = self.compose(file, &ir.nested[*nested]);
                                 summary.complete &= callback.complete;
                                 summary.hands_out |= callback.hands_out;
-                                summary.effects.extend(
-                                    callback
-                                        .effects
-                                        .iter()
-                                        .map(|effect| effect.detached().lifted()),
-                                );
+                                for effect in &callback.effects {
+                                    let sent =
+                                        effect.detached().lifted().on_path(&call.path_guards);
+                                    if !sent.ruled_out {
+                                        summary.state(sent, callback.through_of(effect));
+                                    }
+                                }
                             }
                             Value::Callback(nested) => {
-                                lifted.extend(self.lifted_from(file, &ir.nested[*nested]));
+                                join_lifted(
+                                    &mut lifted,
+                                    self.lifted_from(file, &ir.nested[*nested]),
+                                );
                             }
                             Value::Str(pieces) if callee.invokes.contains(&index) => {
                                 if let [Piece::Param(param, _)] = pieces.as_slice() {
@@ -8940,11 +12411,20 @@ impl Composer<'_> {
                 None if call.jsx => {}
                 None => {
                     if let Some(request) = self.request_of(file, call) {
-                        summary.effects.extend(
-                            Effect::from_shape(&request, file, call.site)
-                                .into_iter()
-                                .map(|effect| ir.settle_forward(effect)),
-                        );
+                        for effect in
+                            Effect::from_shape(&request, file, call.site, &ir.key_defaults)
+                        {
+                            // The tests on the path to the send, for the
+                            // callers to decide (carrick#4093).
+                            let effect = effect.on_path(&call.path_guards);
+                            if effect.ruled_out {
+                                continue;
+                            }
+                            summary.state(
+                                ir.settle_forward(effect),
+                                BTreeSet::from([(file.to_path_buf(), call.site.line)]),
+                            );
+                        }
                         if self.unknown(file, call) {
                             summary.complete = false;
                         }
@@ -8961,7 +12441,7 @@ impl Composer<'_> {
                             if !callback.effects.is_empty() || !callback.complete {
                                 summary.complete = false;
                             }
-                            lifted.extend(lift_outer(&callback));
+                            join_lifted(&mut lifted, lift_outer(&callback));
                         }
                     }
                 }
@@ -8977,23 +12457,32 @@ impl Composer<'_> {
         for detached in &ir.detached {
             let written = self.compose(file, detached);
             summary.hands_out |= !written.complete || !written.effects.is_empty();
-            lifted.extend(lift_outer(&written));
+            join_lifted(&mut lifted, lift_outer(&written));
         }
         summary.passes_body = summary.effects.len() == 1
-            && !ir.body_returns.is_empty()
             && ir
-                .body_returns
-                .iter()
-                .all(|returned| self.hands_back_body(file, ir, *returned));
-        summary
-            .effects
-            .extend(lifted.into_iter().map(|effect| ir.settle_forward(effect)));
+                .return_read
+                .shape()
+                .is_some_and(|shape| self.hands_back_body(file, ir, shape));
+        summary.returns_request_value = summary.effects.len() == 1
+            && ir
+                .return_read
+                .shape()
+                .is_some_and(|shape| self.hands_back_request_value(file, ir, shape));
+        summary.hands_back_transport = ir
+            .return_read
+            .shape()
+            .is_some_and(|shape| self.hands_back_transport(file, ir, shape));
+        summary.holds_transport = self.holds_transport(file, ir);
+        for (effect, through) in lifted {
+            summary.state(ir.settle_forward(effect), through);
+        }
         summary
     }
 
     /// What a function written inside another sends through the enclosing
     /// function's parameters (carrick#1949).
-    fn lifted_from(&mut self, file: &Path, nested: &FnIr) -> Vec<Effect> {
+    fn lifted_from(&mut self, file: &Path, nested: &FnIr) -> Lifted {
         lift_outer(&self.compose(file, nested))
     }
 }
@@ -9002,37 +12491,168 @@ impl Composer<'_> {
 /// enclosing function's parameters, as the enclosing function sends them
 /// (carrick#1949). The inner function's own parameters are no caller's to
 /// fill in: nothing here calls it.
-fn lift_outer(summary: &Summary) -> Vec<Effect> {
-    summary
-        .effects
-        .iter()
-        .map(Effect::detached)
-        .filter(Effect::has_outer)
-        .map(|effect| effect.lifted())
-        .collect()
+fn lift_outer(summary: &Summary) -> Lifted {
+    let mut lifted = Lifted::new();
+    for effect in &summary.effects {
+        let detached = effect.detached();
+        if detached.has_outer() {
+            lifted
+                .entry(detached.lifted())
+                .or_default()
+                .extend(summary.through_of(effect));
+        }
+    }
+    lifted
+}
+
+/// Lifted effects ([`lift_outer`]) with the calls each was composed through
+/// ([`Summary::through`]).
+type Lifted = BTreeMap<Effect, BTreeSet<(PathBuf, u32)>>;
+
+/// Join `more` into `lifted`, the calls of an effect both hold joined.
+fn join_lifted(lifted: &mut Lifted, more: Lifted) {
+    for (effect, through) in more {
+        lifted.entry(effect).or_default().extend(through);
+    }
 }
 
 impl Composer<'_> {
-    /// Whether one `return` of `ir` hands back its request's parsed body
-    /// unchanged (carrick#1601): the response a request this body makes
-    /// answers with, parsed, or what a call of a function that does the
-    /// same returns.
-    fn hands_back_body(&mut self, file: &Path, ir: &FnIr, returned: BodyReturn) -> bool {
-        let (BodyReturn::Parsed(at) | BodyReturn::Value(at)) = returned else {
+    /// Whether what `ir` returns ([`FnIr::return_shape`]) is its request's
+    /// parsed body unchanged (carrick#1601): the response a request this
+    /// body makes answers with, parsed, or what a call of a function that
+    /// does the same returns. One member of a value is not the body.
+    fn hands_back_body(
+        &mut self,
+        file: &Path,
+        ir: &FnIr,
+        shape: &crate::return_flow::ReturnShape,
+    ) -> bool {
+        use crate::return_flow::ShapeKind;
+        let Some(call) = ir.calls.iter().find(|call| {
+            call.site.lo == shape.base.lo.0
+                && call.site.hi == shape.base.hi.0
+                && call.invokes_param.is_none()
+        }) else {
             return false;
         };
-        let Some(call) = ir
-            .calls
-            .iter()
-            .find(|call| call.site.lo == at && call.invokes_param.is_none())
-        else {
-            return false;
-        };
-        match (returned, self.callee(file, call)) {
-            (BodyReturn::Parsed(_), None) => self.request_of(file, call).is_some(),
-            (BodyReturn::Value(_), Some((_, callee))) => callee.passes_body,
+        match (shape.kind, self.callee(file, call)) {
+            (ShapeKind::Parsed, None) => self.request_of(file, call).is_some(),
+            (ShapeKind::Value, Some((_, callee))) => callee.passes_body,
             _ => false,
         }
+    }
+
+    /// Whether what `ir` returns ([`FnIr::return_shape`]) is its request's
+    /// own value unread (carrick#3961, [`Summary::returns_request_value`]):
+    /// the call that makes the request, handed back whole, other than the
+    /// platform's `fetch`, or what a call of a function that does the same
+    /// returns. A parse, one member or any other value is not.
+    fn hands_back_request_value(
+        &mut self,
+        file: &Path,
+        ir: &FnIr,
+        shape: &crate::return_flow::ReturnShape,
+    ) -> bool {
+        use crate::return_flow::ShapeKind;
+        if shape.kind != ShapeKind::Value {
+            return false;
+        }
+        let Some(call) = ir.calls.iter().find(|call| {
+            call.site.lo == shape.base.lo.0
+                && call.site.hi == shape.base.hi.0
+                && call.invokes_param.is_none()
+        }) else {
+            return false;
+        };
+        match self.callee(file, call) {
+            None => self
+                .request_of(file, call)
+                .is_some_and(|request| request.kind != RequestKind::Fetch),
+            Some((_, callee)) => callee.returns_request_value,
+        }
+    }
+
+    /// Whether what `ir` returns ([`FnIr::return_shape`]) is its request's
+    /// transport response whole ([`Summary::hands_back_transport`]): the
+    /// value of the call that makes the request, `fetch` included, or of a
+    /// call to a function that hands it back whole.
+    fn hands_back_transport(
+        &mut self,
+        file: &Path,
+        ir: &FnIr,
+        shape: &crate::return_flow::ReturnShape,
+    ) -> bool {
+        if shape.kind != crate::return_flow::ShapeKind::Value {
+            return false;
+        }
+        let Some(call) = call_at(ir, shape.base) else {
+            return false;
+        };
+        match self.callee(file, call) {
+            None => self.request_of(file, call).is_some(),
+            Some((_, callee)) => callee.hands_back_transport,
+        }
+    }
+
+    /// Whether `ir` may hand back its request's transport response held
+    /// inside its value ([`Summary::holds_transport`]): a call whose value it
+    /// holds makes the request, or is to a function that hands it back whole
+    /// or holds it; or a call it hands back whole is to a function that
+    /// holds it.
+    fn holds_transport(&mut self, file: &Path, ir: &FnIr) -> bool {
+        let held = &ir.held_return;
+        for span in &held.held {
+            let Some(call) = call_at(ir, *span) else {
+                continue;
+            };
+            let holds = match self.callee(file, call) {
+                None => self.request_of(file, call).is_some(),
+                Some((_, callee)) => callee.hands_back_transport || callee.holds_transport,
+            };
+            if holds {
+                return true;
+            }
+        }
+        held.bare.iter().any(|span| {
+            call_at(ir, *span).is_some_and(|call| {
+                self.callee(file, call)
+                    .is_some_and(|(_, callee)| callee.holds_transport)
+            })
+        })
+    }
+}
+
+/// The call written in `ir`, or in a function written inside one of its
+/// calls' arguments, whose span is `span` (carrick#4270). Matched on both
+/// ends: a chain's outer call starts where its inner one does. A call of the
+/// body's own parameter is the caller's callback, read where it is written.
+fn call_at(ir: &FnIr, span: Span) -> Option<&CallIr> {
+    ir.calls
+        .iter()
+        .find(|call| {
+            call.site.lo == span.lo.0 && call.site.hi == span.hi.0 && call.invokes_param.is_none()
+        })
+        .or_else(|| ir.nested.iter().find_map(|nested| call_at(nested, span)))
+}
+
+/// The calls of `ir`, and of every function written inside it, that this
+/// pass reads as the platform's own `fetch` ([`ReturnChains::is_platform_fetch`]).
+fn platform_fetches(
+    composer: &Composer<'_>,
+    file: &Path,
+    ir: &FnIr,
+    fetches: &mut HashSet<(PathBuf, u32, u32)>,
+) {
+    for call in &ir.calls {
+        if composer
+            .request_of(file, call)
+            .is_some_and(|request| request.kind == RequestKind::Fetch)
+        {
+            fetches.insert((file.to_path_buf(), call.site.span_start, call.site.span_end));
+        }
+    }
+    for inner in ir.nested.iter().chain(&ir.detached) {
+        platform_fetches(composer, file, inner, fetches);
     }
 }
 
@@ -9051,6 +12671,8 @@ pub fn summarize(
         clients: LinkedClients::link(files, &inputs.bindings, inputs.links.as_ref()),
         memo: HashMap::new(),
         in_progress: HashSet::new(),
+        returned: HashMap::new(),
+        returning: HashSet::new(),
     };
     let mut index = RequestSummaryIndex::default();
 
@@ -9061,7 +12683,34 @@ pub fn summarize(
         keys.sort();
         for key in keys {
             let ir = &files[*path].functions[key];
+            // A constructor body is read by the fact layer alone
+            // (carrick#3527): the frozen summaries stay as they were.
+            if ir.constructor {
+                continue;
+            }
             emit(&mut composer, path, ir, &mut index, true);
+        }
+    }
+    // What each function hands its caller (carrick#4371): read by the site
+    // pass, which reads a wrapper site's response where the chain says.
+    for path in &paths {
+        let mut keys: Vec<&String> = files[*path].functions.keys().collect();
+        keys.sort();
+        for key in keys {
+            // Every key here is a function this pass reads.
+            let record = composer
+                .returned(path, key)
+                .unwrap_or(Err(crate::return_flow::NoChain::Unfollowed));
+            index
+                .returned
+                .by_function
+                .insert((path.to_path_buf(), key.clone()), record);
+            platform_fetches(
+                &composer,
+                path,
+                &files[*path].functions[key],
+                &mut index.returned.fetches,
+            );
         }
     }
     // The calls made where a module is loaded can send nothing too
@@ -9074,33 +12723,15 @@ pub fn summarize(
             if call.invokes_param.is_some() {
                 continue;
             }
-            if let Some((_, callee)) = composer.callee(path, call)
-                && is_silent(&mut composer, path, module_level, call, &callee)
-            {
-                index
-                    .silent
-                    .entry(path.to_path_buf())
-                    .or_default()
-                    .insert(call.site.span_start);
-            }
-        }
-    }
-    // Every function, not only the ones a resolved call site composed: a
-    // caller the model states is read against its callee by the module graph
-    // (carrick#1801), whether or not the call graph resolved that call.
-    for path in &paths {
-        let mut canonical = None;
-        for key in files[*path].functions.keys() {
-            if composer
-                .summary(path, key)
-                .is_some_and(|summary| summary.passes_body)
-            {
-                let file = canonical
-                    .get_or_insert_with(|| {
-                        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-                    })
-                    .clone();
-                index.passes_body.insert((file, key.clone()));
+            if let Some((callee_file, callee)) = composer.callee(path, call) {
+                index.record_reach(inputs, path, call, &callee_file, &callee);
+                if is_silent(&mut composer, path, module_level, call, &callee) {
+                    index
+                        .silent
+                        .entry(path.to_path_buf())
+                        .or_default()
+                        .insert(call.site.span_start);
+                }
             }
         }
     }
@@ -9134,7 +12765,186 @@ pub fn summarize(
             merge_rows(rows);
         }
     }
+    index.ledger.closed = closed_at_callers(&mut composer, &paths, &mut index.ledger);
     index
+}
+
+/// The requests whose own line leaves the path open and whose every caller
+/// this pass read (carrick#3961): each function holding one open is a
+/// function a key names, some call this pass composed reaches it, and no
+/// call this pass did not compose does; no caller closed it without a row;
+/// and the request is written in a function a key names, holding it open.
+/// A request whose other callers are read so but which a call this pass
+/// states no row for also reaches (made where a module is loaded, in a
+/// constructor or a callback, or optional) is not closed: it goes to
+/// `ledger.held` (carrick#4121, carrick#4127). A call through a parameter
+/// has no call site to check and keeps the request unread.
+fn closed_at_callers(
+    composer: &mut Composer<'_>,
+    paths: &[&PathBuf],
+    ledger: &mut CallerLedger,
+) -> HashSet<(PathBuf, u32)> {
+    let files = composer.files;
+    for path in paths {
+        let file = &files[*path];
+        // A call this pass states no row for is one the fact layer may
+        // state a row for (carrick#4121, carrick#4127): it is named with its
+        // call site, not unseen. Only a call through a parameter, which has
+        // no call site of its own, stays unseen.
+        let module_level = &file.module_level;
+        for call in &module_level.calls {
+            note_call(composer, path, call, ledger);
+        }
+        for call in module_level
+            .optional_calls
+            .iter()
+            .chain(&module_level.constructions)
+        {
+            note_call(composer, path, call, ledger);
+        }
+        for inner in module_level
+            .nested
+            .iter()
+            .chain(&module_level.detached)
+            .chain(&module_level.param_functions)
+        {
+            note_calls_from(composer, path, inner, ledger);
+        }
+        for ir in &file.constructor_defaults {
+            note_calls_from(composer, path, ir, ledger);
+        }
+        for ir in file.functions.values() {
+            if ir.constructor {
+                note_calls_from(composer, path, ir, ledger);
+            } else {
+                note_calls_unread(composer, path, ir, ledger);
+            }
+        }
+    }
+    let mut holders: HashMap<(PathBuf, u32), Vec<(PathBuf, String)>> = HashMap::new();
+    let mut lines: HashMap<(PathBuf, u32), u32> = HashMap::new();
+    let mut written_in: HashSet<(PathBuf, u32)> = HashSet::new();
+    for path in paths {
+        let mut keys: Vec<&String> = files[*path].functions.keys().collect();
+        keys.sort();
+        for key in keys {
+            let ir = &files[*path].functions[key];
+            if ir.constructor {
+                continue;
+            }
+            let Some(summary) = composer.summary(path, key) else {
+                continue;
+            };
+            for effect in summary.effects.iter().filter(|effect| effect.has_params()) {
+                let at = (effect.site.file.clone(), effect.site.span_start);
+                if effect.site.file == **path
+                    && ir
+                        .calls
+                        .iter()
+                        .any(|call| call.site.span_start == effect.site.span_start)
+                {
+                    written_in.insert(at.clone());
+                }
+                lines.insert(at.clone(), effect.site.line);
+                holders
+                    .entry(at)
+                    .or_default()
+                    .push(((*path).clone(), key.clone()));
+            }
+        }
+    }
+    // A request no caller closed without a row, held open only by functions
+    // whose every call is one this pass composed, or a call it states no row
+    // for (carrick#4121, carrick#4127).
+    let readable = |at: &(PathBuf, u32), held: &[(PathBuf, String)]| {
+        written_in.contains(at)
+            && !ledger.stops.contains(at)
+            && !ledger.open.contains(at)
+            && held.iter().all(|holder| {
+                (ledger.seen.contains(holder) || ledger.fact_calls.contains_key(holder))
+                    && !ledger.unseen.contains(holder)
+            })
+    };
+    let mut closed = HashSet::new();
+    let mut held_at_fact_calls = HashMap::new();
+    for (at, held) in &holders {
+        if !readable(at, held) {
+            continue;
+        }
+        let fact_calls: FactCalls = held
+            .iter()
+            .filter_map(|holder| ledger.fact_calls.get(holder))
+            .flatten()
+            .cloned()
+            .collect();
+        if fact_calls.is_empty() {
+            closed.insert(at.clone());
+        } else {
+            held_at_fact_calls.insert(
+                at.clone(),
+                HeldAtFactCalls {
+                    line: lines.get(at).copied().unwrap_or_default(),
+                    fact_calls,
+                },
+            );
+        }
+    }
+    ledger.held = held_at_fact_calls;
+    closed
+}
+
+/// Names `call`, which this pass states no row for, in the ledger: with its
+/// call site for the fact check, or as unseen when it goes through a
+/// parameter and has none (carrick#4127).
+fn note_call(composer: &Composer<'_>, file: &Path, call: &CallIr, ledger: &mut CallerLedger) {
+    let Some(target) = composer.target(file, call) else {
+        return;
+    };
+    if call.invokes_param.is_some() {
+        ledger.unseen.insert(target);
+    } else {
+        ledger.fact_calls.entry(target).or_default().insert((
+            file.to_path_buf(),
+            call.site.line,
+            call.site.span_start,
+        ));
+    }
+}
+
+/// Every call in `ir`, or in a function written in it, named by
+/// [`note_call`].
+fn note_calls_from(composer: &Composer<'_>, file: &Path, ir: &FnIr, ledger: &mut CallerLedger) {
+    for call in ir
+        .calls
+        .iter()
+        .chain(&ir.optional_calls)
+        .chain(&ir.constructions)
+    {
+        note_call(composer, file, call, ledger);
+    }
+    for inner in ir
+        .nested
+        .iter()
+        .chain(&ir.detached)
+        .chain(&ir.param_functions)
+    {
+        note_calls_from(composer, file, inner, ledger);
+    }
+}
+
+/// Every call in `ir` that [`emit`] does not read, named by [`note_call`]:
+/// an optional call, a construction, and any call in a function written as
+/// a parameter's default.
+fn note_calls_unread(composer: &Composer<'_>, file: &Path, ir: &FnIr, ledger: &mut CallerLedger) {
+    for call in ir.optional_calls.iter().chain(&ir.constructions) {
+        note_call(composer, file, call, ledger);
+    }
+    for inner in &ir.param_functions {
+        note_calls_from(composer, file, inner, ledger);
+    }
+    for inner in ir.nested.iter().chain(&ir.detached) {
+        note_calls_unread(composer, file, inner, ledger);
+    }
 }
 
 /// One row per statement at a site, whatever end its base was reached by:
@@ -9217,16 +13027,34 @@ fn emit(
         let mut rows: Vec<SummaryRow> = Vec::new();
         match composer.callee(file, call) {
             Some((callee_file, callee)) => {
+                index.record_reach(composer.inputs, file, call, &callee_file, &callee);
+                if let Some(target) = composer.target(file, call) {
+                    index.ledger.seen.insert(target);
+                }
                 let callee_ir = composer
                     .target(file, call)
                     .and_then(|(target, key)| files.get(&target)?.functions.get(&key));
+                let mut open_verbs = OpenVerbs::default();
+                // The requests this call's text rules out, and those it
+                // sends (carrick#4093).
+                let mut ruled_out: BTreeSet<(PathBuf, u32)> = BTreeSet::new();
+                let mut sent: BTreeSet<(PathBuf, u32)> = BTreeSet::new();
                 for effect in &callee.effects {
                     // A JSX element states only what its props fill in
                     // (carrick#1949).
                     if call.jsx && !effect.has_params() {
                         continue;
                     }
-                    let instantiated = effect.instantiate(&call.args, &call.spread_args);
+                    let instantiated =
+                        effect.instantiate_omitting(&call.args, &call.spread_args, &|index| {
+                            call.omits(index)
+                        });
+                    let request = (effect.site.file.clone(), effect.site.span_start);
+                    if instantiated.ruled_out {
+                        ruled_out.insert(request);
+                        continue;
+                    }
+                    sent.insert(request);
                     // What this call writes for a method that is a parameter
                     // (carrick#2049).
                     if matches!(effect.method, MethodValue::Param(_)) {
@@ -9245,9 +13073,20 @@ fn emit(
                         }
                     }
                     if instantiated.has_params() {
-                        // Still open: a caller further up fills it.
+                        // Still open: a caller further up fills it. The verb
+                        // may be settled here all the same (carrick#2676).
+                        open_verbs.read(effect, &instantiated.method);
+                        // A function written inside another holds it open
+                        // for callers no key names (carrick#3961).
+                        if !top_level {
+                            index
+                                .ledger
+                                .open
+                                .insert((effect.site.file.clone(), effect.site.span_start));
+                        }
                         continue;
                     }
+                    open_verbs.closed = true;
                     let reaches = if effect.has_params() {
                         // The last hole is filled here: this site states the
                         // request. Not for a verb call, whose role nothing
@@ -9276,8 +13115,15 @@ fn emit(
                     };
                     // A function that hands back its one request's parsed
                     // body makes its call worth that body (carrick#1601).
+                    // One that hands back the request's own value unread
+                    // makes its call worth what the request line's call is
+                    // (carrick#3961).
                     let at = if callee.passes_body {
                         RowSite::PassThrough
+                    } else if callee.returns_request_value {
+                        RowSite::CallerOfRequestValue
+                    } else if callee.holds_transport {
+                        RowSite::CallerOfTransportHolder
                     } else {
                         RowSite::Caller
                     };
@@ -9295,11 +13141,75 @@ fn emit(
                         (None, _) => None,
                     };
                     match row(&instantiated, file, files, call, reaches, at, call_body) {
-                        Some(row) => rows.push(row),
+                        Some(row) => {
+                            index
+                                .chains
+                                .rows
+                                .entry((row.request_at.clone(), (file.to_path_buf(), row.line)))
+                                .or_default()
+                                .extend(callee.through_call(effect, file, call.site.line));
+                            rows.push(row);
+                        }
                         None => {
                             index.undetermined += 1;
+                            index.ledger.stops.insert((
+                                instantiated.site.file.clone(),
+                                instantiated.site.span_start,
+                            ));
+                            // The request is closed at this caller and does
+                            // not render: the caller is a site the send side
+                            // could not compose (carrick#3688 F).
+                            if let Some((reason, also)) = unrendered(&instantiated, file) {
+                                // The summaries answered this caller with a
+                                // stop (C11 T1): a site on the same chain
+                                // yields to it (`RequestSummaryIndex::placements`).
+                                index.chains.stopped.push(StoppedChain {
+                                    request_at: (
+                                        instantiated.site.file.clone(),
+                                        instantiated.site.span_start,
+                                    ),
+                                    through: callee.through_call(effect, file, call.site.line),
+                                });
+                                let stop = CallerStop {
+                                    file: file.to_path_buf(),
+                                    line: call.site.line,
+                                    span_start: call.site.span_start,
+                                    span_end: call.site.span_end,
+                                    callee: call.callee.clone(),
+                                    request_at: (
+                                        instantiated.site.file.clone(),
+                                        instantiated.site.span_start,
+                                    ),
+                                    reason,
+                                    also,
+                                };
+                                if !index.caller_stops.contains(&stop) {
+                                    index.caller_stops.push(stop);
+                                }
+                            }
                         }
                     }
+                }
+                let ruled_out: BTreeSet<_> = ruled_out.difference(&sent).cloned().collect();
+                if !ruled_out.is_empty() {
+                    index
+                        .ruled_out
+                        .entry(file.to_path_buf())
+                        .or_default()
+                        .insert(call.site.span_start, ruled_out);
+                }
+                if let Some(method) = open_verbs.verb() {
+                    index
+                        .methods
+                        .stated
+                        .entry(file.to_path_buf())
+                        .or_default()
+                        .push(StatedVerb {
+                            span_start: call.site.span_start,
+                            span_end: call.site.span_end,
+                            line: call.site.line,
+                            method,
+                        });
                 }
                 if is_silent(composer, file, ir, call, &callee) {
                     index
@@ -9314,13 +13224,21 @@ fn emit(
                 // row, and claims the site as a summary does anywhere else:
                 // the passes that read the site's own source cannot read the
                 // client's base, so their reading is not the one to keep.
+                // A function of the repository this pass did not compose
+                // (carrick#3961): its callers are not all read.
+                if let Some(target) = composer
+                    .target(file, call)
+                    .or_else(|| composer.inputs.sites.target(file, call.site.lo).cloned())
+                {
+                    index.ledger.unseen.insert(target);
+                }
                 let request = composer.request_of(file, call);
                 if request.is_none()
                     && let Some(reason) = composer.unfollowed(file, call)
                 {
                     *index
                         .unfollowed
-                        .entry(row_calls::hole_key(reason))
+                        .entry(Stop::from(reason).as_str().to_string())
                         .or_default() += 1;
                 }
                 if let Some(mut request) = request {
@@ -9336,7 +13254,9 @@ fn emit(
                         || (request.kind != RequestKind::Verb
                             && (!request.url_inline || request.fans_out_inline()))
                     {
-                        for effect in Effect::from_shape(&request, file, call.site) {
+                        for effect in
+                            Effect::from_shape(&request, file, call.site, &ir.key_defaults)
+                        {
                             let site = effect.site.clone();
                             let declared = matches!(effect.method, MethodValue::Param(_))
                                 && !request.declared_methods.is_empty();
@@ -9387,6 +13307,62 @@ fn emit(
     }
 }
 
+/// A call of a function the service declares whose request is closed at the
+/// call and does not render as a route (carrick#3688 F): the send side could
+/// not compose it into a row. Saved as an unread site
+/// ([`crate::unread_sites::from_scan`]); never a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerStop {
+    pub file: PathBuf,
+    pub line: u32,
+    pub span_start: u32,
+    pub span_end: u32,
+    /// The call as written.
+    pub callee: String,
+    /// The file and span start of the request the callee sends: the labelled
+    /// call the callee's request reaches stands there.
+    pub request_at: (PathBuf, u32),
+    /// The first hole in the request's URL, or `unread` when it holds none.
+    pub reason: Stop,
+    /// The URL's other holes, distinct, in order.
+    pub also: Vec<Stop>,
+}
+
+/// Why `effect`, closed at its caller, states no row for want of a URL that
+/// renders: the first hole its URL holds ([`Stop`]), and the others. A URL
+/// that holds no hole and still does not render (a piece the source does
+/// not write, a parameter that is not a whole segment) is `unread`.
+/// `None` where the effect is not closed on a literal method, or the row is
+/// refused for another reason ([`row`]).
+fn unrendered(effect: &Effect, file: &Path) -> Option<(Stop, Vec<Stop>)> {
+    if !matches!(effect.method, MethodValue::Lit(_)) || !base_reads_the_same_in(effect, file) {
+        return None;
+    }
+    let joined = join_base(&effect.base, &effect.url);
+    if render_target(&joined).is_some() {
+        return None;
+    }
+    let mut holes: Vec<Stop> = Vec::new();
+    for piece in &joined {
+        if let Piece::Opaque {
+            end: Root::Hole(reason),
+            ..
+        } = piece
+        {
+            let stop = Stop::from(*reason);
+            if !holes.contains(&stop) {
+                holes.push(stop);
+            }
+        }
+    }
+    let mut holes = holes.into_iter();
+    let first = holes.next().unwrap_or(Stop::Unread);
+    Some((first, holes.take(MAX_ALSO).collect()))
+}
+
+/// The most "also" words a [`CallerStop`] carries, as an unread site does.
+const MAX_ALSO: usize = 4;
+
 /// Where a row's call expression sits relative to the request it states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowSite {
@@ -9401,6 +13377,16 @@ enum RowSite {
     /// and hands back its parsed body unchanged: the call's value is the
     /// body ([`Summary::passes_body`]).
     PassThrough,
+    /// A call to a function the service declares, which makes one request
+    /// and hands back that request's own value unread: the call's value is
+    /// what the request line's call is worth
+    /// ([`Summary::returns_request_value`], carrick#3961).
+    CallerOfRequestValue,
+    /// A call to a function the service declares, which may hand back its
+    /// request's transport response held inside its value
+    /// ([`Summary::holds_transport`], carrick#4270): the call's value is the
+    /// function's own, which may name the member the body was read into.
+    CallerOfTransportHolder,
 }
 
 /// The row an effect supports at `site`, when its URL and method are both
@@ -9446,7 +13432,12 @@ fn row(
         body_literals,
         reaches_request,
         own_site: at == RowSite::Own,
-        at_caller: at == RowSite::Caller,
+        at_caller: matches!(
+            at,
+            RowSite::Caller | RowSite::CallerOfRequestValue | RowSite::CallerOfTransportHolder
+        ),
+        returns_request_value: at == RowSite::CallerOfRequestValue,
+        holds_transport: at == RowSite::CallerOfTransportHolder,
         call_body,
         library_semantics: effect.semantics.iter().cloned().collect(),
         base_fallbacks: effect
@@ -9487,6 +13478,7 @@ fn base_reads_the_same_in(effect: &Effect, file: &Path) -> bool {
             Piece::Opaque { .. }
             | Piece::Param(..)
             | Piece::ParamKey(..)
+            | Piece::ParamKeyOr(..)
             | Piece::Outer(..)
             | Piece::Query
             | Piece::Unknown => false,
@@ -9766,7 +13758,7 @@ fn render_target(url: &[Piece]) -> Option<String> {
             end: Root::Hole(HoleReason::SeveralPaths),
             ..
         } => true,
-        Piece::Param(..) | Piece::ParamKey(..) | Piece::Outer(..) => {
+        Piece::Param(..) | Piece::ParamKey(..) | Piece::ParamKeyOr(..) | Piece::Outer(..) => {
             !is_whole_segment(url, position)
         }
         // Text after a query that may be empty would continue the path.
@@ -9796,7 +13788,8 @@ fn render_target(url: &[Piece]) -> Option<String> {
             }
             Piece::Opaque { text: name, .. }
             | Piece::Param(_, name)
-            | Piece::ParamKey(_, _, name) => {
+            | Piece::ParamKey(_, _, name)
+            | Piece::ParamKeyOr(_, _, name, _) => {
                 if !is_whole_segment(path, position) {
                     return None;
                 }
@@ -9986,6 +13979,10 @@ mod tests {
             base: Vec::new(),
             base_scope: None,
             semantics: BTreeSet::new(),
+            key_defaults: BTreeMap::new(),
+            guards: Vec::new(),
+            path_guards: Vec::new(),
+            ruled_out: false,
         }
     }
 
@@ -10377,7 +14374,7 @@ mod tests {
     }
 
     /// The file IR `source` reads as.
-    fn file_ir_of(source: &str) -> FileIr {
+    pub(super) fn file_ir_of(source: &str) -> FileIr {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("input.ts");
         std::fs::write(&path, source).expect("write file");
@@ -10390,6 +14387,71 @@ mod tests {
         );
         let module = crate::parser::parse_file(&path, &cm, &handler).expect("parsed module");
         extract_file_ir(&module, &cm, &HashSet::new())
+    }
+
+    /// carrick#3504 B10-2a2: the dry run's name census reads the term the
+    /// site path reads: past `this` for a decided `call`, past the arguments
+    /// a `bind` filled.
+    #[test]
+    fn the_dry_run_reads_the_argument_the_site_path_reads() {
+        use decided_sites::{ArgSlot, dry_run_term};
+        let file = file_ir_of(
+            "declare const send: (p: string, q: string) => void;\n\
+             export function viaCall(name: string) { send.call(this, name, 'x'); }\n\
+             export function viaBind(name: string) { send('/p', name); }\n",
+        );
+        let slot = |arg| ArgSlot { arg, key: None };
+
+        let mut call = file.functions["viaCall"]
+            .read_calls()
+            .map(|(call, _)| call.clone())
+            .find(|call| call.language_call.is_some())
+            .expect("the call");
+        call.language_call.as_mut().expect("language call").decided = true;
+        assert_eq!(
+            dry_run_term(&call, &slot(0)).as_ref(),
+            call.arg_texts[1].as_ref(),
+            "slot 0 of a decided `call` is the argument after `this`"
+        );
+        assert_eq!(
+            call.passed_arg(0).is_some(),
+            dry_run_term(&call, &slot(0)).is_some()
+        );
+
+        // `send.bind(null, '/p')(name)`: one argument bound ahead.
+        let mut call = file.functions["viaBind"]
+            .read_calls()
+            .map(|(call, _)| call.clone())
+            .find(|call| call.arg_texts.len() == 2)
+            .expect("the call");
+        call.bound = vec![Value::Str(vec![lit("/p")])];
+        assert_eq!(dry_run_term(&call, &slot(0)), None, "bound, not written");
+        assert_eq!(
+            dry_run_term(&call, &slot(1)).as_ref(),
+            call.arg_texts[0].as_ref(),
+            "slot 1 is the call's first own argument"
+        );
+    }
+
+    /// carrick#3559 (R2): without the resolver every binding key is
+    /// `(name, empty)`, so a use cannot be told from a declaration below and
+    /// the count check fails closed: a dropped module name stays dropped.
+    #[test]
+    fn without_the_resolver_a_dropped_name_stays_dropped() {
+        let source = "import { Queue } from \"@fixture/queue\";\n\
+            const parcels = new Queue(\"parcels\");\n\
+            export async function ship() {\n\
+            \x20 await parcels.add(\"job\", {});\n\
+            }\n\
+            export function label(parcels: string) {\n\
+            \x20 return { url: parcels };\n\
+            }\n";
+        let file = super::file_ir_of(Path::new("src/ship.ts"), source).expect("parses");
+        let held = file.functions["ship"].library.iter().any(|site| {
+            matches!(&site.binding, library_sites::SiteBinding::Client(binding)
+                if matches!(**binding, ClientBinding::Module(_)))
+        });
+        assert!(!held, "{:#?}", file.functions["ship"].library);
     }
 
     /// The body object the first request `function` makes in `source` sends.
@@ -10499,6 +14561,153 @@ export async function opened(op: string, rest: object, late: object) {
     /// carrick#2740: a module-scope arrow under a wrapper that only states a
     /// type is the binding's function, read once: its call is the function's,
     /// and module scope does not read the same body again.
+    /// carrick#3356: each function member of a module `const` object nothing
+    /// writes through is a function of the module under the extractor's key,
+    /// read once: module scope does not read its body again, and still reads
+    /// every other entry of the object.
+    #[test]
+    fn an_object_members_function_is_read_once_under_its_key() {
+        let source = r#"
+export const catalog = {
+  async search(q: string) {
+    return fetch(`https://api.example.com/catalog?q=${q}`);
+  },
+  list: () => fetch("https://api.example.com/catalog"),
+  v1: { read: function () { return fetch("https://api.example.com/v1"); } },
+  ready: warm(),
+};
+function warm() { return true; }
+export const written = { send() { return fetch("https://api.example.com/w"); } };
+written.send = () => Promise.resolve(new Response());
+"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("input.ts");
+        std::fs::write(&path, source).expect("write file");
+        let cm: Lrc<SourceMap> = Default::default();
+        let handler = swc_common::errors::Handler::with_tty_emitter(
+            swc_common::errors::ColorConfig::Never,
+            true,
+            false,
+            Some(cm.clone()),
+        );
+        let module = crate::parser::parse_file(&path, &cm, &handler).expect("parsed module");
+        let keys: HashSet<String> = [
+            "catalog.search",
+            "catalog.list",
+            "catalog.v1.read",
+            "written.send",
+            "warm",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let file = extract_file_ir(&module, &cm, &keys);
+        for key in ["catalog.search", "catalog.list", "catalog.v1.read"] {
+            let member = file
+                .functions
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} is a function: {:?}", file.functions.keys()));
+            assert_eq!(member.calls.len(), 1, "{key}: {:#?}", member.calls);
+            assert!(
+                member.calls[0].request.is_some(),
+                "{key}: {:#?}",
+                member.calls
+            );
+        }
+        assert!(
+            !file.functions.contains_key("written.send"),
+            "an object the file writes through holds no function of the module"
+        );
+        let module_calls: Vec<&str> = file
+            .module_level
+            .calls
+            .iter()
+            .map(|call| call.callee.as_str())
+            .collect();
+        assert_eq!(module_calls, vec!["warm"], "{:#?}", file.module_level);
+        assert!(
+            file.module_level.nested.is_empty(),
+            "module scope read a member's body again: {:#?}",
+            file.module_level
+        );
+        assert_eq!(
+            file.module_level.detached.len(),
+            2,
+            "only the written-through object's two functions stay detached: {:#?}",
+            file.module_level.detached
+        );
+    }
+
+    /// carrick#3370: each function member of a default-exported object (a
+    /// worker's `fetch`, its `queue` handler) is a function of the module
+    /// under the extractor's `default.<member>` key, read once, as a module
+    /// `const` object's are (carrick#3356): module scope does not read its
+    /// body again, and still reads every other entry of the object.
+    #[test]
+    fn a_default_exported_objects_members_are_functions_of_the_module() {
+        let source = r#"
+type Handler = Record<string, unknown>;
+function api(path: string) { return fetch(`https://api.example.com${path}`); }
+function announce(topic: string) { return queue.send(topic); }
+function warm() { return true; }
+export default {
+  async fetch(request: Request) {
+    return api("/health");
+  },
+  queue: async () => announce("jobs.nightly"),
+  admin: { purge: function () { return api("/purge"); } },
+  ready: warm(),
+} satisfies Handler;
+"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("input.ts");
+        std::fs::write(&path, source).expect("write file");
+        let cm: Lrc<SourceMap> = Default::default();
+        let handler = swc_common::errors::Handler::with_tty_emitter(
+            swc_common::errors::ColorConfig::Never,
+            true,
+            false,
+            Some(cm.clone()),
+        );
+        let module = crate::parser::parse_file(&path, &cm, &handler).expect("parsed module");
+        let keys: HashSet<String> = [
+            "default.fetch",
+            "default.queue",
+            "default.admin.purge",
+            "api",
+            "announce",
+            "warm",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let file = extract_file_ir(&module, &cm, &keys);
+        for (key, callee) in [
+            ("default.fetch", "api"),
+            ("default.queue", "announce"),
+            ("default.admin.purge", "api"),
+        ] {
+            let member = file
+                .functions
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} is a function: {:?}", file.functions.keys()));
+            let callees: Vec<&str> = member.calls.iter().map(|c| c.callee.as_str()).collect();
+            assert_eq!(callees, vec![callee], "{key}: {:#?}", member.calls);
+        }
+        let module_calls: Vec<&str> = file
+            .module_level
+            .calls
+            .iter()
+            .map(|call| call.callee.as_str())
+            .collect();
+        assert_eq!(module_calls, vec!["warm"], "{:#?}", file.module_level);
+        assert!(
+            file.module_level.nested.is_empty() && file.module_level.detached.is_empty(),
+            "module scope read a member's body again: {:#?}",
+            file.module_level
+        );
+    }
+
     #[test]
     fn a_type_wrapped_module_arrow_is_its_bindings_function_read_once() {
         let source = r#"
@@ -10929,6 +15138,66 @@ function build() { return {}; }
         assert_eq!(merged.returned_at, uses.uses["api"].returned_at);
     }
 
+    /// carrick#3547 S2: the uses by name are every binding's uses of the
+    /// name and the uses with no binding, together, so keeping the by-binding
+    /// view beside them leaves the by-name view as it was. Two functions'
+    /// bindings of one name stay apart.
+    #[test]
+    fn the_uses_by_name_are_every_binding_of_the_name_together() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("input.ts");
+        std::fs::write(
+            &path,
+            "import { Queue } from \"@fixture/queue\";\n\
+             export function ship() {\n\
+             \x20 const parcels = new Queue(\"p\");\n\
+             \x20 parcels.add(\"j\", {});\n\
+             \x20 return parcels;\n\
+             }\n\
+             export function label(parcels: Queue) {\n\
+             \x20 keep({ parcels });\n\
+             \x20 parcels.tasks.obliterate();\n\
+             \x20 if (parcels.paused) { (parcels as any).name = \"x\"; }\n\
+             }\n\
+             export class Holder {\n\
+             \x20 parcels = 1;\n\
+             \x20 hand() { return keep(this.parcels); }\n\
+             }\n\
+             export import inner = parcels.inner;\n\
+             export { label };\n\
+             declare function keep(value: unknown): void;\n",
+        )
+        .expect("write file");
+        let cm: Lrc<SourceMap> = Default::default();
+        let handler = swc_common::errors::Handler::with_tty_emitter(
+            swc_common::errors::ColorConfig::Never,
+            true,
+            false,
+            Some(cm.clone()),
+        );
+        let module = crate::parser::parse_file(&path, &cm, &handler).expect("parsed module");
+        let mut uses = BindingUses::default();
+        module.visit_with(&mut uses);
+        uses.settle_aliases(&HashSet::new());
+        for (name, used) in &uses.uses {
+            let mut together = uses.unbound.get(name).cloned().unwrap_or_default();
+            for ((bound, _), each) in &uses.bindings {
+                if bound == name {
+                    together.merge(each);
+                }
+            }
+            assert_eq!(format!("{together:?}"), format!("{used:?}"), "{name}");
+        }
+        let parcels = uses
+            .bindings
+            .keys()
+            .filter(|(name, _)| name == "parcels")
+            .count();
+        assert_eq!(parcels, 2, "{:#?}", uses.bindings.keys());
+        assert!(uses.unbound.contains_key("parcels"), "the alias root");
+        assert!(uses.unbound.contains_key("this.parcels"));
+    }
+
     /// The URL the first request `function` makes in `source` reads as,
     /// with its base joined (carrick#2406).
     fn request_url(source: &str, function: &str) -> Vec<Piece> {
@@ -10953,6 +15222,55 @@ function build() { return {}; }
             .find_map(|call| call.request.as_ref())
             .map(|shape| join_base(&shape.base, &shape.url))
             .unwrap_or_else(|| panic!("{function} makes no request"))
+    }
+
+    /// carrick#3614 A4: a class field initialiser that is not a function is a
+    /// body the readers read, under a key no callee can name; an arrow-valued
+    /// field keeps its own key.
+    #[test]
+    fn a_class_field_initialiser_that_is_a_call_is_a_body() {
+        let source = "function watch<T>(f: () => T) { return f; }\n\
+                      export class Store {\n\
+                      \x20 refresh = watch(() => fetch(\"/api/items\"));\n\
+                      \x20 static seed = watch(() => fetch(\"/api/seed\"));\n\
+                      \x20 arrow = () => fetch(\"/api/arrow\");\n\
+                      }\n";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("input.ts");
+        std::fs::write(&path, source).expect("write file");
+        let cm: Lrc<SourceMap> = Default::default();
+        let handler = swc_common::errors::Handler::with_tty_emitter(
+            swc_common::errors::ColorConfig::Never,
+            true,
+            false,
+            Some(cm.clone()),
+        );
+        let module = crate::parser::parse_file(&path, &cm, &handler).expect("parsed module");
+        let file = extract_file_ir(&module, &cm, &HashSet::new());
+        let requests = |key: &str| {
+            let ir = file
+                .functions
+                .get(key)
+                .unwrap_or_else(|| panic!("no {key} among {:?}", file.functions.keys()));
+            // The callback the call is handed is a nested function.
+            fn count(ir: &FnIr) -> usize {
+                ir.calls
+                    .iter()
+                    .filter(|call| call.request.is_some())
+                    .count()
+                    + ir.nested
+                        .iter()
+                        .chain(&ir.detached)
+                        .map(count)
+                        .sum::<usize>()
+            }
+            count(ir)
+        };
+        assert_eq!(requests(&initialiser_key("Store", "refresh", false)), 1);
+        assert_eq!(requests(&initialiser_key("Store", "seed", true)), 1);
+        assert_eq!(requests("Store.arrow"), 1);
+        assert!(!file.functions.contains_key("Store.refresh"));
+        assert!(!file.functions.contains_key("Store.seed"));
     }
 
     /// carrick#2447: a builder with locals before its `return`, a `throw`
@@ -11029,6 +15347,54 @@ function build() { return {}; }
             );
             assert!(
                 matches!(url.first(), Some(Piece::Opaque { text, .. }) if text == "base()"),
+                "{body}: {url:?}"
+            );
+        }
+    }
+
+    /// A call statement on a body-local `const` (`query.set(k, v)`, guarded
+    /// or not) does not stop a builder when the return reads that local only
+    /// after the `?`: the route is the text before it.
+    #[test]
+    fn a_query_local_changed_before_the_return_keeps_the_builder() {
+        for body in [
+            "const query = new URLSearchParams(); if (flag()) { query.set(\"k\", \"v\"); } return `/a/${id}/b?${query}`;",
+            "const query = new URLSearchParams(); query.set(\"k\", \"v\"); return `/a/${id}/b?${query.toString()}`;",
+            "const query = new URLSearchParams(); query.set(\"k\", \"v\"); return \"/a/\" + id + \"/b?\" + query;",
+        ] {
+            let url = request_url(
+                &format!(
+                    "function url(id: string) {{ {body} }}\n\
+                     export function f(id: string) {{ return fetch(url(id)); }}\n"
+                ),
+                "f",
+            );
+            assert!(
+                matches!(url.first(), Some(Piece::Lit(text)) if text.starts_with("/a/")),
+                "{body}: {url:?}"
+            );
+        }
+    }
+
+    /// A call statement the path reads from, or on anything that is not a
+    /// body-local `const`, still states no value.
+    #[test]
+    fn a_statement_the_path_reads_still_stops_the_builder() {
+        for body in [
+            "const parts = [\"a\"]; parts.push(id); return `/${parts.join(\"/\")}`;",
+            "const query = new URLSearchParams(); query.set(\"k\", \"v\"); return `/a/${query}/b`;",
+            "const p = `/a/${id}`; console.log(p); return p;",
+            "const query = new URLSearchParams(); query.set(\"k\", \"v\"); const p = `/a/${query}`; return p;",
+        ] {
+            let url = request_url(
+                &format!(
+                    "function url(id: string) {{ {body} }}\n\
+                     export function f(id: string) {{ return fetch(url(id)); }}\n"
+                ),
+                "f",
+            );
+            assert!(
+                matches!(url.first(), Some(Piece::Opaque { text, .. }) if text.starts_with("url(")),
                 "{body}: {url:?}"
             );
         }
@@ -11432,6 +15798,45 @@ function build() { return {}; }
         );
     }
 
+    /// oss1109 T1: a binding holding a value read off a construction is
+    /// written by its own name, as any other opaque value is; a binding (or
+    /// a field) holding the construction itself keeps its text.
+    #[test]
+    fn a_binding_read_off_a_construction_is_written_by_its_name() {
+        let read_off = "export function load(next: string) {\n\
+                        \x20 const id = new URL(next, location.origin).searchParams.get(\"k\");\n\
+                        \x20 return fetch(`${api}/sessions/${id}`);\n\
+                        }\n";
+        assert_eq!(
+            render_target(&request_url(read_off, "load")).as_deref(),
+            Some("${api}/sessions/${id}")
+        );
+
+        let bare = "export function load() {\n\
+                    \x20 const stamp = new Stamp();\n\
+                    \x20 return fetch(`${api}/stamps/${stamp}`);\n\
+                    }\n";
+        assert_eq!(
+            render_target(&request_url(bare, "load")).as_deref(),
+            Some("${api}/stamps/${new Stamp()}")
+        );
+
+        let field = "class Api {\n\
+                     \x20 stamp = new Stamp();\n\
+                     \x20 read = new Stamp().value();\n\
+                     \x20 a() { return fetch(`${api}/a/${this.stamp}`); }\n\
+                     \x20 b() { return fetch(`${api}/b/${this.read}`); }\n\
+                     }\n";
+        assert_eq!(
+            render_target(&request_url(field, "Api.a")).as_deref(),
+            Some("${api}/a/${new Stamp()}")
+        );
+        assert_eq!(
+            render_target(&request_url(field, "Api.b")).as_deref(),
+            Some("${api}/b/${this.read}")
+        );
+    }
+
     /// carrick#2452: a construction this pass cannot account for leaves the
     /// parameter as it was read before, the field's own name.
     #[test]
@@ -11579,6 +15984,8 @@ function build() { return {}; }
             reaches_request: None,
             own_site: false,
             at_caller: false,
+            returns_request_value: false,
+            holds_transport: false,
             call_body: None,
             library_semantics: Vec::new(),
             base_fallbacks: None,
@@ -11644,5 +16051,355 @@ function build() { return {}; }
             link: None,
         };
         assert!(!base_in_another_file(vec![renamed]));
+    }
+
+    /// carrick#2406 (row X1): what the deleted text test (`reads_the_environment`)
+    /// answered on its own cases. A base written as an environment read, in
+    /// each runtime's spelling, reads the same in every file, so a client
+    /// declared in one module states its row at a call in another. A base
+    /// that is a field, a call result or an import does not.
+    #[test]
+    fn an_environment_read_base_reads_the_same_in_another_file() {
+        let in_another_file = |base: &str| {
+            let source =
+                format!("export function list() {{ return fetch(`${{{base}}}/users`); }}\n");
+            let url = request_url(&source, "list");
+            let mut effect = effect(vec![lit("/users")]);
+            effect.base = url[..1].to_vec();
+            effect.base_scope = Some(PathBuf::from("src/client.ts"));
+            (
+                base_reads_the_same_in(&effect, Path::new("src/use.ts")),
+                base_reads_the_same_in(&effect, Path::new("src/client.ts")),
+            )
+        };
+        for base in [
+            "process.env.API",
+            "process.env[\"API\"]",
+            "import.meta.env.VITE_API",
+            "Deno.env.get(\"API\")",
+        ] {
+            assert_eq!(in_another_file(base), (true, true), "{base}");
+        }
+        for base in ["config.apiUrl", "readBase()", "API_BASE"] {
+            assert_eq!(in_another_file(base), (false, true), "{base}");
+        }
+    }
+
+    /// The summaries of a service written from `files` (path, source).
+    fn summarized(files: &[(&str, &str)]) -> (tempfile::TempDir, RequestSummaryIndex) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(dir.path().join("package.json"), "{\"name\":\"held\"}")
+            .expect("the manifest is writable");
+        for (path, source) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the tree");
+            std::fs::write(path, source).expect("the source is writable");
+        }
+        let inputs = crate::engine::discover_request_inputs(dir.path());
+        let index = summarize(&inputs, &LibrarySemantics::default());
+        (dir, index)
+    }
+
+    /// The key the summaries hold `file` (repo-relative) under.
+    fn key_of(index: &RequestSummaryIndex, file: &str) -> PathBuf {
+        index
+            .ledger
+            .seen
+            .iter()
+            .chain(index.ledger.fact_calls.keys())
+            .map(|(path, _)| path.clone())
+            .chain(index.ledger.held.keys().map(|(path, _)| path.clone()))
+            .find(|path| path.ends_with(file))
+            .unwrap_or_else(|| panic!("{file} is read"))
+    }
+
+    const HOLDERS: &str = "const BASE = 'http://localhost:4100';\n\
+         async function retry<T>(run: () => Promise<T>): Promise<T> { return run(); }\n\
+         async function send(url: string) { return fetch(new URL(url, BASE)); }\n\
+         export async function plain(url: string) { const res = await fetch(new URL(url, BASE)); return { res, json: await res.json() }; }\n\
+         export async function chain(url: string) { return plain(url); }\n\
+         export async function retried(url: string) { return retry(() => plain(url)); }\n\
+         export async function viaSend(url: string) { const res = await send(url); return { res, json: await res.json() }; }\n\
+         export async function thenHold(url: string) { return fetch(new URL(url, BASE)).then(async (res) => ({ res, json: await res.json() })); }\n\
+         export async function envelope(url: string) { const res = await fetch(new URL(url, BASE)); return { ok: res.ok, data: await res.json() }; }\n\
+         export async function member(url: string) { const res = await fetch(new URL(url, BASE)); return { status: res.status, json: await res.json() }; }\n\
+         export async function thenParse(url: string) { return fetch(new URL(url, BASE)).then((r) => r.json()); }\n\
+         export async function retryFetch(url: string) { return retry(() => fetch(new URL(url, BASE))); }\n";
+
+    /// carrick#4270: a caller's row holds the transport where its function
+    /// can hand back the request's transport response held inside its value,
+    /// here, through a function it hands back whole, through an inline
+    /// callback, or through a `.then` callback's parameter. A function that
+    /// reads the body, a member, or hands the transport back whole does not.
+    #[test]
+    fn a_caller_row_holds_the_transport_only_where_its_function_can_hand_it_back_held() {
+        let (_dir, index) = summarized(&[
+            ("src/net.ts", HOLDERS),
+            (
+                "src/use.ts",
+                "import { plain, chain, retried, viaSend, thenHold, envelope, member, thenParse, retryFetch } from './net';\n\
+                 export const a = () => plain('/v1/a');\n\
+                 export const b = () => chain('/v1/b');\n\
+                 export const c = () => retried('/v1/c');\n\
+                 export const d = () => viaSend('/v1/d');\n\
+                 export const e = () => thenHold('/v1/e');\n\
+                 export const f = () => envelope('/v1/f');\n\
+                 export const g = () => member('/v1/g');\n\
+                 export const h = () => thenParse('/v1/h');\n\
+                 export const i = () => retryFetch('/v1/i');\n",
+            ),
+        ]);
+        let mut rows: Vec<(u32, bool, bool)> = index
+            .rows
+            .iter()
+            .filter(|(path, _)| path.ends_with("src/use.ts"))
+            .flat_map(|(_, sites)| sites.values().flatten())
+            .map(|row| (row.line, row.at_caller, row.holds_transport))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                (2, true, true),
+                (3, true, true),
+                (4, true, true),
+                (5, true, true),
+                (6, true, true),
+                (7, true, false),
+                (8, true, false),
+                (9, true, false),
+                (10, true, false),
+            ]
+        );
+    }
+
+    const NOTIFY: &str = "export function notify(endpoint: string) {\n\
+                          \x20 return fetch(`/v1${endpoint}`, { method: 'POST' });\n\
+                          }\n";
+
+    /// carrick#4121: a wrapper called inside a function and directly where a
+    /// module loads is held at the module-level call, by the request's span,
+    /// and not answered at its callers: the fold decides once it knows
+    /// whether the call's fact row stands.
+    #[test]
+    fn a_request_a_module_level_call_reaches_is_held_at_that_call() {
+        let (_dir, index) = summarized(&[
+            ("src/net/notify.ts", NOTIFY),
+            (
+                "src/alerts.ts",
+                "import { notify } from './net/notify';\n\
+                 export const fire = () => notify('/fire');\n\
+                 export const eager = notify('/eager');\n",
+            ),
+        ]);
+        let notify = key_of(&index, "src/net/notify.ts");
+        assert_eq!(index.answered_at_callers(&notify), BTreeSet::new());
+        let held = index.held_at_fact_calls(&notify);
+        assert_eq!(held.len(), 1, "{held:?}");
+        let (_, at) = held.iter().next().unwrap();
+        assert_eq!(at.line, 2);
+        let calls: Vec<(String, u32)> = at
+            .fact_calls
+            .iter()
+            .map(|(file, line, _)| (file.to_string_lossy().into_owned(), *line))
+            .collect();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].0.ends_with("src/alerts.ts") && calls[0].1 == 3,
+            "{calls:?}"
+        );
+    }
+
+    /// carrick#4127: a call written inside a callback has a call site of its
+    /// own, which the fact layer may state: the request is held at it, with
+    /// the module-level call, and not answered.
+    #[test]
+    fn a_module_level_call_inside_a_callback_is_held_at_that_call() {
+        let (_dir, index) = summarized(&[
+            ("src/net/notify.ts", NOTIFY),
+            (
+                "src/alerts.ts",
+                "import { notify } from './net/notify';\n\
+                 export const fire = () => notify('/fire');\n\
+                 export const eager = notify('/eager');\n\
+                 setTimeout(() => notify('/tick'));\n",
+            ),
+        ]);
+        let notify = key_of(&index, "src/net/notify.ts");
+        let held = index.held_at_fact_calls(&notify);
+        let (_, at) = held.iter().next().unwrap();
+        let lines: Vec<u32> = at.fact_calls.iter().map(|(_, line, _)| *line).collect();
+        assert_eq!(lines, vec![3, 4], "{held:?}");
+        assert_eq!(index.answered_at_callers(&notify), BTreeSet::new());
+    }
+
+    /// A call through a parameter, written in a constructor, has no call
+    /// site of its own to check: a request it may reach is neither held nor
+    /// answered (carrick#4127).
+    #[test]
+    fn a_call_through_a_parameter_is_not_held() {
+        let (_dir, index) = summarized(&[
+            ("src/net/notify.ts", NOTIFY),
+            (
+                "src/alerts.ts",
+                "import { notify } from './net/notify';\n\
+                 export const fire = () => notify('/fire');\n\
+                 export const eager = notify('/eager');\n\
+                 export class Pager {\n\
+                 \x20 constructor(notify: (endpoint: string) => void) {\n\
+                 \x20   notify('/page');\n\
+                 \x20 }\n\
+                 }\n",
+            ),
+        ]);
+        let notify = key_of(&index, "src/net/notify.ts");
+        assert_eq!(index.held_at_fact_calls(&notify), BTreeMap::new());
+        assert_eq!(index.answered_at_callers(&notify), BTreeSet::new());
+    }
+
+    /// carrick#3766: a helper whose returns call each other.
+    fn recursive_helper(branches: usize) -> String {
+        let mut text = String::from("export function render(node: any): string {\n");
+        for i in 0..branches {
+            text.push_str(&format!(
+                "  if (node.kind === 'k{i}') {{\n    return render(node.left) + ' op{i} ' + render(node.right);\n  }}\n"
+            ));
+        }
+        text.push_str("  return node.name;\n}\n");
+        text
+    }
+
+    const LOAD: &str = "export async function load(id: string) {\n  \
+        const res = await fetch(`/api/items/${id}`);\n  return res.json();\n}\n";
+    const ITEMS_PATH: &str = "function itemsPath(id: string) { return \"/api/items/\" + id; }\n\
+        export async function show(id: string) { return fetch(itemsPath(id)); }\n";
+
+    fn file_with_fuel(source: &str, fuel: usize) -> FileIr {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("input.ts");
+        std::fs::write(&path, source).expect("write file");
+        let cm: Lrc<SourceMap> = Default::default();
+        let handler = swc_common::errors::Handler::with_tty_emitter(
+            swc_common::errors::ColorConfig::Never,
+            true,
+            false,
+            Some(cm.clone()),
+        );
+        let module = crate::parser::parse_file(&path, &cm, &handler).expect("parsed module");
+        extract_file_ir_with_fuel(&module, &cm, &HashSet::new(), fuel)
+    }
+
+    fn urls_of(file: &FileIr, function: &str) -> Vec<String> {
+        let ir = file
+            .functions
+            .get(function)
+            .unwrap_or_else(|| panic!("no {function}"));
+        ir.calls
+            .iter()
+            .filter_map(|call| call.request.as_ref())
+            .filter_map(|shape| render_target(&join_base(&shape.base, &shape.url)))
+            .collect()
+    }
+
+    /// Read the file on its own thread so a read that never ends fails the
+    /// test at the deadline instead of hanging the run.
+    fn read_within(source: String, fuel: usize, seconds: u64) -> FileIr {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(file_with_fuel(&source, fuel));
+        });
+        receive
+            .recv_timeout(std::time::Duration::from_secs(seconds))
+            .expect("the file was read within the deadline")
+    }
+
+    /// carrick#3766: past the step budget a top-level builder call reads as
+    /// refused, and no top-level call takes more steps than the budget.
+    #[test]
+    fn a_builder_read_stops_at_its_step_budget() {
+        let file = read_within(format!("{}{LOAD}", recursive_helper(2)), 1_000, 60);
+        assert!(file.builder_fuel_spent);
+        assert_eq!(file.builder_fuel_max, 1_000);
+        assert_eq!(urls_of(&file, "load"), ["/api/items/${id}"]);
+    }
+
+    /// carrick#3766: the helper whose read took hours at four branches is
+    /// read at the default budget in seconds, and the file's rows stay.
+    #[test]
+    fn a_helper_with_four_recursive_branches_is_read() {
+        let file = read_within(format!("{}{LOAD}", recursive_helper(4)), BUILDER_FUEL, 60);
+        assert!(file.builder_fuel_spent);
+        assert_eq!(file.builder_fuel_max, BUILDER_FUEL);
+        assert_eq!(urls_of(&file, "load"), ["/api/items/${id}"]);
+    }
+
+    /// carrick#3766: one helper running out of steps never reaches another
+    /// builder in the file, whichever is written first.
+    #[test]
+    fn an_exhausted_builder_does_not_reach_another() {
+        for source in [
+            format!("{}{ITEMS_PATH}", recursive_helper(2)),
+            format!("{ITEMS_PATH}{}", recursive_helper(2)),
+        ] {
+            for _ in 0..20 {
+                let file = read_within(source.clone(), 1_000, 60);
+                assert!(file.builder_fuel_spent);
+                assert_eq!(urls_of(&file, "show"), ["/api/items/${id}"]);
+            }
+        }
+    }
+
+    /// carrick#3766: a helper well under the budget reads as before.
+    #[test]
+    fn a_helper_under_the_budget_reads_as_before() {
+        let file = read_within(format!("{}{LOAD}", recursive_helper(1)), BUILDER_FUEL, 60);
+        assert!(!file.builder_fuel_spent);
+        assert!(file.builder_fuel_max > 0 && file.builder_fuel_max < 1_000);
+        let spent = file.builder_fuel_max;
+        // A budget of exactly the steps it took still reads it whole.
+        let exact = read_within(format!("{}{LOAD}", recursive_helper(1)), spent, 60);
+        assert!(!exact.builder_fuel_spent);
+        assert_eq!(exact.builder_fuel_max, spent);
+        let short = read_within(format!("{}{LOAD}", recursive_helper(1)), spent - 1, 60);
+        assert!(short.builder_fuel_spent);
+    }
+
+    /// carrick#4590 T1c: a local that shadows an import's name is not a use
+    /// of the import. The file is parsed with the resolver, as a scan does.
+    #[test]
+    fn a_local_that_shadows_an_import_adds_no_use_to_it() {
+        let file = file_ir_of(
+            "import { Shape } from \"./shapes\";\n\
+             export function sizes(): number[] {\n\
+               const Shape = [1, 2];\n\
+               return Shape;\n\
+             }\n",
+        );
+        assert!(
+            !file.imported.contains_key("Shape"),
+            "the only uses are the local's"
+        );
+        assert!(file.import_uses().all(|(name, _)| name != "Shape"));
+    }
+
+    /// carrick#4590 T1c: the import's own use still counts, and only it
+    /// has a span.
+    #[test]
+    fn an_import_keeps_its_own_use_beside_a_shadow() {
+        let file = file_ir_of(
+            "import { Shape } from \"./shapes\";\n\
+             export const first = Shape;\n\
+             export function sizes(): number[] {\n\
+               const Shape = [1, 2];\n\
+               return Shape;\n\
+             }\n",
+        );
+        assert!(file.imported["Shape"].may_change());
+        let spans: Vec<_> = file
+            .import_uses()
+            .filter(|(name, _)| *name == "Shape")
+            .flat_map(|(_, spans)| spans)
+            .collect();
+        assert_eq!(spans.len(), 1, "the module-scope use only: {spans:?}");
     }
 }

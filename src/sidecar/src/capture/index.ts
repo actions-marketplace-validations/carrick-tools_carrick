@@ -34,22 +34,28 @@ import * as path from 'node:path';
 import type {
   AnchorOrigin,
   CaptureAliasRecord,
+  CaptureAnchorRequest,
   CaptureFidelity,
   CapturePhase,
   CaptureStubOptions,
   CaptureStubResult,
   SelfCheckOutcome,
   SerializationTier,
+  TypeProvenanceReason,
+  TypeReason,
 } from './api.js';
-import { entryRelativeSpecifier, resolveAnchor, type ResolvedAnchor } from './anchors.js';
+import { entryRelativeSpecifier, resolveAnchor, resolveSourceFile, type ResolvedAnchor } from './anchors.js';
 import { findAugmentationFiles } from './augmentations.js';
+import { ancestorsWithin, nearestNodeModules } from './installed-root.js';
 import { installedVersions, lockfileVersions } from './lockfile.js';
 import { installedResolutionEdges, RESOLUTION_FILE } from './resolution-edges.js';
 import { rewriteEmittedSpecifiers } from './paths-rewrite.js';
 import { substituteMachinePathImports } from './machine-paths.js';
+import { forgetStubResolutions, rememberStubResolution } from './stub-resolution.js';
 import { installedPackageSpecifier, typesPackageOf, withInstalledPackages } from './installed-package.js';
-import { selfCheckStub } from './self-check.js';
-import { collectSpecifiers, isRelative, packageNameOf } from './specifiers.js';
+import { isGlobalScopeFile, JOINT_SURFACE, selfCheckStub, type SelfCheckArgs, type SurfaceReach } from './self-check.js';
+import { backfillRerun, sharingHost, type BackfillPlan } from './backfill.js';
+import { collectSpecifiers, isRelative, packageNameOf, stubFileReferences } from './specifiers.js';
 import { DenoProject, findDenoConfig } from './deno-project.js';
 import { emitsAlike, ProjectGraph, type ServiceProject } from './project-references.js';
 import { redirectingCompilerHost, referenceRedirect, type ReferenceRedirect } from './reference-redirect.js';
@@ -58,27 +64,87 @@ import { findServiceTsconfig } from './service-config.js';
 import { placeEmittedTree, surfaceModuleInTree } from './outside-root.js';
 import { WriteGuard } from './guarded-fs.js';
 import { sidecarCompilerOptions } from './compiler-options.js';
+import { forgetWarmFiles, warmFilesFor, warmFilesKept } from './warm-files.js';
+import typeReasons from './type-reasons.json' with { type: 'json' };
 import { boundedCompilerHost, boundedSys, isInsideCheckout, untrustedReadBound, type ReadBound } from './checkout.js';
 
 export type { CaptureStubOptions, CaptureStubResult } from './api.js';
+
+/**
+ * The one list of type reasons (carrick#4231), keyed by word. The Rust driver
+ * embeds the same file; `test/type-reasons-one-source.test.ts` checks every
+ * row's `decided` is one of the three values the cast states.
+ */
+export const TYPE_REASONS = typeReasons as Readonly<Record<TypeProvenanceReason, TypeReason>>;
+export type { GraphqlLeaf, GraphqlRoot, GraphqlTypes } from './api.js';
 export { DenoProject, findDenoConfig } from './deno-project.js';
 export { sidecarCompilerOptions } from './compiler-options.js';
+export { withStubResolution, type StubModuleResolver } from './stub-resolution.js';
 export { isInsideCheckout, untrustedReadBound, UNTRUSTED_TREE_ENV, type ReadBound } from './checkout.js';
+export { serialisedConditionalType } from './serialised-arms.js';
 export { serviceConfigPath } from './project-references.js';
-export { referenceRedirectOf } from './reference-redirect.js';
-export { findServiceTsconfig, fileConfigPath } from './service-config.js';
+export { referenceRedirectOf, workspaceSourceRedirectOf } from './reference-redirect.js';
+export { findServiceTsconfig, GoverningConfigs } from './service-config.js';
 // carrick#2405: the per-position rows write through the guard, and name an
 // installed declaring file the way the capture's resolution walk does.
 export { WriteGuard } from './guarded-fs.js';
+export { forgetInstalledPackageExports } from './installed-package.js';
 export { installedPackageDirectory } from './installed-package-directory.js';
-export { isDeclarationFileName, packageNameOf } from './specifiers.js';
+export { isDeclarationFileName, isRelative, packageNameOf } from './specifiers.js';
+export type { InternalTypeChecker } from './node-builder.js';
+export { toPosix } from './installed-package.js';
+export { constituentsOf } from './result-label.js';
 export { moduleExport } from './anchors.js';
+// One node locator and one machinery test for the inferrer and the capture
+// (carrick#3500).
+export {
+  anchorInHandler,
+  callNamedBy,
+  callResultNamesNoCall,
+  isFrameworkMachinery,
+  nodeByLocatorText,
+  normalizeLocatorText,
+  symbolDeclaredOutside,
+  typeIsOrContainsMachinery,
+  wrapsValueTransparently,
+  type DeclaredOutside,
+  type HandlerLines,
+} from './site-node.js';
 // v2 check core ("tsc as the judge"). Same bundle, same seam: the sidecar
 // reaches it only through this door (index.js).
-export { runCheck } from './check.js';
+export { runCheck, judgeTscPath } from './check.js';
 export type { CheckProgress } from './check.js';
-export { jsonWireDeclarations } from './check-probe.js';
-export { findDisqualifyingTopTypes } from './deep-walk.js';
+export {
+  absentBodyApplies,
+  absentBodyRule,
+  byteBodyDeclaration,
+  formBodyDeclaration,
+  graphqlComparandLeafRule,
+  graphqlComparandRule,
+  graphqlExpectedRule,
+  graphqlDeclaredDeclarations,
+  graphqlDeclaredRule,
+  graphqlGenericDeclarations,
+  graphqlLeafWalkDeclarations,
+  graphqlScalarWireRule,
+  jsonWireDeclarations,
+  jsonWireRule,
+  judgeTolerances,
+  topTypeDeclarations,
+  wireFormFor,
+  type JudgeTolerances,
+} from './check-probe.js';
+export { fitOptionsOf, judgeFitOptions, type FitOptions } from './check-workspace.js';
+export { nodeByExpressionText, isPreferredTarget } from './anchors.js';
+export {
+  graphqlDeclaresType,
+  graphqlFieldLeaf,
+  graphqlReachableFields,
+  graphqlRootLeaf,
+  graphqlScalarSent,
+  withoutNonNull,
+} from './graphql-leaves.js';
+export { findDisqualifyingTopTypes, valueFromUnresolved } from './deep-walk.js';
 
 const SURFACE_ENTRY_BASENAME = '__carrick_surface__';
 
@@ -107,6 +173,76 @@ let surfaceEntrySequence = 0;
 export function surfaceEntryFileName(): string {
   surfaceEntrySequence += 1;
   return `${SURFACE_ENTRY_BASENAME}.${process.pid}.${surfaceEntrySequence}`;
+}
+
+/** Entry files this process has written and not yet removed. */
+const liveSurfaceEntries = new Map<string, WriteGuard>();
+let exitCleanupInstalled = false;
+
+/**
+ * Removes every surface entry this process still holds. Runs when the process
+ * exits, and the sidecar's SIGTERM and SIGINT handlers exit through it, so a
+ * check killed at its budget does not leave an entry in the user's tree
+ * (carrick#3246). A SIGKILL cannot run it; the next capture's
+ * [`removeStaleSurfaceEntries`] covers that.
+ */
+export function removeLiveSurfaceEntries(): void {
+  for (const [entry, guard] of liveSurfaceEntries) {
+    try {
+      if (fs.existsSync(entry)) guard.unlink(entry);
+    } catch {
+      // Best effort at exit: nothing left to report to.
+    }
+  }
+  liveSurfaceEntries.clear();
+}
+
+/** Records `entryPath` as held by this process until it is removed. */
+export function holdSurfaceEntry(entryPath: string, guard: WriteGuard): void {
+  liveSurfaceEntries.set(entryPath, guard);
+  if (!exitCleanupInstalled) {
+    exitCleanupInstalled = true;
+    process.on('exit', removeLiveSurfaceEntries);
+  }
+}
+
+const SURFACE_ENTRY_NAME = new RegExp(`^${SURFACE_ENTRY_BASENAME}\\.(\\d+)\\.\\d+\\.(?:d\\.)?ts$`);
+
+export function processIsRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM: the process exists, owned by someone else.
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Removes surface entries in `dir` left by a process that is no longer running
+ * (a SIGKILLed check), before this capture writes its own (carrick#3246).
+ * An entry of a running process, this one included, is another capture's
+ * live file and stays.
+ */
+export function removeStaleSurfaceEntries(dir: string, guard: WriteGuard): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const match = SURFACE_ENTRY_NAME.exec(name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (pid === process.pid || processIsRunning(pid)) continue;
+    const stale = path.join(dir, name);
+    try {
+      guard.with({ files: [stale] }).unlink(stale);
+    } catch {
+      // A file we cannot remove is left for the user; the capture goes on.
+    }
+  }
 }
 
 /** Same normalization intent as bundle_file_stems on the Rust side. */
@@ -143,6 +279,7 @@ function emptyFidelity(): CaptureFidelity {
       'deterministic-infer': 0,
       'anchor-backfill': 0,
       'manifest-placeholder': 0,
+      'graphql-schema': 0,
     },
     usable_rate: 0,
   };
@@ -154,7 +291,8 @@ function computeFidelity(records: CaptureAliasRecord[]): CaptureFidelity {
   for (const record of records) {
     fidelity.by_serialization[record.serialization as SerializationTier]++;
     fidelity.by_self_check[record.self_check as SelfCheckOutcome]++;
-    fidelity.by_anchor_origin[record.anchor_origin as AnchorOrigin]++;
+    const origin = record.anchor_origin as AnchorOrigin;
+    fidelity.by_anchor_origin[origin] = (fidelity.by_anchor_origin[origin] ?? 0) + 1;
   }
   const usable =
     fidelity.by_self_check.ok + fidelity.by_self_check.allowlisted_external;
@@ -164,14 +302,30 @@ function computeFidelity(records: CaptureAliasRecord[]): CaptureFidelity {
 }
 
 export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
+  forgetStubResolutions();
   const repoRoot = path.resolve(opts.repoRoot);
   const packageName = `@carrick/${sanitizeServiceName(opts.serviceName)}`;
   const stubDir = path.resolve(opts.outDir);
   const errors: string[] = [];
+  // A cause the driver names is a word of the one list of reasons.
+  const unknownCause = opts.anchors.find(
+    (anchor) =>
+      anchor.kind === 'literal' &&
+      anchor.unread_cause !== undefined &&
+      !Object.hasOwn(typeReasons, anchor.unread_cause)
+  );
+  if (unknownCause?.kind === 'literal') {
+    return fail(stubDir, packageName, [
+      `unread_cause '${unknownCause.unread_cause}' on ${unknownCause.alias} is not a key of type-reasons.json`,
+    ]);
+  }
   // Under CARRICK_UNTRUSTED_TREE every compiler read below is held to the
-  // checkout, the sidecar's own install and this stub; otherwise undefined
-  // and nothing here changes (carrick#2230).
-  const bound = untrustedReadBound(repoRoot, [stubDir]);
+  // checkout, the sidecar's own install, these stub dirs and a Deno graph's
+  // npm packages (`bound`, built once the Deno graph exists); otherwise
+  // undefined and nothing here changes (carrick#2230).
+  // The backfilled stub (carrick#2041) is written beside the first.
+  const backfillDir = plannedBackfill(opts) ? path.resolve(opts.backfillOutDir!) : undefined;
+  const stubDirs = backfillDir ? [stubDir, backfillDir] : [stubDir];
 
   // The named config, else the one the init'd project reads too
   // (carrick#1776). A service with neither is typed under defaults below.
@@ -198,7 +352,7 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
   let guard: WriteGuard;
   try {
     const protect = opts.scanRoot === undefined ? [repoRoot] : [repoRoot, path.resolve(opts.scanRoot)];
-    guard = WriteGuard.of({ dirs: [stubDir], protect });
+    guard = WriteGuard.of({ dirs: stubDirs, protect });
   } catch (err) {
     return fail(stubDir, packageName, [err instanceof Error ? err.message : String(err)]);
   }
@@ -209,6 +363,11 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
   } catch (err) {
     return fail(stubDir, packageName, [err instanceof Error ? err.message : String(err)]);
   }
+  // The bound also admits the npm packages a Deno graph resolved, and the
+  // Deno resolver is held to this same bound, stub dirs included, so it never
+  // hands the compiler a file the bound refuses (carrick#4076).
+  const bound = untrustedReadBound(repoRoot, [...stubDirs, ...(deno?.readRoots ?? [])]);
+  deno?.bindReadBound(bound);
   if (deno) {
     parsed = deno.parsed;
     errors.push(...deno.diagnostics);
@@ -295,12 +454,14 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
   try {
     guard = guard.with(deno ? { dirs: [deno.cacheDir] } : { files: [entryPath] });
     guard.mkdir(path.dirname(entryPath));
+    removeStaleSurfaceEntries(path.dirname(entryPath), guard);
+    holdSurfaceEntry(entryPath, guard);
   } catch (err) {
     return fail(stubDir, packageName, [err instanceof Error ? err.message : String(err)]);
   }
 
   // ---- Phase A: analysis program over placeholder entry + anchor sources ----
-  let resolved: ResolvedAnchor[];
+  let analysis: Analysis | undefined;
   const progress = opts.onProgress ?? (() => {});
   // The files of a project that declare a module or global augmentation are
   // roots of both programs below: the one its anchors are read in and the one
@@ -323,17 +484,234 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     readsReferences: graphForRedirect?.hasReferences ?? false,
   };
   try {
-    resolved = ownerGroups && emitProject
-      ? resolveAnchorsByOwner(opts, ownerGroups, emitProject, analysisCtx, errors)
+    analysis = ownerGroups && emitProject
+      ? resolveAnchorsByOwner(opts, ownerGroups, emitProject, analysisCtx)
       : resolveAnchors(opts, parsed, analysisCtx, deno, emitProject);
   } catch (err) {
     return fail(stubDir, packageName, [err instanceof Error ? err.message : String(err)]);
+  } finally {
+    // The emit below builds its own program; the warmed files served the one
+    // above.
+    forgetWarmFiles();
   }
 
   // ---- Augmentation files of the project that emits the surface ----
   const augmentationSources = [...new Set([...augmentations(parsed), ...(deno?.globals ?? [])])];
 
   // ---- Phase B: declaration emit of the final entry ----
+  const scratch = WriteGuard.scratch('carrick-capture-v2-');
+  const staging = scratch.dir;
+  const emitOptions: ts.CompilerOptions = sidecarCompilerOptions({
+    ...parsed.options,
+    // The load-bearing trio: emit declarations without checking, so
+    // type-error-laden and bare (no node_modules) checkouts still emit.
+    noCheck: true,
+    declaration: true,
+    emitDeclarationOnly: true,
+    noEmit: false,
+    declarationMap: false,
+    composite: false,
+    incremental: false,
+    outDir: staging,
+    rootDir: entryDir,
+  });
+  const emitCtx: EmitContext = {
+    entryPath,
+    entryDir,
+    surfaceDeclaration,
+    guard,
+    progress,
+    rootNames: [entryPath, ...augmentationSources],
+    options: emitOptions,
+    // A backfill's emit differs from the first only in the entry: every other
+    // file it reads is answered with the one the first emit parsed.
+    host: plannedBackfill(opts)
+      ? sharingHost(programHost(emitOptions, deno, bound) ?? ts.createCompilerHost(emitOptions), (file) => path.resolve(file) === entryPath)
+      : programHost(emitOptions, deno, bound),
+    staging,
+  };
+  let first: SurfaceEmit;
+  const analysisErrors = analysis.errors;
+  let backfill: { plan: BackfillPlan; surface: SurfaceEmit; errors: string[] } | undefined;
+  try {
+    try {
+      first = emitSurface(analysis.resolved, emitCtx);
+    } catch (err) {
+      return fail(stubDir, packageName, [err instanceof Error ? err.message : String(err)]);
+    }
+    // ---- Literal backfill (carrick#2041): the demoted aliases the scanner
+    // holds a text for, re-anchored on it, read in the same anchor program
+    // and emitted on the files the first emit parsed.
+    const plan = plannedBackfill(opts) ? backfillRerun(opts.anchors, first.resolved, opts.backfillTexts) : undefined;
+    if (plan) {
+      try {
+        const again = analysis.resolveAgain(plan.anchors, new Set(plan.backfilled));
+        progress('emit', 'emitting the backfilled surface');
+        backfill = { plan, surface: emitSurface(again.resolved, emitCtx), errors: again.errors };
+      } catch (err) {
+        console.error(`[sidecar] capture ${packageName}: backfill surface not written: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } finally {
+    // The anchor programs, and the files the emits parsed, are held only
+    // until the backfill has read them.
+    analysis = undefined;
+    emitCtx.host = undefined;
+    scratch.guard.remove(staging);
+  }
+
+  // ---- What the checkout installs (shared by both stubs) ----
+  const dependencyRoot = deno?.config.workspaceRoot ?? repoRoot;
+  // The install is the nearest `node_modules` up to the scan root: a hoisted
+  // root install is the install of its subfolder services.
+  const installedModules = nearestNodeModules(dependencyRoot, opts.scanRoot);
+  const nodeModulesPresent = installedModules !== undefined;
+  const declared =
+    deno || !nodeModulesPresent
+      ? { unresolved: [], runtimeDeclared: 0, runtimeResolved: 0 }
+      : declaredDependencyResolution(dependencyRoot, opts.scanRoot);
+  const unresolvedDependencies = declared.unresolved;
+  // Bare: no node_modules, or every declared runtime dependency dangles (a
+  // missing pnpm store). One missing package, or missing devDependencies,
+  // leaves the installed ones usable (carrick#2999).
+  const bareCheckout =
+    !deno &&
+    (!nodeModulesPresent || (declared.runtimeDeclared > 0 && declared.runtimeResolved === 0));
+  if (unresolvedDependencies.length > 0) {
+    console.error(
+      `[sidecar] capture ${packageName}: declared dependencies do not resolve` +
+        `${bareCheckout ? ' (bare checkout)' : ''}: ${unresolvedDependencies.join(', ')}`
+    );
+  }
+
+  const stubCtx: StubContext = {
+    guard,
+    packageName,
+    staging,
+    entryDir,
+    surfaceDeclaration,
+    augmentationSources,
+    parsed,
+    projectConfigPath,
+    deno,
+    repoRoot,
+    labelRoot: opts.scanRoot ?? repoRoot,
+  };
+  let stub: WrittenStub;
+  try {
+    stub = writeStub(first, stubDir, stubCtx);
+  } catch (err) {
+    if (err instanceof StubFailure) return fail(stubDir, packageName, [err.message]);
+    throw err;
+  }
+  let second: WrittenStub | undefined;
+  if (backfill) {
+    try {
+      second = writeStub(backfill.surface, backfillDir!, stubCtx);
+    } catch (err) {
+      console.error(`[sidecar] capture ${packageName}: backfill stub not written: ${err instanceof Error ? err.message : String(err)}`);
+      guard.remove(backfillDir!);
+    }
+  }
+
+  // ---- Capture-time self-check (per-alias closure attribution) ----
+  progress('self-check', 'checking the stub');
+  const hostFor = (installs: Record<string, string>) =>
+    deno || bound || Object.keys(installs).length > 0
+      ? (options: ts.CompilerOptions) =>
+          boundedCompilerHost(
+            withInstalledPackages(options, installs, deno ? deno.host(options) : undefined),
+            bound
+          )
+      : undefined;
+  let surfaceReach: SurfaceReach | undefined;
+  const checkArgs = (written: WrittenStub, compilerHost: SelfCheckArgs['compilerHost']): SelfCheckArgs => ({
+    // Only the first stub's check reports what the surface reaches.
+    onReach: written === stub ? (reach) => void (surfaceReach = reach) : undefined,
+    guard: written.guard,
+    stubDir: written.stubDir,
+    surfaces: [{ surfaceAbsPath: written.surfaceAbsPath, resolved: written.resolved }],
+    pinned: written.pinned,
+    bareCheckout,
+    nodeModules: installedModules,
+    compilerHost,
+    outsideSources: written.outsideSources,
+  });
+  let aliases: CaptureAliasRecord[];
+  let secondAliases: CaptureAliasRecord[] | undefined;
+  if (!second) {
+    [aliases] = selfCheckStub(checkArgs(stub, hostFor(stub.installs)));
+  } else {
+    ({ first: aliases, second: secondAliases } = selfCheckBoth(stub, second, checkArgs, hostFor));
+  }
+  // The definition resolver reads each stub next, in this process, and must
+  // resolve it as its self-check did (carrick#3995 T5).
+  for (const written of second ? [stub, second] : [stub]) {
+    rememberStubResolution(checkArgs(written, hostFor(written.installs)));
+  }
+
+  const result = finishStub(stub, aliases, {
+    packageName,
+    bareCheckout,
+    unresolvedDependencies,
+    errors: [...errors, ...analysisErrors, ...first.errors],
+  });
+  if (surfaceReach) result.surface_reach = surfaceReach;
+  if (!second || !secondAliases || !backfill) {
+    if (second) guard.remove(second.stubDir);
+    return result;
+  }
+  return {
+    ...result,
+    backfill: {
+      backfilled: backfill.plan.backfilled,
+      result: finishStub(second, secondAliases, {
+        packageName,
+        bareCheckout,
+        unresolvedDependencies,
+        errors: [...errors, ...backfill.errors, ...backfill.surface.errors],
+      }),
+    },
+  };
+}
+
+/** Whether this capture may write a backfilled second stub (carrick#2041). */
+function plannedBackfill(opts: CaptureStubOptions): boolean {
+  return (
+    opts.backfillOutDir !== undefined &&
+    opts.backfillTexts !== undefined &&
+    Object.keys(opts.backfillTexts).length > 0
+  );
+}
+
+/** What Phase B reads beside the resolved anchors: one per capture. */
+interface EmitContext {
+  entryPath: string;
+  entryDir: string;
+  /** The emitted name of this capture's surface entry (carrick#1046). */
+  surfaceDeclaration: string;
+  guard: WriteGuard;
+  progress: (phase: CapturePhase, message: string) => void;
+  rootNames: string[];
+  options: ts.CompilerOptions;
+  /** Released (set undefined) once every surface is emitted. */
+  host: ts.CompilerHost | undefined;
+  staging: string;
+}
+
+/** One surface's declaration emit, after the partial-emit demotion. */
+interface SurfaceEmit extends Omit<DeclarationEmit, 'partial' | 'diagnostics'> {
+  resolved: ResolvedAnchor[];
+  /** The emit's diagnostics, then the partial-emit note when there is one. */
+  errors: string[];
+}
+
+/**
+ * Phase B for one surface: write the entry that aliases each resolved anchor,
+ * emit its declarations, and demote the aliases a partial emit leaves
+ * dangling. Throws when the emit wrote nothing.
+ */
+function emitSurface(resolved: ResolvedAnchor[], ctx: EmitContext): SurfaceEmit {
   const entryLines = ['// Generated by Carrick capture v2. Deleted after emit.'];
   for (const anchor of resolved) {
     const comment = anchor.failureReason
@@ -344,42 +722,22 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     );
   }
 
-  const scratch = WriteGuard.scratch('carrick-capture-v2-');
-  const staging = scratch.dir;
   let written: DeclarationEmit;
   try {
-    progress('emit', 'emitting declarations');
-    guard.writeFile(entryPath, entryLines.join('\n') + '\n');
-    const emitOptions: ts.CompilerOptions = sidecarCompilerOptions({
-      ...parsed.options,
-      // The load-bearing trio: emit declarations without checking, so
-      // type-error-laden and bare (no node_modules) checkouts still emit.
-      noCheck: true,
-      declaration: true,
-      emitDeclarationOnly: true,
-      noEmit: false,
-      declarationMap: false,
-      composite: false,
-      incremental: false,
-      outDir: staging,
-      rootDir: entryDir,
-    });
+    ctx.progress('emit', 'emitting declarations');
+    ctx.guard.writeFile(ctx.entryPath, entryLines.join('\n') + '\n');
     written = emitDeclarations({
-      rootNames: [entryPath, ...augmentationSources],
-      options: emitOptions,
-      host: programHost(emitOptions, deno, bound),
-      staging,
-      entryDir,
+      rootNames: ctx.rootNames,
+      options: ctx.options,
+      host: ctx.host,
+      staging: ctx.staging,
+      entryDir: ctx.entryDir,
     });
-  } catch (err) {
-    return fail(stubDir, packageName, [err instanceof Error ? err.message : String(err)]);
   } finally {
-    if (fs.existsSync(entryPath)) guard.unlink(entryPath);
-    scratch.guard.remove(staging);
+    if (fs.existsSync(ctx.entryPath)) ctx.guard.unlink(ctx.entryPath);
   }
   const { emitted, declarationSources, sourceByEmitted } = written;
-  const emitPartial = written.partial;
-  errors.push(...written.diagnostics);
+  const errors = [...written.diagnostics];
 
   // ---- Partial-emit recovery ----
   // The corpus-2 notifications-svc shape: one file's declaration emit was
@@ -391,7 +749,7 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
   // `unknown` at the surface, so the check phase's IsUnknown probe gate (or
   // the poison rule, for unemitted modules still referenced by kept files)
   // decays it to unverifiable — it can never read compatible.
-  if (emitPartial) {
+  if (written.partial) {
     errors.push(
       `declaration emit was partial: kept ${emitted.size} emitted file(s); ` +
         'aliases referencing unemitted modules are demoted to structural_fallback'
@@ -400,11 +758,63 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
       resolved,
       emitted,
       declarationSources,
-      staging,
-      entryDir,
-      surfaceDeclaration,
+      staging: ctx.staging,
+      entryDir: ctx.entryDir,
+      surfaceDeclaration: ctx.surfaceDeclaration,
     });
   }
+  return { resolved, emitted, declarationSources, sourceByEmitted, errors };
+}
+
+/** What writing a stub package reads beside its surface: one per capture. */
+interface StubContext {
+  guard: WriteGuard;
+  packageName: string;
+  staging: string;
+  entryDir: string;
+  surfaceDeclaration: string;
+  augmentationSources: string[];
+  parsed: ts.ParsedCommandLine;
+  projectConfigPath: string;
+  deno: DenoProject | undefined;
+  repoRoot: string;
+  /** The root machine paths are named from (carrick#2943). */
+  labelRoot: string;
+}
+
+/** A stub package written up to its self-check. */
+interface WrittenStub {
+  stubDir: string;
+  /** Writes held to this stub. */
+  guard: WriteGuard;
+  surfaceAbsPath: string;
+  /** The surface's anchors, with what the machine-path pass found. */
+  resolved: ResolvedAnchor[];
+  /** Paths relative to `types/`. */
+  emittedFiles: string[];
+  augmentationFiles: string[];
+  specifierRewrites: number;
+  pinned: Record<string, string>;
+  unpinned: string[];
+  /** Package -> installed directory, for specifiers rewritten into one. */
+  installs: Record<string, string>;
+  /** Absolute stub path of each declaration of a source outside rootDir -> that source's own path. */
+  outsideSources: Record<string, string>;
+}
+
+/** A stub that cannot be written: the capture fails with this message alone. */
+class StubFailure extends Error {}
+
+/**
+ * Write one surface's stub package into `stubDir`: the emitted tree with its
+ * specifiers rewritten, the pins, the recorded dependency edges,
+ * `package.json` and the tsconfig snapshot. The self-check and the manifest
+ * follow.
+ */
+function writeStub(surface: SurfaceEmit, stubDir: string, ctx: StubContext): WrittenStub {
+  const { emitted, declarationSources, sourceByEmitted } = surface;
+  let resolved = surface.resolved;
+  const { guard, deno, parsed } = ctx;
 
   // ---- Relocate the emitted tree into the stub package ----
   const typesDir = path.join(stubDir, 'types');
@@ -415,11 +825,16 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
 
   // A declaration for a source outside rootDir arrives at the source's own
   // path; it is placed under the tree too (carrick#1770).
-  const placed = placeEmittedTree({ emitted, staging, entryDir, surfaceDeclaration });
+  const placed = placeEmittedTree({
+    emitted,
+    staging: ctx.staging,
+    entryDir: ctx.entryDir,
+    surfaceDeclaration: ctx.surfaceDeclaration,
+  });
   const emittedFiles: string[] = [];
   let surfaceAbsPath = '';
   for (const fileName of emitted.keys()) {
-    const stagingRel = path.relative(staging, fileName).split(path.sep).join('/');
+    const stagingRel = path.relative(ctx.staging, fileName).split(path.sep).join('/');
     const rel = placed.relOf.get(fileName)!;
     const text = placed.textOf.get(fileName)!;
     if (rel !== stagingRel) {
@@ -434,7 +849,7 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     if (rel === 'surface.d.ts') surfaceAbsPath = dest;
   }
   if (!surfaceAbsPath) {
-    return fail(stubDir, packageName, ['no surface.d.ts produced by emit']);
+    throw new StubFailure('no surface.d.ts produced by emit');
   }
   // Verbatim copies of in-repo declaration sources (see declarationSources).
   for (const [rel, text] of declarationSources) {
@@ -447,13 +862,13 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
 
   // Tree-relative names of augmentation files that made it into the tree
   // (.ts augmentations arrive via declaration emit, .d.ts ones verbatim).
-  const augmentationFiles = augmentationSources
+  const augmentationFiles = ctx.augmentationSources
     .map((abs) => {
       const noDts = abs.replace(/\.d\.ts$/, '');
       const noExt = noDts === abs ? abs.replace(/\.(ts|tsx|mts|cts)$/, '') : noDts;
       const outside = placed.outside.get(path.resolve(noExt));
       if (outside !== undefined) return outside;
-      const rel = path.relative(entryDir, noExt).split(path.sep).join('/');
+      const rel = path.relative(ctx.entryDir, noExt).split(path.sep).join('/');
       return `${rel}.d.ts`;
     })
     .filter((rel) => emittedFiles.includes(rel))
@@ -464,7 +879,7 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
   try {
     denoRewrites = deno?.rewrite(stubGuard, typesDir, emittedFiles, sourceByEmitted) ?? 0;
   } catch (err) {
-    return fail(stubDir, packageName, [err instanceof Error ? err.message : String(err)]);
+    throw new StubFailure(err instanceof Error ? err.message : String(err));
   }
   const rewritten = rewriteEmittedSpecifiers({
     guard: stubGuard,
@@ -472,8 +887,8 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     typesDir,
     files: emittedFiles,
     options: parsed.options,
-    configPath: projectConfigPath,
-    entryDir,
+    configPath: ctx.projectConfigPath,
+    entryDir: ctx.entryDir,
   });
   const specifierRewrites = denoRewrites + placed.rewrites + rewritten.rewrites;
   // What the rewrite could not map still names a machine path (carrick#2943).
@@ -481,7 +896,7 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     files: emittedFiles.map((rel) => path.join(typesDir, rel)),
     surfaceAbsPath,
     tree: stubGuard.narrow(typesDir),
-    labelRoot: opts.scanRoot ?? repoRoot,
+    labelRoot: ctx.labelRoot,
   });
   if (machinePaths.size > 0) {
     resolved = resolved.map((anchor) => {
@@ -489,7 +904,7 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
       if (!found) return anchor;
       const paths = [...new Set([...(anchor.unresolved?.paths ?? []), ...found.paths])];
       const specifiers = [...new Set([...found.modules, ...(anchor.unresolved?.specifiers ?? [])])];
-      return { ...anchor, unresolved: { paths, specifiers } };
+      return { ...anchor, unresolved: { ...anchor.unresolved, paths, specifiers } };
     });
   }
 
@@ -512,8 +927,8 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
   // remains the bare-checkout fallback. Both paths pin only
   // the directly-referenced externals; what those depend on is recorded
   // from the installed tree below (RESOLUTION_FILE).
-  const installed = installedVersions(repoRoot, externalSpecs);
-  const lockVersions = lockfileVersions(repoRoot);
+  const installed = installedVersions(ctx.repoRoot, externalSpecs, ctx.labelRoot);
+  const lockVersions = lockfileVersions(ctx.repoRoot);
   for (const name of Object.keys(deno?.pinned ?? {})) externalSpecs.add(name);
   // A package an absolute specifier was rewritten into carries the version
   // installed at that path (#1174); it may be a transitive the repo root
@@ -535,7 +950,7 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
   // installed rather than the newest version in range (carrick#2091).
   const resolution = deno
     ? { edges: {}, unrecorded: 0 }
-    : installedResolutionEdges(repoRoot, pinned);
+    : installedResolutionEdges(ctx.repoRoot, pinned);
   const edgeCount = Object.values(resolution.edges).reduce(
     (n, children) => n + Object.keys(children).length,
     0
@@ -547,35 +962,15 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     );
   }
   console.error(
-    `[sidecar] capture ${packageName}: ${edgeCount} dependency edge(s) recorded from the installed tree, ` +
+    `[sidecar] capture ${ctx.packageName}: ${edgeCount} dependency edge(s) recorded from the installed tree, ` +
       `${resolution.unrecorded} left to the registry`
   );
-
-  const dependencyRoot = deno?.config.workspaceRoot ?? repoRoot;
-  const nodeModulesPresent = fs.existsSync(path.join(dependencyRoot, 'node_modules'));
-  const declared =
-    deno || !nodeModulesPresent
-      ? { unresolved: [], runtimeDeclared: 0, runtimeResolved: 0 }
-      : declaredDependencyResolution(dependencyRoot);
-  const unresolvedDependencies = declared.unresolved;
-  // Bare: no node_modules, or every declared runtime dependency dangles (a
-  // missing pnpm store). One missing package, or missing devDependencies,
-  // leaves the installed ones usable (carrick#2999).
-  const bareCheckout =
-    !deno &&
-    (!nodeModulesPresent || (declared.runtimeDeclared > 0 && declared.runtimeResolved === 0));
-  if (unresolvedDependencies.length > 0) {
-    console.error(
-      `[sidecar] capture ${packageName}: declared dependencies do not resolve` +
-        `${bareCheckout ? ' (bare checkout)' : ''}: ${unresolvedDependencies.join(', ')}`
-    );
-  }
 
   stubGuard.writeFile(
     path.join(stubDir, 'package.json'),
     JSON.stringify(
       {
-        name: packageName,
+        name: ctx.packageName,
         version: '0.0.0-carrick',
         private: true,
         types: './types/surface.d.ts',
@@ -603,34 +998,124 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     ) + '\n'
   );
 
-  // ---- Capture-time self-check (per-alias closure attribution) ----
-  progress('self-check', 'checking the stub');
-  const aliases = selfCheckStub({
-    guard: stubGuard,
+  return {
     stubDir,
+    guard: stubGuard,
     surfaceAbsPath,
     resolved,
+    emittedFiles,
+    augmentationFiles,
+    specifierRewrites,
     pinned,
-    bareCheckout,
-    repoRoot: dependencyRoot,
-    compilerHost:
-      deno || bound || Object.keys(rewritten.installs).length > 0
-        ? (options) =>
-            boundedCompilerHost(
-              withInstalledPackages(options, rewritten.installs, deno ? deno.host(options) : undefined),
-              bound
-            )
-        : undefined,
-  });
-  const fidelity = computeFidelity(aliases);
+    unpinned,
+    installs: rewritten.installs,
+    outsideSources: Object.fromEntries(
+      [...placed.outside].map(([source, rel]) => [path.join(typesDir, rel), `${source}.ts`])
+    ),
+  };
+}
 
-  stubGuard.writeFile(
-    path.join(stubDir, 'carrick-manifest.json'),
+/**
+ * Self-check both stubs of a backfill (carrick#2041).
+ *
+ * When the two stubs hold the same tree beside their surfaces, both surfaces
+ * are checked in one program over the first stub's tree, which is what the
+ * check costs: every declaration of the tree and of the installed packages it
+ * reaches. Each surface is a module of its own and nothing imports either, so
+ * neither changes what the other's aliases read, and each alias's closure is
+ * walked from its own surface. What the repair pass rewrote in the shared
+ * tree is copied into the second stub, which holds the same files.
+ *
+ * Otherwise (the backfilled aliases were the only route to some module, so
+ * the trees differ) each stub is checked in a program of its own, which is
+ * what the stub would be checked in alone; the two programs share the files
+ * they parse outside the stubs.
+ */
+function selfCheckBoth(
+  first: WrittenStub,
+  second: WrittenStub,
+  checkArgs: (written: WrittenStub, compilerHost: SelfCheckArgs['compilerHost']) => SelfCheckArgs,
+  hostFor: (installs: Record<string, string>) => SelfCheckArgs['compilerHost']
+): { first: CaptureAliasRecord[]; second: CaptureAliasRecord[] | undefined } {
+  const typesOf = (written: WrittenStub) => path.join(written.stubDir, 'types');
+  if (sameTreeBesideSurface(first, second)) {
+    const joint = path.join(typesOf(first), JOINT_SURFACE);
+    first.guard.writeFile(joint, fs.readFileSync(second.surfaceAbsPath, 'utf8'));
+    let records: CaptureAliasRecord[][];
+    try {
+      const installs = { ...second.installs, ...first.installs };
+      records = selfCheckStub({
+        ...checkArgs(first, hostFor(installs)),
+        surfaces: [
+          { surfaceAbsPath: first.surfaceAbsPath, resolved: first.resolved },
+          { surfaceAbsPath: joint, resolved: second.resolved },
+        ],
+        pinned: { ...second.pinned, ...first.pinned },
+      });
+    } catch (err) {
+      // The first stub is checked alone, as it would be with no backfill.
+      console.error(`[sidecar] backfill self-check failed, first stub checked alone: ${err instanceof Error ? err.message : String(err)}`);
+      if (fs.existsSync(joint)) first.guard.unlink(joint);
+      return { first: selfCheckStub(checkArgs(first, hostFor(first.installs)))[0], second: undefined };
+    } finally {
+      if (fs.existsSync(joint)) first.guard.unlink(joint);
+    }
+    for (const rel of second.emittedFiles) {
+      if (rel === 'surface.d.ts') continue;
+      const text = fs.readFileSync(path.join(typesOf(first), rel), 'utf8');
+      const dest = path.join(typesOf(second), rel);
+      if (fs.readFileSync(dest, 'utf8') !== text) second.guard.writeFile(dest, text);
+    }
+    return { first: records[0], second: records[1] };
+  }
+
+  const inStubs = (file: string) => {
+    const abs = path.resolve(file);
+    return [first.stubDir, second.stubDir].some((dir) => abs === dir || abs.startsWith(dir + path.sep));
+  };
+  const parsedOnce = new Map<string, ts.SourceFile | undefined>();
+  const sharing = (installs: Record<string, string>): SelfCheckArgs['compilerHost'] => {
+    const host = hostFor(installs);
+    return (options) => sharingHost(host?.(options) ?? ts.createCompilerHost(options), inStubs, parsedOnce);
+  };
+  const [firstRecords] = selfCheckStub(checkArgs(first, sharing(first.installs)));
+  let secondRecords: CaptureAliasRecord[] | undefined;
+  try {
+    [secondRecords] = selfCheckStub(checkArgs(second, sharing(second.installs)));
+  } catch (err) {
+    console.error(`[sidecar] backfill self-check failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return { first: firstRecords, second: secondRecords };
+}
+
+/** Whether two stubs hold the same files, byte for byte, beside `surface.d.ts`. */
+function sameTreeBesideSurface(first: WrittenStub, second: WrittenStub): boolean {
+  const besides = (written: WrittenStub) => written.emittedFiles.filter((rel) => rel !== 'surface.d.ts').sort();
+  const a = besides(first);
+  const b = besides(second);
+  if (a.length !== b.length || a.some((rel, i) => rel !== b[i])) return false;
+  if (a.includes(JOINT_SURFACE)) return false;
+  return a.every(
+    (rel) =>
+      fs.readFileSync(path.join(first.stubDir, 'types', rel), 'utf8') ===
+      fs.readFileSync(path.join(second.stubDir, 'types', rel), 'utf8')
+  );
+}
+
+/** Write a stub's manifest and answer it. */
+function finishStub(
+  written: WrittenStub,
+  aliases: CaptureAliasRecord[],
+  args: { packageName: string; bareCheckout: boolean; unresolvedDependencies: string[]; errors: string[] }
+): CaptureStubResult {
+  const fidelity = computeFidelity(aliases);
+  written.guard.writeFile(
+    path.join(written.stubDir, 'carrick-manifest.json'),
     JSON.stringify(
       {
-        package_name: packageName,
+        package_name: args.packageName,
         ts_version: ts.version,
-        bare_checkout: bareCheckout,
+        bare_checkout: args.bareCheckout,
         aliases,
         fidelity,
       },
@@ -641,19 +1126,19 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
 
   return {
     success: true,
-    stub_dir: stubDir,
-    package_name: packageName,
-    emitted_files: emittedFiles.map((rel) => `types/${rel}`).sort(),
-    pinned_dependencies: pinned,
-    unpinned_externals: unpinned,
+    stub_dir: written.stubDir,
+    package_name: args.packageName,
+    emitted_files: written.emittedFiles.map((rel) => `types/${rel}`).sort(),
+    pinned_dependencies: written.pinned,
+    unpinned_externals: written.unpinned,
     aliases,
     fidelity,
-    augmentation_files: augmentationFiles.sort(),
-    specifier_rewrites: specifierRewrites,
-    bare_checkout: bareCheckout,
-    unresolved_dependencies: unresolvedDependencies,
+    augmentation_files: written.augmentationFiles.sort(),
+    specifier_rewrites: written.specifierRewrites,
+    bare_checkout: args.bareCheckout,
+    unresolved_dependencies: args.unresolvedDependencies,
     ts_version: ts.version,
-    errors,
+    errors: args.errors,
   };
 }
 
@@ -662,13 +1147,14 @@ const UNRESOLVED_DEPENDENCIES_NAMED = 5;
 
 /**
  * How `root/package.json` dependencies resolve from `root`: no
- * `node_modules/<name>` in `root` or any parent directory means unresolved.
+ * `node_modules/<name>` in `root` or any parent directory up to the scan root
+ * means unresolved.
  * `existsSync` follows links, so a pnpm link into a missing store reads as
  * unresolved (carrick#2999). `unresolved` is the first few names across
  * dependencies and devDependencies, sorted; the runtime counts cover
  * `dependencies` only. Declared names only, one stat per ancestor.
  */
-function declaredDependencyResolution(root: string): {
+function declaredDependencyResolution(root: string, scanRoot: string | undefined): {
   unresolved: string[];
   runtimeDeclared: number;
   runtimeResolved: number;
@@ -686,13 +1172,7 @@ function declaredDependencyResolution(root: string): {
     return group !== null && typeof group === 'object' ? Object.keys(group) : [];
   };
   const resolves = (name: string): boolean => {
-    let dir = path.resolve(root);
-    for (;;) {
-      if (fs.existsSync(path.join(dir, 'node_modules', name))) return true;
-      const parent = path.dirname(dir);
-      if (parent === dir) return false;
-      dir = parent;
-    }
+    return ancestorsWithin(root, scanRoot).some((dir) => fs.existsSync(path.join(dir, 'node_modules', name)));
   };
   const runtime = new Set(names('dependencies'));
   const all = new Set([...runtime, ...names('devDependencies')]);
@@ -731,6 +1211,124 @@ interface DeclarationEmit {
   diagnostics: string[];
 }
 
+/** The compiler's per-usage module resolution, which its public typings omit. */
+interface ResolvingProgram {
+  getResolvedModule(
+    sf: ts.SourceFile,
+    name: string,
+    mode: ts.ResolutionMode
+  ): { resolvedModule?: { resolvedFileName: string } } | undefined;
+}
+
+/**
+ * Emit the declarations of the files the surface reaches, and no others: one
+ * `program.emit` per file of a closure that starts at the roots and the files
+ * the surface hash counts as global, and follows the edges the hash walk follows (see
+ * `stubFileReferences`) through the emit program's own resolution. A file
+ * no emitted declaration names is neither emitted nor copied, so its pins,
+ * resolution edges and bytes never reach the stub. There is no whole-emit
+ * fall-back: a file the closure missed dangles in the self-check exactly as a
+ * partially skipped emit does, and that demotes its aliases to `unknown`.
+ */
+function emitClosure(
+  program: ts.Program,
+  args: { host: ts.CompilerHost | undefined; staging: string; entryDir: string },
+  emitted: Map<string, string>,
+  sourceByEmitted: Map<string, string>
+): { emitSkipped: boolean; diagnostics: readonly ts.Diagnostic[]; reached: Set<ts.SourceFile> } {
+  const options = program.getCompilerOptions();
+  // `noEmitOnError` blocks a whole-program emit on any program-wide error; a
+  // one-file emit checks only its own file. Keep the whole-program block for
+  // the errors that need no check (syntax, options, globals): nothing emits.
+  if (options.noEmitOnError) {
+    const blocking = [...program.getOptionsDiagnostics(), ...program.getSyntacticDiagnostics(), ...program.getGlobalDiagnostics()];
+    if (blocking.some((d) => d.category === ts.DiagnosticCategory.Error)) {
+      return { emitSkipped: true, diagnostics: blocking, reached: new Set() };
+    }
+  }
+  // A candidate is a file the whole emit would have written or copied.
+  const candidate = (sf: ts.SourceFile): boolean => {
+    if (program.isSourceFileDefaultLibrary(sf) || program.isSourceFileFromExternalLibrary(sf)) return false;
+    if (!sf.isDeclarationFile) return true;
+    const rel = path.relative(args.entryDir, path.resolve(sf.fileName)).split(path.sep).join('/');
+    return !rel.startsWith('..') && !rel.includes('node_modules/');
+  };
+  const reached = new Set<ts.SourceFile>();
+  const queue: ts.SourceFile[] = [];
+  const reach = (sf: ts.SourceFile | undefined): void => {
+    if (sf && candidate(sf) && !reached.has(sf)) {
+      reached.add(sf);
+      queue.push(sf);
+    }
+  };
+  for (const name of program.getRootFileNames()) reach(program.getSourceFile(name));
+  // The hash counts a file as global from the stub text it will read: a
+  // script, an augmentation, or a reference directive. An in-repo declaration
+  // file is copied verbatim, so any directive counts; an emitted source keeps
+  // only a directive marked `preserve="true"` (TypeScript 6 drops the others).
+  for (const sf of program.getSourceFiles()) {
+    if (!candidate(sf) || sf.fileName.endsWith('.json')) continue;
+    const preserved = [...sf.referencedFiles, ...sf.typeReferenceDirectives, ...sf.libReferenceDirectives].some(
+      (ref) => ref.preserve === true
+    );
+    const directive = sf.isDeclarationFile ? /^\s*\/\/\/\s*<reference\b/m.test(sf.text) : preserved;
+    if (isGlobalScopeFile(sf) || directive) reach(sf);
+  }
+
+  const resolving = program as unknown as ResolvingProgram;
+  const resolveModule = (from: ts.SourceFile, spec: string): ts.SourceFile | undefined => {
+    let file: string | undefined;
+    try {
+      file = resolving.getResolvedModule(from, spec, undefined)?.resolvedModule?.resolvedFileName;
+      if (!file && args.host?.resolveModuleNames) {
+        file = args.host.resolveModuleNames([spec], from.fileName, undefined, undefined, options)?.[0]?.resolvedFileName;
+      }
+      file ??= ts.resolveModuleName(spec, from.fileName, options, args.host ?? ts.sys).resolvedModule?.resolvedFileName;
+    } catch {
+      file = undefined;
+    }
+    return file ? program.getSourceFile(file) : undefined;
+  };
+  /** A reference path, from the file whose text holds it: an emitted file's staging path, or a declaration file's own. */
+  const resolveReference = (written: string, ref: string): ts.SourceFile | undefined => {
+    const target = path.resolve(path.dirname(written), ref);
+    const own = program.getSourceFile(target);
+    if (own) return own;
+    // A source's emitted declaration is named by its staging path.
+    const source = sourceByEmitted.get(path.relative(args.staging, target).split(path.sep).join('/'));
+    return source ? program.getSourceFile(source) : undefined;
+  };
+  const follow = (from: ts.SourceFile, written: string, text: string): void => {
+    const references = stubFileReferences(text);
+    for (const spec of [...references.specifiers, ...references.requires]) reach(resolveModule(from, spec));
+    for (const ref of references.referencePaths) reach(resolveReference(written, ref));
+  };
+
+  let emitSkipped = false;
+  const diagnostics: ts.Diagnostic[] = [];
+  for (let sf = queue.shift(); sf; sf = queue.shift()) {
+    if (sf.isDeclarationFile) {
+      follow(sf, path.resolve(sf.fileName), sf.getFullText());
+      continue;
+    }
+    const writes: Array<[string, string]> = [];
+    const result = program.emit(
+      sf,
+      (fileName, text, _bom, _error, sources) => {
+        emitted.set(fileName, text);
+        if (sources?.[0]) sourceByEmitted.set(path.relative(args.staging, fileName).split(path.sep).join('/'), sources[0].fileName);
+        writes.push([fileName, text]);
+      },
+      undefined,
+      /* emitOnlyDtsFiles */ true
+    );
+    emitSkipped ||= result.emitSkipped;
+    diagnostics.push(...result.diagnostics);
+    for (const [fileName, text] of writes) follow(sf, fileName, text);
+  }
+  return { emitSkipped, diagnostics, reached };
+}
+
 /**
  * Phase B: build the program of the final entry and emit its declarations.
  *
@@ -759,15 +1357,7 @@ function emitDeclarations(args: {
   const declarationSources = new Map<string, string>();
   const sourceByEmitted = new Map<string, string>();
   const program = ts.createProgram(args.rootNames, sidecarCompilerOptions(args.options), args.host);
-  const emitResult = program.emit(
-    undefined,
-    (fileName, text, _bom, _error, sources) => {
-      emitted.set(fileName, text);
-      if (sources?.[0]) sourceByEmitted.set(path.relative(args.staging, fileName).split(path.sep).join('/'), sources[0].fileName);
-    },
-    undefined,
-    /* emitOnlyDtsFiles */ true
-  );
+  const emitResult = emitClosure(program, args, emitted, sourceByEmitted);
   // emitSkipped is PER-PROGRAM even when only one file's declaration emit
   // failed (e.g. TS4023 from a hand-rolled ambient stub shadowing a real
   // package): every other file's .d.ts was still written to the callback.
@@ -776,11 +1366,10 @@ function emitDeclarations(args: {
   if (emitResult.emitSkipped && emitted.size === 0) {
     throw new Error('declaration emit was skipped');
   }
-  for (const sourceFile of program.getSourceFiles()) {
+  for (const sourceFile of emitResult.reached) {
     if (!sourceFile.isDeclarationFile) continue;
     const abs = path.resolve(sourceFile.fileName);
     const rel = path.relative(args.entryDir, abs).split(path.sep).join('/');
-    if (rel.startsWith('..') || rel.includes('node_modules/')) continue;
     declarationSources.set(rel, sourceFile.getFullText());
     sourceByEmitted.set(rel, abs);
   }
@@ -860,6 +1449,7 @@ function demoteDanglingAliases(args: {
         `declaration emit was skipped for module '${dangling}'; ` +
         'alias demoted to keep the partially emitted tree usable',
       namesUnemittedModule: true,
+      unreadCause: 'site_unreadable',
     };
   });
 
@@ -908,42 +1498,56 @@ function resolveAnchorsByOwner(
   opts: CaptureStubOptions,
   groups: Map<ServiceProject, number[]>,
   emit: ServiceProject,
-  ctx: AnalysisContext,
-  errors: string[]
-): ResolvedAnchor[] {
-  const resolved = new Array<ResolvedAnchor>(opts.anchors.length);
+  ctx: AnalysisContext
+): Analysis {
+  const analyses = new Map<ServiceProject, Analysis>();
   for (const [owner, indexes] of groups) {
     const anchors = indexes.map((index) => opts.anchors[index]);
-    const group = resolveAnchors({ ...opts, anchors }, owner.parsed, ctx, undefined, owner);
-    let demoted = 0;
-    group.forEach((anchor, position) => {
-      const index = indexes[position];
-      const namesModule =
-        anchor.request.kind === 'symbol' ||
-        anchor.request.kind === 'handler_return' ||
-        collectSpecifiers(anchor.aliasText).size > 0;
-      if (owner === emit || anchor.failureReason !== undefined || !namesModule || emitsAlike(owner, emit)) {
-        resolved[index] = anchor;
-        return;
-      }
-      demoted += 1;
-      resolved[index] = {
-        request: anchor.request,
-        aliasText: 'unknown',
-        serialization: 'structural_fallback',
-        failureReason:
-          `typed under ${owner.configPath}, the project that owns its file, whose options differ ` +
-          `from ${emit.configPath}, which emits the surface; the module it names would be declared under the wrong options`,
-      };
-    });
-    if (owner !== emit) {
-      errors.push(
-        `${indexes.length} anchor(s) typed under ${owner.configPath}, the project that owns their files` +
-          (demoted > 0 ? `; ${demoted} demoted because the surface is emitted under ${emit.configPath}` : '')
-      );
-    }
+    analyses.set(owner, resolveAnchors({ ...opts, anchors }, owner.parsed, ctx, undefined, owner));
   }
-  return resolved;
+  // Each owner's anchors as its program read them, under the one emit.
+  const underEmit = (read: (owner: ServiceProject, analysis: Analysis, indexes: number[]) => ResolvedAnchor[]) => {
+    const resolved = new Array<ResolvedAnchor>(opts.anchors.length);
+    const errors: string[] = [];
+    for (const [owner, indexes] of groups) {
+      let demoted = 0;
+      read(owner, analyses.get(owner)!, indexes).forEach((anchor, position) => {
+        const index = indexes[position];
+        const namesModule =
+          anchor.request.kind === 'symbol' ||
+          anchor.request.kind === 'handler_return' ||
+          collectSpecifiers(anchor.aliasText).size > 0;
+        if (owner === emit || anchor.failureReason !== undefined || !namesModule || emitsAlike(owner, emit)) {
+          resolved[index] = anchor;
+          return;
+        }
+        demoted += 1;
+        resolved[index] = {
+          request: anchor.request,
+          aliasText: 'unknown',
+          serialization: 'structural_fallback',
+          failureReason:
+            `typed under ${owner.configPath}, the project that owns its file, whose options differ ` +
+            `from ${emit.configPath}, which emits the surface; the module it names would be declared under the wrong options`,
+          unreadCause: 'site_unreadable',
+        };
+      });
+      if (owner !== emit) {
+        errors.push(
+          `${indexes.length} anchor(s) typed under ${owner.configPath}, the project that owns their files` +
+            (demoted > 0 ? `; ${demoted} demoted because the surface is emitted under ${emit.configPath}` : '')
+        );
+      }
+    }
+    return { resolved, errors };
+  };
+  return {
+    ...underEmit((_owner, analysis) => analysis.resolved),
+    resolveAgain: (anchors, backfilled) =>
+      underEmit((_owner, analysis, indexes) =>
+        analysis.resolveAgain(indexes.map((index) => anchors[index]), backfilled).resolved
+      ),
+  };
 }
 
 /**
@@ -957,6 +1561,82 @@ function programHost(
 ): ts.CompilerHost | undefined {
   if (!bound) return deno?.host(options);
   return boundedCompilerHost(deno ? deno.host(options) : ts.createCompilerHost(options), bound);
+}
+
+/** What Phase A's program is built under, before the options every program carries: the project's, without emit. */
+function analysisOptionsOf(parsed: ts.ParsedCommandLine): ts.CompilerOptions {
+  return { ...parsed.options, noEmit: true };
+}
+
+/** What a `warm_capture` request did. */
+export interface WarmCaptureResult {
+  /** Files read and kept for the capture that follows. */
+  kept: number;
+  /** Why nothing was kept, when nothing was. */
+  skipped?: string;
+}
+
+/**
+ * Read the files a capture's analysis program is built from, before the
+ * capture's anchors are known: the program over `files` under the options the
+ * capture will build under, parsed and bound, its files kept for that capture
+ * to find (`warm-files.ts`). Nothing is written, and the program is dropped.
+ *
+ * Only the named config's own options are warmed. A Deno service, a service
+ * with no tsconfig, or one whose anchors a referenced project owns builds
+ * under other options, finds nothing kept for them, and reads its files as
+ * it would have.
+ */
+export function warmCapture(opts: {
+  repoRoot: string;
+  tsconfigPath?: string;
+  scanRoot?: string;
+  files: readonly string[];
+}): WarmCaptureResult {
+  forgetWarmFiles();
+  const repoRoot = path.resolve(opts.repoRoot);
+  if (findDenoConfig(repoRoot, opts.tsconfigPath)) return { kept: 0, skipped: 'a Deno service' };
+  const configPath = opts.tsconfigPath
+    ? path.resolve(repoRoot, opts.tsconfigPath)
+    : findServiceTsconfig(repoRoot, opts.scanRoot) ?? path.join(repoRoot, 'tsconfig.json');
+  if (!fs.existsSync(configPath)) return { kept: 0, skipped: 'no tsconfig' };
+  const parsed = new ProjectGraph(configPath).named.parsed;
+  const options = sidecarCompilerOptions(analysisOptionsOf(parsed));
+  const bound = untrustedReadBound(repoRoot, []);
+  const roots = [...new Set(opts.files.map((file) => resolveSourceFile(repoRoot, file)))].filter((file) =>
+    fs.existsSync(file)
+  );
+  if (roots.length === 0) return { kept: 0, skipped: 'no files' };
+  const host = sharingHost(
+    programHost(options, undefined, bound) ?? ts.createCompilerHost(options),
+    () => false,
+    warmFilesFor(options, true)
+  );
+  const program = ts.createProgram(roots, options, host);
+  // The checker binds every file of the program when it is first asked for.
+  program.getTypeChecker();
+  return { kept: warmFilesKept() };
+}
+
+/**
+ * Phase A's answer: every anchor resolved, and the program(s) it was read in,
+ * held for a literal backfill (carrick#2041).
+ */
+interface Analysis {
+  resolved: ResolvedAnchor[];
+  /** What the surface records of how the anchors' projects were read. */
+  errors: string[];
+  /**
+   * The anchors of a backfilled surface (`anchors`, one per anchor, in the
+   * same order), read in the same program(s) as a capture of them would read
+   * them: the `backfilled` aliases and any literal whose bare name now
+   * resolves through another sibling anchor are read again, the rest are
+   * answered as before.
+   */
+  resolveAgain(
+    anchors: readonly CaptureAnchorRequest[],
+    backfilled: ReadonlySet<string>
+  ): { resolved: ResolvedAnchor[]; errors: string[] };
 }
 
 /** What Phase A reads beside the anchors and the options they are typed under. */
@@ -1040,7 +1720,7 @@ function resolveAnchors(
   ctx: AnalysisContext,
   deno?: DenoProject,
   owner?: ServiceProject,
-): ResolvedAnchor[] {
+): Analysis {
   const placeholderLines = ['// Carrick capture v2 analysis placeholder.'];
   for (const anchor of opts.anchors) {
     placeholderLines.push(`export type ${anchor.alias} = unknown;`);
@@ -1052,22 +1732,25 @@ function resolveAnchors(
     const anchorSources = [
       ...new Set(
         opts.anchors
-          .flatMap((a) => (a.source_file ? [path.join(ctx.repoRoot, a.source_file)] : []))
+          .flatMap((a) => (a.source_file ? [resolveSourceFile(ctx.repoRoot, a.source_file)] : []))
       ),
     ].filter((f) => fs.existsSync(f));
-    const options = sidecarCompilerOptions({
-      ...parsed.options,
-      noEmit: true,
-    });
+    const options = sidecarCompilerOptions(analysisOptionsOf(parsed));
     // The project's augmentation files are roots: its own compile reads a
     // member one of them declares wherever the member is read, imported or not.
     const rootNames = [
       ...new Set([ctx.entryPath, ...anchorSources, ...ctx.augmentations(parsed), ...(deno?.globals ?? [])]),
     ];
     const redirect = owner && !deno ? ctx.redirectFor(owner) : undefined;
-    const host = redirect
+    const built = redirect
       ? redirectingCompilerHost(programHost(options, deno, ctx.bound) ?? ts.createCompilerHost(options), options, redirect)
       : programHost(options, deno, ctx.bound);
+    // Files a `warm_capture` request already read under these options are
+    // not read again.
+    const warmed = warmFilesFor(options, false);
+    const host = warmed
+      ? sharingHost(built ?? ts.createCompilerHost(options), (file) => file === ctx.entryPath, warmed)
+      : built;
     const program = ts.createProgram(rootNames, options, host);
     if (owner && !deno && ctx.readsReferences) markUncarried(program, uncarriedFiles(program, redirect, ctx.repoRoot));
     // The checker binds every file of the program when it is first asked for,
@@ -1102,27 +1785,54 @@ function resolveAnchors(
     };
     // A literal anchor whose text is a bare identifier resolves through a
     // sibling symbol anchor's module when one names the same symbol.
-    const siblingSymbolSpecs = new Map<string, string>();
-    for (const anchor of opts.anchors) {
-      if (anchor.kind !== 'symbol') continue;
-      if (!siblingSymbolSpecs.has(anchor.symbol_name)) {
-        siblingSymbolSpecs.set(
-          anchor.symbol_name,
-          entryRelativeSpecifier(ctx.entryDir, ctx.repoRoot, anchor.source_file, resolveFromEntry)
-        );
+    const siblingSymbolSpecsOf = (anchors: readonly CaptureAnchorRequest[]): Map<string, string> => {
+      const specs = new Map<string, string>();
+      for (const anchor of anchors) {
+        if (anchor.kind !== 'symbol') continue;
+        if (!specs.has(anchor.symbol_name)) {
+          specs.set(
+            anchor.symbol_name,
+            entryRelativeSpecifier(ctx.entryDir, ctx.repoRoot, anchor.source_file, resolveFromEntry)
+          );
+        }
       }
-    }
-    return opts.anchors.map((request, index) => {
-      const anchor = resolveAnchor(program, request, {
+      return specs;
+    };
+    const siblingSymbolSpecs = siblingSymbolSpecsOf(opts.anchors);
+    const resolveIn = (request: CaptureAnchorRequest, specs: Map<string, string>) =>
+      resolveAnchor(program, request, {
         repoRoot: ctx.repoRoot,
         entryDir: ctx.entryDir,
         placeholder: placeholders.get(request.alias),
-        siblingSymbolSpecs,
+        siblingSymbolSpecs: specs,
         resolveFromEntry,
       });
+    const resolved = opts.anchors.map((request, index) => {
+      const anchor = resolveIn(request, siblingSymbolSpecs);
       ctx.progress('anchors', `${index + 1} of ${opts.anchors.length}`);
       return anchor;
     });
+    return {
+      resolved,
+      errors: [],
+      // The program is held by this closure until the capture drops it.
+      resolveAgain: (anchors, backfilled) => {
+        const specs = siblingSymbolSpecsOf(anchors);
+        return {
+          resolved: anchors.map((request, index) => {
+            // A backfilled alias is a literal now, and a literal whose bare
+            // name a backfilled symbol anchor resolved reads through another
+            // sibling, or none. Every other anchor reads as it did.
+            const text = request.kind === 'literal' ? request.type_text.trim() : undefined;
+            const reread =
+              backfilled.has(request.alias) ||
+              (text !== undefined && siblingSymbolSpecs.get(text) !== specs.get(text));
+            return reread ? resolveIn(request, specs) : resolved[index];
+          }),
+          errors: [],
+        };
+      },
+    };
   } finally {
     if (fs.existsSync(ctx.entryPath)) ctx.guard.unlink(ctx.entryPath);
   }
@@ -1132,7 +1842,6 @@ function resolveAnchors(
 // share with the capture's symbol anchor.
 export {
   classifyStatusCodes,
-  constituents,
   httpStatus,
   statesNoBody,
   statesNoShape,
@@ -1141,3 +1850,17 @@ export {
   statusTableOf,
   successEntries,
 } from './status-table.js';
+
+// The one reader of a reply's HTTP status: the inferrer reads
+// a located reply with it; the capture reads the same module.
+export {
+  STATUS_MEMBER_NAMES,
+  chainStatus,
+  isDroppedReplyStatus,
+  replyStatus,
+  resultTypeStatusCodes,
+  statedStatusCodes,
+  statusCodesOfType,
+  valueStatus,
+  type ReplyStatus,
+} from './reply-status.js';

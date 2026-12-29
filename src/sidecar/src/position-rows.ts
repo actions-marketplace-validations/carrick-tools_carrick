@@ -31,8 +31,13 @@
  * nothing read them. Implementations are asked for where discovery stops
  * (carrick#2432).
  *
- * A row's key is `(start, end, kind)`, except that several `decl` rows share
- * one: TypeScript `getStart()`/`getEnd()` of the
+ * Version 6 added `receiver_type` rows: beside a `member` row,
+ * at the span of the object it is read on, the declaration of each named class
+ * or interface that object's type holds, when the member is declared in
+ * another package than the class. Several share one key, ordered as `decl`.
+ *
+ * A row's key is `(start, end, kind)`, except that several `decl` and
+ * `receiver_type` rows share one: TypeScript `getStart()`/`getEnd()` of the
  * node, in UTF-16 code units from the start of the file, which is what the scanner's `sidecar_position`
  * gives for an SWC span. Every path written is relative to the scanned repo's
  * root, with `/` separators.
@@ -53,14 +58,14 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
 import { ts, type Project } from 'ts-morph';
-import { WriteGuard, installedPackageDirectory, isDeclarationFileName, moduleExport } from './capture/index.js';
+import { WriteGuard, installedPackageDirectory, isDeclarationFileName, isRelative, moduleExport, toPosix } from './capture/index.js';
 import { attributedDeclaration, installedPackageOf, typeDeclaration } from './declaration-attribution.js';
 import { typeToStringAsDeclared } from './print-type.js';
 import type { ProjectLoader } from './project-loader.js';
-import type { PositionRowsCounts } from './types.js';
+import type { PositionRowsCounts, WalkedWith } from './types.js';
 
 /** The format's version, written in the header. */
-export const POSITION_ROWS_VERSION = 4;
+export const POSITION_ROWS_VERSION = 7;
 
 /** The type is `any`, declared or inferred. Never set with the error type. */
 export const FLAG_ANY = 1;
@@ -87,18 +92,28 @@ export const FLAG_MODULE_DEFAULT = 64;
  * function returns, or an awaitable of one), so the library runs it and
  * hands its result back (carrick#2634). Set when the call passes at least
  * one argument at a function-typed parameter and every such parameter
- * meets that return. The last free bit of the `u8`: the next flag widens
- * the field and bumps the format. Pinned to `FLAG_RUNS_HANDED` in
- * `src/position_rows.rs` by `position-rows-runs-handed.test.ts`.
+ * meets that return. The last bit of the first byte: the flags widened to
+ * sixteen bits with {@link FLAG_DECLARED_TYPE} (format 7). Pinned to
+ * `FLAG_RUNS_HANDED` in `src/position_rows.rs` by
+ * `position-rows-runs-handed.test.ts`.
  */
 export const FLAG_RUNS_HANDED = 128;
+/**
+ * A `receiver_type` row only: the row names the type alias a package
+ * declares that the receiver was *declared* as, not a type the value holds
+ * ("declared, not held"). The compiler's printed type of a proxy is what the
+ * alias expands to (an alias of an alias, an intersection), so a reader cannot
+ * get the alias from the value. Pinned to `FLAG_DECLARED_TYPE` in
+ * `src/position_rows.rs` by `position-rows-declared-type.test.ts`.
+ */
+export const FLAG_DECLARED_TYPE = 256;
 
 /** The most `decl` rows one position lists. */
 export const DECL_CAP = 16;
 
 /** The kinds {@link kindOf} gives a node; `decl` and `jsx` rows are written beside them. */
 export type NodeKind = 'call' | 'member' | 'compare' | 'ident';
-export type PositionKind = NodeKind | 'decl' | 'jsx';
+export type PositionKind = NodeKind | 'decl' | 'jsx' | 'typed_decl' | 'receiver_type';
 
 /** `[kind, start, end, symbol, decl_file, decl_line, decl_package, type_text, flags]` */
 export type PositionRow = [
@@ -117,6 +132,14 @@ export interface PositionRowsOptions {
   loader: ProjectLoader;
   /** Absolute paths, written in this order. */
   files: string[];
+  /**
+   * Absolute paths the programs are built from, a superset of `files`. Rows
+   * are written only for `files`; the rest are program roots, so a global
+   * declared in a file that is not walked still resolves (walk P4).
+   */
+  programFiles?: string[];
+  /** Called with each `programFiles` entry that could not be added, and why. */
+  onProgramFileSkipped?: (file: string, reason: string) => void;
   scanRoot: string;
   outPath: string;
   service: string;
@@ -146,6 +169,22 @@ interface FileLine {
 }
 
 /**
+ * The compiler this process walks with, in the words of the rows' stamp
+ * (carrick#3245). The compiler layer (`src/ts7`), the engine's only compiler,
+ * states its executable's version as `nativeVersion` and the library files'
+ * as `ts.version`. The scanner compares this with the identity file the
+ * package build wrote (`walk-compiler.json`), so a file that lies costs reuse
+ * and never gives a wrong row.
+ */
+export function walkedWith(compiler: { version: string; nativeVersion?: string } = ts as never): WalkedWith {
+  const majorMinor = (version: string) => version.split('.').slice(0, 2).join('.');
+  if (compiler.nativeVersion === undefined) {
+    throw new Error(`walkedWith: TypeScript ${compiler.version} is not the compiler layer, and only the layer walks`);
+  }
+  return { engine: 'layer', lang: majorMinor(compiler.nativeVersion), lib: compiler.version };
+}
+
+/**
  * Walk `files`, write their rows to `outPath` and say what was written.
  *
  * The file is written beside `outPath` as `<outPath>.partial` and renamed
@@ -169,6 +208,8 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     bytes: 0,
     load_ms: 0,
     walk_ms: 0,
+    program_files_skipped: 0,
+    walked_with: walkedWith(),
   };
 
   // Files in request order within each owner's group; groups in the order
@@ -178,6 +219,15 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     const key = loader.projectKeyFor(file);
     groups.set(key, [...(groups.get(key) ?? []), index]);
   });
+
+  // Program-only files by owner: roots the walk adds and does not write.
+  const listed = new Set(files);
+  const programOnly = new Map<string, string[]>();
+  for (const file of options.programFiles ?? []) {
+    if (listed.has(file)) continue;
+    const key = loader.projectKeyFor(file);
+    programOnly.set(key, [...(programOnly.get(key) ?? []), file]);
+  }
 
   // Files an owner's program did not take, by owner, with that program's
   // root declaration files.
@@ -191,7 +241,8 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
   const walkGroup = (
     project: Project,
     indexes: number[],
-    hashes: Map<number, string>
+    hashes: Map<number, string>,
+    extra: string[]
   ): { missed: number[]; program: ts.Program } => {
     const loadStarted = performance.now();
     const read = new Map<number, string | undefined>();
@@ -219,6 +270,18 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
       }
       read.set(index, sourceFile?.getFilePath());
     }
+    for (const file of extra) {
+      if (project.getSourceFile(file)) continue;
+      try {
+        project.addSourceFileAtPath(file);
+      } catch (err) {
+        // The program is built without this root; say so, so a subset's
+        // missing global is traceable to the file that did not load.
+        counts.program_files_skipped += 1;
+        options.onProgramFileSkipped?.(file, err instanceof Error ? err.message : String(err));
+      }
+    }
+    loadRequiredPackages(project, [...read.values()].filter((f): f is string => f !== undefined));
     // Built once, after every file the group adds. The language service's
     // program is the one walked, as it was when go-to-implementation answered
     // over it (carrick#2430, dropped in #2561): its rows are pinned.
@@ -256,7 +319,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
   const hashes = new Map<number, string>();
   for (const [key, indexes] of groups) {
     const project = loader.getProjectFor(key);
-    const { missed, program } = walkGroup(project, indexes, hashes);
+    const { missed, program } = walkGroup(project, indexes, hashes, programOnly.get(key) ?? []);
     if (missed.length > 0) {
       const declarations = program.getRootFileNames().filter(isDeclarationFileName);
       untaken.set(key, { indexes: missed, declarations });
@@ -276,7 +339,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
       }
     }
     counts.load_ms += performance.now() - loadStarted;
-    for (const index of walkGroup(project, indexes, hashes).missed) {
+    for (const index of walkGroup(project, indexes, hashes, programOnly.get(key) ?? []).missed) {
       lines[index] = fileLine({ f: paths.relative(files[index]), h: hashes.get(index), skip: 'not_in_program', r: [] });
       options.onFile?.();
     }
@@ -364,7 +427,7 @@ export class PathNames {
   /** A request file's name: relative to the root, which every file the scanner sends is inside. */
   relative(file: string): string {
     const inside = this.inside(path.resolve(file));
-    return toSlashes(inside ? inside.rel : path.basename(file));
+    return toPosix(inside ? inside.rel : path.basename(file));
   }
 
   /** What a declaring file is written as, or `null` when nothing names it. */
@@ -379,10 +442,10 @@ export class PathNames {
 
   private nameDeclaringFile(fileName: string): string | null {
     const inside = this.inside(fileName);
-    if (inside) return toSlashes(inside.rel);
+    if (inside) return toPosix(inside.rel);
     const installed = installedPackageDirectory(this.roots[0], fileName) ?? this.packageDirectoryOf(fileName);
     if (installed && fs.existsSync(path.join(installed.directory, 'package.json'))) {
-      return `pkg:${installed.name}/${toSlashes(path.relative(installed.directory, fileName))}`;
+      return `pkg:${installed.name}/${toPosix(path.relative(installed.directory, fileName))}`;
     }
     return null;
   }
@@ -456,10 +519,6 @@ export class PathNames {
   }
 }
 
-function toSlashes(p: string): string {
-  return p.split(path.sep).join('/');
-}
-
 /** What a name bound by `require()` refers to: the whole module, or one export. */
 interface RequireBinding {
   specifier: string;
@@ -467,6 +526,8 @@ interface RequireBinding {
   from: ts.SourceFile;
   /** `undefined` for the whole module. */
   exportName?: string;
+  /** `m` of an `as typeof import("m")` cast on the require, read when the require names no file. */
+  castSpecifier?: string;
 }
 
 /**
@@ -497,6 +558,15 @@ export class PositionWalker {
         if ((kind === 'call' || kind === 'member') && !(row[8] & FLAG_CHECKER_THREW)) {
           for (const decl of this.declRows(kind, node)) rows.push(['decl', row[1], row[2], ...tail(decl)]);
         }
+        if (kind === 'member' && !(row[8] & FLAG_CHECKER_THREW)) {
+          rows.push(...this.receiverTypeRows(node, row));
+          const declared = this.declaredTypeRow(node);
+          if (declared) rows.push(declared);
+        }
+        if (kind === 'call' && !(row[8] & FLAG_CHECKER_THREW)) {
+          const typed = this.typedDeclRow(node, row[1], row[2]);
+          if (typed) rows.push(typed);
+        }
       }
       if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
         rows.push(this.row('jsx', node.tagName, sourceFile));
@@ -507,7 +577,7 @@ export class PositionWalker {
     return rows;
   }
 
-  private row(kind: Exclude<PositionKind, 'decl'>, node: ts.Node, sourceFile: ts.SourceFile): PositionRow {
+  private row(kind: Exclude<PositionKind, 'decl' | 'typed_decl' | 'receiver_type'>, node: ts.Node, sourceFile: ts.SourceFile): PositionRow {
     const start = node.getStart(sourceFile);
     const end = node.getEnd();
     try {
@@ -519,7 +589,14 @@ export class PositionWalker {
         flags |= (type as { intrinsicName?: string }).intrinsicName === 'error' ? FLAG_ERROR_TYPE : FLAG_ANY;
       }
       if (kind === 'call' && this.runsHanded(node)) flags |= FLAG_RUNS_HANDED;
-      const typeText = this.paths.scrubType(typeToStringAsDeclared(this.checker, type, undefined));
+      const typeText = typeToStringAsDeclared(
+        this.checker,
+        type,
+        undefined,
+        undefined,
+        false,
+        (text) => this.paths.scrubType(text)
+      );
       if (!symbol) return [kind, start, end, null, null, null, null, typeText, flags];
       const declaration =
         attributedDeclaration(() => this.program, symbol.declarations ?? []) ??
@@ -794,6 +871,241 @@ export class PositionWalker {
     return rows.map(({ row }) => row);
   }
 
+  /**
+   * The `receiver_type` rows of a `member` row, at the
+   * span of the object the member is read on: the declaration of each named
+   * class the receiver's type holds, written only where the
+   * member is declared in another package than that class (an `on` the class
+   * inherits from a base package). The checker's type after
+   * `getNonNullableType` is read, so an alias of a class is already the
+   * class, and an intersection or union gives one row per named constituent
+   * (an anonymous object type has no name). The class's package is the one
+   * it is declared in, a workspace package or the checkout's own included;
+   * one with no package gives none. Sorted by file, then position; past
+   * {@link DECL_CAP} one row with {@link FLAG_TOO_MANY} and nothing else. No
+   * type text. A throw writes none: the `member` row carries the flag.
+   */
+  private receiverTypeRows(node: ts.Node, member: PositionRow): PositionRow[] {
+    if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return [];
+    const memberPackage = member[6];
+    if (member[4] === null) return [];
+    try {
+      const receiver = node.expression;
+      const start = receiver.getStart(node.getSourceFile());
+      const end = receiver.getEnd();
+      const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(receiver));
+      const constituents = type.isUnionOrIntersection() ? type.types : [type];
+      const found = new Map<ts.Declaration, ts.Symbol>();
+      for (const constituent of constituents) {
+        const held = this.checker.getNonNullableType(constituent);
+        const symbol = held.getSymbol();
+        if (!symbol || symbol.name.startsWith('__')) continue;
+        // Classes only: interface rows (a framework's request and response types) were most of the rows' growth.
+        if (!(symbol.flags & ts.SymbolFlags.Class)) continue;
+        const declaration = this.typeDeclaration(held);
+        if (declaration) found.set(declaration, symbol);
+      }
+      const rows: { start: number; row: PositionRow }[] = [];
+      for (const [declaration, symbol] of found) {
+        const file = declaration.getSourceFile();
+        const at = declaration.getStart(file);
+        const { declFile, declLine, declPackage } = this.located(file, at);
+        if (declPackage === null || declPackage === memberPackage) continue;
+        const name = this.publishedClassName(symbol, declaration, declPackage);
+        if (name === undefined) continue;
+        let flags = this.publication(symbol, declaration);
+        if (declFile === null) flags |= FLAG_DECLARATION_UNNAMED;
+        rows.push({
+          start: at,
+          row: ['receiver_type', start, end, name, declFile, declLine, declPackage, null, flags],
+        });
+      }
+      if (rows.length > DECL_CAP) {
+        return [['receiver_type', start, end, null, null, null, null, null, FLAG_TOO_MANY]];
+      }
+      rows.sort((a, b) => compareNames(a.row[4], b.row[4]) || a.start - b.start);
+      return rows.map(({ row }) => row);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The {@link FLAG_DECLARED_TYPE} row of a member read's receiver: the type
+   * alias a package declares that the receiver was declared as. Read from
+   * the declaration, never the value: the receiver symbol's annotation, else
+   * the declared return of the make its initializer calls (or the call the
+   * receiver is), walked through the checkout's own aliases to the first
+   * package alias (the first constituent of a union or intersection that has
+   * one). Only aliases: an interface or class is what the class rows are for.
+   * Only where the member read sits on a call's callee chain
+   * (`a.b.c()`); a plain property read gives none. At most one row per
+   * receiver span, outside {@link DECL_CAP}, and not subject to the
+   * same-package skip of the class rows. A throw writes none.
+   */
+  private declaredTypeRow(node: ts.Node): PositionRow | undefined {
+    if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return undefined;
+    if (!isOnCalleeChain(node)) return undefined;
+    try {
+      const receiver = node.expression;
+      const typeNode = this.declaredTypeNode(receiver);
+      if (!typeNode) return undefined;
+      const found = this.packageAlias(typeNode, new Set(), 0);
+      if (!found) return undefined;
+      const { symbol, declaration, declFile, declLine, declPackage } = found;
+      const start = receiver.getStart(node.getSourceFile());
+      const flags = this.publication(symbol, declaration) | FLAG_DECLARED_TYPE;
+      return ['receiver_type', start, receiver.getEnd(), ts.symbolName(symbol), declFile, declLine, declPackage, null, flags];
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The type node a receiver is declared by: its symbol's annotation, or the declared return of the call it is made by. */
+  private declaredTypeNode(receiver: ts.Expression): ts.TypeNode | undefined {
+    const expression = skipWrappers(receiver);
+    if (ts.isCallExpression(expression)) return this.returnTypeNode(expression);
+    const name = ts.isPropertyAccessExpression(expression)
+      ? expression.name
+      : ts.isIdentifier(expression)
+        ? expression
+        : undefined;
+    let symbol = name ? this.checker.getSymbolAtLocation(name) : undefined;
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = this.checker.getAliasedSymbol(symbol);
+    const declaration = symbol?.valueDeclaration;
+    if (
+      !declaration ||
+      !(
+        ts.isVariableDeclaration(declaration) ||
+        ts.isPropertyDeclaration(declaration) ||
+        ts.isPropertySignature(declaration) ||
+        ts.isParameter(declaration)
+      )
+    ) {
+      return undefined;
+    }
+    if (declaration.type) return declaration.type;
+    const initializer = 'initializer' in declaration ? declaration.initializer : undefined;
+    if (!initializer || ts.isParameter(declaration)) return undefined;
+    const made = skipWrappers(initializer);
+    return ts.isCallExpression(made) ? this.returnTypeNode(made) : undefined;
+  }
+
+  /** The declared return type node of the signature a call resolves to. */
+  private returnTypeNode(call: ts.CallExpression): ts.TypeNode | undefined {
+    const type = this.checker.getResolvedSignature(call)?.declaration?.type;
+    return type && ts.isTypeNode(type) ? type : undefined;
+  }
+
+  /**
+   * The first type alias a package declares that `typeNode` names, through
+   * the checkout's own aliases (`type Runner = Inner`), a union or an
+   * intersection, in order. An alias, interface or class of the checkout
+   * that is not an alias is a stop; so is the default library.
+   */
+  private packageAlias(
+    typeNode: ts.TypeNode,
+    seen: Set<ts.Symbol>,
+    depth: number
+  ):
+    | { symbol: ts.Symbol; declaration: ts.Declaration; declFile: string; declLine: number; declPackage: string }
+    | undefined {
+    if (depth > DECLARED_WALK_DEPTH) return undefined;
+    if (ts.isParenthesizedTypeNode(typeNode)) return this.packageAlias(typeNode.type, seen, depth + 1);
+    if (ts.isUnionTypeNode(typeNode) || ts.isIntersectionTypeNode(typeNode)) {
+      for (const member of typeNode.types) {
+        const found = this.packageAlias(member, seen, depth + 1);
+        if (found) return found;
+      }
+      return undefined;
+    }
+    if (!ts.isTypeReferenceNode(typeNode)) return undefined;
+    const name = ts.isQualifiedName(typeNode.typeName) ? typeNode.typeName.right : typeNode.typeName;
+    let symbol = this.checker.getSymbolAtLocation(name);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = this.checker.getAliasedSymbol(symbol);
+    if (!symbol || seen.has(symbol) || !(symbol.flags & ts.SymbolFlags.TypeAlias)) return undefined;
+    seen.add(symbol);
+    const declaration = symbol.declarations?.find(ts.isTypeAliasDeclaration);
+    if (!declaration) return undefined;
+    const file = declaration.getSourceFile();
+    const { declFile, declLine, declPackage } = this.located(file, declaration.getStart(file));
+    if (declFile === null || declFile.startsWith('lib:')) return undefined;
+    if (declFile.startsWith('pkg:') || declFile.split('/').includes('node_modules')) {
+      return declPackage === null ? undefined : { symbol, declaration, declFile, declLine, declPackage };
+    }
+    return this.packageAlias(declaration.type, seen, depth + 1);
+  }
+
+  /**
+   * The name a `receiver_type` row gives a class. A class written
+   * `export default class Cursor` has the symbol name `default`, which is
+   * its package's `default` only where it is declared in the file the
+   * package's name resolves to; in an inner module it is named as written
+   * (`Cursor`), the name a package re-exports it under by convention. An
+   * anonymous default class of an inner module has no name: no row.
+   */
+  private publishedClassName(symbol: ts.Symbol, declaration: ts.Declaration, declPackage: string): string | undefined {
+    const name = ts.symbolName(symbol);
+    if (name !== ts.InternalSymbolName.Default) return name;
+    const file = declaration.getSourceFile();
+    if (this.packageEntry(declPackage, file) === file.fileName) return name;
+    const own = ts.getNameOfDeclaration(declaration);
+    return own && ts.isIdentifier(own) ? own.text : undefined;
+  }
+
+  private entries = new Map<string, string | undefined>();
+
+  /**
+   * The file `pkg` resolves to from `from`, a file of that package, so the
+   * installed copy `from` is in answers (two versions of one package resolve
+   * apart). Cached by package and directory.
+   */
+  private packageEntry(pkg: string, from: ts.SourceFile): string | undefined {
+    const key = `${pkg}\0${from.fileName.slice(0, from.fileName.lastIndexOf('/'))}`;
+    if (!this.entries.has(key)) {
+      const resolved = ts.resolveModuleName(
+        pkg,
+        from.fileName,
+        this.program.getCompilerOptions(),
+        this.resolutionHost()
+      ).resolvedModule;
+      this.entries.set(key, resolved?.resolvedFileName);
+    }
+    return this.entries.get(key);
+  }
+
+  /**
+   * The `typed_decl` row of a call (carrick#2448): the callee is a value
+   * (a parameter, a property, a local) whose type is a named function's own
+   * (`send: typeof fetch`), so the compiler gives the type a symbol whose
+   * declaration is that function's. Written only when the callee symbol is
+   * not already that declaration and the type's symbol is named (an
+   * anonymous function or type literal is `__function` / `__type`), so a
+   * direct call or a method call writes none.
+   */
+  private typedDeclRow(node: ts.Node, start: number, end: number): PositionRow | undefined {
+    if (!ts.isCallExpression(node)) return undefined;
+    try {
+      const symbol = this.symbolOf('call', node);
+      if (!symbol) return undefined;
+      const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.expression));
+      const typeSymbol = type.symbol;
+      if (!typeSymbol || typeSymbol.name.startsWith('__')) return undefined;
+      if (type.getCallSignatures().length === 0) return undefined;
+      const declaration = this.typeDeclaration(type);
+      if (!declaration) return undefined;
+      const own = symbol.declarations ?? [];
+      if (own.some((d) => (typeSymbol.declarations ?? []).includes(d))) return undefined;
+      const file = declaration.getSourceFile();
+      const { declFile, declLine, declPackage } = this.located(file, declaration.getStart(file));
+      let flags = this.publication(typeSymbol, declaration);
+      if (declFile === null) flags |= FLAG_DECLARATION_UNNAMED;
+      return ['typed_decl', start, end, ts.symbolName(typeSymbol), declFile, declLine, declPackage, null, flags];
+    } catch {
+      return undefined;
+    }
+  }
+
   /** The row's symbol, following aliases to a target that has a declaration. */
   symbolOf(kind: PositionKind, node: ts.Node): ts.Symbol | undefined {
     let symbol: ts.Symbol | undefined;
@@ -879,37 +1191,51 @@ export class PositionWalker {
       exportName = key ? key.text : declaration.name.text;
       initializer = declaration.parent.parent.initializer;
     }
+    let castSpecifier: string | undefined;
+    while (
+      initializer &&
+      (ts.isParenthesizedExpression(initializer) ||
+        ts.isAsExpression(initializer) ||
+        ts.isSatisfiesExpression(initializer) ||
+        ts.isTypeAssertionExpression(initializer) ||
+        ts.isNonNullExpression(initializer))
+    ) {
+      const type = ts.isNonNullExpression(initializer) || ts.isParenthesizedExpression(initializer) ? undefined : initializer.type;
+      if (castSpecifier === undefined && type && ts.isImportTypeNode(type) && type.isTypeOf) {
+        const arg = type.argument;
+        if (ts.isLiteralTypeNode(arg) && ts.isStringLiteral(arg.literal)) castSpecifier = arg.literal.text;
+      }
+      initializer = initializer.expression;
+    }
     const specifier = initializer ? this.requireSpecifier(initializer) : undefined;
     if (specifier === undefined) return undefined;
     const from = declaration.getSourceFile();
-    return exportName === undefined ? { specifier, from } : { specifier, from, exportName };
+    const binding: RequireBinding = exportName === undefined ? { specifier, from } : { specifier, from, exportName };
+    if (castSpecifier !== undefined) binding.castSpecifier = castSpecifier;
+    return binding;
   }
 
   /** `"m"` of a call `require("m")` to the global `require`, else `undefined`. */
   private requireSpecifier(expression: ts.Expression): string | undefined {
-    if (!ts.isCallExpression(expression) || expression.arguments.length !== 1) return undefined;
-    const callee = expression.expression;
-    const argument = expression.arguments[0];
-    if (!ts.isIdentifier(callee) || callee.text !== 'require' || !ts.isStringLiteral(argument)) return undefined;
-    // The global `require` is declared in a declaration file (or nowhere); a
-    // `require` the service writes is a declaration in its own source.
-    const own = (this.checker.getSymbolAtLocation(callee)?.declarations ?? []).some(
-      (d) => !d.getSourceFile().isDeclarationFile
+    const specifier = requireCallSpecifier(expression);
+    if (specifier === undefined || !ts.isCallExpression(expression)) return undefined;
+    // The global `require` is declared in a declaration file, by a `declare`
+    // in the source (carrick#3971), or nowhere; a `require` the service
+    // writes is a declaration in its own source with a body.
+    const own = (this.checker.getSymbolAtLocation(expression.expression)?.declarations ?? []).some(
+      (d) => !d.getSourceFile().isDeclarationFile && !isAmbient(d)
     );
-    return own ? undefined : argument.text;
+    return own ? undefined : specifier;
   }
 
   private exportOfRequired(binding: RequireBinding): ts.Symbol | undefined {
-    const resolved = ts.resolveModuleName(
-      binding.specifier,
-      binding.from.fileName,
-      this.program.getCompilerOptions(),
-      this.resolutionHost(),
-      undefined,
-      undefined,
-      ts.ModuleKind.CommonJS
-    ).resolvedModule;
-    const target = resolved ? this.program.getSourceFile(resolved.resolvedFileName) : undefined;
+    const sourceOf = (specifier: string): ts.SourceFile | undefined => {
+      const resolved = resolveRequired(specifier, binding.from.fileName, this.program.getCompilerOptions(), this.resolutionHost());
+      return resolved ? this.program.getSourceFile(resolved) : undefined;
+    };
+    // The require that runs wins; the cast is read only when it names no file.
+    const target =
+      sourceOf(binding.specifier) ?? (binding.castSpecifier !== undefined ? sourceOf(binding.castSpecifier) : undefined);
     if (!target) return undefined;
     if (binding.exportName === undefined) return this.checker.getSymbolAtLocation(target);
     return moduleExport(this.checker, target, binding.exportName);
@@ -923,9 +1249,108 @@ export class PositionWalker {
   }
 }
 
+/** Whether a node is under a `declare`: it declares a value and gives it no body. */
+function isAmbient(node: ts.Node): boolean {
+  for (let current: ts.Node | undefined = node; current; current = current.parent) {
+    if (ts.canHaveModifiers(current) && ts.getModifiers(current)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) return true;
+  }
+  return false;
+}
+
+/** `"m"` of a call `require("m")` with one string literal, read from the syntax alone. */
+function requireCallSpecifier(expression: ts.Expression): string | undefined {
+  if (!ts.isCallExpression(expression) || expression.arguments.length !== 1) return undefined;
+  const callee = expression.expression;
+  const argument = expression.arguments[0];
+  if (!ts.isIdentifier(callee) || callee.text !== 'require' || !ts.isStringLiteral(argument)) return undefined;
+  return argument.text;
+}
+
+/** The file `require(specifier)` in the file `from` resolves to, as CommonJS. */
+function resolveRequired(
+  specifier: string,
+  from: string,
+  options: ts.CompilerOptions,
+  host: ts.ModuleResolutionHost
+): string | undefined {
+  return ts.resolveModuleName(specifier, from, options, host, undefined, undefined, ts.ModuleKind.CommonJS).resolvedModule
+    ?.resolvedFileName;
+}
+
+/**
+ * Add to `project` the module of each package that a TypeScript file of
+ * `fileNames` names in a `require("m")` call, before its program is built.
+ * TypeScript follows such a call only in a JavaScript file, so a package that
+ * is required and never imported is not in the program, and the carrick#2454
+ * rule finds no module to name (carrick#3971). An `import` of the package
+ * would load the same file. Relative specifiers are left as they are: a
+ * required repo file the program does not list stays out of it. So is a
+ * package's JavaScript: an import of a package with no types loads none.
+ */
+function loadRequiredPackages(project: Project, fileNames: readonly string[]): void {
+  const options = project.getCompilerOptions();
+  let host: ts.ModuleResolutionHost | undefined;
+  for (const fileName of fileNames) {
+    if (!/\.[cm]?tsx?$/.test(fileName) || isDeclarationFileName(fileName)) continue;
+    const sourceFile = project.getSourceFile(fileName)?.compilerNode;
+    if (!sourceFile || !sourceFile.text.includes('require')) continue;
+    const specifiers = new Set<string>();
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        const specifier = requireCallSpecifier(node);
+        if (specifier !== undefined && !isRelative(specifier)) specifiers.add(specifier);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+    for (const specifier of specifiers) {
+      host ??= ts.createCompilerHost(options);
+      const resolved = resolveRequired(specifier, sourceFile.fileName, options, host);
+      if (!resolved || /\.[cm]?jsx?$/.test(resolved) || project.getSourceFile(resolved)) continue;
+      try {
+        project.addSourceFileAtPath(resolved);
+      } catch {
+        // A module that cannot be read is left out, as before.
+      }
+    }
+  }
+}
+
 /** A row's fields after its kind and span. */
 function tail(row: PositionRow): [string | null, string | null, number | null, string | null, string | null, number] {
   return [row[3], row[4], row[5], row[6], row[7], row[8]];
+}
+
+/** How far a declared type is walked through the checkout's own aliases. */
+const DECLARED_WALK_DEPTH = 8;
+
+/** An expression without the wrappers that do not change what it is: `(x)`, `x!`. */
+function skipWrappers(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current)) current = current.expression;
+  return current;
+}
+
+/** Whether a member read is the callee, or an object on the callee's chain, of a call (`a.b.c()`). */
+function isOnCalleeChain(node: ts.Node): boolean {
+  let current: ts.Node = node;
+  for (;;) {
+    const parent: ts.Node | undefined = current.parent;
+    if (!parent) return false;
+    if (ts.isCallExpression(parent)) return parent.expression === current;
+    if (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent)) {
+      current = parent;
+      continue;
+    }
+    if (
+      (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+      parent.expression === current
+    ) {
+      current = parent;
+      continue;
+    }
+    return false;
+  }
 }
 
 /** Order two `decl_file` names, `null` last. */
@@ -983,6 +1408,8 @@ function nameNodeOf(kind: PositionKind, node: ts.Node): ts.Node | undefined {
     case 'ident':
       return node;
     case 'decl':
+    case 'typed_decl':
+    case 'receiver_type':
       return undefined;
     case 'jsx':
       // The tag: `<Badge>`, `<ui.Button>`, `<this.Panel>`; a namespaced

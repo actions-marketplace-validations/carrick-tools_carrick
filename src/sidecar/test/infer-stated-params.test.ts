@@ -157,10 +157,23 @@ r.post('/bare', guard(), wrap<Bare>(async (req, res) => { res.json(save({ name: 
 r.post('/bare-open', wrap<Bare>(async (req, res) => { res.json(save({ name: 'x' })); }));
 // U
 app.get<{ Reply: 'on' | 'off' }>('/state', async (req, rep) => { rep.send('on'); });
+// V
+r.post('/generic', relayGeneric);
+// W
+r.post('/generic-return', relayReturn);
 
 declare function forward(body: unknown): void;
 interface OwnRequest { body: NewItem; headers: Record<string, string> }
 interface OwnReply<R> { send(payload?: R): void }
+
+export async function relayGeneric<R>(req: Request2, res: Response2<R>): Promise<void> {
+  res.status(200).json(problem() as R);
+}
+
+export async function relayReturn<R>(req: Request2, res: Response2<Item>): Promise<R> {
+  res.json(save({ name: 'w' }));
+  return problem() as R;
+}
 
 export const createOrder = wrap<OrderContract>(async (req, res) => {
   if (req.body.lines.length === 0) {
@@ -248,6 +261,16 @@ const LABELS = [
   send('response', 'echo'),
   send('response', 'sendCode'),
 ];
+
+/**
+ * The same labels with the reply's sends placed on the type export `Rep`
+ * itself (`of: "type"`, carrick#2977 B), not on the value `reply` the kit
+ * declares to work around the gap; and with no reply send at all.
+ */
+const typeSend = (member: string) =>
+  check('Rep', 'type', { kind: 'op', op: 'send', member, of: 'type', payload: { arg: 0 } });
+const NO_REPLY_SENDS = LABELS.filter((each) => each.export !== 'reply');
+const TYPE_LABELS = [...NO_REPLY_SENDS, typeSend('send'), typeSend('sendFile')];
 
 interface Inferred {
   alias: string;
@@ -352,6 +375,21 @@ describe('carrick#2674: bodies a route handler’s parameters state', () => {
     assert.match((await infer('E', 'request_body'))?.type_string ?? '', /lines: string\[\]/);
   });
 
+  it('D and E: a send labelled on the reply`s type export reads as the one on a value export does (carrick#2977 B)', async () => {
+    for (const [label, kind] of [
+      ['D', 'response_body'],
+      ['E', 'response_body'],
+      ['E', 'request_body'],
+    ] as const) {
+      const byValue = unaliased(await infer(label, kind));
+      const byType = unaliased(await infer(label, kind, true, { [PKG]: [CORE_PKG] }, TYPE_LABELS));
+      assert.deepStrictEqual(byType, byValue, `${label} ${kind}`);
+    }
+    // Without a reply send in either set, D's reply is not read from its send.
+    const unsent = await infer('D', 'response_body', true, { [PKG]: [CORE_PKG] }, NO_REPLY_SENDS);
+    assert.doesNotMatch(unsent?.type_string ?? '', /id: string/);
+  });
+
   it('E: a reply member a type-only package declares is read only where the store lists that package', async () => {
     const reply = await infer('E', 'response_body', true, {});
     assert.doesNotMatch(reply?.type_string ?? '', /total: number/);
@@ -390,6 +428,18 @@ describe('carrick#2674: bodies a route handler’s parameters state', () => {
     assert.strictEqual(reason(await infer('T', 'request_body')), 'no_request_body');
   });
 
+  it('V: a generic handler whose reply holds its own type parameter publishes no type naming it (carrick#4201)', async () => {
+    const reply = await infer('V', 'response_body');
+    assert.strictEqual(reply?.type_string, 'unknown');
+    assert.strictEqual(reason(reply), 'bound_by_callers');
+  });
+
+  it('W: a generic handler whose return holds its own type parameter keeps the decided unknown over a stated reply (carrick#4201)', async () => {
+    const reply = await infer('W', 'response_body');
+    assert.strictEqual(reply?.type_string, 'unknown');
+    assert.strictEqual(reason(reply), 'bound_by_callers');
+  });
+
   it('U: a stated reply through an optional payload slot does not publish undefined', async () => {
     const reply = await infer('U', 'response_body');
     assert.match(reply?.type_string ?? '', /"on"/);
@@ -405,5 +455,157 @@ describe('carrick#2674: bodies a route handler’s parameters state', () => {
   it('with no labels in the request, nothing reads a stated parameter', async () => {
     assert.notStrictEqual(reason(await infer('A', 'request_body', false)), 'no_request_body');
     assert.doesNotMatch((await infer('E', 'response_body', false))?.type_string ?? '', /total: number/);
+  });
+});
+
+// carrick#3052: a reply set by assignment (`ctx.body = x`), read from the
+// `set` label. The context package is invented from the general shape of a
+// server library that hands its handler one context object: the body is a
+// property typed by a type parameter left open by default, and a status is a
+// plain number property beside it.
+const CTX_PKG = 'ctx-kit';
+const CTX_KIT = `export interface BaseCtx {
+  status: number;
+  length: number;
+  json(body: unknown): void;
+}
+export interface Ctx<S = {}, B = unknown> extends BaseCtx {
+  state: S;
+  body: B;
+}
+export interface Routes {
+  get<C>(path: string, handler: (ctx: C) => unknown): void;
+}
+export declare const routes: Routes;
+`;
+
+const CTX_APP = `import { routes, type Ctx } from 'ctx-kit';
+
+interface User { id: string; name: string }
+declare function loadUser(): Promise<User>;
+declare function findUser(): Promise<User | undefined>;
+declare function loadLoosely(): Promise<any>;
+interface OwnCtx { body: User; status: number }
+
+// A
+routes.get('/a', async (ctx: Ctx) => { ctx.body = await loadUser(); });
+// B
+routes.get('/b', async (ctx: Ctx) => { const user = await loadUser(); ctx.status = 201; ctx.body = user; });
+// C
+routes.get('/c', async (ctx: Ctx) => {
+  const u = await findUser();
+  if (!u) { ctx.status = 404; ctx.body = { error: 'missing' }; return; }
+  ctx.body = u;
+});
+// D
+routes.get('/d', async (ctx: Ctx<{}, User>) => { ctx.body = await loadLoosely(); });
+// E
+routes.get('/e', async (ctx: OwnCtx) => { ctx.body = await loadUser(); });
+// G
+routes.get('/g', async (ctx: Ctx) => { ctx.status = 204; });
+// H
+routes.get('/h', async (ctx: Ctx) => { const user = await loadUser(); ctx.body = JSON.stringify(user); });
+// I
+routes.get('/i', async (ctx: Ctx) => { ctx.body = await loadLoosely(); });
+// J
+routes.get('/j', async (ctx: Ctx) => { const u = await findUser(); ctx.status = 500; ctx.body = u; });
+`;
+
+describe('carrick#3052: a reply set by assignment', () => {
+  let root: string;
+  let appPath: string;
+  let client: SidecarClient;
+  let id = 0;
+  const setLabel = [
+    {
+      claim_id: 'set0',
+      package: CTX_PKG,
+      export: 'Ctx',
+      role: 'server_framework',
+      receiver: 'type',
+      claim: { kind: 'op', op: 'send', member: 'body', of: 'type', form: 'set', payload: { arg: 0 } },
+    },
+  ];
+
+  before(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-set-reply-'));
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), TSCONFIG);
+    fs.mkdirSync(path.join(root, 'node_modules', CTX_PKG), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, 'node_modules', CTX_PKG, 'package.json'),
+      JSON.stringify({ name: CTX_PKG, version: '1.0.0', types: 'index.d.ts' })
+    );
+    fs.writeFileSync(path.join(root, 'node_modules', CTX_PKG, 'index.d.ts'), CTX_KIT);
+    fs.mkdirSync(path.join(root, 'src'));
+    appPath = path.join(root, 'src', 'app.ts');
+    fs.writeFileSync(appPath, CTX_APP);
+    client = new SidecarClient();
+    await client.start();
+    await client.send({ action: 'init', request_id: 'init', repo_root: root });
+  });
+
+  after(async () => {
+    await client.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const reply = async (label: string, labels = true): Promise<Inferred | undefined> => {
+    const alias = `${label}_${labels}_${id}`;
+    const line = CTX_APP.split('\n').indexOf(`// ${label}`) + 2;
+    const response = await client.send<{ inferred_types?: Inferred[] }>(
+      {
+        action: 'infer',
+        request_id: `infer-set-${id++}`,
+        requests: [{ file_path: appPath, line_number: line, infer_kind: 'response_body', alias }],
+        ...(labels ? { server_claims: { from_dir: root, checks: setLabel, type_packages: {} } } : {}),
+      },
+      60_000
+    );
+    return response.inferred_types?.find((t) => t.alias === alias);
+  };
+  const same = async (label: string) => {
+    const strip = ({ alias: _alias, ...rest }: Inferred) => rest;
+    const withLabels = await reply(label);
+    const without = await reply(label, false);
+    assert.deepStrictEqual(withLabels && strip(withLabels), without && strip(without), label);
+  };
+
+  it('A: the value assigned to the labelled member is the reply', async () => {
+    assert.match((await reply('A'))?.type_string ?? '', /id: string/);
+    assert.doesNotMatch((await reply('A', false))?.type_string ?? '', /id: string/);
+  });
+
+  it('B: a success status assigned before the body keeps it', async () => {
+    assert.match((await reply('B'))?.type_string ?? '', /id: string/);
+  });
+
+  it('C: a body assigned after an error status is dropped', async () => {
+    const text = (await reply('C'))?.type_string ?? '';
+    assert.match(text, /id: string/);
+    assert.doesNotMatch(text, /error/);
+  });
+
+  it('D: a type argument the route fills states the reply, ahead of a loosely typed value', async () => {
+    assert.match((await reply('D'))?.type_string ?? '', /id: string/);
+  });
+
+  it('E: a member the repo declares under the same name, unlabelled, states nothing', async () => {
+    await same('E');
+  });
+
+  it('G: a status alone sends no reply; the reading without labels stands', async () => {
+    await same('G');
+  });
+
+  it('H: a serialised body reads as the value serialised', async () => {
+    assert.match((await reply('H'))?.type_string ?? '', /id: string/);
+  });
+
+  it('I: a value typed any makes the reply abstain', async () => {
+    await same('I');
+  });
+
+  it('J: a body assigned only after an error status publishes nothing', async () => {
+    await same('J');
   });
 });

@@ -69,8 +69,8 @@
 //!   at whatever position it sits, or the path a `new URL(<literal>, base)`
 //!   declared in the same function supplies to it (`url.href`, `url.toString()`
 //!   or the binding itself). That second form is read through
-//!   [`crate::new_url_target`], and like everywhere else the base is left
-//!   alone: it is an opaque value, and only the path is asserted. A request
+//!   the `UrlBindings` scope at the foot of this file, and like everywhere
+//!   else the base is left alone: it is an opaque value, and only the path is asserted. A request
 //!   with no URL, or with two, states no single URL and the member is dropped.
 //! - The method must be a literal, EXCEPT that a request-options bag stating no
 //!   method at all is a `GET`. Every fetch-shaped client defaults to `GET` when
@@ -146,9 +146,8 @@ use swc_common::{BytePos, SourceMap, SourceMapper, Spanned, sync::Lrc};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
-use crate::binding_scope::ident_key;
+use crate::binding_scope::{BindingKey, ident_key};
 use crate::forwarded_body::{CallBody, ParamDecl, sent_ident, type_param_names};
-use crate::new_url_target::UrlBindings;
 use crate::type_manifest::{is_http_method, normalize_manifest_method};
 use crate::wrapper_request_shape::{
     literal_string, prop_value, request_options_argument, verb_from_callee_property,
@@ -172,6 +171,12 @@ pub struct RequestMember {
     /// file carries for this request is found again (carrick#656), and it is
     /// deliberately outside `PartialEq` below.
     pub request_line: u32,
+    /// Where the member's request call starts, file-local and counted from
+    /// [`crate::swc_scanner::SWC_SPAN_BASE`]: the numbering a library site's
+    /// `span_start` uses. A scan shares one source map across files, so the
+    /// raw span is not file-local. Provenance, outside `PartialEq`; it tells
+    /// a server-framework call from a request that shares its line.
+    pub request_start: u32,
     /// What a call through the member sends as its body (carrick#1782): no
     /// body the call's arguments state ([`CallBody::Built`]), or the declared
     /// parameter the member sends unchanged. `None` where the member sends a
@@ -179,6 +184,15 @@ pub struct RequestMember {
     /// is the body there. Outside `PartialEq` too: it says how to type a site,
     /// not which request the member makes.
     pub body: Option<CallBody>,
+    /// The request's origin is handed in at run time and was not read: the
+    /// target is a bare path, and either an argument before it is rooted at
+    /// one of the member's own parameters or at `this`
+    /// (`fetchJson(conn, site.url, "/x", bag)`), or the path came out of a
+    /// `new URL(path, base)` whose base is opaque by design. A row from such
+    /// a member must not read as a same-origin route, so it is stamped base
+    /// `injected`. Outside `PartialEq` too: it is how the base is read, not
+    /// which request the member makes.
+    pub base_unread: bool,
 }
 
 /// Two members state the SAME request when their method and their URL agree.
@@ -624,13 +638,30 @@ impl MemberCollector<'_> {
             None => verb?,
         };
 
+        let base_unread = target.starts_with('/')
+            && (self.path_came_from_new_url(call, target_at)
+                || call.args[..target_at]
+                    .iter()
+                    .any(|arg| rooted_at_handed_in_value(&arg.expr, &params.names)));
+
         Some(RequestMember {
             method,
             target,
+            base_unread,
             request_line: u32::try_from(self.source_map.lookup_char_pos(call.span().lo).line)
                 .unwrap_or(0),
+            request_start: self.source_map.lookup_byte_offset(call.span().lo).pos.0
+                + crate::swc_scanner::SWC_SPAN_BASE,
             body: sent_body(call, options, verb_call, target_at, params),
         })
+    }
+
+    /// Whether the URL argument at `at` is a path read out of a `new URL`
+    /// rather than a route-shaped string written on the call.
+    fn path_came_from_new_url(&self, call: &CallExpr, at: usize) -> bool {
+        let expr = &call.args[at].expr;
+        argument_text(expr, self.source_map).is_none_or(|text| !is_route_shaped(&text))
+            && self.urls.stated_path(expr).is_some()
     }
 
     /// The call's single URL argument, with its position: a route-shaped
@@ -655,6 +686,28 @@ impl MemberCollector<'_> {
             found = Some((position, text));
         }
         found
+    }
+}
+
+/// Whether `expr` is a value the member's caller handed in: rooted at one of
+/// the member's parameters or at `this`, through member access, optional
+/// chains, non-null and type assertions, or a call on such a value.
+fn rooted_at_handed_in_value(expr: &Expr, params: &[String]) -> bool {
+    match unwrap_parens(expr) {
+        Expr::This(_) => true,
+        Expr::Ident(ident) => params.iter().any(|name| name == ident.sym.as_ref()),
+        Expr::Member(member) => rooted_at_handed_in_value(&member.obj, params),
+        Expr::OptChain(chain) => match &*chain.base {
+            OptChainBase::Member(member) => rooted_at_handed_in_value(&member.obj, params),
+            OptChainBase::Call(call) => rooted_at_handed_in_value(&call.callee, params),
+        },
+        Expr::TsNonNull(inner) => rooted_at_handed_in_value(&inner.expr, params),
+        Expr::TsAs(inner) => rooted_at_handed_in_value(&inner.expr, params),
+        Expr::Call(call) => match &call.callee {
+            Callee::Expr(callee) => rooted_at_handed_in_value(callee, params),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -1049,6 +1102,151 @@ fn pat_name(pat: &Pat) -> Option<String> {
     }
 }
 
+// The `new URL(path, base)` binding scope this pass reads a member's URL through.
+// It lived with the `new URL` path collector until that rule was deleted (C11);
+// this pass is its only reader now and takes it with it when it goes.
+/// The `new URL(path, base)` bindings a walk can currently see.
+///
+/// Held separately from the visitor that walks them so a second pass reading
+/// the same shape reuses this scope walk rather than repeating it:
+/// [`crate::imported_request_member`] resolves a member's URL through exactly
+/// these bindings, on its own walk of the same module.
+pub(crate) struct UrlBindings<'a> {
+    source_map: &'a Lrc<SourceMap>,
+    /// One frame per enclosing function, outermost (module) first. Each maps a
+    /// binding to the path the `new URL` it was declared from states, or to
+    /// `None` when its declarations state none ([`Self::declare`]).
+    scopes: Vec<HashMap<BindingKey, Option<String>>>,
+}
+
+impl<'a> UrlBindings<'a> {
+    pub(crate) fn new(source_map: &'a Lrc<SourceMap>) -> Self {
+        Self {
+            source_map,
+            scopes: vec![HashMap::new()],
+        }
+    }
+
+    /// Enter a function's scope: what it declares is gone once the walk
+    /// leaves it.
+    pub(crate) fn push(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    pub(crate) fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// Record `const url = new URL(path, base)` in the innermost scope. A
+    /// declarator that states no path holds none, and a binding declared a
+    /// second time (a `var` written again in a block) holds whichever ran
+    /// last, which nothing here says, so it states none either.
+    pub(crate) fn declare(&mut self, node: &VarDeclarator) {
+        let Pat::Ident(binding) = &node.name else {
+            return;
+        };
+        let path = node.init.as_deref().and_then(|init| self.stated_path(init));
+        let frame = self
+            .scopes
+            .last_mut()
+            .expect("the module frame is never popped");
+        frame
+            .entry(ident_key(&binding.id))
+            .and_modify(|held| *held = None)
+            .or_insert(path);
+    }
+
+    /// The path an expression handed to a request states, if any: a `new URL`
+    /// written inline, or a binding holding one, read directly or through the
+    /// accessors a `URL` is normally turned back into a string with.
+    pub(crate) fn stated_path(&self, expr: &Expr) -> Option<String> {
+        match unwrap_transparent(expr) {
+            Expr::New(new_expr) => self.new_url_path(new_expr),
+            Expr::Ident(ident) => self.lookup(ident),
+            // `url.href`.
+            Expr::Member(member) if is_prop(&member.prop, "href") => self.stated_path(&member.obj),
+            Expr::Call(call) => match &call.callee {
+                // `url.toString()`.
+                Callee::Expr(callee) => match &**callee {
+                    Expr::Member(member) if is_prop(&member.prop, "toString") => call
+                        .args
+                        .is_empty()
+                        .then(|| self.stated_path(&member.obj))?,
+                    // `String(url)`.
+                    Expr::Ident(ident) if ident.sym.as_ref() == "String" => {
+                        let arg = call.args.first().filter(|arg| arg.spread.is_none())?;
+                        (call.args.len() == 1).then(|| self.stated_path(&arg.expr))?
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The path the binding `ident` resolves to was declared with.
+    fn lookup(&self, ident: &Ident) -> Option<String> {
+        let key = ident_key(ident);
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(&key))
+            .cloned()
+            .flatten()
+    }
+
+    /// The absolute path `new URL(path, base)` states in its first argument.
+    fn new_url_path(&self, new_expr: &NewExpr) -> Option<String> {
+        let Expr::Ident(callee) = &*new_expr.callee else {
+            return None;
+        };
+        if callee.sym.as_ref() != "URL" {
+            return None;
+        }
+        // Exactly two arguments: a path and the base it is resolved against.
+        let args = new_expr.args.as_ref()?;
+        if args.len() != 2 || args.iter().any(|arg| arg.spread.is_some()) {
+            return None;
+        }
+        let path = self.argument_text(&args[0].expr)?;
+        path.starts_with('/').then_some(path)
+    }
+
+    /// A string argument's value, or a template's source with its
+    /// interpolations left intact so an interpolated segment survives as a
+    /// path parameter.
+    fn argument_text(&self, expr: &Expr) -> Option<String> {
+        match unwrap_transparent(expr) {
+            Expr::Lit(Lit::Str(literal)) => Some(literal.value.to_string_lossy().into_owned()),
+            Expr::Tpl(tpl) => {
+                let snippet = self.source_map.span_to_snippet(tpl.span).ok()?;
+                let trimmed = snippet.trim();
+                trimmed
+                    .strip_prefix('`')
+                    .and_then(|rest| rest.strip_suffix('`'))
+                    .map(str::to_string)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Look through the wrappers that change nothing about the value.
+fn unwrap_transparent(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Paren(paren) => unwrap_transparent(&paren.expr),
+        Expr::TsAs(as_expr) => unwrap_transparent(&as_expr.expr),
+        Expr::TsNonNull(non_null) => unwrap_transparent(&non_null.expr),
+        Expr::TsConstAssertion(assertion) => unwrap_transparent(&assertion.expr),
+        other => other,
+    }
+}
+
+fn is_prop(prop: &MemberProp, name: &str) -> bool {
+    matches!(prop, MemberProp::Ident(ident) if ident.sym.as_ref() == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,7 +1257,19 @@ mod tests {
     use swc_ecma_visit::VisitMutWith;
 
     fn index(content: &str) -> RequestMemberIndex {
+        index_after(None, content)
+    }
+
+    /// `content` as the second file of a source map that already holds
+    /// `earlier`, the way a scan shares one map across its files.
+    fn index_after(earlier: Option<&str>, content: &str) -> RequestMemberIndex {
         let source_map: Lrc<SourceMap> = Default::default();
+        if let Some(earlier) = earlier {
+            source_map.new_source_file(
+                Lrc::new(FileName::Real(PathBuf::from("earlier.ts"))),
+                earlier.to_string(),
+            );
+        }
         let source_file = source_map.new_source_file(
             Lrc::new(FileName::Real(PathBuf::from("client.ts"))),
             content.to_string(),
@@ -1092,8 +1302,60 @@ mod tests {
             method: method.to_string(),
             target: target.to_string(),
             request_line: 0,
+            request_start: 0,
             body: None,
+            base_unread: false,
         }
+    }
+
+    fn unread(source: &str, name: &str) -> bool {
+        index(source)
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is a member"))
+            .base_unread
+    }
+
+    #[test]
+    fn a_helper_handed_its_origin_leaves_the_base_unread() {
+        assert!(unread(
+            r#"class C { go() { return helper(this.base, "/api/x", { method: "GET" }); } }"#,
+            "go"
+        ));
+        assert!(unread(
+            r#"function go(conn: C, site: Site) { return helper(conn, site.url, "/api/x", { method: "GET" }); }"#,
+            "go"
+        ));
+        assert!(unread(
+            r#"class C { go() { return fetch(new URL("/api/x", this.base), { method: "GET" }); } }"#,
+            "go"
+        ));
+    }
+
+    #[test]
+    fn a_request_that_hands_in_nothing_keeps_its_base_read() {
+        assert!(!unread(
+            r#"function go() { return fetch("/api/x", { method: "GET" }); }"#,
+            "go"
+        ));
+        assert!(
+            !unread(
+                r#"function go() { return helper(conn, "/api/x", { method: "GET" }); }"#,
+                "go"
+            ),
+            "a module-level value is not handed in"
+        );
+        assert!(!unread(
+            r#"class C { go() { return this.http.get("/api/x"); } }"#,
+            "go"
+        ));
+        assert!(!unread(
+            r#"class C { go() { return send(Schema, `${this.baseUrl}/api/x`, { method: "GET" }); } }"#,
+            "go"
+        ));
+        assert!(!unread(
+            r#"import { Schema } from "./s"; class C { go() { return send(Schema, "/api/x", { method: "GET" }); } }"#,
+            "go"
+        ));
     }
 
     #[test]
@@ -1147,6 +1409,20 @@ mod tests {
             members.get("listThings").map(|member| member.request_line),
             Some(3),
             "the request's own line, not the member's or the file's"
+        );
+    }
+
+    /// SPAN-1: the start is file-local plus `SWC_SPAN_BASE`, the numbering a
+    /// library site's `span_start` uses, though a scan shares one source map
+    /// across files. The first file of a map cannot tell the two apart.
+    #[test]
+    fn records_the_file_local_start_of_its_request() {
+        let content = "class C {\n  go() {\n    return fetch(`${this.base}/api/x`, { method: \"GET\" });\n  }\n}\n";
+        let members = index_after(Some("// an earlier file\nexport const a = 1;\n"), content);
+        let offset = content.find("fetch(").unwrap() as u32;
+        assert_eq!(
+            members.get("go").map(|member| member.request_start),
+            Some(offset + crate::swc_scanner::SWC_SPAN_BASE)
         );
     }
 

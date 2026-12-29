@@ -14,11 +14,14 @@
 //! or by `carrick.json` overrides them. This keeps framework knowledge out of
 //! the scanner core while still shipping value today.
 //!
-//! The bootstrap is selected from the service's *declared dependencies* as well
-//! as from detection's framework labels, so it does not depend on an LLM having
-//! named the file-router framework. Detection classifies the HTTP server a
-//! service runs; a file-routed app fronted by a generic HTTP server reports
-//! only that server, and the manifest is the reliable witness.
+//! The bootstrap is selected from the service's *declared dependencies*, so it
+//! does not depend on an LLM having named the file-router framework.
+//! Detection classifies the HTTP server a service runs; a file-routed app
+//! fronted by a generic HTTP server reports only that server, and the manifest
+//! is the reliable witness. A layout with no manifest of its own (functions
+//! served one per folder) is selected instead by a file the platform itself
+//! reads, its config file ([`RoutingConvention::marker_files`],
+//! [`conventions_for_service`]).
 
 use crate::type_manifest::is_http_method;
 use serde::{Deserialize, Serialize};
@@ -38,6 +41,14 @@ pub enum MethodSource {
     /// request at runtime (e.g. pages-router `req.method`). The concrete method
     /// is not derivable from structure and is left to the LLM / downstream.
     DefaultExport,
+    /// The module serves one handler by handing it to its one top-level call
+    /// statement (`serve(async (req) => ...)`), whatever that call is named:
+    /// the handler is the one function that call is given
+    /// ([`crate::swc_scanner::SwcScanner::top_level_function_calls`]). The
+    /// platform routes every method of the route to it, so `method` is the
+    /// one the row states (`ALL` for a handler that serves them all, which
+    /// [`carrick_match::method_matches`] pairs with every consumer method).
+    ModuleCall { method: String },
 }
 
 /// Whether route path segments come from the directory chain (with a fixed
@@ -147,6 +158,116 @@ pub struct RoutingConvention {
     /// [`RoutingConvention::transform_segment`] drop the segment instead.
     #[serde(default)]
     pub private_file_prefixes: Vec<String>,
+    /// Folders the framework serves as static files, each at a URL prefix
+    /// (carrick#1989). A call whose path falls under one and names a file
+    /// that exists is a request for a static asset, not a call to a route
+    /// ([`static_asset_for`]). Plain data like every other field: detection or
+    /// `carrick.json` overrides the bootstrap. Empty: the convention states no
+    /// static folder.
+    #[serde(default)]
+    pub static_roots: Vec<StaticRoot>,
+    /// Directory-name prefixes that mark a folder as not a route (a folder of
+    /// shared code beside the routed ones, `_shared`). Matched against every
+    /// directory between the root and the file. Empty: every folder routes.
+    #[serde(default)]
+    pub private_dir_prefixes: Vec<String>,
+    /// How many directories sit between the root and a route file, exactly,
+    /// when the layout fixes it (one folder per route: `<root>/<name>/index.ts`
+    /// is 1). `None`: any depth.
+    #[serde(default)]
+    pub directory_depth: Option<usize>,
+    /// Whether `root_globs` are relative to the REPOSITORY root rather than to
+    /// the service directory. A layout that lives at a fixed place in the
+    /// repository (and has no package manifest of its own to select it by) is
+    /// written this way; [`conventions_for_service`] rebases its roots onto
+    /// each service, so the executor always reads service-relative paths.
+    #[serde(default)]
+    pub roots_repo_relative: bool,
+    /// Repository-relative files whose presence selects this convention: the
+    /// platform's own config file, for a layout no package manifest declares.
+    /// Empty: the convention is selected by declared dependencies only.
+    #[serde(default)]
+    pub marker_files: Vec<String>,
+    /// Packages whose client, made in this repository, addresses the
+    /// platform this layout serves: a base such a client is made with is
+    /// this repository's own address ([`served_packages`]). Plain data;
+    /// empty for a layout that names none.
+    #[serde(default)]
+    pub served_base_of: Vec<String>,
+}
+
+/// A folder served statically and the URL prefix it is served under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaticRoot {
+    /// Service-relative directory, `/`-separated (e.g. `public`).
+    pub dir: String,
+    /// URL prefix the directory is served at (e.g. `/`).
+    pub url_prefix: String,
+}
+
+impl StaticRoot {
+    /// The `public/` folder served from the site root, which the bootstrap
+    /// conventions below state.
+    pub fn public_folder() -> Self {
+        Self {
+            dir: "public".to_string(),
+            url_prefix: "/".to_string(),
+        }
+    }
+}
+
+/// The repo-relative file a call path names under a static root of
+/// `conventions`, when the file exists.
+///
+/// Reads only a target that is a path on the service's own origin (leading
+/// `/`): an absolute URL or an environment-supplied base names a host this
+/// scan cannot tie to the service. The query and fragment are not part of the
+/// file. A path with an empty, `.` or `..` segment is never read, so a target
+/// cannot leave the folder, and a symlink out of the service is refused.
+/// A path under a static prefix whose file is not there is `None`: it stays a
+/// call that matches no route.
+pub fn static_asset_for(
+    target: &str,
+    service_root: &Path,
+    repo_root: &Path,
+    conventions: &[RoutingConvention],
+) -> Option<String> {
+    let path = target.split(['?', '#']).next()?;
+    let rest_of_path = path.strip_prefix('/')?;
+    if rest_of_path
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return None;
+    }
+    let service_canonical = service_root.canonicalize().ok()?;
+    for root in conventions.iter().flat_map(|c| &c.static_roots) {
+        let prefix = root.url_prefix.trim_end_matches('/');
+        let Some(under) = path.strip_prefix(prefix).and_then(|p| p.strip_prefix('/')) else {
+            continue;
+        };
+        if root.dir.split('/').any(|segment| segment == "..") {
+            continue;
+        }
+        let Ok(file) = service_root.join(&root.dir).join(under).canonicalize() else {
+            continue;
+        };
+        if !file.is_file() || !file.starts_with(&service_canonical) {
+            continue;
+        }
+        let relative = repo_root
+            .canonicalize()
+            .ok()
+            .and_then(|repo| file.strip_prefix(repo).ok().map(Path::to_path_buf))
+            .or_else(|| {
+                file.strip_prefix(&service_canonical)
+                    .ok()
+                    .map(Path::to_path_buf)
+            })?;
+        return Some(relative.to_string_lossy().replace('\\', "/"));
+    }
+    None
 }
 
 /// A route successfully derived from a file's location.
@@ -290,6 +411,12 @@ impl RoutingConvention {
             // `terminal_files` above; neither field below is consulted.
             terminal_stems: Vec::new(),
             private_file_prefixes: Vec::new(),
+            static_roots: vec![StaticRoot::public_folder()],
+            private_dir_prefixes: Vec::new(),
+            directory_depth: None,
+            roots_repo_relative: false,
+            marker_files: Vec::new(),
+            served_base_of: Vec::new(),
         }
     }
 
@@ -321,6 +448,12 @@ impl RoutingConvention {
             // `_app`, `_document`, `_middleware`: files the pages router
             // reserves for itself and never routes.
             private_file_prefixes: vec!["_".to_string()],
+            static_roots: vec![StaticRoot::public_folder()],
+            private_dir_prefixes: Vec::new(),
+            directory_depth: None,
+            roots_repo_relative: false,
+            marker_files: Vec::new(),
+            served_base_of: Vec::new(),
         }
     }
 
@@ -359,6 +492,12 @@ impl RoutingConvention {
             terminal_stems: vec!["index".to_string()],
             // Astro excludes `_`-prefixed files from routing outright.
             private_file_prefixes: vec!["_".to_string()],
+            static_roots: vec![StaticRoot::public_folder()],
+            private_dir_prefixes: Vec::new(),
+            directory_depth: None,
+            roots_repo_relative: false,
+            marker_files: Vec::new(),
+            served_base_of: Vec::new(),
         }
     }
 
@@ -425,7 +564,88 @@ impl RoutingConvention {
             // segment, not a private file. `transform_segment` drops the
             // segment and the module stays routed (carrick#702).
             private_file_prefixes: Vec::new(),
+            static_roots: vec![StaticRoot::public_folder()],
+            private_dir_prefixes: Vec::new(),
+            directory_depth: None,
+            roots_repo_relative: false,
+            marker_files: Vec::new(),
+            served_base_of: Vec::new(),
         }
+    }
+
+    /// Hosted functions named by their folder: each folder under
+    /// `supabase/functions` holding an `index` module is one function, served
+    /// at `/functions/v1/<folder>` for every method, by the handler the module
+    /// hands to its one top-level call. `_`-prefixed folders hold shared code
+    /// and are not functions. These folders have no package manifest, so the
+    /// platform's own config file selects the convention.
+    pub fn supabase_functions() -> Self {
+        Self {
+            name: "supabase-functions".to_string(),
+            root_globs: vec!["supabase/functions".to_string()],
+            segment_source: SegmentSource::DirectoryChain {
+                terminal_files: vec![
+                    "index.ts".to_string(),
+                    "index.js".to_string(),
+                    "index.tsx".to_string(),
+                    "index.mjs".to_string(),
+                ],
+            },
+            path_prefix: "/functions/v1".to_string(),
+            // A folder name is a literal segment: no dynamic, catch-all or
+            // group syntax.
+            dynamic_open: String::new(),
+            dynamic_close: String::new(),
+            catch_all_marker: String::new(),
+            group_open: String::new(),
+            group_close: String::new(),
+            method_source: MethodSource::ModuleCall {
+                method: carrick_match::ANY_METHOD.to_string(),
+            },
+            method_exports: BTreeMap::new(),
+            request_method: None,
+            terminal_stems: Vec::new(),
+            private_file_prefixes: Vec::new(),
+            static_roots: Vec::new(),
+            private_dir_prefixes: vec!["_".to_string()],
+            directory_depth: Some(1),
+            roots_repo_relative: true,
+            marker_files: vec!["supabase/config.toml".to_string()],
+            served_base_of: vec!["@supabase/supabase-js".to_string()],
+        }
+    }
+
+    /// This convention as `service_dir` (the service's directory, relative to
+    /// the repository root, `""` for the root) reads it: repo-relative roots
+    /// become service-relative, and a root outside the service is dropped.
+    /// `None` when no root is left. A convention already written
+    /// service-relative is returned unchanged.
+    fn for_service(mut self, service_dir: &str) -> Option<Self> {
+        if !self.roots_repo_relative {
+            return Some(self);
+        }
+        let service_dir = match service_dir.trim_matches('/') {
+            "." => "",
+            dir => dir,
+        };
+        self.root_globs = self
+            .root_globs
+            .iter()
+            .filter_map(|root| {
+                let root = root.trim_matches('/');
+                if service_dir.is_empty() {
+                    return Some(root.to_string());
+                }
+                if root == service_dir {
+                    return Some(String::new());
+                }
+                root.strip_prefix(service_dir)?
+                    .strip_prefix('/')
+                    .map(str::to_string)
+            })
+            .collect();
+        self.roots_repo_relative = false;
+        (!self.root_globs.is_empty()).then_some(self)
     }
 
     /// Strip the longest matching root prefix from a `/`-normalized relative
@@ -514,6 +734,19 @@ impl RoutingConvention {
             .filter(|c| !c.is_empty())
             .collect();
         let (file, dirs) = components.split_last()?;
+        if self
+            .directory_depth
+            .is_some_and(|depth| dirs.len() != depth)
+        {
+            return None;
+        }
+        if dirs.iter().any(|dir| {
+            self.private_dir_prefixes
+                .iter()
+                .any(|prefix| !prefix.is_empty() && dir.starts_with(prefix.as_str()))
+        }) {
+            return None;
+        }
 
         match &self.segment_source {
             SegmentSource::DirectoryChain { terminal_files } => {
@@ -666,46 +899,111 @@ const REMIX_PACKAGES: &[&str] = &[
     "@remix-run/react",
 ];
 
-/// Bootstrap conventions for a service, selected from the frameworks reported
-/// by detection *and* the package names the service declares as dependencies.
-/// This is the *only* place a framework name appears in the scanner; a
+/// Bootstrap conventions for a service, selected from the package names it
+/// declares as dependencies.
+/// This, with [`MARKER_CONVENTIONS`], is the *only* place a framework name
+/// appears in the scanner; a
 /// convention supplied by detection or `carrick.json` should be preferred over
 /// these (see module docs).
 ///
-/// Two inputs, two matching rules, deliberately:
+/// `dependency_names` are npm package names, chosen by whoever published
+/// them, so they are matched by lowercased **exact equality** against the
+/// per-convention lists above. Substring matching here would claim any
+/// package that happens to contain "next" or "remix" in its name.
 ///
-/// * `frameworks` are free-text labels an LLM produced ("Next.js", "Remix v2"),
-///   so they are matched by lowercased **substring**.
-/// * `dependency_names` are npm package names, chosen by whoever published
-///   them, so they are matched by lowercased **exact equality** against the
-///   per-convention lists above. Substring matching here would claim any
-///   package that happens to contain "next" or "remix" in its name.
-///
-/// The dependency path exists because framework detection classifies the HTTP
-/// *server* a service runs (an app served by Express reports Express), which
-/// says nothing about whether that app also declares its routes by file
-/// location. The manifest does say so, deterministically, with no LLM call.
-pub fn builtin_conventions(
-    frameworks: &[String],
-    dependency_names: &[String],
-) -> Vec<RoutingConvention> {
-    let frameworks_lower: Vec<String> = frameworks.iter().map(|f| f.to_lowercase()).collect();
+/// Detection's free-text framework labels do not select a convention: they
+/// classify the HTTP *server* a service runs (an app served by Express reports
+/// Express), which says nothing about whether that app also declares its
+/// routes by file location. The manifest does, deterministically, with no LLM
+/// call.
+pub fn builtin_conventions(dependency_names: &[String]) -> Vec<RoutingConvention> {
     let deps_lower: std::collections::HashSet<String> =
         dependency_names.iter().map(|d| d.to_lowercase()).collect();
-    let mentions = |needle: &str| frameworks_lower.iter().any(|f| f.contains(needle));
     let declares = |names: &[&str]| names.iter().any(|n| deps_lower.contains(*n));
     let mut out = Vec::new();
-    if mentions("next") || declares(NEXTJS_PACKAGES) {
+    if declares(NEXTJS_PACKAGES) {
         out.push(RoutingConvention::nextjs_app());
         out.push(RoutingConvention::nextjs_pages());
     }
-    if mentions("astro") || declares(ASTRO_PACKAGES) {
+    if declares(ASTRO_PACKAGES) {
         out.push(RoutingConvention::astro());
     }
-    if mentions("remix") || declares(REMIX_PACKAGES) {
+    if declares(REMIX_PACKAGES) {
         out.push(RoutingConvention::flat_routes());
     }
     out
+}
+
+/// Bootstrap conventions selected by a file in the repository rather than by
+/// a declared dependency, each carrying its own
+/// [`RoutingConvention::marker_files`]. A further layout of this kind is one
+/// more entry here: its selection, roots, path and handler are all data on
+/// the convention.
+const MARKER_CONVENTIONS: &[fn() -> RoutingConvention] = &[RoutingConvention::supabase_functions];
+
+/// The routing conventions one service runs under: the bootstrap its declared
+/// dependencies select ([`builtin_conventions`]), plus every
+/// [`MARKER_CONVENTIONS`] entry whose marker file exists under `repo_root`,
+/// rebased onto the service (`service_root` is its directory). Every caller
+/// that derives a file's route reads this, so the file orchestrator and the
+/// reach census give one answer.
+pub fn conventions_for_service(
+    dependency_names: &[String],
+    repo_root: &Path,
+    service_root: &Path,
+) -> Vec<RoutingConvention> {
+    let mut out = builtin_conventions(dependency_names);
+    let Some(service_dir) = service_dir_in_repo(repo_root, service_root) else {
+        return out;
+    };
+    for convention in marked_conventions(repo_root) {
+        if let Some(convention) = convention.for_service(&service_dir) {
+            out.push(convention);
+        }
+    }
+    out
+}
+
+/// Every [`MARKER_CONVENTIONS`] entry whose marker file exists under
+/// `repo_root`.
+fn marked_conventions(repo_root: &Path) -> impl Iterator<Item = RoutingConvention> + '_ {
+    MARKER_CONVENTIONS
+        .iter()
+        .map(|make| make())
+        .filter(|convention| {
+            convention
+                .marker_files
+                .iter()
+                .any(|marker| repo_root.join(marker).is_file())
+        })
+}
+
+/// The packages whose client, made anywhere in the repository, addresses a
+/// platform the repository serves: the [`RoutingConvention::served_base_of`]
+/// of every marker convention whose marker exists under `repo_root`. Read
+/// for every service of the repository, wherever its directory is: the
+/// client that calls the platform usually sits in another service than the
+/// functions it serves.
+pub fn served_packages(repo_root: &Path) -> std::collections::BTreeSet<String> {
+    marked_conventions(repo_root)
+        .flat_map(|convention| convention.served_base_of)
+        .collect()
+}
+
+/// `service_root` relative to `repo_root`, `/`-separated, `""` for the root
+/// itself. Tried as given, then canonicalized, since callers hold either form.
+/// `None` for a service outside the repository.
+fn service_dir_in_repo(repo_root: &Path, service_root: &Path) -> Option<String> {
+    let relative = service_root
+        .strip_prefix(repo_root)
+        .map(Path::to_path_buf)
+        .ok()
+        .or_else(|| {
+            let repo = repo_root.canonicalize().ok()?;
+            let service = service_root.canonicalize().ok()?;
+            service.strip_prefix(repo).map(Path::to_path_buf).ok()
+        })?;
+    Some(normalize_rel(&relative))
 }
 
 #[cfg(test)]
@@ -722,6 +1020,31 @@ mod tests {
 
     fn route(p: &str) -> Option<DerivedRoute> {
         derive_route(&PathBuf::from(p), &next())
+    }
+
+    /// A repository holding the hosted-functions marker serves that
+    /// platform's client package; one without it serves none. The set is the
+    /// repository's: a client service in a subfolder (`apps/web`) reads it
+    /// from the repository root, where `conventions_for_service` gives that
+    /// service no folder of functions.
+    #[test]
+    fn served_packages_come_from_the_repository_marker() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(served_packages(repo.path()).is_empty());
+        std::fs::create_dir_all(repo.path().join("supabase")).unwrap();
+        std::fs::write(repo.path().join("supabase/config.toml"), "").unwrap();
+        let served = served_packages(repo.path());
+        assert_eq!(
+            served,
+            std::collections::BTreeSet::from(["@supabase/supabase-js".to_string()])
+        );
+        let web = repo.path().join("apps/web");
+        std::fs::create_dir_all(&web).unwrap();
+        assert!(
+            conventions_for_service(&[], repo.path(), &web).is_empty(),
+            "the client service serves no functions"
+        );
+        assert_eq!(served_packages(repo.path()), served);
     }
 
     // --- App Router ---
@@ -894,11 +1217,64 @@ mod tests {
     }
 
     #[test]
-    fn astro_gated_on_framework_detection() {
-        assert!(builtin_conventions(&["express".to_string()], &[]).is_empty());
-        let astro = builtin_conventions(&["Astro".to_string()], &[]);
+    fn astro_gated_on_declared_dependency() {
+        assert!(builtin_conventions(&[]).is_empty());
+        let astro = builtin_conventions(&["astro".to_string()]);
         assert_eq!(astro.len(), 1);
         assert_eq!(astro[0].name, "astro");
+    }
+
+    // --- Functions named by their folder ---
+
+    fn function_route(p: &str) -> Option<DerivedRoute> {
+        derive_route(
+            &PathBuf::from(p),
+            &[RoutingConvention::supabase_functions()],
+        )
+    }
+
+    #[test]
+    fn a_function_folder_is_one_any_method_route() {
+        let r = function_route("supabase/functions/price-quote/index.ts").unwrap();
+        assert_eq!(r.path, "/functions/v1/price-quote");
+        assert_eq!(
+            r.method_source,
+            MethodSource::ModuleCall {
+                method: "ALL".to_string()
+            }
+        );
+        assert!(function_route("supabase/functions/price-quote/index.mjs").is_some());
+    }
+
+    #[test]
+    fn only_a_folder_one_below_the_root_is_a_function() {
+        // The root's own index, a nested folder's index, a sibling module and
+        // a shared folder are not functions.
+        assert!(function_route("supabase/functions/index.ts").is_none());
+        assert!(function_route("supabase/functions/price-quote/lib/index.ts").is_none());
+        assert!(function_route("supabase/functions/price-quote/pricing.ts").is_none());
+        assert!(function_route("supabase/functions/_shared/index.ts").is_none());
+    }
+
+    #[test]
+    fn repo_relative_roots_rebase_onto_the_service() {
+        let at = |dir: &str| {
+            RoutingConvention::supabase_functions()
+                .for_service(dir)
+                .map(|c| c.root_globs)
+        };
+        assert_eq!(at(""), Some(vec!["supabase/functions".to_string()]));
+        assert_eq!(at("."), Some(vec!["supabase/functions".to_string()]));
+        assert_eq!(at("supabase"), Some(vec!["functions".to_string()]));
+        assert_eq!(at("supabase/functions"), Some(vec![String::new()]));
+        assert_eq!(at("apps/web"), None);
+        // A service-relative convention is untouched.
+        assert_eq!(
+            RoutingConvention::astro()
+                .for_service("apps/web")
+                .map(|c| c.root_globs),
+            Some(vec!["src/pages".to_string()])
+        );
     }
 
     // --- Flat routes (dot-separated filename) ---
@@ -1055,8 +1431,8 @@ mod tests {
 
     #[test]
     fn flat_routes_gated_on_framework_detection() {
-        assert!(builtin_conventions(&["express".to_string()], &[]).is_empty());
-        let flat = builtin_conventions(&["Remix".to_string()], &[]);
+        assert!(builtin_conventions(&[]).is_empty());
+        let flat = builtin_conventions(&["remix".to_string()]);
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].name, "remix-flat");
     }
@@ -1070,20 +1446,19 @@ mod tests {
     }
 
     #[test]
-    fn declared_dependencies_activate_conventions_without_the_framework_label() {
+    fn declared_dependencies_activate_conventions() {
         // The reported framework is the HTTP server the app is served by; the
         // manifest is what says the app declares its routes by file location.
-        let express = vec!["express".to_string()];
         assert_eq!(
-            names(&builtin_conventions(&express, &deps(&["@remix-run/node"]))),
+            names(&builtin_conventions(&deps(&["@remix-run/node"]))),
             vec!["remix-flat"]
         );
         assert_eq!(
-            names(&builtin_conventions(&express, &deps(&["next"]))),
+            names(&builtin_conventions(&deps(&["next"]))),
             vec!["nextjs-app", "nextjs-pages"]
         );
         assert_eq!(
-            names(&builtin_conventions(&express, &deps(&["astro"]))),
+            names(&builtin_conventions(&deps(&["astro"]))),
             vec!["astro"]
         );
     }
@@ -1092,7 +1467,7 @@ mod tests {
     fn every_listed_dependency_activates_its_convention() {
         for dep in REMIX_PACKAGES {
             assert_eq!(
-                names(&builtin_conventions(&[], &deps(&[dep]))),
+                names(&builtin_conventions(&deps(&[dep]))),
                 vec!["remix-flat"],
                 "{dep} should activate the flat-route convention"
             );
@@ -1111,7 +1486,7 @@ mod tests {
             "eslint-plugin-next",
         ] {
             assert!(
-                builtin_conventions(&[], &deps(&[dep])).is_empty(),
+                builtin_conventions(&deps(&[dep])).is_empty(),
                 "{dep} must not activate a convention"
             );
         }
@@ -1121,20 +1496,20 @@ mod tests {
     fn remix_scope_alone_does_not_activate_flat_routes() {
         // React Router's data router ships under the Remix scope and appears in
         // SPAs with no `app/routes` tree.
-        assert!(builtin_conventions(&[], &deps(&["@remix-run/router"])).is_empty());
+        assert!(builtin_conventions(&deps(&["@remix-run/router"])).is_empty());
     }
 
     #[test]
     fn dependency_matching_is_case_insensitive() {
         assert_eq!(
-            names(&builtin_conventions(&[], &deps(&["@Remix-Run/Node"]))),
+            names(&builtin_conventions(&deps(&["@Remix-Run/Node"]))),
             vec!["remix-flat"]
         );
     }
 
     #[test]
     fn a_service_declaring_nothing_relevant_gets_no_conventions() {
-        assert!(builtin_conventions(&[], &deps(&["express", "zod", "pino"])).is_empty());
+        assert!(builtin_conventions(&deps(&["express", "zod", "pino"])).is_empty());
     }
 
     /// Guard-free lookup: the shape every test predating carrick#601 exercised.
@@ -1362,9 +1737,9 @@ mod tests {
     }
 
     #[test]
-    fn builtin_conventions_gated_on_framework() {
-        assert!(builtin_conventions(&["express".to_string()], &[]).is_empty());
-        let next = builtin_conventions(&["Next.js".to_string()], &[]);
+    fn builtin_conventions_gated_on_declared_dependency() {
+        assert!(builtin_conventions(&[]).is_empty());
+        let next = builtin_conventions(&["next".to_string()]);
         assert_eq!(next.len(), 2);
     }
 
@@ -1375,5 +1750,116 @@ mod tests {
         let json = serde_json::to_string(&c).unwrap();
         let back: RoutingConvention = serde_json::from_str(&json).unwrap();
         assert_eq!(c, back);
+    }
+
+    // --- static assets (carrick#1989) ---
+
+    fn fixture() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/static-assets-next")
+    }
+
+    fn asset(target: &str, conventions: &[RoutingConvention]) -> Option<String> {
+        let root = fixture();
+        static_asset_for(target, &root, &root, conventions)
+    }
+
+    #[test]
+    fn an_existing_file_under_the_public_folder_is_a_static_asset() {
+        let conventions = builtin_conventions(&["next".to_string()]);
+        assert_eq!(
+            asset("/images/banner.svg", &conventions).as_deref(),
+            Some("public/images/banner.svg")
+        );
+    }
+
+    #[test]
+    fn a_query_or_fragment_does_not_hide_the_file() {
+        let conventions = builtin_conventions(&["next".to_string()]);
+        for target in ["/images/banner.svg?v=2", "/images/banner.svg#top"] {
+            assert_eq!(
+                asset(target, &conventions).as_deref(),
+                Some("public/images/banner.svg"),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_stays_a_call() {
+        let conventions = builtin_conventions(&["next".to_string()]);
+        assert_eq!(asset("/images/missing.svg", &conventions), None);
+        // A directory is not a file.
+        assert_eq!(asset("/images", &conventions), None);
+    }
+
+    #[test]
+    fn a_route_path_is_not_a_static_asset() {
+        let conventions = builtin_conventions(&["next".to_string()]);
+        assert_eq!(asset("/api/items", &conventions), None);
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_folder_is_not_a_static_asset() {
+        let conventions = builtin_conventions(&["next".to_string()]);
+        for target in [
+            "/../package.json",
+            "/images/../../package.json",
+            "//images/banner.svg",
+        ] {
+            assert_eq!(asset(target, &conventions), None, "{target}");
+        }
+    }
+
+    #[test]
+    fn an_absolute_url_or_env_base_is_not_read() {
+        let conventions = builtin_conventions(&["next".to_string()]);
+        for target in [
+            "https://cdn.example.com/images/banner.svg",
+            "${process.env.CDN}/images/banner.svg",
+        ] {
+            assert_eq!(asset(target, &conventions), None, "{target}");
+        }
+    }
+
+    #[test]
+    fn no_convention_states_no_static_folder() {
+        assert_eq!(asset("/images/banner.svg", &[]), None);
+        let mut bare = builtin_conventions(&["next".to_string()]);
+        for c in &mut bare {
+            c.static_roots.clear();
+        }
+        assert_eq!(asset("/images/banner.svg", &bare), None);
+    }
+
+    #[test]
+    fn a_prefixed_static_root_serves_only_under_its_prefix() {
+        let mut conventions = builtin_conventions(&["next".to_string()]);
+        for convention in &mut conventions {
+            convention.static_roots = vec![StaticRoot {
+                dir: "public/images".to_string(),
+                url_prefix: "/assets".to_string(),
+            }];
+        }
+        assert_eq!(
+            asset("/assets/banner.svg", &conventions).as_deref(),
+            Some("public/images/banner.svg")
+        );
+        assert_eq!(asset("/images/banner.svg", &conventions), None);
+        assert_eq!(asset("/assetsbanner.svg", &conventions), None);
+    }
+
+    #[test]
+    fn an_older_convention_without_static_roots_still_reads() {
+        let json = r#"{"name":"x","rootGlobs":["app"],"segmentSource":{"kind":"fileName","extensions":["ts"]},
+            "dynamicOpen":"[","dynamicClose":"]","catchAllMarker":"...","groupOpen":"(","groupClose":")",
+            "methodSource":"ExportName"}"#;
+        let c: RoutingConvention = serde_json::from_str(json).unwrap();
+        assert!(c.static_roots.is_empty());
+    }
+
+    #[test]
+    fn the_static_root_spelling_on_the_wire_is_camel_case() {
+        let json = serde_json::to_string(&StaticRoot::public_folder()).unwrap();
+        assert_eq!(json, r#"{"dir":"public","urlPrefix":"/"}"#);
     }
 }

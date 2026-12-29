@@ -9,11 +9,22 @@ import { fileURLToPath } from "node:url";
 import {
   parseCheckResult,
   parseStatusResult,
+  type CheckItem,
   type CheckResult,
   type StatusResult,
 } from "../src/contract.ts";
 
-export const testDir = path.dirname(fileURLToPath(import.meta.url));
+// The fact lines are on unless CARRICK_FACT_LINES is "0" (`src/facts/enabled.ts`).
+// This file pins the switch to "1" for the test process and, through `fakeEnv`,
+// for every hook child. An off test sets "0"; a default test deletes it.
+process.env["CARRICK_FACT_LINES"] = "1";
+// A test that expects a fact line must not lose it to a slow git call (the
+// diff against HEAD, the peer proof) on a busy machine: in this process and,
+// through `fakeEnv`, in every hook child. A test of the budget itself passes
+// its own value.
+process.env["CARRICK_FACTS_DIFF_BUDGET_MS"] = "5000";
+
+export const testDir =path.dirname(fileURLToPath(import.meta.url));
 export const pluginDir = path.dirname(testDir);
 export const fakeBin = path.join(testDir, "fake-carrick.mjs");
 
@@ -25,6 +36,32 @@ export function fixture(name: string): CheckResult {
   const parsed = parseCheckResult(fs.readFileSync(fixturePath(name), "utf8"));
   if (!parsed) throw new Error(`fixture ${name} is not a carrick.check/0 payload`);
   return parsed;
+}
+
+/**
+ * `result` as the CLI writes it when its re-check judge states every
+ * non-compatible row as the edit's problem: each such item and moved row
+ * carries `stated`. What a re-check answer standing for a new break looks like.
+ */
+export function asStated(result: CheckResult): CheckResult {
+  const states = (item: CheckItem): boolean => item.verdict?.result != null && item.verdict.result !== "compatible";
+  return {
+    ...result,
+    items: (result.items ?? []).map((item) => (states(item) ? { ...item, stated: true } : item)),
+    ...(result.recheck
+      ? { recheck: { ...result.recheck, ...(result.recheck.moved ? { moved: result.recheck.moved.map((row) => ({ ...row, stated: true })) } : {}) } }
+      : {}),
+  };
+}
+
+/**
+ * The fake binary's env to answer with fixture `name`. A `-stated` fixture is a
+ * re-check answer whose judge stated its break; the `--no-rescan` probe, which
+ * judges nothing, answers with the same rows unmarked (A1, P5).
+ */
+export function answerEnv(name: string): Record<string, string> {
+  const probe = name.replace(/-stated\.json$/, ".json");
+  return { CARRICK_FAKE_FIXTURE: fixturePath(name), ...(probe === name ? {} : { CARRICK_FAKE_PROBE_FIXTURE: fixturePath(probe) }) };
 }
 
 export function statusFixture(name: string): StatusResult {
@@ -73,6 +110,8 @@ export function makeWorkspace(): Workspace {
   // hazard in a symlinked workspace and not the one under test here.
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-plugin-")));
   fs.mkdirSync(path.join(root, ".carrick"), { recursive: true });
+  // A workspace root holds an index; a `.carrick/` without one is not a root.
+  fs.writeFileSync(path.join(root, ".carrick", "index.json"), "{}");
   const service = path.join(root, "user-service");
   fs.mkdirSync(path.join(service, "src", "routes"), { recursive: true });
   const file = path.join(service, "src", "routes", "users.ts");
@@ -113,6 +152,53 @@ export function firstCall(argvLog: string): { argv: string[]; cwd: string } | nu
   }
 }
 
+/**
+ * Wait, at most 20 s, until no re-check runner holds the workspace's lock and
+ * its queue is empty, so no runner a test started outlives the test's temp
+ * folders. Returns whether it drained.
+ */
+export async function drainRunner(root: string): Promise<boolean> {
+  const rechecks = path.join(root, ".carrick", "rechecks");
+  const queued = () => {
+    try {
+      return fs.readdirSync(path.join(rechecks, "queue")).length;
+    } catch {
+      return 0;
+    }
+  };
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (!fs.existsSync(path.join(rechecks, "runner.lock")) && queued() === 0) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+/**
+ * Wait until the background re-check runner a hook started has finished, so a
+ * snapshot of the folders taken next sees its end state and not whichever step
+ * (queued, claimed under `taken/<pid>/`, answered) a loaded machine had reached
+ * (carrick#4314). Throws when it has not finished.
+ */
+export async function settleRunner(root: string): Promise<void> {
+  if (!(await drainRunner(root))) throw new Error("the re-check runner did not finish in 20 s");
+}
+
+/**
+ * A counted wait (at most 50 x 100 ms) until the runner has written `count`
+ * answers for `session` under `home`. Throws when it has not.
+ */
+export async function waitForSessionAnswers(home: string, session: string, count = 1): Promise<void> {
+  const sessions = path.join(home, ".carrick", "sessions");
+  let found = 0;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const names = fs.existsSync(sessions) ? fs.readdirSync(sessions) : [];
+    found = names.filter((name) => name.startsWith(`${session}.recheck.`) && name.endsWith(".answer.json")).length;
+    if (found >= count) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`the runner wrote ${found} of ${count} answer(s) for ${session}`);
+}
+
 export type HookRun = { stdout: string; stderr: string; code: number | null; ms: number };
 
 /** Run one of the hook scripts the way Claude Code runs it: payload on stdin. */
@@ -147,12 +233,24 @@ export function editPayload(workspace: { root: string; file: string }, tool = "E
   };
 }
 
+/**
+ * A copy of `env` without any `CARRICK_*_LINES` switch (contract, chain, read,
+ * fact). A shell that exports one must not reach a test's "unset" arm; a test
+ * that wants a switch sets it after this.
+ */
+export function withoutLineSwitches(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !/^CARRICK_[A-Z_]*LINES$/.test(key)));
+}
+
 /** Env that points the plugin at the fake CLI and keeps its logs off stderr. */
 export function fakeEnv(overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
-    ...process.env,
+    ...withoutLineSwitches(),
     CARRICK_BIN: fakeBin,
     CARRICK_LOG_QUIET: "1",
+    // The compiler check is on by default and would start a real daemon from a session start; these
+    // tests are about the CLI's lines, so it is off here. A test of the compiler check sets it after this.
+    CARRICK_COMPILER_LINES: "0",
     CARRICK_FAKE_FIXTURE: fixturePath("check-mismatch.json"),
     // The fixtures speak in absolute paths under /workspace; an integration
     // test's workspace is a fresh temp directory, so the fake CLI rebases them.

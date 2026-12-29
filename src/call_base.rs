@@ -52,8 +52,10 @@ pub struct CallBaseResolution {
     pub written: String,
     /// Which of the three shapes `written` is.
     pub kind: CallBaseKind,
-    /// The environment variable the base reads. `None` for every kind but
-    /// [`CallBaseKind::Env`].
+    /// The environment variable the base reads: always on a
+    /// [`CallBaseKind::Env`], and on a [`CallBaseKind::Injected`] where the
+    /// scan followed the handed-in base to one read
+    /// ([`unread_base_reading`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_var: Option<String>,
     /// The literal default written next to the environment read
@@ -155,6 +157,38 @@ fn slotless_base(trimmed: &str) -> Option<CallBaseResolution> {
     })
 }
 
+/// The base of a request whose origin the code hands in at run time and the
+/// scanner did not read: nothing is written, and the kind is `injected`, so a
+/// bare path next to it is not taken for a route of this workspace.
+pub fn unread_base() -> CallBaseResolution {
+    CallBaseResolution {
+        written: String::new(),
+        kind: CallBaseKind::Injected,
+        env_var: None,
+        fallback: None,
+        fallback_is_loopback: false,
+        declared_optional: None,
+    }
+}
+
+/// [`unread_base`], where the scan followed the base to one environment read:
+/// the read as the source writes it, the variable it names, and the literal
+/// default beside it. The row's target still states no base, so the kind stays
+/// `injected`: a reader places it by the variable.
+pub fn unread_base_reading(
+    written: &str,
+    env_var: &str,
+    fallback: Option<&str>,
+) -> CallBaseResolution {
+    CallBaseResolution {
+        written: format!("${{{written}}}"),
+        env_var: Some(env_var.to_string()),
+        fallback: fallback.map(str::to_string),
+        fallback_is_loopback: fallback.is_some_and(is_loopback_origin),
+        ..unread_base()
+    }
+}
+
 /// A base slot that reads no environment variable, reported as written.
 fn injected_base(slot: &str) -> CallBaseResolution {
     CallBaseResolution {
@@ -228,10 +262,8 @@ fn base_env_var(
     env_fallbacks: &EnvFallbackMap,
     env_schema: &EnvSchemaIndex,
 ) -> Option<String> {
-    for prefix in ["process.env.", "import.meta.env."] {
-        if let Some(name) = slot.strip_prefix(prefix) {
-            return is_plain_identifier(name).then(|| name.to_string());
-        }
+    if let Some(name) = env_prefixed_name(slot) {
+        return is_plain_identifier(name).then(|| name.to_string());
     }
     if let Some(env_name) = aliases.get(slot) {
         return Some(env_name.clone());
@@ -253,6 +285,14 @@ fn base_env_var(
             .split('.')
             .all(|segment| is_plain_identifier(segment.trim())))
     .then(|| last.to_string())
+}
+
+/// The text after a `process.env.` or `import.meta.env.` prefix, or `None`
+/// when the text carries neither. The one place the two env spellings are named.
+pub(crate) fn env_prefixed_name(text: &str) -> Option<&str> {
+    ["process.env.", "import.meta.env."]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
 }
 
 /// Whether a segment is a plain JS identifier — no call, no index, no

@@ -265,8 +265,7 @@ fn no_service_string_is_an_absolute_path() {
 }
 
 /// Without `--candidates` the document is the one derive printed before the
-/// flag existed, byte for byte: `carrick init` writes it to
-/// `.carrick/proposal.json`.
+/// flag existed, byte for byte: `carrick init` and the cloud runner read it.
 ///
 /// `services/docs` holds no source file, so since carrick#2298 it is no
 /// service: the document names it in `notes` and nowhere else.
@@ -277,7 +276,7 @@ fn without_the_flag_derive_prints_what_it_printed_before() {
     let golden = concat!(
         r#"{"missing":[],"parent_proposal":null,"repos":[{"config":{"services":[{"directory":"apps/web","externalDomains":[],"externalEnvVars":[],"internalDomains":[],"internalEnvVars":[],"serviceName":"web"},{"directory":"services/api","externalDomains":[],"externalEnvVars":[],"internalDomains":[],"internalEnvVars":[],"serviceName":"api"}]},"#,
         r#""not_installed":[],"notes":["Workspace packages are proposed as services. Review service boundaries and shared source includes in carrick.json.","skipped_no_source: services/docs"],"path":"<ROOT>","reason":"npm workspaces","#,
-        r#""services":[{"bin":false,"deploy_config":[],"directory":"apps/web","exports":false,"externalDomains":[],"externalEnvVars":[],"internalDomains":[],"internalEnvVars":[],"main":false,"private":true,"serviceName":"web","workspace_dependents":[]},{"bin":false,"deploy_config":[],"directory":"services/api","exports":false,"externalDomains":[],"externalEnvVars":[],"internalDomains":[],"internalEnvVars":[],"main":false,"private":true,"serviceName":"api","workspace_dependents":[]}],"warnings":[]}],"#,
+        r#""services":[{"bin":false,"deploy_config":[],"directory":"apps/web","exports":false,"externalDomains":[],"externalEnvVars":[],"internalDomains":[],"internalEnvVars":[],"main":false,"private":true,"serviceName":"web","workspace_dependents":[]},{"bin":false,"deploy_config":[],"directory":"services/api","exports":false,"externalDomains":[],"externalEnvVars":[],"internalDomains":[],"internalEnvVars":[],"main":false,"private":true,"serviceName":"api","workspace_dependents":[]}],"skipped_patterns":[],"warnings":[]}],"#,
         r#""repos_added":[],"repos_detected_by":"workspace manifest","repos_excluded":[],"schema":"carrick.derive/0","workspace":"<ROOT>"}"#,
     );
     assert_eq!(printed(dir.path(), false), golden);

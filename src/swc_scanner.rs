@@ -27,10 +27,10 @@ use swc_ecma_visit::{Visit, VisitWith};
 
 use crate::binding_scope::Declarations;
 use crate::local_http_wrapper::{LocalWrapperCall, collect_local_wrapper_calls};
-use crate::new_url_target::{NewUrlPathMap, collect_new_url_paths};
 use crate::operation::{Protocol, PubsubRole};
 use crate::parser::parse_file;
 use crate::type_manifest::is_http_method;
+use crate::uri_versioning::{RawVersion, RouteVersion, controller_version, handler_version};
 use crate::wrapper_request_shape::{RequestShapeSignal, call_request_shape};
 
 /// A candidate API call site detected by the SWC scanner.
@@ -97,15 +97,6 @@ pub struct CandidateTarget {
     /// facts are used to overrule the model's answer after it replies (#537).
     #[serde(skip)]
     pub request_spec: Option<RequestSpec>,
-    /// The path stated by the `new URL(path, base)` that supplies this call's
-    /// target, whether the constructor is written at the argument itself or a
-    /// binding away (carrick#610). The base is deliberately not read: it is an
-    /// opaque value, and the path alone is what the source states. Read twice
-    /// downstream, as the candidate's path hint and to overrule the model's
-    /// target after it replies. Not serialized, for the same reason as
-    /// `request_spec`.
-    #[serde(skip)]
-    pub new_url_path: Option<String>,
     /// What this call site says about the request shape of the module it lives
     /// in — the literal HTTP method and body presence, when they are readable
     /// off the AST (carrick-cloud#386). Read only when this module is another
@@ -317,10 +308,10 @@ pub struct PubsubAnchorOp {
     /// shape where the handler param IS the decoded payload binding, so the
     /// backfill records it as a FunctionParam payload locator. Recorded only
     /// when the param is a simple identifier. `None` for every other anchor
-    /// shape: the single-arg call has no handler, and the options-object /
-    /// constructor-worker shapes (kafkajs `eachMessage`, BullMQ `Job`) pass an
-    /// ENVELOPE to the handler, where a deterministic param locator would
-    /// replace an honest Unknown with a wrong type.
+    /// shape: the single-arg call has no handler, and the options-object
+    /// shape (kafkajs `eachMessage`) passes an ENVELOPE to the
+    /// handler, where a deterministic param locator would replace an honest
+    /// Unknown with a wrong type.
     pub handler_param: Option<String>,
     /// 1-based line of that parameter (the handler may start on a later line
     /// than the call the op is keyed on).
@@ -352,6 +343,39 @@ pub struct ExportedHandler {
     /// Empty when the binding is not built by a call, or the call states no
     /// literal method.
     pub declared_methods: Vec<String>,
+    /// The call that built this binding and the function it hands in last,
+    /// when the binding is a helper call's result (carrick#5494):
+    /// `export const loader = makeLoader(opts, async () => …)`, or `const {
+    /// action } = makeRoute(opts, async () => …); export { action }`. The
+    /// handler a request reaches is that function, not the export line.
+    pub built_by: Option<BuilderCallback>,
+}
+
+/// A route helper call and the function written inline as its last argument
+/// (carrick#5494), as byte offsets in the module's own parse.
+///
+/// A route module that builds its handler with a helper hands the helper its
+/// options and a callback, and exports what the helper returns. The export
+/// line names no function; the callback is the code that reads the request
+/// and returns the response. Read structurally: the call's last argument is a
+/// function written at the call, the way a registration hands its handler in
+/// last ([`crate::handler_span`]). An argument that is a name, a spread, or
+/// anything else is not read, and neither is a call result that a pattern
+/// splits into more than one binding: which of them the callback serves
+/// cannot be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuilderCallback {
+    /// Start byte offset of the helper call.
+    pub call_start: u32,
+    /// End byte offset of the helper call.
+    pub call_end: u32,
+    /// 1-based line the helper call opens on: a registration the type layer
+    /// finds by line, as it finds one on an export's own line.
+    pub call_line: u32,
+    /// Start byte offset of the callback function.
+    pub callback_start: u32,
+    /// End byte offset of the callback function.
+    pub callback_end: u32,
 }
 
 /// Everything one module's top-level export list says, read in a single parse.
@@ -369,6 +393,35 @@ pub struct ModuleExports {
     /// Whether the module re-exports another module wholesale (`export * from`),
     /// which makes `handlers` incomplete by construction.
     pub reexports_all: bool,
+}
+
+/// A top-level call statement of a module
+/// ([`SwcScanner::top_level_function_calls`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopLevelCall {
+    /// 1-based line the call opens on.
+    pub line_number: usize,
+    /// Start byte offset of the call expression.
+    pub span_start: u32,
+    /// End byte offset of the call expression.
+    pub span_end: u32,
+    /// The one function the call is handed, when it is handed exactly one.
+    pub handler: Option<HandedFunction>,
+    /// What the call is handed in place of a function this module declares,
+    /// as written, when `handler` is `None`: a name the module does not
+    /// declare as a function (`importedHandler`), or a call (`wrap(...)`).
+    pub passed: Option<String>,
+}
+
+/// The function a top-level call is handed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandedFunction {
+    /// The name the function was handed by, or `"anonymous"` for a function
+    /// written inline.
+    pub name: String,
+    /// 1-based line the function's own declaration opens on: the call's line
+    /// for an inline function, the declaration's line for a name.
+    pub line: usize,
 }
 
 /// A route declared as data in a registry array
@@ -399,6 +452,54 @@ pub struct RouteDescriptorEndpoint {
     pub span_start: u32,
     /// End byte offset of the descriptor object literal.
     pub span_end: u32,
+}
+
+/// What [`SwcScanner::route_descriptor_endpoints`] read from one file.
+#[derive(Debug, Default)]
+pub struct RouteDescriptors {
+    /// The descriptors that are routes.
+    pub endpoints: Vec<RouteDescriptorEndpoint>,
+    /// The arrays whose handler-less records were read as data, not routes.
+    pub data_arrays: Vec<DescriptorDataArray>,
+}
+
+impl RouteDescriptors {
+    /// The `(start, end)` span of every record read as data.
+    pub fn data_spans(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.data_arrays
+            .iter()
+            .flat_map(|array| array.spans.iter().copied())
+    }
+}
+
+/// An array of `{ method, path }` records read as data (carrick#3082).
+#[derive(Debug)]
+pub struct DescriptorDataArray {
+    /// 1-based line of the array literal.
+    pub line_number: usize,
+    /// The `(start, end)` span of each handler-less record left out.
+    pub spans: Vec<(u32, u32)>,
+    /// Why the table is not a route declaration.
+    pub reason: DescriptorDataReason,
+}
+
+/// The clause of the route-table rule a table of records failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorDataReason {
+    /// The array is built inside a function body.
+    InsideFunction,
+    /// A handler-less record states nothing beyond its method and path, or
+    /// only scalar values.
+    NoContractMember,
+}
+
+impl DescriptorDataReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InsideFunction => "array inside a function body",
+            Self::NoContractMember => "a record states only scalar values beside method and path",
+        }
+    }
 }
 
 /// A request target written as a base binding followed by a literal path
@@ -462,6 +563,38 @@ pub struct DecoratorRoute {
     pub span_start: u32,
     /// End byte offset of the method.
     pub span_end: u32,
+    /// The module the verb decorator came from. The service's versioning
+    /// statements count only when they come from one of these.
+    pub origin: String,
+    /// The version the handler or the controller states for this route
+    /// (carrick#3422). See [`crate::uri_versioning`].
+    pub version: crate::uri_versioning::RouteVersion,
+    /// The position of this route's path in the verb decorator's array of
+    /// paths (`@Post(['/a', '/b'])`), `None` for a single string or no
+    /// argument. Two routes of one method share its span, so this is what
+    /// tells their ids apart.
+    pub array_index: Option<usize>,
+}
+
+/// One element of a verb decorator's array of paths that is not a string
+/// literal (a name, a call, a spread): it states no route, and the engine
+/// saves it as an unread site rather than guessing its value. See
+/// [`SwcScanner::decorator_routes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadDecoratorPath {
+    /// The verb decorator's name as written, for the site's callee.
+    pub decorator: String,
+    /// 1-based line of the element.
+    pub line_number: usize,
+    pub span_start: u32,
+    pub span_end: u32,
+}
+
+/// What [`SwcScanner::decorator_routes`] reads from one file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecoratorRouteReading {
+    pub routes: Vec<DecoratorRoute>,
+    pub unread: Vec<UnreadDecoratorPath>,
 }
 
 /// A route bound to an imported handler in a route table
@@ -546,7 +679,6 @@ impl SwcScanner {
     ///
     /// Returns a ScanResult with candidates and whether the file should be analyzed.
     /// If no candidates are found, the file can be skipped.
-    #[allow(dead_code)]
     pub fn scan_file(
         &self,
         file_path: &Path,
@@ -587,15 +719,12 @@ impl SwcScanner {
             HashMap::new()
         };
         let local_wrapper_calls = collect_local_wrapper_calls(&module, &self.source_map);
-        let new_url_paths = collect_new_url_paths(&module, &self.source_map);
         let mut visitor = CandidateVisitor::new(
             self.source_map.clone(),
             package_import_locals(&module, data_fetchers),
             imports_messaging_client,
             const_string_values,
-            new_url_paths,
             repo_has_messaging_clients,
-            package_import_locals(&module, messaging_clients),
             Declarations::of(&module),
         );
         module.visit_with(&mut visitor);
@@ -623,7 +752,24 @@ impl SwcScanner {
         data_fetchers: &[String],
         messaging_clients: &[String],
     ) -> ScanResult {
-        self.scan_content_with(file_path, content, data_fetchers, messaging_clients, None)
+        self.scan_content_with(
+            file_path,
+            content,
+            data_fetchers,
+            messaging_clients,
+            None,
+            false,
+        )
+    }
+
+    /// Every candidate [`SwcScanner::scan_content`] raises, plus one at each
+    /// other call expression, with no detection list. The edited-file carry
+    /// (`model_carry`) places a model row by the call it stands on, and a row
+    /// can stand on a call no signal raises without the detection lists
+    /// (an import-gated messaging subscribe), so it enumerates calls instead
+    /// of re-running the gated scanner.
+    pub fn scan_every_call(&self, file_path: &Path, content: &str) -> ScanResult {
+        self.scan_content_with(file_path, content, &[], &[], None, true)
     }
 
     /// The HTTP candidates at the calls the fact layer found in a file
@@ -638,7 +784,8 @@ impl SwcScanner {
         content: &str,
         spans: &BTreeSet<(u32, u32)>,
     ) -> ScanResult {
-        let mut result = self.scan_content_with(file_path, content, &[], &[], Some(spans.clone()));
+        let mut result =
+            self.scan_content_with(file_path, content, &[], &[], Some(spans.clone()), false);
         result
             .candidates
             .retain(|candidate| spans.contains(&(candidate.span_start, candidate.span_end)));
@@ -655,6 +802,7 @@ impl SwcScanner {
         data_fetchers: &[String],
         messaging_clients: &[String],
         wanted: Option<BTreeSet<(u32, u32)>>,
+        every_call: bool,
     ) -> ScanResult {
         use swc_common::{FileName, GLOBALS, Globals, Mark};
         use swc_ecma_parser::{Parser, StringInput, lexer::Lexer};
@@ -716,18 +864,16 @@ impl SwcScanner {
             HashMap::new()
         };
         let local_wrapper_calls = collect_local_wrapper_calls(&module, &file_source_map);
-        let new_url_paths = collect_new_url_paths(&module, &file_source_map);
         let mut visitor = CandidateVisitor::new(
             file_source_map,
             package_import_locals(&module, data_fetchers),
             imports_messaging_client,
             const_string_values,
-            new_url_paths,
             repo_has_messaging_clients,
-            package_import_locals(&module, messaging_clients),
             Declarations::of(&module),
         );
         visitor.wanted = wanted;
+        visitor.every_call = every_call;
         module.visit_with(&mut visitor);
 
         ScanResult {
@@ -756,27 +902,16 @@ impl SwcScanner {
     /// vector cannot carry: whether the module re-exports another wholesale.
     /// See [`ModuleExports`].
     pub fn module_exports(&self, file_path: &Path, content: &str) -> ModuleExports {
-        use swc_common::{FileName, Spanned};
-        use swc_ecma_parser::{Parser, StringInput, lexer::Lexer};
+        match parse_standalone_module(file_path, content) {
+            Some((sm, module)) => Self::exports_of(&sm, &module),
+            None => ModuleExports::default(),
+        }
+    }
 
-        let (syntax, _) = crate::parser::syntax_for_path(file_path);
-
-        let sm: Lrc<SourceMap> = Default::default();
-        let source_file = sm.new_source_file(
-            Lrc::new(FileName::Real(file_path.to_path_buf())),
-            content.to_string(),
-        );
-        let lexer = Lexer::new(
-            syntax,
-            Default::default(),
-            StringInput::from(&*source_file),
-            None,
-        );
-        let mut parser = Parser::new_from(lexer);
-        let module = match parser.parse_module() {
-            Ok(m) => m,
-            Err(_) => return ModuleExports::default(),
-        };
+    /// [`Self::module_exports`] over a module already parsed on its own
+    /// source map ([`module_exports_of`]).
+    fn exports_of(sm: &SourceMap, module: &Module) -> ModuleExports {
+        use swc_common::Spanned;
 
         // The verbs the call that built a binding was given as an option
         // (carrick#665), read per top-level binding, exported or not: the
@@ -788,6 +923,11 @@ impl SwcScanner {
         // parks the builder's result and exports one handler out of it states
         // its verb one hop further away than the destructuring form does.
         let mut handlers_off_a_binding: Vec<(String, String)> = Vec::new();
+        // The helper call each binding is the result of, with the callback it
+        // hands in last (carrick#5494). Like the verb, read per top-level
+        // binding: `const { action } = helper(…)` and `export { action }` are
+        // two statements.
+        let mut built_by_binding: HashMap<String, BuilderCallback> = HashMap::new();
         for item in &module.body {
             let decl = match item {
                 ModuleItem::Stmt(Stmt::Decl(d)) => d,
@@ -803,6 +943,9 @@ impl SwcScanner {
                 };
                 for (binding, methods) in declared_route_methods(&d.name, init) {
                     declared_by_binding.insert(binding, methods);
+                }
+                if let Some((binding, built_by)) = builder_callback(sm, &d.name, init) {
+                    built_by_binding.insert(binding, built_by);
                 }
                 if let (Pat::Ident(ident), Some(root)) = (&d.name, member_root_binding(init)) {
                     handlers_off_a_binding.push((ident.id.sym.to_string(), root));
@@ -836,6 +979,7 @@ impl SwcScanner {
                         binding: String,
                         span: swc_common::Span,
                         declared_methods: Vec<String>| {
+            let built_by = built_by_binding.get(&binding).copied();
             out.push(ExportedHandler {
                 name,
                 binding,
@@ -843,6 +987,7 @@ impl SwcScanner {
                 span_start: span.lo.0,
                 span_end: span.hi.0,
                 declared_methods,
+                built_by,
             });
         };
         let declared_of = |binding: &str| -> Vec<String> {
@@ -937,6 +1082,115 @@ impl SwcScanner {
         }
     }
 
+    /// Every top-level call STATEMENT of a module, in source order, with the
+    /// one function it is handed when it is handed exactly one: the shape of a
+    /// module that serves its one handler by passing it to a call
+    /// (`serve(async (req) => ...)`, `Deno.serve(handler)`), read for
+    /// [`crate::file_based_router::MethodSource::ModuleCall`].
+    ///
+    /// Structure only, never the callee's name: an argument counts when it is
+    /// a function written inline, or a bare name the module declares at its
+    /// top level as a function (`function handler() {}`, `const handler =
+    /// async () => ...`). Other arguments (an options object) are not counted,
+    /// so `serve({ port }, handler)` is still one function. A call whose
+    /// value is kept (`const server = serve(...)`) or awaited is not a
+    /// statement of this shape and is not read.
+    pub fn top_level_function_calls(&self, file_path: &Path, content: &str) -> Vec<TopLevelCall> {
+        use swc_common::Spanned;
+        let Some((sm, module)) = parse_standalone_module(file_path, content) else {
+            return Vec::new();
+        };
+        // Module-scope names bound to a function, with the span of the
+        // function itself (where its declaration opens).
+        let mut functions: HashMap<String, swc_common::Span> = HashMap::new();
+        for item in &module.body {
+            let decl = match item {
+                ModuleItem::Stmt(Stmt::Decl(d)) => d,
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(e)) => &e.decl,
+                _ => continue,
+            };
+            match decl {
+                Decl::Fn(f) => {
+                    functions.insert(f.ident.sym.to_string(), f.function.span);
+                }
+                Decl::Var(var) => {
+                    for d in &var.decls {
+                        let (Pat::Ident(ident), Some(init)) = (&d.name, &d.init) else {
+                            continue;
+                        };
+                        if let Some(span) = inline_function_span(init) {
+                            functions.insert(ident.id.sym.to_string(), span);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut out = Vec::new();
+        for item in &module.body {
+            let ModuleItem::Stmt(Stmt::Expr(statement)) = item else {
+                continue;
+            };
+            let Expr::Call(call) = &*statement.expr else {
+                continue;
+            };
+            if !matches!(call.callee, Callee::Expr(_)) {
+                continue;
+            }
+            let args: Vec<&Expr> = call
+                .args
+                .iter()
+                .filter(|arg| arg.spread.is_none())
+                .map(|arg| &*arg.expr)
+                .collect();
+            let handed: Vec<(String, swc_common::Span)> = args
+                .iter()
+                .filter_map(|arg| match arg {
+                    Expr::Ident(name) => functions
+                        .get(name.sym.as_ref())
+                        .map(|span| (name.sym.to_string(), *span)),
+                    other => {
+                        inline_function_span(other).map(|span| ("anonymous".to_string(), span))
+                    }
+                })
+                .collect();
+            let handler = match handed.as_slice() {
+                [(name, function)] => Some(HandedFunction {
+                    name: name.clone(),
+                    line: sm.lookup_char_pos(function.lo).line,
+                }),
+                _ => None,
+            };
+            // What stands where a function would, as written: a name the
+            // module does not declare as one, or a call that builds one.
+            let passed = handler
+                .is_none()
+                .then(|| {
+                    args.iter().find_map(|arg| match arg {
+                        Expr::Ident(name) => Some(name.sym.to_string()),
+                        Expr::Call(inner) => match &inner.callee {
+                            Callee::Expr(callee) => sm
+                                .span_to_snippet(callee.span())
+                                .ok()
+                                .map(|text| format!("{text}(...)")),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                })
+                .flatten();
+            out.push(TopLevelCall {
+                line_number: sm.lookup_char_pos(call.span.lo).line,
+                span_start: call.span.lo.0,
+                span_end: call.span.hi.0,
+                handler,
+                passed,
+            });
+        }
+        out
+    }
+
     /// Extract route-descriptor endpoints declared as data in a registry array
     /// (`{ method: 'GET', path: '/health', handler: healthCheckHandler }`).
     ///
@@ -947,21 +1201,27 @@ impl SwcScanner {
     /// these facts directly, bypassing the LLM. Only descriptors whose method
     /// *and* path are string literals are returned; the rest stay on the
     /// recall-boost candidate path.
-    pub fn route_descriptor_endpoints(
-        &self,
-        file_path: &Path,
-        content: &str,
-    ) -> Vec<RouteDescriptorEndpoint> {
+    ///
+    /// A handler-less table is routes only when it declares them (carrick#3082):
+    /// see [`RouteDescriptorVisitor`]. The records of a table read as data are
+    /// returned as spans, so the caller keeps their recall candidates off the
+    /// emitted set exactly as it keeps the emitted rows'.
+    pub fn route_descriptor_endpoints(&self, file_path: &Path, content: &str) -> RouteDescriptors {
         let Some((sm, module)) = parse_standalone_module(file_path, content) else {
-            return Vec::new();
+            return RouteDescriptors::default();
         };
 
         let mut visitor = RouteDescriptorVisitor {
             source_map: sm,
+            function_depth: 0,
             endpoints: Vec::new(),
+            data_arrays: Vec::new(),
         };
         module.visit_with(&mut visitor);
-        visitor.endpoints
+        RouteDescriptors {
+            endpoints: visitor.endpoints,
+            data_arrays: visitor.data_arrays,
+        }
     }
 
     /// The routes the classes in `content` declare with decorators
@@ -992,21 +1252,30 @@ impl SwcScanner {
     /// does one whose decorator carries no string argument: `@Controller()`
     /// with the prefix left implicit is a real shape, but reading it would
     /// mean treating every no-argument class decorator as a routing claim.
-    pub fn decorator_routes(&self, file_path: &Path, content: &str) -> Vec<DecoratorRoute> {
+    ///
+    /// The verb decorator's path may be an array of paths
+    /// (`@Post(['/a', '/b'])`): each string-literal element is one route of
+    /// the same method and handler. An element that is not a literal states
+    /// no route and is returned in `unread`, never guessed.
+    pub fn decorator_routes(&self, file_path: &Path, content: &str) -> DecoratorRouteReading {
         if !may_declare_decorators(content) {
-            return Vec::new();
+            return DecoratorRouteReading::default();
         }
         let Some((sm, module)) = parse_standalone_module(file_path, content) else {
-            return Vec::new();
+            return DecoratorRouteReading::default();
         };
 
         let mut visitor = DecoratorRouteVisitor {
             source_map: sm,
             imports: collect_import_locals(&module),
             routes: Vec::new(),
+            unread: Vec::new(),
         };
         module.visit_with(&mut visitor);
-        visitor.routes
+        DecoratorRouteReading {
+            routes: visitor.routes,
+            unread: visitor.unread,
+        }
     }
 
     /// Collect every `router('/path', …, controller)` binding in `content`
@@ -1242,11 +1511,62 @@ fn declared_route_methods(pat: &Pat, init: &Expr) -> Vec<(String, Vec<String>)> 
         .collect()
 }
 
+/// The binding a top-level declarator binds to a helper call's result, and
+/// that call with the function it is handed last (carrick#5494, see
+/// [`BuilderCallback`]). `None` unless the initialiser is a call whose last
+/// argument is a function written at the call, and the pattern binds exactly
+/// one name: `const { action, loader } = helper(opts, cb)` cannot say which
+/// handler `cb` is.
+fn builder_callback(sm: &SourceMap, pat: &Pat, init: &Expr) -> Option<(String, BuilderCallback)> {
+    let mut init = init;
+    while let Expr::Paren(inner) = init {
+        init = &inner.expr;
+    }
+    let Expr::Call(call) = init else {
+        return None;
+    };
+    if !matches!(call.callee, Callee::Expr(_)) {
+        return None;
+    }
+    let last = call.args.last().filter(|arg| arg.spread.is_none())?;
+    let callback = inline_function_span(&last.expr)?;
+    let [binding] = <[String; 1]>::try_from(destructured_binding_names(pat)).ok()?;
+    Some((
+        binding,
+        BuilderCallback {
+            call_start: call.span.lo.0,
+            call_end: call.span.hi.0,
+            call_line: sm.lookup_char_pos(call.span.lo).line as u32,
+            callback_start: callback.lo.0,
+            callback_end: callback.hi.0,
+        },
+    ))
+}
+
+/// [`SwcScanner::module_exports`] over a module the caller already parsed on
+/// its own source map, so a pass reading the same file for another reason
+/// (the handler placement, [`crate::handler_span`]) reads the export list by
+/// this one reader rather than its own.
+pub(crate) fn module_exports_of(sm: &SourceMap, module: &Module) -> ModuleExports {
+    SwcScanner::exports_of(sm, module)
+}
+
 /// Parse `content` as a module with its OWN source map, so a caller that only
 /// needs an AST (and the line numbers that go with it) is not entangled with
 /// the scanner's own map. Returns `None` when the file does not parse; every
 /// deterministic pass built on this treats a parse failure as "no facts here",
 /// which is what the scanner's candidate pass does too.
+/// The span of a function written inline as `expr` (an arrow or a function
+/// expression, through parentheses), or `None`.
+fn inline_function_span(expr: &Expr) -> Option<swc_common::Span> {
+    match expr {
+        Expr::Arrow(arrow) => Some(arrow.span),
+        Expr::Fn(f) => Some(f.function.span),
+        Expr::Paren(inner) => inline_function_span(&inner.expr),
+        _ => None,
+    }
+}
+
 pub(crate) fn parse_standalone_module(
     file_path: &Path,
     content: &str,
@@ -1274,7 +1594,7 @@ pub(crate) fn parse_standalone_module(
 /// Local binding name -> the module specifier it was imported from, for every
 /// value import in `module`. Type-only imports bind nothing at runtime, so a
 /// route can never be bound to one.
-fn collect_import_locals(module: &Module) -> HashMap<String, String> {
+pub(crate) fn collect_import_locals(module: &Module) -> HashMap<String, String> {
     let mut imports = HashMap::new();
     for item in &module.body {
         let ModuleItem::ModuleDecl(ModuleDecl::Import(decl)) = item else {
@@ -1612,7 +1932,7 @@ fn may_declare_decorators(content: &str) -> bool {
 /// A decorator's callee name and its arguments, for the `@Name(args)` form.
 /// A decorator that is a bare identifier (`@Injectable`) or a member
 /// expression states nothing this reads.
-fn decorator_call(decorator: &Decorator) -> Option<(String, &[ExprOrSpread])> {
+pub(crate) fn decorator_call(decorator: &Decorator) -> Option<(String, &[ExprOrSpread])> {
     let Expr::Call(call) = &*decorator.expr else {
         return None;
     };
@@ -1630,11 +1950,110 @@ fn decorator_call(decorator: &Decorator) -> Option<(String, &[ExprOrSpread])> {
 fn decorator_string_argument(args: &[ExprOrSpread]) -> Option<String> {
     match args {
         [] => Some(String::new()),
-        [arg] if arg.spread.is_none() => match &*arg.expr {
-            Expr::Lit(Lit::Str(literal)) => Some(literal.value.to_string_lossy().into_owned()),
-            _ => None,
-        },
+        [arg] if arg.spread.is_none() => literal_string(&arg.expr),
         _ => None,
+    }
+}
+
+/// What a verb decorator's arguments state as the method's path: the
+/// literal paths, one route each, and the array elements that are no
+/// literal.
+struct MethodPaths<'a> {
+    /// Each literal path, with its position when it came from an array.
+    literals: Vec<(Option<usize>, String)>,
+    unread: Vec<&'a Expr>,
+}
+
+/// The paths a verb decorator states: what [`decorator_string_argument`]
+/// reads, or an array of them. `None` for any other argument.
+fn decorator_path_arguments(args: &[ExprOrSpread]) -> Option<MethodPaths<'_>> {
+    if let Some(path) = decorator_string_argument(args) {
+        return Some(MethodPaths {
+            literals: vec![(None, path)],
+            unread: Vec::new(),
+        });
+    }
+    let [arg] = args else {
+        return None;
+    };
+    if arg.spread.is_some() {
+        return None;
+    }
+    let Expr::Array(array) = unwrap_expr(&arg.expr) else {
+        return None;
+    };
+    let mut paths = MethodPaths {
+        literals: Vec::new(),
+        unread: Vec::new(),
+    };
+    for (index, element) in array.elems.iter().enumerate() {
+        match element {
+            Some(element) if element.spread.is_none() => match literal_string(&element.expr) {
+                Some(text) => paths.literals.push((Some(index), text)),
+                None => paths.unread.push(&element.expr),
+            },
+            Some(element) => paths.unread.push(&element.expr),
+            None => {}
+        }
+    }
+    Some(paths)
+}
+
+/// The text of a string literal or of a template literal with no
+/// substitution, `None` for any other expression.
+pub(crate) fn literal_string(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Lit(Lit::Str(literal)) => Some(literal.value.to_string_lossy().into_owned()),
+        Expr::Tpl(tpl) if tpl.exprs.is_empty() && tpl.quasis.len() == 1 => tpl.quasis[0]
+            .cooked
+            .as_ref()
+            .map(|cooked| cooked.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// What a class decorator's one argument states about the controller prefix
+/// (carrick#3422): a literal, or an object whose `path` is a literal, states
+/// it; an object with no `path` key states the empty prefix, as a call with no
+/// argument does; anything else (a `path` that is an array, an identifier, a
+/// substitution template, a spread or a computed key) states nothing.
+enum ClassPrefixStatement {
+    Stated(String),
+    Empty,
+}
+
+fn class_prefix_statement(arg: &ExprOrSpread) -> Option<ClassPrefixStatement> {
+    if arg.spread.is_some() {
+        return None;
+    }
+    if let Some(text) = literal_string(&arg.expr) {
+        return Some(ClassPrefixStatement::Stated(text));
+    }
+    let Expr::Object(object) = unwrap_expr(&arg.expr) else {
+        return None;
+    };
+    let mut path: Option<&Expr> = None;
+    for prop in &object.props {
+        let PropOrSpread::Prop(prop) = prop else {
+            return None;
+        };
+        let Prop::KeyValue(kv) = &**prop else {
+            // A shorthand `path`, a method or an accessor named `path` is not a literal.
+            if matches!(&**prop, Prop::Shorthand(id) if &*id.sym == "path") {
+                return None;
+            }
+            continue;
+        };
+        match &kv.key {
+            PropName::Ident(id) if &*id.sym == "path" => path = Some(&kv.value),
+            PropName::Str(s) if s.value.to_string_lossy() == "path" => path = Some(&kv.value),
+            PropName::Computed(_) => return None,
+            _ => {}
+        }
+    }
+    match path {
+        None => Some(ClassPrefixStatement::Empty),
+        Some(value) => literal_string(value).map(ClassPrefixStatement::Stated),
     }
 }
 
@@ -1662,13 +2081,17 @@ struct DecoratorRouteVisitor {
     /// come from the same place.
     imports: HashMap<String, String>,
     routes: Vec<DecoratorRoute>,
+    unread: Vec<UnreadDecoratorPath>,
 }
 
 /// One verb-decorated method of a class: what its decorator states, and where
 /// the method itself is.
 struct VerbDecoratedMethod {
     http_method: String,
-    path: String,
+    /// Each literal path the decorator states, one route each.
+    paths: Vec<(Option<usize>, String)>,
+    /// The array elements of the decorator's path that are no literal.
+    unread: Vec<UnreadDecoratorPath>,
     /// Where the verb decorator came from: the module it was imported from,
     /// or this module when it is declared here.
     decorator_origin: String,
@@ -1678,6 +2101,8 @@ struct VerbDecoratedMethod {
     returns_no_payload: bool,
     span_start: u32,
     span_end: u32,
+    /// What `@Version(...)` on the method states (carrick#3422).
+    version: RawVersion,
 }
 
 impl DecoratorRouteVisitor {
@@ -1710,13 +2135,31 @@ impl DecoratorRouteVisitor {
                 let Some(http_method) = decorator_http_method(&decorator_name) else {
                     continue;
                 };
-                let Some(path) = decorator_string_argument(args) else {
+                let Some(stated) = decorator_path_arguments(args) else {
                     continue;
                 };
+                let unread = stated
+                    .unread
+                    .iter()
+                    .map(|expr| UnreadDecoratorPath {
+                        decorator: decorator_name.clone(),
+                        line_number: self.source_map.lookup_char_pos(expr.span().lo).line,
+                        span_start: expr.span().lo.0,
+                        span_end: expr.span().hi.0,
+                    })
+                    .collect();
+                let decorator_origin = self.origin(&decorator_name);
+                let version = handler_version(
+                    &method.function.decorators,
+                    &self.imports,
+                    &decorator_origin,
+                    |name| self.origin(name),
+                );
                 methods.push(VerbDecoratedMethod {
                     http_method,
-                    path,
-                    decorator_origin: self.origin(&decorator_name),
+                    paths: stated.literals,
+                    unread,
+                    decorator_origin,
                     name: name.clone(),
                     // The method's NAME, not its span: the span opens at the
                     // first decorator, which would report the route a line or
@@ -1726,6 +2169,7 @@ impl DecoratorRouteVisitor {
                     returns_no_payload: declares_no_payload_return(&method.function),
                     span_start: method.span.lo.0,
                     span_end: method.span.hi.0,
+                    version,
                 });
             }
         }
@@ -1780,7 +2224,7 @@ impl DecoratorRouteVisitor {
         &self,
         class: &'a Class,
         methods: &[VerbDecoratedMethod],
-    ) -> Option<String> {
+    ) -> Option<(String, RawVersion)> {
         let verb_origins: HashSet<&str> = methods
             .iter()
             .map(|method| method.decorator_origin.as_str())
@@ -1791,7 +2235,7 @@ impl DecoratorRouteVisitor {
                 .contains(self.origin(&name).as_str())
                 .then_some(args)
         };
-        let stated: Vec<String> = class
+        let stated: Vec<(String, RawVersion)> = class
             .decorators
             .iter()
             .filter_map(same_origin_arguments)
@@ -1799,14 +2243,11 @@ impl DecoratorRouteVisitor {
                 let [arg] = args else {
                     return None;
                 };
-                if arg.spread.is_some() {
-                    return None;
-                }
-                match &*arg.expr {
-                    Expr::Lit(Lit::Str(literal)) => {
-                        Some(literal.value.to_string_lossy().into_owned())
+                match class_prefix_statement(arg)? {
+                    ClassPrefixStatement::Stated(text) => {
+                        Some((text, controller_version(arg, &self.imports)))
                     }
-                    _ => None,
+                    ClassPrefixStatement::Empty => None,
                 }
             })
             .collect();
@@ -1815,8 +2256,15 @@ impl DecoratorRouteVisitor {
                 .decorators
                 .iter()
                 .filter_map(same_origin_arguments)
-                .filter(|args| args.is_empty())
-                .map(|_| String::new())
+                .filter_map(|args| match args {
+                    [] => Some((String::new(), RawVersion::Absent)),
+                    [arg] => matches!(
+                        class_prefix_statement(arg),
+                        Some(ClassPrefixStatement::Empty)
+                    )
+                    .then(|| (String::new(), controller_version(arg, &self.imports))),
+                    _ => None,
+                })
                 .collect()
         } else {
             stated
@@ -1843,22 +2291,33 @@ impl Visit for DecoratorRouteVisitor {
         if methods.is_empty() {
             return;
         }
-        let Some(prefix) = self.class_prefix(&node.class, &methods) else {
+        let Some((prefix, class_version)) = self.class_prefix(&node.class, &methods) else {
             return;
         };
         let class_name = node.ident.sym.to_string();
         for method in methods {
-            self.routes.push(DecoratorRoute {
-                path: join_decorator_path(&prefix, &method.path),
-                method: method.http_method,
-                class_name: class_name.clone(),
-                handler: method.name,
-                line_number: method.line_number,
-                declaration_line: method.declaration_line,
-                returns_no_payload: method.returns_no_payload,
-                span_start: method.span_start,
-                span_end: method.span_end,
-            });
+            // The nearest statement wins: the handler's, then the controller's.
+            let version = match method.version.for_origin(&method.decorator_origin) {
+                RouteVersion::Inherit => class_version.for_origin(&method.decorator_origin),
+                stated => stated,
+            };
+            self.unread.extend(method.unread);
+            for (array_index, path) in method.paths {
+                self.routes.push(DecoratorRoute {
+                    path: join_decorator_path(&prefix, &path),
+                    method: method.http_method.clone(),
+                    class_name: class_name.clone(),
+                    handler: method.name.clone(),
+                    line_number: method.line_number,
+                    declaration_line: method.declaration_line,
+                    returns_no_payload: method.returns_no_payload,
+                    span_start: method.span_start,
+                    span_end: method.span_end,
+                    origin: method.decorator_origin.clone(),
+                    version: version.clone(),
+                    array_index,
+                });
+            }
         }
     }
 }
@@ -1954,7 +2413,10 @@ pub fn is_producer_route_path(path: &str) -> bool {
 /// authoritative.
 struct RouteDescriptorVisitor {
     source_map: Lrc<SourceMap>,
+    /// How many function bodies enclose the node being visited.
+    function_depth: usize,
     endpoints: Vec<RouteDescriptorEndpoint>,
+    data_arrays: Vec<DescriptorDataArray>,
 }
 
 impl RouteDescriptorVisitor {
@@ -1971,17 +2433,15 @@ impl RouteDescriptorVisitor {
             || trimmed.starts_with("https://")
     }
 
-    /// Emit a deterministic endpoint for `node` when it carries a literal
-    /// method + a route-shaped literal path. Used only for object literals that
-    /// are direct elements of an array literal (the registry context, #241).
-    fn try_emit(&mut self, node: &ObjectLit) {
-        let Some(descriptor) = CandidateVisitor::route_descriptor(node) else {
-            return;
-        };
+    /// The endpoint for `node` when it carries a literal method + a
+    /// route-shaped literal path. Used only for object literals that are
+    /// direct elements of an array literal (the registry context, #241).
+    fn gated_endpoint(&self, node: &ObjectLit) -> Option<RouteDescriptorEndpoint> {
+        let descriptor = CandidateVisitor::route_descriptor(node)?;
         // The deterministic path requires literal method *and* path; a
         // descriptor missing either keeps only its recall-boost candidate.
         let (Some(method), Some(path)) = (descriptor.method, descriptor.path) else {
-            return;
+            return None;
         };
         // #241: reject non-route paths (bare tokens, RPC method names) so a
         // config object that merely carries `method`/`path` keys is not
@@ -1989,10 +2449,10 @@ impl RouteDescriptorVisitor {
         // full URL is rejected too — it is never the path a route is served
         // at.
         if !is_producer_route_path(&path) {
-            return;
+            return None;
         }
         let span = node.span;
-        self.endpoints.push(RouteDescriptorEndpoint {
+        Some(RouteDescriptorEndpoint {
             method,
             path,
             handler: descriptor.handler,
@@ -2000,7 +2460,90 @@ impl RouteDescriptorVisitor {
             line_number: self.source_map.lookup_char_pos(span.lo).line,
             span_start: span.lo.0,
             span_end: span.hi.0,
-        });
+        })
+    }
+
+    /// The name a property is declared under, when it is a plain name.
+    fn property_name(prop: &Prop) -> Option<String> {
+        let key = match prop {
+            Prop::KeyValue(kv) => &kv.key,
+            Prop::Method(method) => &method.key,
+            Prop::Getter(getter) => &getter.key,
+            Prop::Setter(setter) => &setter.key,
+            Prop::Shorthand(ident) => return Some(ident.sym.to_string()),
+            Prop::Assign(assign) => return Some(assign.key.sym.to_string()),
+        };
+        match key {
+            PropName::Ident(id) => Some(id.sym.to_string()),
+            PropName::Str(s) => Some(s.value.to_string_lossy().into_owned()),
+            _ => None,
+        }
+    }
+
+    /// Whether the record names a handler: a property called `handler` in any
+    /// case, with any value.
+    fn names_a_handler(record: &ObjectLit) -> bool {
+        record.props.iter().any(|prop| {
+            matches!(prop, PropOrSpread::Prop(prop)
+                if Self::property_name(prop).is_some_and(|name| name.eq_ignore_ascii_case("handler")))
+        })
+    }
+
+    /// Whether `expr`, past the wrappers that only restate its type, is a
+    /// scalar literal: a string, number, bigint, boolean, `null`,
+    /// `undefined`, a template literal, or a signed number.
+    fn is_scalar_literal(expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) => Self::is_scalar_literal(&inner.expr),
+            Expr::TsAs(inner) => Self::is_scalar_literal(&inner.expr),
+            Expr::TsSatisfies(inner) => Self::is_scalar_literal(&inner.expr),
+            Expr::TsNonNull(inner) => Self::is_scalar_literal(&inner.expr),
+            Expr::TsTypeAssertion(inner) => Self::is_scalar_literal(&inner.expr),
+            Expr::TsConstAssertion(inner) => Self::is_scalar_literal(&inner.expr),
+            Expr::Lit(Lit::Str(_) | Lit::Num(_) | Lit::BigInt(_) | Lit::Bool(_) | Lit::Null(_)) => {
+                true
+            }
+            Expr::Tpl(_) => true,
+            Expr::Ident(id) => &*id.sym == "undefined",
+            Expr::Unary(unary) => {
+                matches!(unary.op, UnaryOp::Minus | UnaryOp::Plus)
+                    && matches!(Self::strip_wrappers(&unary.arg), Expr::Lit(Lit::Num(_)))
+            }
+            _ => false,
+        }
+    }
+
+    fn strip_wrappers(expr: &Expr) -> &Expr {
+        match expr {
+            Expr::Paren(inner) => Self::strip_wrappers(&inner.expr),
+            Expr::TsAs(inner) => Self::strip_wrappers(&inner.expr),
+            Expr::TsSatisfies(inner) => Self::strip_wrappers(&inner.expr),
+            Expr::TsNonNull(inner) => Self::strip_wrappers(&inner.expr),
+            Expr::TsTypeAssertion(inner) => Self::strip_wrappers(&inner.expr),
+            Expr::TsConstAssertion(inner) => Self::strip_wrappers(&inner.expr),
+            other => other,
+        }
+    }
+
+    /// Whether the record carries a member that states something beyond
+    /// identity: a property other than `method`/`path` whose value is not a
+    /// scalar literal, a shorthand, a method, a getter or setter, or a spread.
+    /// A documentation entry states its responses, parameters or a body; a
+    /// record of bookkeeping carries only scalars.
+    fn states_a_contract(record: &ObjectLit) -> bool {
+        record.props.iter().any(|prop| {
+            let PropOrSpread::Prop(prop) = prop else {
+                return true;
+            };
+            match &**prop {
+                Prop::KeyValue(kv) => {
+                    let identity = Self::property_name(prop)
+                        .is_some_and(|name| name == "method" || name == "path");
+                    !identity && !Self::is_scalar_literal(&kv.value)
+                }
+                _ => true,
+            }
+        })
     }
 }
 
@@ -2009,13 +2552,86 @@ impl Visit for RouteDescriptorVisitor {
         // #241: only object literals that are *direct elements* of an array
         // (a routes registry) qualify for deterministic emission. A standalone
         // config object — e.g. an axios `{ method, path, headers }` options bag
-        // — never reaches `try_emit`, so it falls through to the LLM path.
+        // — never reaches the gate, so it falls through to the LLM path.
+        //
+        // carrick#3082: a record naming a handler is a route. A handler-less
+        // record is one only in a table that declares routes: every
+        // handler-less record states a contract beyond its identity, and the
+        // array is a declaration of the module, not a value a function builds
+        // (a test expectation, a payload, a list of calls to make).
+        let mut handled = Vec::new();
+        let mut handler_less: Vec<(RouteDescriptorEndpoint, &ObjectLit)> = Vec::new();
         for element in node.elems.iter().flatten() {
-            if let Expr::Object(obj) = &*element.expr {
-                self.try_emit(obj);
+            let Expr::Object(obj) = &*element.expr else {
+                continue;
+            };
+            let Some(endpoint) = self.gated_endpoint(obj) else {
+                continue;
+            };
+            if Self::names_a_handler(obj) {
+                handled.push(endpoint);
+            } else {
+                handler_less.push((endpoint, obj));
             }
         }
+        self.endpoints.extend(handled);
+
+        let reason = if handler_less.is_empty() {
+            None
+        } else if self.function_depth > 0 {
+            Some(DescriptorDataReason::InsideFunction)
+        } else if !handler_less
+            .iter()
+            .all(|(_, record)| Self::states_a_contract(record))
+        {
+            Some(DescriptorDataReason::NoContractMember)
+        } else {
+            None
+        };
+        match reason {
+            None => self
+                .endpoints
+                .extend(handler_less.into_iter().map(|(endpoint, _)| endpoint)),
+            Some(reason) => self.data_arrays.push(DescriptorDataArray {
+                line_number: self.source_map.lookup_char_pos(node.span.lo).line,
+                spans: handler_less
+                    .iter()
+                    .map(|(endpoint, _)| (endpoint.span_start, endpoint.span_end))
+                    .collect(),
+                reason,
+            }),
+        }
         node.visit_children_with(self);
+    }
+
+    fn visit_function(&mut self, node: &Function) {
+        self.function_depth += 1;
+        node.visit_children_with(self);
+        self.function_depth -= 1;
+    }
+
+    fn visit_arrow_expr(&mut self, node: &ArrowExpr) {
+        self.function_depth += 1;
+        node.visit_children_with(self);
+        self.function_depth -= 1;
+    }
+
+    fn visit_constructor(&mut self, node: &Constructor) {
+        self.function_depth += 1;
+        node.visit_children_with(self);
+        self.function_depth -= 1;
+    }
+
+    fn visit_getter_prop(&mut self, node: &GetterProp) {
+        self.function_depth += 1;
+        node.visit_children_with(self);
+        self.function_depth -= 1;
+    }
+
+    fn visit_setter_prop(&mut self, node: &SetterProp) {
+        self.function_depth += 1;
+        node.visit_children_with(self);
+        self.function_depth -= 1;
     }
 }
 
@@ -2068,7 +2684,6 @@ struct CandidateVisitor {
     /// topics to their literal strings. Only string-literal initializers are
     /// recorded; this is a recall booster, not a full constant-folder.
     const_string_values: HashMap<String, String>,
-    new_url_paths: NewUrlPathMap,
     /// True while visiting a call expression that sits directly in a
     /// statement-expression (`nc.publish(SUBJECT, payload);`) or a variable
     /// initializer (`const sub = nc.subscribe("topic");`). Signal 7 only fires
@@ -2088,15 +2703,6 @@ struct CandidateVisitor {
     /// string. Collected alongside the Signal 7 candidates (same gates, same
     /// position rule) and merged into the file's extraction after the LLM pass.
     pubsub_anchor_ops: Vec<PubsubAnchorOp>,
-    /// Local binding names imported from a package the framework-detect step
-    /// flagged as a messaging client (`Worker` from `import { Worker } from
-    /// 'bullmq'`). Gate for the NewExpr subscriber anchor (carrick#402 shape
-    /// b): `new X("literal", fn)` anchors only when `X` is one of these
-    /// bindings — resolution to a detected messaging-client IMPORT, not merely
-    /// any file-level import, which is what keeps `new CronJob("0 * * * *",
-    /// fn)` from becoming a phantom subscriber. Empty when the repo detected
-    /// no messaging clients.
-    messaging_import_locals: HashSet<String>,
     /// Every declaration in the file, for [`CandidateTarget::url_binding`].
     declarations: Declarations,
     /// The signal whose block is running ([`RegisterSignal`]), set at the
@@ -2111,6 +2717,9 @@ struct CandidateVisitor {
     /// Set by [`SwcScanner::scan_sites`]: no signal runs, and a candidate is
     /// raised at each of these call spans and nowhere else.
     wanted: Option<BTreeSet<(u32, u32)>>,
+    /// Set by [`SwcScanner::scan_every_call`]: the signals run, then a
+    /// candidate is raised at every call they left alone.
+    every_call: bool,
 }
 
 impl CandidateVisitor {
@@ -2120,9 +2729,7 @@ impl CandidateVisitor {
         network_import_locals: HashSet<String>,
         file_imports_messaging_client: bool,
         const_string_values: HashMap<String, String>,
-        new_url_paths: NewUrlPathMap,
         repo_has_messaging_clients: bool,
-        messaging_import_locals: HashSet<String>,
         declarations: Declarations,
     ) -> Self {
         Self {
@@ -2134,16 +2741,15 @@ impl CandidateVisitor {
             await_depth: 0,
             file_imports_messaging_client,
             const_string_values,
-            new_url_paths,
             in_pubsub_call_position: false,
             repo_has_messaging_clients,
             pubsub_anchor_ops: Vec::new(),
-            messaging_import_locals,
             declarations,
             register_signal: None,
             register_hits: BTreeMap::new(),
             kept_hits: BTreeSet::new(),
             wanted: None,
+            every_call: false,
         }
     }
 
@@ -2376,15 +2982,14 @@ impl CandidateVisitor {
     }
 
     /// Does this expression occupy a Signal-7 position when it forms a whole
-    /// statement expression or variable initializer? Directly a call or a
-    /// constructor (`nc.publish(SUBJECT, payload);`, `const w = new
-    /// Worker("q", fn)`), or either under a single `await` (`await
+    /// statement expression or variable initializer? Directly a call
+    /// (`nc.publish(SUBJECT, payload);`), or under a single `await` (`await
     /// consumer.subscribe({ topic });`) — the idiom every promise-returning
     /// subscribe API forces, which the bare-call check missed (carrick#402).
     fn is_pubsub_positioned_expr(expr: &Expr) -> bool {
         match expr {
-            Expr::Call(_) | Expr::New(_) => true,
-            Expr::Await(awaited) => matches!(&*awaited.arg, Expr::Call(_) | Expr::New(_)),
+            Expr::Call(_) => true,
+            Expr::Await(awaited) => matches!(&*awaited.arg, Expr::Call(_)),
             _ => false,
         }
     }
@@ -2596,16 +3201,9 @@ impl CandidateVisitor {
         // Its raw first-arg snippet is the opening brace of the object, so the
         // literal has to come off the AST or the candidate anchors nothing.
         let request_spec = Self::call_request_spec(call);
-        // A `new URL(path, base)` target states its path in the constructor's
-        // first argument, which the raw first-arg snippet either buries inside
-        // a constructor expression or misses entirely when the URL was built a
-        // statement earlier. Hand the model the path itself so it has no
-        // reason to reach for a version from elsewhere in the file.
-        let new_url_path = self.new_url_paths.get(&call.span.lo.0).cloned();
-        let path_snippet = match (&request_spec, &new_url_path) {
-            (Some(spec), _) => Some(format!("'{}'", spec.url)),
-            (None, Some(path)) => Some(format!("'{}'", path)),
-            (None, None) => self.extract_first_arg_snippet(call),
+        let path_snippet = match &request_spec {
+            Some(spec) => Some(format!("'{}'", spec.url)),
+            None => self.extract_first_arg_snippet(call),
         };
         // What this site says about its own module's request shape, for when
         // another file imports this module as its HTTP wrapper
@@ -2631,7 +3229,6 @@ impl CandidateVisitor {
             path_snippet,
             code_snippet,
             request_spec,
-            new_url_path,
             request_shape,
             receiver_ident,
             base_path_target,
@@ -2687,7 +3284,6 @@ impl CandidateVisitor {
             code_snippet,
             request_spec: None,
             // Not a call expression, so there are no request arguments to read.
-            new_url_path: None,
             request_shape: RequestShapeSignal::NotARequest,
             receiver_ident: None,
             base_path_target: None,
@@ -2747,13 +3343,9 @@ impl CandidateVisitor {
     /// (`client.post({ url: "/v1/things" })`, see
     /// [`Self::verb_call_request_spec`]). `None` for every other call shape.
     ///
-    /// This is the config-object form of an outbound HTTP call, and nothing in
-    /// the candidate layer could see it before (#537): no argument is a
-    /// string, so the URL-scheme and stringish-argument signals never fire;
-    /// the callee is frequently a bare binding (a client passed in as a
-    /// parameter), so the member-name heuristics never fire either; and the
-    /// object's raw first-line snippet is `{`. The call was invisible, and the
-    /// path was whatever the model guessed.
+    /// This is the config-object form of an outbound HTTP call. A candidate
+    /// at such a call reads its URL here, because the object's raw first-line
+    /// snippet is `{`.
     ///
     /// Purely structural — the property names on the object are the whole
     /// signal, and no client library is named. A producer route declared the
@@ -3182,60 +3774,9 @@ impl Visit for CandidateVisitor {
     }
 
     fn visit_new_expr(&mut self, node: &NewExpr) {
-        // Snapshot-and-clear the Signal-7 position flag exactly like
-        // `visit_call_expr`: the constructor-worker anchor below only fires
-        // when the NewExpr itself is the statement expression or variable
-        // initializer, and calls nested inside its arguments must not inherit
-        // the position.
-        let in_pubsub_call_position = self.in_pubsub_call_position;
+        // Clear the Signal-7 position flag as `visit_call_expr` does, so a call
+        // nested in the arguments does not inherit the position.
         self.in_pubsub_call_position = false;
-
-        // Constructor-registered subscriber (carrick#402 shape b): `new
-        // X("literal", fn, …)` — the BullMQ `new Worker(queueName, handler)`
-        // idiom, where the queue name is the contract topic. GATED on the
-        // constructor identifier being an import binding resolved from a
-        // framework-detect `messaging_clients` package — NOT merely any
-        // file-level import — which is what keeps `new CronJob("0 * * * *",
-        // fn)` from becoming a phantom subscriber. The second argument must be
-        // an inline function (a reference identifier could be an options
-        // object). Payload-less by policy: the handler receives a job ENVELOPE
-        // (`Job`), so a deterministic param locator would replace an honest
-        // Unknown with a wrong type.
-        if in_pubsub_call_position
-            && let Expr::Ident(ident) = &*node.callee
-            && self.messaging_import_locals.contains(ident.sym.as_ref())
-            && let Some(args) = node.args.as_ref()
-            && args.len() >= 2
-            && args[0].spread.is_none()
-            && args[1].spread.is_none()
-            && matches!(&*args[1].expr, Expr::Arrow(_) | Expr::Fn(_))
-            && let Some(topic) = self.resolve_topic_string(&args[0].expr)
-        {
-            let path_snippet = self
-                .source_map
-                .span_to_snippet(args[0].expr.span())
-                .ok()
-                .map(|s| s.lines().next().unwrap_or("").chars().take(120).collect());
-            self.push_span_candidate(
-                node.span,
-                // Same routing as the Signal 7 call-site candidates: the
-                // pub/sub guidance lives in the HTTP analyze-file prompt, so
-                // this must reach it rather than be set aside as unrouted.
-                Protocol::Http,
-                ident.sym.to_string(),
-                None,
-                path_snippet,
-            );
-            self.pubsub_anchor_ops.push(PubsubAnchorOp {
-                topic,
-                role: PubsubRole::Subscriber,
-                // The constructor name's line, as a method call's row sits on
-                // its method name (carrick#1626).
-                line_number: self.get_line_number(node.callee.span()),
-                handler_param: None,
-                handler_param_line: None,
-            });
-        }
 
         // Network primitives constructed with `new`: `new WebSocket(url)`,
         // `new EventSource(url)`, `new XMLHttpRequest()`. Emitting these as
@@ -3370,23 +3911,6 @@ impl Visit for CandidateVisitor {
         }
 
         self.register_signal = None;
-
-        // Signal 2b: the call declares its method and URL as data on a single
-        // object-literal argument (`client({ method: "post", url: "/x" })`).
-        // None of the other call-site signals can see this shape — see
-        // `call_request_spec` — so without this one the call raises no
-        // candidate at all and the file can be skipped before the analyzer
-        // ever reads it (#537).
-        if Self::call_request_spec(call).is_some() {
-            let (obj, prop) = match &call.callee {
-                Callee::Expr(e) => (
-                    Self::extract_callee_object(e).unwrap_or_else(|| "<request-spec>".to_string()),
-                    Self::callee_member_prop(e),
-                ),
-                _ => ("<request-spec>".to_string(), None),
-            };
-            self.push_candidate(call, obj, prop);
-        }
 
         // Signal 3: first argument is a URL with a network scheme.
         if Self::first_arg_has_url_scheme(call) {
@@ -3669,6 +4193,18 @@ impl Visit for CandidateVisitor {
 
                 self.push_candidate(call, obj_name, method);
             }
+        }
+
+        if self.every_call {
+            self.register_signal = None;
+            let (obj, prop) = match &call.callee {
+                Callee::Expr(e) => (
+                    Self::extract_callee_object(e).unwrap_or_else(|| "<call>".to_string()),
+                    Self::callee_member_prop(e),
+                ),
+                _ => ("<call>".to_string(), None),
+            };
+            self.push_candidate(call, obj, prop);
         }
 
         // Continue visiting child nodes
@@ -4361,6 +4897,67 @@ async function run() { return await axios.get('https://x.com/y'); }
         assert_eq!(result.candidates.len(), 1);
     }
 
+    /// carrick#5494: an export that is a helper call's result names the call
+    /// and the function it hands in last; any other form names none.
+    #[test]
+    fn a_helper_made_export_names_the_callback_it_hands_in_last() {
+        let content = "const { action } = make({ body: B, check: async () => true }, async ({ body }) => body);\n\
+                       export { action };\n\
+                       export const loader = load({}, async () => 1);\n\
+                       const { a, b } = both({}, async () => 2);\n\
+                       export { a, b };\n\
+                       const route = make({}, async () => 3);\n\
+                       const member = route.action;\n\
+                       export { member };\n\
+                       const named = make({}, handler);\n\
+                       export { named };\n\
+                       export async function plain() {}\n";
+        let scanner = SwcScanner::new();
+        let handlers = scanner.exported_handlers(&PathBuf::from("route.ts"), content);
+        let text = |start: u32, end: u32| {
+            content[(start - SWC_SPAN_BASE) as usize..(end - SWC_SPAN_BASE) as usize].to_string()
+        };
+        let built: Vec<(String, Option<(String, String)>)> = handlers
+            .iter()
+            .map(|h| {
+                (
+                    h.name.clone(),
+                    h.built_by.map(|built| {
+                        (
+                            text(built.call_start, built.call_end),
+                            text(built.callback_start, built.callback_end),
+                        )
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            built,
+            vec![
+                (
+                    "action".to_string(),
+                    Some((
+                        "make({ body: B, check: async () => true }, async ({ body }) => body)"
+                            .to_string(),
+                        "async ({ body }) => body".to_string()
+                    ))
+                ),
+                (
+                    "loader".to_string(),
+                    Some((
+                        "load({}, async () => 1)".to_string(),
+                        "async () => 1".to_string()
+                    ))
+                ),
+                ("a".to_string(), None),
+                ("b".to_string(), None),
+                ("member".to_string(), None),
+                ("named".to_string(), None),
+                ("plain".to_string(), None),
+            ]
+        );
+    }
+
     #[test]
     fn exported_handlers_reports_line_numbers() {
         let content = "\n\nexport function GET() {}\n";
@@ -4464,8 +5061,9 @@ const routeRegistry = [
 export { routeRegistry };
 "#;
         let scanner = SwcScanner::new();
-        let endpoints =
-            scanner.route_descriptor_endpoints(&PathBuf::from("health.handler.ts"), content);
+        let endpoints = scanner
+            .route_descriptor_endpoints(&PathBuf::from("health.handler.ts"), content)
+            .endpoints;
         assert_eq!(endpoints.len(), 1, "expected one route descriptor endpoint");
         let ep = &endpoints[0];
         assert_eq!(ep.method, "GET");
@@ -4473,6 +5071,175 @@ export { routeRegistry };
         assert_eq!(ep.handler.as_deref(), Some("healthCheckHandler"));
         assert_ne!(ep.handler.as_deref(), Some("GET"));
         assert!(ep.span_end > ep.span_start);
+    }
+
+    /// What `route_descriptor_endpoints` reads from `content`: the paths it
+    /// emits, in order, and the number of records it sets aside as data.
+    fn read_descriptors(content: &str) -> (Vec<String>, usize, RouteDescriptors) {
+        let read =
+            SwcScanner::new().route_descriptor_endpoints(&PathBuf::from("routes.ts"), content);
+        let paths = read.endpoints.iter().map(|d| d.path.clone()).collect();
+        let data = read.data_spans().count();
+        (paths, data, read)
+    }
+
+    /// Every record of `content` that is not emitted is a data span.
+    fn assert_read_as_data(content: &str, reason: DescriptorDataReason, records: usize) {
+        let (paths, data, read) = read_descriptors(content);
+        assert!(paths.is_empty(), "no row expected, got {paths:?}");
+        assert_eq!(data, records, "{read:?}");
+        assert!(read.data_arrays.iter().all(|array| array.reason == reason));
+    }
+
+    #[test]
+    fn a_table_of_scalar_records_is_data_not_routes() {
+        // carrick#3082: bookkeeping about routes (a line number, a label).
+        assert_read_as_data(
+            r#"
+const RECORDS = [
+  { method: 'GET', path: '/orders/:id', line: 12, source: 'fixture' },
+  { method: 'POST', path: '/orders', line: -3, source: `x${y}`, ok: true, none: null },
+];
+export const all = () => RECORDS;
+"#,
+            DescriptorDataReason::NoContractMember,
+            2,
+        );
+    }
+
+    #[test]
+    fn a_table_whose_only_extras_are_identity_is_data_not_routes() {
+        assert_read_as_data(
+            "const T = [{ method: 'GET', path: '/a' }, { method: 'GET', path: '/b' }];",
+            DescriptorDataReason::NoContractMember,
+            2,
+        );
+    }
+
+    #[test]
+    fn a_table_nested_in_a_plain_object_is_judged_on_its_own_records() {
+        // The hash-input shape: the outer object is no record, the inner
+        // array holds scalars only.
+        assert_read_as_data(
+            r#"
+const HASH_INPUT = {
+  routes: [{ service: 'orders', repo: 'acme/orders', method: 'POST', path: '/orders' }],
+};
+"#,
+            DescriptorDataReason::NoContractMember,
+            1,
+        );
+    }
+
+    #[test]
+    fn a_table_with_a_nested_property_in_every_record_is_routes() {
+        // A table whose records all state a contract is kept.
+        let (paths, data, _) = read_descriptors(
+            r#"
+const docs = [
+  { method: 'GET', path: '/a', responses: { 200: {} } },
+  { method: 'GET', path: '/b', parameters: [{ name: 'id' }] },
+  { method: 'GET', path: '/c', schema: (x as Schema) },
+];
+"#,
+        );
+        assert_eq!(paths, ["/a", "/b", "/c"]);
+        assert_eq!(data, 0);
+    }
+
+    #[test]
+    fn a_table_with_one_scalar_only_record_among_nested_ones_is_data() {
+        // One record that states nothing beyond scalars makes the table
+        // bookkeeping: the table is judged as one.
+        assert_read_as_data(
+            r#"
+const CALLS = [
+  { method: 'POST', path: '/session', auth: false, body: { user: u } },
+  { method: 'GET', path: '/orders', auth: true },
+];
+"#,
+            DescriptorDataReason::NoContractMember,
+            2,
+        );
+    }
+
+    #[test]
+    fn a_table_built_inside_a_function_body_is_data() {
+        for content in [
+            "function f() { const r = [{ method: 'GET', path: '/a', responses: {} }]; return r; }",
+            "const f = () => [{ method: 'GET', path: '/a', responses: {} }];",
+            "const f = function () { return [{ method: 'GET', path: '/a', responses: {} }]; };",
+            "class C { m() { return [{ method: 'GET', path: '/a', responses: {} }]; } }",
+            "class C { constructor() { this.t = [{ method: 'GET', path: '/a', responses: {} }]; } }",
+            "class C { get t() { return [{ method: 'GET', path: '/a', responses: {} }]; } }",
+            "const o = { get t() { return [{ method: 'GET', path: '/a', responses: {} }]; } };",
+            "const o = { set t(v) { this.x = [{ method: 'GET', path: '/a', responses: {} }]; } };",
+        ] {
+            assert_read_as_data(content, DescriptorDataReason::InsideFunction, 1);
+        }
+    }
+
+    #[test]
+    fn a_table_at_module_scope_or_in_a_class_field_is_routes() {
+        for content in [
+            "const t = [{ method: 'GET', path: '/a', responses: {} }];",
+            "class C { static t = [{ method: 'GET', path: '/a', responses: {} }]; }",
+            "register([{ method: 'GET', path: '/a', responses: {} }]);",
+        ] {
+            let (paths, data, _) = read_descriptors(content);
+            assert_eq!(paths, ["/a"], "{content}");
+            assert_eq!(data, 0, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_record_naming_a_handler_is_a_route_in_any_table() {
+        // A string `handler` and a handler in a table of scalars or in a
+        // function body: emitted exactly as before.
+        let (paths, data, _) = read_descriptors(
+            r#"
+const t = [
+  { method: 'GET', path: '/a', handler: 'orders.list' },
+  { method: 'GET', path: '/b', Handler: 3 },
+];
+function f() {
+  return [{ method: 'GET', path: '/c', handler: h }];
+}
+"#,
+        );
+        assert_eq!(paths, ["/a", "/b", "/c"]);
+        assert_eq!(data, 0);
+    }
+
+    #[test]
+    fn handler_records_stay_routes_when_their_table_has_data_records() {
+        let (paths, data, read) = read_descriptors(
+            r#"
+const t = [
+  { method: 'GET', path: '/a', handler: h },
+  { method: 'GET', path: '/b', line: 3 },
+];
+"#,
+        );
+        assert_eq!(paths, ["/a"]);
+        assert_eq!(data, 1);
+        assert_eq!(read.data_arrays[0].line_number, 2);
+    }
+
+    #[test]
+    fn a_shorthand_method_getter_or_spread_record_states_a_contract() {
+        let (paths, data, _) = read_descriptors(
+            r#"
+const t = [
+  { method: 'GET', path: '/a', summary },
+  { method: 'GET', path: '/b', ...base },
+  { method: 'GET', path: '/c', run() { return 1; } },
+  { method: 'GET', path: '/d', get info() { return 1; } },
+];
+"#,
+        );
+        assert_eq!(paths, ["/a", "/b", "/c", "/d"]);
+        assert_eq!(data, 0);
     }
 
     #[test]
@@ -4487,7 +5254,9 @@ const routes = [
 export { routes };
 "#;
         let scanner = SwcScanner::new();
-        let endpoints = scanner.route_descriptor_endpoints(&PathBuf::from("routes.ts"), dynamic);
+        let endpoints = scanner
+            .route_descriptor_endpoints(&PathBuf::from("routes.ts"), dynamic)
+            .endpoints;
         assert!(
             endpoints.is_empty(),
             "non-literal method must not yield a deterministic endpoint, got {endpoints:?}"
@@ -4500,12 +5269,14 @@ export { routes };
         // deterministic endpoint; the owner is left unresolved for the caller.
         let content = r#"
 const routes = [
-  { method: 'POST', path: '/widgets' },
+  { method: 'POST', path: '/widgets', responses: { 201: {} } },
 ];
 export { routes };
 "#;
         let scanner = SwcScanner::new();
-        let endpoints = scanner.route_descriptor_endpoints(&PathBuf::from("routes.ts"), content);
+        let endpoints = scanner
+            .route_descriptor_endpoints(&PathBuf::from("routes.ts"), content)
+            .endpoints;
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].method, "POST");
         assert_eq!(endpoints[0].path, "/widgets");
@@ -4525,12 +5296,13 @@ const routes = [
   { method: 'GET', path: '/d', Handler: (getD as Fn) },
   { method: 'GET', path: '/e', handler: controller.getE },
   { method: 'GET', path: '/f', handler: makeHandler() },
-  { method: 'GET', path: '/g', summary: 'documented only' },
+  { method: 'GET', path: '/g', summary: 'documented only', responses: {} },
 ];
 "#;
         let scanner = SwcScanner::new();
         let followable: Vec<(String, bool)> = scanner
             .route_descriptor_endpoints(&PathBuf::from("routes.ts"), content)
+            .endpoints
             .into_iter()
             .map(|d| (d.path, d.handler_followable))
             .collect();
@@ -4564,8 +5336,9 @@ const response = await client({
 });
 "#;
         let scanner = SwcScanner::new();
-        let endpoints =
-            scanner.route_descriptor_endpoints(&PathBuf::from("client.ts"), axios_config);
+        let endpoints = scanner
+            .route_descriptor_endpoints(&PathBuf::from("client.ts"), axios_config)
+            .endpoints;
         assert!(
             endpoints.is_empty(),
             "standalone {{ method, path, headers }} config must not be a route descriptor, got {endpoints:?}"
@@ -4593,7 +5366,9 @@ const handlers = [
 export { handlers };
 "#;
         let scanner = SwcScanner::new();
-        let endpoints = scanner.route_descriptor_endpoints(&PathBuf::from("handlers.ts"), content);
+        let endpoints = scanner
+            .route_descriptor_endpoints(&PathBuf::from("handlers.ts"), content)
+            .endpoints;
         assert!(
             endpoints.is_empty(),
             "a non-route path (bare token) must not yield a deterministic endpoint, got {endpoints:?}"
@@ -4613,7 +5388,9 @@ const routes = [
 export { routes };
 "#;
         let scanner = SwcScanner::new();
-        let endpoints = scanner.route_descriptor_endpoints(&PathBuf::from("routes.ts"), content);
+        let endpoints = scanner
+            .route_descriptor_endpoints(&PathBuf::from("routes.ts"), content)
+            .endpoints;
         assert!(
             endpoints.is_empty(),
             "an absolute URL must not be emitted as a producer route path, got {endpoints:?}"
@@ -4842,11 +5619,49 @@ export default new ReportController();
         assert!(class.methods.iter().all(|m| !m.returns_no_payload));
     }
 
+    /// Old-path row N22 deleted: a call whose single object argument states a
+    /// method and a URL is no candidate because of that shape. The call the
+    /// fact layer names still gets its candidate through `scan_sites`, and it
+    /// carries the structural request spec: the path is read off the object,
+    /// not left to the model (#537).
+    #[test]
+    fn a_config_object_call_is_a_candidate_from_the_fact_layer_not_from_its_shape() {
+        let content = r#"
+export const login = async ({ apiClient }) => {
+  return apiClient({
+    method: "post",
+    url: "/api/v1/auth/login",
+    data: {}
+  });
+};
+"#;
+        assert!(
+            scan_test_content(content).candidates.is_empty(),
+            "the object shape raises no candidate by itself"
+        );
+        let start = content.find("apiClient({").unwrap() as u32 + 1;
+        let end = content.find("  });").unwrap() as u32 + 1 + 4;
+        let named = SwcScanner::new().scan_sites(
+            Path::new("login.ts"),
+            content,
+            &std::collections::BTreeSet::from([(start, end)]),
+        );
+        assert_eq!(named.candidates.len(), 1, "{:?}", named.candidates);
+        let spec = named.candidates[0]
+            .request_spec
+            .as_ref()
+            .expect("the candidate carries the structural request spec");
+        assert_eq!(spec.method, "POST");
+        assert_eq!(spec.url, "/api/v1/auth/login");
+        assert_eq!(
+            named.candidates[0].path_snippet.as_deref(),
+            Some("'/api/v1/auth/login'")
+        );
+    }
+
     /// #537: the config-object call form. The client is a bare binding (here a
-    /// destructured parameter, the shape that makes every callee-name
-    /// heuristic useless), no argument is a string, and the object spans
-    /// several lines — so before this signal the call raised no candidate at
-    /// all and its path was left to the model, which produced a wildcard.
+    /// destructured parameter), no argument is a string, and the object spans
+    /// several lines, so the candidate reads the URL off the object.
     #[test]
     fn config_object_call_yields_a_candidate_carrying_method_and_url() {
         let content = r#"
@@ -4860,7 +5675,7 @@ export const login = async ({ clientId, apiClient }) => {
   return response.data.accessToken;
 };
 "#;
-        let result = scan_test_content(content);
+        let result = SwcScanner::new().scan_every_call(Path::new("test.ts"), content);
         let candidate = result
             .candidates
             .iter()
@@ -4896,7 +5711,7 @@ export async function run() {
   await client.request({ method: 'delete', url: '/api/v1/sessions/current' });
 }
 "#;
-        let result = scan_test_content(content);
+        let result = SwcScanner::new().scan_every_call(Path::new("test.ts"), content);
         let mut seen: Vec<(String, String)> = result
             .candidates
             .iter()
@@ -5250,7 +6065,6 @@ async function fetchUser(id: string) {
             path_snippet: Some("'/users'".to_string()),
             code_snippet: "app.get('/users', handler)".to_string(),
             request_spec: None,
-            new_url_path: None,
             request_shape: RequestShapeSignal::NotARequest,
             receiver_ident: Some("app".to_string()),
             base_path_target: None,
@@ -5264,79 +6078,6 @@ async function fetchUser(id: string) {
         assert!(hint.contains("handler"));
         assert!(hint.contains("[path: '/users']"));
         assert!(hint.contains("app.get('/users', handler)"));
-    }
-
-    /// carrick#610: the candidate hands the analyzer the path the URL
-    /// constructor states, rather than the constructor expression or the bare
-    /// binding the request was written with.
-    #[test]
-    fn new_url_target_supplies_the_candidate_path_hint() {
-        let result = scan_test_content(
-            r#"
-export class Client {
-  constructor(private readonly baseUrl: string) {}
-
-  async listThings() {
-    return fetch(new URL("/api/v2/things", this.baseUrl), { method: "GET" });
-  }
-
-  async findThings(q: string) {
-    const url = new URL("/api/v2/things/search", this.baseUrl);
-    url.searchParams.append("q", q);
-    return fetch(url.href, { method: "GET" });
-  }
-}
-"#,
-        );
-
-        let hints: Vec<(Option<&str>, Option<&str>)> = result
-            .candidates
-            .iter()
-            .filter(|candidate| candidate.callee_object == "fetch")
-            .map(|candidate| {
-                (
-                    candidate.path_snippet.as_deref(),
-                    candidate.new_url_path.as_deref(),
-                )
-            })
-            .collect();
-
-        assert_eq!(
-            hints,
-            vec![
-                (Some("'/api/v2/things'"), Some("/api/v2/things")),
-                (
-                    Some("'/api/v2/things/search'"),
-                    Some("/api/v2/things/search")
-                ),
-            ],
-            "both forms carry the constructor's path: {:#?}",
-            result.candidates
-        );
-    }
-
-    /// A request that states its own path is untouched: no `new URL` fact, and
-    /// the first-argument snippet it always had.
-    #[test]
-    fn a_target_written_at_the_call_site_carries_no_new_url_path() {
-        let result = scan_test_content(
-            r#"
-async function run(baseUrl: string) {
-  return fetch(`${baseUrl}/api/v1/token`, { method: "POST" });
-}
-"#,
-        );
-
-        let candidate = result
-            .candidates
-            .iter()
-            .find(|candidate| candidate.callee_object == "fetch")
-            .expect("the fetch call raises a candidate");
-        assert_eq!(candidate.new_url_path, None);
-        assert_eq!(
-            candidate.path_snippet.as_deref(),
-            Some("`${baseUrl}/api/v1/token`")
-        );
     }
 
     #[test]
@@ -5412,6 +6153,7 @@ createRouter()
         let scanner = SwcScanner::new();
         let mut routes: Vec<(String, String, String, usize)> = scanner
             .decorator_routes(&PathBuf::from("controller.ts"), content)
+            .routes
             .into_iter()
             .map(|route| (route.method, route.path, route.handler, route.line_number))
             .collect();
@@ -5474,6 +6216,169 @@ export class UsersController {
         );
     }
 
+    fn decorator_reading(content: &str) -> DecoratorRouteReading {
+        SwcScanner::new().decorator_routes(&PathBuf::from("controller.ts"), content)
+    }
+
+    #[test]
+    fn an_array_of_literal_paths_is_one_route_per_path() {
+        let content = r#"
+import { Controller, Post } from "./framework";
+@Controller("api")
+class C {
+  @Post(["/a", "/b"])
+  hook() {}
+}
+"#;
+        let reading = decorator_reading(content);
+        let routes: Vec<(&str, &str, &str)> = reading
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.handler.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![("POST", "/api/a", "hook"), ("POST", "/api/b", "hook")]
+        );
+        assert_eq!(reading.routes[0].span_start, reading.routes[1].span_start);
+        assert_eq!(
+            [reading.routes[0].array_index, reading.routes[1].array_index],
+            [Some(0), Some(1)]
+        );
+        assert!(reading.unread.is_empty());
+    }
+
+    #[test]
+    fn a_non_literal_array_element_is_unread_never_guessed() {
+        let content = r#"
+import { Controller, Post } from "./framework";
+const NAME = "/x";
+@Controller("api")
+class C {
+  @Post(["/a", NAME, ...more])
+  hook() {}
+}
+"#;
+        let reading = decorator_reading(content);
+        let paths: Vec<&str> = reading.routes.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["/api/a"]);
+        let lines: Vec<usize> = reading.unread.iter().map(|u| u.line_number).collect();
+        assert_eq!(lines, vec![6, 6]);
+        assert_eq!(reading.unread[0].decorator, "Post");
+        let text = &content
+            [reading.unread[0].span_start as usize - 1..reading.unread[0].span_end as usize - 1];
+        assert_eq!(text, "NAME");
+    }
+
+    #[test]
+    fn a_single_string_path_has_no_array_position() {
+        let content = r#"
+import { Controller, Post } from "./framework";
+@Controller("api")
+class C {
+  @Post("/a")
+  hook() {}
+}
+"#;
+        let reading = decorator_reading(content);
+        assert_eq!(reading.routes.len(), 1);
+        assert_eq!(reading.routes[0].array_index, None);
+        assert!(reading.unread.is_empty());
+    }
+
+    /// carrick#3422: a class decorator whose one argument is an object states
+    /// its prefix in `path`; the other keys are not read here.
+    #[test]
+    fn object_form_controller_states_its_path_as_the_prefix() {
+        let content = r#"
+import { Controller, Get } from './framework';
+
+@Controller({ path: 'orders', version: '2' })
+export class OrdersController {
+  @Get(':id')
+  find() { return null; }
+}
+
+@Controller({ version: '1' })
+export class RootController {
+  @Get('ping')
+  ping() { return 1; }
+}
+"#;
+        let paths: Vec<String> = decorator_routes(content)
+            .into_iter()
+            .map(|(_, path, _, _)| path)
+            .collect();
+        assert_eq!(paths, vec!["/orders/:id".to_string(), "/ping".to_string()]);
+    }
+
+    /// carrick#3422: a template literal with no substitution is a string.
+    #[test]
+    fn no_substitution_template_prefix_and_path_read_as_literals() {
+        let content = r#"
+import { Controller, Get } from './framework';
+
+@Controller(`reports`)
+export class ReportsController {
+  @Get(`daily`)
+  daily() { return 1; }
+}
+
+@Controller({ path: `layouts` })
+export class LayoutsController {
+  @Get(`:id`)
+  find() { return 1; }
+}
+"#;
+        let paths: Vec<String> = decorator_routes(content)
+            .into_iter()
+            .map(|(_, path, _, _)| path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/layouts/:id".to_string(), "/reports/daily".to_string()]
+        );
+    }
+
+    #[test]
+    fn object_form_from_another_module_states_nothing() {
+        let content = r#"
+import { Get } from './framework';
+import { Docs } from './docs';
+
+@Docs({ path: 'x', version: '9' })
+export class Documented {
+  @Get('one')
+  one() { return 1; }
+}
+"#;
+        assert!(decorator_routes(content).is_empty());
+    }
+
+    #[test]
+    fn object_form_path_that_is_not_a_literal_states_nothing() {
+        let content = r#"
+import { Controller, Get } from './framework';
+const base = 'x';
+
+@Controller({ path: base })
+export class A { @Get('a') a() { return 1; } }
+
+@Controller({ path: ['a', 'b'] })
+export class B { @Get('b') b() { return 1; } }
+
+@Controller({ path: `${base}/c` })
+export class C { @Get('c') c() { return 1; } }
+
+@Controller({ ...base })
+export class D { @Get('d') d() { return 1; } }
+
+@Controller({ [base]: 'e' })
+export class E { @Get('e') e() { return 1; } }
+"#;
+        assert!(decorator_routes(content).is_empty());
+    }
+
     /// carrick#745: the route also carries where its HANDLER declares itself
     /// and what that declaration says about a payload, because the row's own
     /// line is the method's NAME and its span is the whole member — neither of
@@ -5498,7 +6403,9 @@ export class UsersController {
   find() { return null; }
 }
 "#;
-        let routes = SwcScanner::new().decorator_routes(&PathBuf::from("controller.ts"), content);
+        let routes = SwcScanner::new()
+            .decorator_routes(&PathBuf::from("controller.ts"), content)
+            .routes;
         let stated: Vec<(&str, usize, usize, bool)> = routes
             .iter()
             .map(|route| {
@@ -6067,14 +6974,14 @@ export class PollController {
     }
 
     /// carrick#1626: a pub/sub call written across lines sits on the line of
-    /// its method (or constructor) name, not the line its receiver chain
+    /// its method name, not the line its receiver chain
     /// starts on, so a row and anything joined to it by line name the call.
     #[test]
     fn pubsub_anchor_ops_sit_on_the_method_line() {
         use crate::operation::PubsubRole;
 
         let src = r#"
-import { connect, Worker } from "fakebus";
+import { connect } from "fakebus";
 const client = connect();
 export async function start() {
   await client
@@ -6083,8 +6990,6 @@ export async function start() {
     .publish(
       "feed.refreshed",
     );
-  const worker = new
-    Worker("resize-images", async () => {});
 }
 "#;
         let scanner = SwcScanner::new();
@@ -6105,7 +7010,6 @@ export async function start() {
             vec![
                 ("feed.updated".to_string(), PubsubRole::Subscriber, 6),
                 ("feed.refreshed".to_string(), PubsubRole::Publisher, 8),
-                ("resize-images".to_string(), PubsubRole::Subscriber, 12),
             ]
         );
     }
@@ -6257,84 +7161,31 @@ export async function start(): Promise<void> {
         );
     }
 
-    /// carrick#402 shape b, on the exact corpus-3 file that flaked (BullMQ
-    /// `export const dispatchWorker = new Worker("shipments.dispatch", async
-    /// (job) => {...})`): the constructor site must surface as a candidate AND
-    /// emit a payload-less subscriber anchor, gated on `Worker` being an
-    /// import binding from a detected messaging-client package.
+    /// Old-path row N20 deleted: `new X("queue", fn)` is no subscriber
+    /// candidate and no anchor op because `X` is imported from a detected
+    /// messaging package. A construction is a site through discovery, which
+    /// reads the queue name at the construction and forces it (proved by
+    /// `request_summary::discovery::tests::
+    /// a_queue_opened_in_a_constructor_chain_is_a_site`).
     #[test]
-    fn bullmq_new_worker_is_candidate_and_anchor() {
-        use crate::operation::PubsubRole;
-        use std::fs;
-
+    fn a_queue_construction_raises_no_candidate_from_the_import_list() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/xrepo-corpus-3/fulfillment-worker/src/worker.ts");
-        let src =
-            fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
-        let scanner = SwcScanner::new();
-
-        let gated_in = scanner.scan_content(&path, &src, &[], &["bullmq".to_string()]);
-        assert!(
-            gated_in
-                .candidates
-                .iter()
-                .any(|c| c.callee_object == "Worker"),
-            "new Worker(queue, handler) must surface as a candidate, got {:?}",
-            gated_in.candidates
-        );
-        assert!(
-            gated_in.pubsub_anchor_ops.iter().any(|op| {
-                op.topic == "shipments.dispatch"
-                    && op.role == PubsubRole::Subscriber
-                    && op.handler_param.is_none()
-            }),
-            "new Worker must emit a payload-less subscriber anchor (the handler \
-             param is a Job envelope, never a payload locator), got {:?}",
-            gated_in.pubsub_anchor_ops
-        );
-
-        let gated_out = scanner.scan_content(&path, &src, &[], &[]);
-        assert!(
-            gated_out.pubsub_anchor_ops.is_empty(),
-            "empty messaging_clients must keep the worker file anchor-inert, got {:?}",
-            gated_out.pubsub_anchor_ops
-        );
-    }
-
-    /// carrick#402 shape b negative: the NewExpr gate is IMPORT-BINDING
-    /// resolution, not method shape and not any file-level import. A
-    /// `new CronJob("literal", fn)` whose binding comes from a package the
-    /// detect step did NOT flag as a messaging client must not anchor — even
-    /// when the repo has detected messaging clients, and even when the same
-    /// file also imports one.
-    #[test]
-    fn new_expr_gate_rejects_non_messaging_constructors() {
-        let src = r#"
-import { Worker } from 'bullmq';
-import { CronJob } from 'cron';
-export const job = new CronJob('0 * * * *', () => {});
-export const unused = Worker;
-"#;
-        let scanner = SwcScanner::new();
-        let result = scanner.scan_content(
-            &PathBuf::from("scheduler.ts"),
-            src,
-            &[],
-            &["bullmq".to_string()],
-        );
-        assert!(
-            result.pubsub_anchor_ops.is_empty(),
-            "new CronJob('lit', fn) must NOT anchor: cron is not a detected \
-             messaging client, got {:?}",
-            result.pubsub_anchor_ops
-        );
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
+        let result = SwcScanner::new().scan_content(&path, &src, &[], &["bullmq".to_string()]);
         assert!(
             !result
                 .candidates
                 .iter()
-                .any(|c| c.callee_object == "CronJob"),
-            "CronJob must not surface as a pub/sub candidate, got {:?}",
+                .any(|c| c.callee_object == "Worker"),
+            "a construction from a listed package is no candidate: {:?}",
             result.candidates
+        );
+        assert!(
+            result.pubsub_anchor_ops.is_empty(),
+            "a construction anchors no op: {:?}",
+            result.pubsub_anchor_ops
         );
     }
 

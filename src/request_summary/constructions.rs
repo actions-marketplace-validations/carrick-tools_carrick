@@ -62,6 +62,11 @@ pub(super) struct FieldOrigin {
     pub(super) values: Vec<ValueAt>,
     /// The parameter the field's text is, when it is one.
     pub(super) text: Option<TextOrigin>,
+    /// The constructor parameter, by position, the field is whole and
+    /// plain: a parameter property with no default, or `this.field = p`
+    /// with `p` a parameter with no default and no key taken
+    /// (carrick#1670 T3).
+    pub(super) parameter: Option<usize>,
 }
 
 /// A field whose text is a constructor parameter, or a key of one.
@@ -198,6 +203,16 @@ fn states_text(value: &Value) -> bool {
 pub(super) type ParamDefaults = Vec<(usize, Vec<String>, Vec<ValueAt>)>;
 
 impl TextOrigin {
+    /// The constructor parameter the field's text is, by position, and the
+    /// keys down to it; `None` where the field falls back to a value the
+    /// constructor writes when a construction leaves it out, which the text
+    /// reader does not read (carrick#3678 S6-2).
+    pub(super) fn plain_param(&self) -> Option<(usize, &[String])> {
+        self.fallback
+            .is_none()
+            .then_some((self.position, self.keys.as_slice()))
+    }
+
     /// What the construction `call` passes for the field: `None` when it
     /// states no text the source writes there.
     fn at(&self, call: &CallIr) -> Option<Value> {
@@ -246,6 +261,7 @@ impl Reader<'_> {
     pub(super) fn ctor_origins(
         &self,
         ctor: &Constructor,
+        class: u32,
         module: &ModuleScope,
     ) -> (HashMap<String, FieldOrigin>, ParamDefaults) {
         let module_scope = Scope::module(module);
@@ -280,6 +296,8 @@ impl Reader<'_> {
                                 keys: Vec::new(),
                                 fallback: default,
                             }),
+                            parameter: matches!(&prop.param, TsParamPropParam::Ident(_))
+                                .then_some(position),
                         },
                     );
                     pat
@@ -333,7 +351,14 @@ impl Reader<'_> {
             pats.push(pat);
         }
 
+        // `this.g` in the constructor is the class's field, as in any
+        // member (carrick#3504 S4c).
+        let table = ClassFields {
+            class,
+            ..ClassFields::default()
+        };
         let mut scope = Scope::module(module);
+        scope.fields = Some(&table);
         scope.read_params(pats.iter(), ctor, module, &HashSet::new());
         let read = self.param_values(pats.iter(), &scope);
         scope.held.extend(read.held);
@@ -348,6 +373,13 @@ impl Reader<'_> {
                     FieldOrigin {
                         values: self.value_of(value, &scope, &bound),
                         text: self.text_origin(value, &params, &stated),
+                        parameter: match crate::graphql_document_sites::unwrap_expression(value) {
+                            Expr::Ident(ident) => params
+                                .get(&ident_key(ident))
+                                .filter(|at| at.keys.is_empty() && at.default.is_none())
+                                .map(|at| at.position),
+                            _ => None,
+                        },
                     },
                 );
             }
@@ -488,6 +520,12 @@ pub(super) fn constructed(inputs: &RequestSummaryInputs) -> Constructed<'_> {
         let mut keys: Vec<&String> = file.functions.keys().collect();
         keys.sort();
         for key in keys {
+            // A construction written in a constructor body stays unplaced,
+            // so its class stays refused (carrick#3527): reading `super(…)`
+            // and a constructor's own `new` is the value resolver's.
+            if file.functions[key].constructor {
+                continue;
+            }
             walk(
                 path,
                 Some(key.as_str()),
@@ -619,7 +657,7 @@ impl RequestSummaryInputs {
                         Link::Field(field) => table
                             .get(&(scope.to_path_buf(), field.class, field.field.clone()))
                             .map(Value::pieces),
-                        Link::Named(_) => None,
+                        Link::Named(_) | Link::Through(_) => None,
                     },
                     _ => None,
                 };

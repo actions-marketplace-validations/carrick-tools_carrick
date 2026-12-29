@@ -48,7 +48,9 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::decided_sites::{Calls, HandedOn};
 use super::library_sites::{LinkedNames, TextPiece, text_pieces};
+use super::resolve::{Resolver, ValueAt, args_text, text_of};
 use super::{
     CallIr, CallWalker, FileIr, FnIr, ImportBinding, Piece, Reader, Reassigned,
     RequestSummaryInputs, Scope, Site, Value, keyed_names, member_prop, prop_name,
@@ -87,8 +89,10 @@ const STRING_METHODS: &[&str] = &[
 /// Why a chain stops before it reaches an end. A closed list: every chain
 /// that does not end at a kind of [`ChainEnd`] says which of these stopped
 /// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// It has no spelling of its own: it serialises through
+/// [`super::Stop`] (`stop.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HoleReason {
     /// The binding is assigned again, or declared more than once.
     Reassigned,
@@ -113,6 +117,13 @@ pub enum HoleReason {
     OwnFunction,
     /// A named function nothing calls, hands on or exports.
     NoCallerNotExported,
+    /// A parameter of a definition nothing calls: no caller names what it
+    /// holds (the text reader's caller mode, carrick#3504 B10-1b).
+    NameNeverBound,
+    /// A parameter of a function written inside a body (a callback, or a
+    /// lambda held in a local): what runs it fills it, and no caller index
+    /// keys it (carrick#3504 B10-1b).
+    CallbackParameter,
     /// A function written in a body that is held in a local, returned or
     /// assigned rather than handed to a call.
     DetachedUnplaced,
@@ -125,9 +136,16 @@ pub enum HoleReason {
     /// The chain reaches a function it already passed through.
     Recursion,
     /// No compiler row answers the position: the service has no rows file
-    /// (its walk failed, died or timed out), the file is not in it, or it
-    /// holds no row of the kind there (carrick#2413).
+    /// (no walk was asked), the file is not in it, or it holds no row of the
+    /// kind there (carrick#2413).
     RowsMissing,
+    /// The service holding the position was walked and its walk wrote no
+    /// rows, or none the scan could read (carrick#4247, #4344), so every
+    /// position in it is this hole (carrick#4256).
+    WalkLost,
+    /// The service's walk wrote no rows because the compiler stopped twice
+    /// on it: every position in it is this hole.
+    CompilerStopped,
     /// The file's bytes hash otherwise than the ones its rows were read
     /// from.
     RowsStale,
@@ -147,6 +165,26 @@ pub enum HoleReason {
     /// (carrick#2541). No one path is its, so a URL holding it states no
     /// row. It serialises only into guard chain ends and never into a row.
     SeveralPaths,
+    /// A parameter of a function of the run, read by a reader that does not
+    /// read through callers: its value is in the function's callers, inside
+    /// the service (carrick#3795).
+    ParameterUnread,
+}
+
+impl HoleReason {
+    /// Whether this is one of the holes `PositionIndex::lookup` returns:
+    /// no compiler row reads the position.
+    pub fn is_row_lookup(self) -> bool {
+        matches!(
+            self,
+            HoleReason::RowsMissing
+                | HoleReason::WalkLost
+                | HoleReason::CompilerStopped
+                | HoleReason::RowsStale
+                | HoleReason::NotInProgram
+                | HoleReason::CheckerThrew
+        )
+    }
 }
 
 /// Where a compared value comes from, before any access is applied to it.
@@ -213,6 +251,12 @@ pub(super) struct Subject {
     /// For a hole, the source text it stopped at (`this.client`,
     /// `parse(raw)`), when one expression is where it stopped.
     text: Option<String>,
+    /// For a hole at a binding a function declares: the binding, and how
+    /// many functions out from the one reading the subject it is declared
+    /// (carrick#3504 S7b-1). A chain with compiler rows reads every value
+    /// written to it ([`Chains::written_params`]); `None` for every other
+    /// root.
+    binding: Option<(BindingKey, u8)>,
 }
 
 impl Subject {
@@ -221,7 +265,18 @@ impl Subject {
             root,
             steps: Vec::new(),
             text: None,
+            binding: None,
         }
+    }
+
+    /// The hole `self` is, at the binding `key` the reading function
+    /// declares. A hole already at a binding (`const p = path`) stays at
+    /// that one.
+    fn at_binding(mut self, key: &BindingKey) -> Self {
+        if matches!(self.root, Root::Hole(_)) && self.binding.is_none() {
+            self.binding = Some((key.clone(), 0));
+        }
+        self
     }
 
     fn hole(reason: HoleReason) -> Self {
@@ -237,9 +292,10 @@ impl Subject {
         self
     }
 
-    /// One more access. A hole stays the hole it is.
+    /// One more access. A hole stays the hole it is; one at a binding keeps
+    /// the access for each value the binding may hold.
     fn then(mut self, step: Step) -> Self {
-        if !matches!(self.root, Root::Hole(_)) {
+        if !matches!(self.root, Root::Hole(_)) || self.binding.is_some() {
             self.steps.push(step);
         }
         self
@@ -259,6 +315,10 @@ impl Subject {
             root,
             steps: self.steps.clone(),
             text: self.text.clone(),
+            binding: self
+                .binding
+                .as_ref()
+                .map(|(key, out)| (key.clone(), out.saturating_add(1))),
         }
     }
 
@@ -346,6 +406,15 @@ pub(super) enum GuardLiteral {
         written: String,
         constant: Option<Constant>,
     },
+    /// A name, a member, or `+` / a template over them that neither reader
+    /// above states (a module `let`, text built over one), lowered where it
+    /// is written and read after the rows by the resolver's text reader
+    /// (carrick#3504 S7c).
+    Term {
+        term: ValueAt,
+        /// The source text, kept when the term does not read as one text.
+        written: String,
+    },
 }
 
 /// The import a constant a guard compares with is read through, when it
@@ -404,6 +473,29 @@ pub(super) struct GuardIr {
     pub(super) literal_at: Option<Site>,
 }
 
+/// A parameter as [`Subject::parameter`] states it: how many functions out,
+/// its position and the keys read down from it.
+pub(super) type ParamAt = (u8, usize, Vec<String>);
+
+impl GuardIr {
+    /// The parameter the guard tests and the test, where it is one the send
+    /// side decides at a caller that fills the parameter with text
+    /// (carrick#3679, the ruling R3): an equality with text, or a prefix of
+    /// text.
+    pub(super) fn parameter_test(&self) -> Option<(ParamAt, super::alternatives::WayTest)> {
+        use super::alternatives::WayTest;
+        let GuardLiteral::Text(text) = &self.literal else {
+            return None;
+        };
+        let test = match self.position {
+            GuardPosition::Equality => WayTest::Equals(text.clone()),
+            GuardPosition::StartsWith => WayTest::StartsWith(text.clone()),
+            GuardPosition::Case | GuardPosition::TableKey => return None,
+        };
+        Some((self.subject.parameter()?, test))
+    }
+}
+
 /// A call an `if`, a ternary or a `&&` tests: the branch its result guards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Tested {
@@ -426,7 +518,7 @@ pub(super) struct WrittenIn {
     pub(super) path: Vec<String>,
     /// The call is a construction (`new X(…)`), kept in
     /// [`FnIr::constructions`].
-    constructed: bool,
+    pub(super) constructed: bool,
 }
 
 impl WrittenIn {
@@ -812,14 +904,28 @@ impl Reader<'_> {
                         .subject(&first.expr, scope, bound)
                         .then(Step::New(name));
                 }
-                // `new URL(".", base)`: a relative literal names a path only
-                // the base decides, so no path is stated.
-                if args.len() > 1
+                // A literal input is read by the URL standard, as the value
+                // reader reads it (carrick#4124): a relative one on a base
+                // the source does not write whole names a path only the base
+                // decides, so no path is stated.
+                if let [_, base, ..] = args
                     && let Some(text) = literal_string(unwrap_expression(&first.expr))
-                    && !text.starts_with('/')
-                    && !text.contains("://")
                 {
-                    return Subject::hole(HoleReason::UnreadExpression);
+                    let base = literal_string(unwrap_expression(&base.expr))
+                        .map_or(Piece::Unknown, Piece::Lit);
+                    let input = Piece::Lit(text);
+                    match super::new_url::resolve_new_url(
+                        std::slice::from_ref(&input),
+                        Some(&[base]),
+                    )
+                    .as_deref()
+                    {
+                        Some([url]) if *url == input => {}
+                        Some([Piece::Lit(url)]) => {
+                            return Subject::of(Root::Literal(url.clone())).then(Step::Url);
+                        }
+                        _ => return Subject::hole(HoleReason::UnreadExpression),
+                    }
                 }
                 self.subject(&first.expr, scope, bound).then(Step::Url)
             }
@@ -1101,12 +1207,12 @@ impl Reader<'_> {
         match (pat, init) {
             (Pat::Ident(ident), None) => {
                 let key = ident_key(&ident.id);
-                let reason = if scope.reassigned.contains(&key.0) {
-                    HoleReason::Reassigned
-                } else {
-                    HoleReason::UnreadExpression
-                };
-                vec![(key, Subject::hole(reason))]
+                if scope.reassigned.contains(&key.0) {
+                    // `let path; path = req.url;`: every value written to it.
+                    let subject = Subject::hole(HoleReason::Reassigned).at_binding(&key);
+                    return vec![(key, subject)];
+                }
+                vec![(key, Subject::hole(HoleReason::UnreadExpression))]
             }
             // A function is no compared value: the name hands it on
             // ([`Reader::handed`]).
@@ -1117,12 +1223,14 @@ impl Reader<'_> {
             }
             (Pat::Ident(ident), Some(init)) => {
                 let key = ident_key(&ident.id);
+                // A hole (`OVERRIDE ?? req.url`, a `let` set again) is every
+                // value the binding may hold, read after the rows.
                 let subject = if settled(&key) {
                     self.subject(init, scope, bound)
                 } else {
                     Subject::hole(HoleReason::Reassigned)
                 };
-                vec![(key, subject)]
+                vec![(key.clone(), subject.at_binding(&key))]
             }
             (Pat::Object(object), Some(init)) => {
                 let base = self.subject(init, scope, bound);
@@ -1293,6 +1401,39 @@ fn constant_of(pieces: &[TextPiece], scope: &Scope<'_>) -> Option<Constant> {
     })
 }
 
+/// The text a regular expression literal requires its subject to start
+/// with, when the pattern is `^` and literal characters only (`/^http/`,
+/// `/^\/items\//`): such a test is a `startsWith` of that text. `None` for
+/// any other pattern, and for a flag that changes what `^` or a character
+/// matches (`i`, `m`, `s`, `v`) or where matching starts (`y`).
+fn anchored_prefix(expr: &Expr) -> Option<String> {
+    let Expr::Lit(Lit::Regex(regex)) = unwrap_expression(expr) else {
+        return None;
+    };
+    if regex
+        .flags
+        .chars()
+        .any(|flag| !matches!(flag, 'g' | 'u' | 'd'))
+    {
+        return None;
+    }
+    let mut chars = regex.exp.strip_prefix('^')?.chars();
+    let mut prefix = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                escaped if escaped.is_ascii_punctuation() => prefix.push(escaped),
+                _ => return None,
+            },
+            '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => {
+                return None;
+            }
+            other => prefix.push(other),
+        }
+    }
+    (!prefix.is_empty()).then_some(prefix)
+}
+
 /// The text of `pieces` when every piece is literal.
 fn literal_text(pieces: &[Piece]) -> Option<String> {
     pieces
@@ -1415,7 +1556,7 @@ impl CallWalker<'_, '_, '_> {
             .iter()
             .map(|arg| match unwrap_expression(&arg.expr) {
                 Expr::Arrow(_) | Expr::Fn(_) => Value::Str(vec![Piece::Unknown]),
-                expr => self.reader.eval(expr, self.scope),
+                expr => self.reader.recording(|| self.reader.eval(expr, self.scope)),
             })
             .collect();
         let construction = CallIr {
@@ -1439,14 +1580,25 @@ impl CallWalker<'_, '_, '_> {
             callee_subject: Some(self.reader.subject(&new.callee, self.scope, bound)),
             callee_text,
             callee_values: Vec::new(),
+            callee_key: None,
             arg_values: self.reader.arg_values(args, self.scope, bound),
+            arg_texts: args_text(args, &|lo| lo, self.scope.class()),
+            rest_values: self.reader.rest_values(args, self.scope, bound),
+            arg_spans: super::arg_spans(args),
             tested: None,
-            handed: self.reader.handed(args, self.scope, bound),
+            handed_names: self.reader.handed(args, self.scope, bound),
             names: self.reader.arg_names(args, self.scope),
             spread_args: Vec::new(),
             receiver_spans: super::discovery::receiver_spans(&new.callee),
             receiver_object: super::discovery::receiver_object(&new.callee),
-            instance: super::InstanceIr::default(),
+            receiver_key: super::discovery::receiver_key(&new.callee),
+            // The instance each argument holds, for a constructor parameter a
+            // field is set from (carrick#1670 T3).
+            instance: self.reader.instance_ir(None, args, self.scope),
+            constructs: true,
+            language_call: None,
+            bound: Vec::new(),
+            path_guards: Vec::new(),
         };
         self.ir.constructions.push(construction);
     }
@@ -1455,7 +1607,7 @@ impl CallWalker<'_, '_, '_> {
     /// discovery and the rows' call targets alone (carrick#2431): its
     /// callee, where it is written and the objects its member chain reads.
     /// The summaries compose none of these.
-    pub(super) fn record_optional_call(&mut self, call: &OptCall) {
+    pub(super) fn record_optional_call(&mut self, call: &OptCall, args: Vec<Value>) {
         let callee = match unwrap_expression(&call.callee) {
             Expr::Ident(ident) => ident.sym.to_string(),
             Expr::Member(member) => member_prop(member).unwrap_or_default(),
@@ -1465,10 +1617,12 @@ impl CallWalker<'_, '_, '_> {
             },
             _ => String::new(),
         };
+        let spread = call.args.iter().any(|arg| arg.spread.is_some());
+        let bound = &self.guard.bound;
         self.ir.optional_calls.push(CallIr {
             site: self.reader.site(call.span),
             callee,
-            args: Vec::new(),
+            args,
             request: None,
             waited: false,
             inert: false,
@@ -1478,26 +1632,36 @@ impl CallWalker<'_, '_, '_> {
                 _ => None,
             },
             receiver: None,
-            site_args: None,
+            site_args: (!spread).then(|| {
+                call.args
+                    .iter()
+                    .map(|arg| super::library_sites::site_arg(&arg.expr, self.scope))
+                    .collect()
+            }),
             spread_from: None,
             name_line: self.reader.line(call.callee.span()),
             jsx: false,
-            arg_subjects: Vec::new(),
-            callee_subject: None,
+            arg_subjects: self.reader.arg_subjects(&call.args, self.scope, bound),
+            callee_subject: Some(self.reader.subject(&call.callee, self.scope, bound)),
             callee_text: self.reader.text(call.callee.span()),
-            callee_values: self
-                .reader
-                .callee_values(&call.callee, self.scope, &self.guard.bound),
-            arg_values: self
-                .reader
-                .arg_values(&call.args, self.scope, &self.guard.bound),
+            callee_values: self.reader.callee_values(&call.callee, self.scope, bound),
+            callee_key: None,
+            arg_values: self.reader.arg_values(&call.args, self.scope, bound),
+            arg_texts: args_text(&call.args, &|lo| lo, self.scope.class()),
+            rest_values: self.reader.rest_values(&call.args, self.scope, bound),
+            arg_spans: super::arg_spans(&call.args),
             tested: None,
-            handed: Vec::new(),
-            names: Vec::new(),
-            spread_args: Vec::new(),
+            handed_names: self.reader.handed(&call.args, self.scope, bound),
+            names: self.reader.arg_names(&call.args, self.scope),
+            spread_args: self.reader.spread_args(&call.args, self.scope),
             receiver_spans: super::discovery::receiver_spans(&call.callee),
             receiver_object: super::discovery::receiver_object(&call.callee),
+            receiver_key: super::discovery::receiver_key(&call.callee),
             instance: self.reader.instance_ir(Some(&call.callee), &[], self.scope),
+            constructs: false,
+            language_call: None,
+            bound: Vec::new(),
+            path_guards: Vec::new(),
         });
     }
 
@@ -1505,14 +1669,34 @@ impl CallWalker<'_, '_, '_> {
     fn guard_literal(&self, expr: &Expr) -> Option<GuardLiteral> {
         match self.plain_literal(expr) {
             Some(text) => Some(GuardLiteral::Text(text)),
-            None => self.named_literal(expr),
+            None => self.named_literal(expr).or_else(|| self.term_literal(expr)),
         }
+    }
+
+    /// `expr` as a term the text reader reads after the rows (carrick#3504
+    /// S7c): a name, a member, or `+` / a template over them, where the
+    /// subject reader states no value the function was handed (its root is
+    /// a hole that is no binding the body sets).
+    fn term_literal(&self, expr: &Expr) -> Option<GuardLiteral> {
+        let shaped = match unwrap_expression(expr) {
+            Expr::Ident(_) | Expr::Member(_) | Expr::Tpl(_) => true,
+            Expr::Bin(bin) => bin.op == BinaryOp::Add,
+            _ => false,
+        };
+        let subject = self.reader.subject(expr, self.scope, &self.guard.bound);
+        if !shaped || !matches!(subject.root, Root::Hole(_)) || subject.binding.is_some() {
+            return None;
+        }
+        Some(GuardLiteral::Term {
+            term: text_of(expr, &|lo| lo),
+            written: self.reader.text(expr.span()),
+        })
     }
 
     /// Which operand of a comparison is its literal, and the other, the
     /// value compared. Text wins over a constant; of two texts, the one
     /// route path does; two of a kind compare no value.
-    fn comparison_sides<'e>(
+    pub(super) fn comparison_sides<'e>(
         &self,
         left: &'e Expr,
         right: &'e Expr,
@@ -1528,7 +1712,12 @@ impl CallWalker<'_, '_, '_> {
             (None, None) => match (self.named_literal(left), self.named_literal(right)) {
                 (Some(named), None) => Some((named, right)),
                 (None, Some(named)) => Some((named, left)),
-                _ => None,
+                (Some(_), Some(_)) => None,
+                (None, None) => match (self.term_literal(left), self.term_literal(right)) {
+                    (Some(term), None) => Some((term, right)),
+                    (None, Some(term)) => Some((term, left)),
+                    _ => None,
+                },
             },
         }
     }
@@ -1579,6 +1768,11 @@ impl CallWalker<'_, '_, '_> {
                 .is_some_and(|test| test.is_conjunct(span)),
             literal_at,
         };
+        self.reader
+            .way_tests
+            .borrow_mut()
+            .entry((guard.site.lo, guard.site.hi))
+            .or_insert_with(|| guard.clone());
         self.ir.guards.push(guard);
     }
 
@@ -1605,6 +1799,9 @@ impl CallWalker<'_, '_, '_> {
     }
 
     /// `pathname.startsWith("/items/")`.
+    ///
+    /// An anchored literal pattern is the same test (carrick#3679):
+    /// `pathname.match(/^\/items\//)` and `/^\/items\//.test(pathname)`.
     pub(super) fn read_starts_with(&mut self, call: &CallExpr) {
         let Callee::Expr(callee) = &call.callee else {
             return;
@@ -1612,23 +1809,33 @@ impl CallWalker<'_, '_, '_> {
         let Expr::Member(member) = unwrap_expression(callee) else {
             return;
         };
-        if member_prop(member).as_deref() != Some("startsWith") {
-            return;
-        }
         let Some(first) = call.args.first().filter(|arg| arg.spread.is_none()) else {
             return;
         };
-        if let Some(literal) = self.guard_literal(&first.expr) {
-            self.record_guard(
-                literal,
-                GuardPosition::StartsWith,
-                &member.obj,
-                call.span,
-                false,
-                None,
-                None,
-            );
-        }
+        let (literal, subject) = match member_prop(member).as_deref() {
+            Some("startsWith") => match self.guard_literal(&first.expr) {
+                Some(literal) => (literal, &*member.obj),
+                None => return,
+            },
+            Some("match") => match anchored_prefix(&first.expr) {
+                Some(prefix) => (GuardLiteral::Text(prefix), &*member.obj),
+                None => return,
+            },
+            Some("test") => match anchored_prefix(&member.obj) {
+                Some(prefix) => (GuardLiteral::Text(prefix), &*first.expr),
+                None => return,
+            },
+            _ => return,
+        };
+        self.record_guard(
+            literal,
+            GuardPosition::StartsWith,
+            subject,
+            call.span,
+            false,
+            None,
+            None,
+        );
     }
 
     /// `case "/health":`, compared with the discriminant. An empty case
@@ -1726,6 +1933,33 @@ impl FileIr {
                 (key.clone(), (start, definition.is_exported))
             })
             .collect();
+        // A parameter of a function the module-level code writes outside
+        // any call is its definition's, as the caller index keys the
+        // function (carrick#2793, #3504 B10-2a1).
+        let by_start = self.definitions_by_start();
+        let owned: Vec<((u32, String), String)> = self
+            .param_bindings
+            .iter()
+            .filter_map(|(at, param)| {
+                let key = by_start.get(&param.owner_start?)?;
+                Some((at.clone(), key.to_string()))
+            })
+            .collect();
+        for (at, key) in owned {
+            if let Some(param) = self.param_bindings.get_mut(&at) {
+                param.function = Some(key);
+            }
+        }
+    }
+
+    /// Each definition placed in this file ([`Self::place_definitions`]) by
+    /// where its function node starts: the key a function the module-level
+    /// code writes outside any call is read under (carrick#2793).
+    pub(super) fn definitions_by_start(&self) -> HashMap<u32, &str> {
+        self.definitions
+            .iter()
+            .filter_map(|(key, (start, _))| Some(((*start)?, key.as_str())))
+            .collect()
     }
 }
 
@@ -1978,19 +2212,26 @@ pub(super) struct Chains<'a> {
     /// What each constant a guard or a call argument names reads as, with
     /// every module's uses of it known.
     names: LinkedNames<'a>,
+    /// What a [`GuardLiteral::Term`] reads as: the resolver's text reader.
+    resolver: Resolver<'a>,
     pub(super) nodes: Vec<Node<'a>>,
     /// (file, span start, span end) of each call -> (node, call index).
     calls: HashMap<(&'a Path, u32, u32), (usize, usize)>,
     /// The same for each construction.
     constructions: HashMap<(&'a Path, u32, u32), (usize, usize)>,
-    /// Each definition's in-repo callers: (file, span start, span end).
-    callers: HashMap<(PathBuf, String), Vec<CallerSite>>,
-    /// (file, function name) -> each call that hands it on.
-    handed: HashMap<(&'a Path, String), Vec<HandedAt>>,
+    /// Each definition's callers: the one index discovery's value walk
+    /// reads, each call's edge from what the rows say it reaches (carrick#2432)
+    /// or, without rows, from the call graph.
+    callers: Calls<'a>,
+    /// (file, whether a construction, span start, span end) of a call ->
+    /// each definition it hands on by name: the argument, the keys down to
+    /// it and its key, read off [`Calls::handed_on`] (carrick#4176).
+    handed_by_call: HashMap<(&'a Path, bool, u32, u32), Vec<HandedName>>,
 }
 
-/// A call site that reaches a definition: its file, span start and end.
-type CallerSite = (PathBuf, u32, u32);
+/// A definition a call hands on by name: the argument, the keys down to it
+/// and its key.
+type HandedName = (usize, Vec<String>, String);
 
 /// One call or construction of a node, by its index in [`FnIr::calls`] or
 /// [`FnIr::constructions`].
@@ -2003,6 +2244,10 @@ enum At {
 /// A call that hands a function on: (node, the call, argument, keys down to
 /// the function inside the argument).
 type HandedAt = (usize, At, usize, Vec<String>);
+
+/// A parameter a value written to a binding reads as: how many functions out
+/// from the reading one, its position and the steps down from it.
+type WrittenParam = (u8, usize, Vec<Step>);
 
 /// Every chain the guards in `inputs` state, sorted, with each file named
 /// relative to `root`.
@@ -2031,11 +2276,16 @@ impl<'a> Chains<'a> {
             inputs,
             root,
             names: LinkedNames::link(&inputs.files, &inputs.bindings, inputs.links.as_ref()),
+            resolver: Resolver::new(inputs, &[]),
             nodes: Vec::new(),
             calls: HashMap::new(),
             constructions: HashMap::new(),
-            callers: HashMap::new(),
-            handed: HashMap::new(),
+            callers: if inputs.row_calls.is_some() {
+                Calls::through_reach(inputs)
+            } else {
+                Calls::index(inputs)
+            },
+            handed_by_call: HashMap::new(),
         };
         let mut paths: Vec<&PathBuf> = inputs.files.keys().collect();
         paths.sort();
@@ -2073,47 +2323,28 @@ impl<'a> Chains<'a> {
                     At::New(i) => (&mut chains.constructions, i),
                 };
                 map.insert((node.file, call.site.lo, call.site.hi), (index, i));
-                for (arg, path, name) in &call.handed {
-                    chains
-                        .handed
-                        .entry((node.file, name.clone()))
-                        .or_default()
-                        .push((index, at, *arg, path.clone()));
-                }
             }
         }
-        if inputs.row_calls.is_some() {
-            // With rows, each call and construction reaches what its row
-            // names (carrick#2413 slice D).
-            let mut every: Vec<(&'a Path, u32, u32)> = chains
-                .calls
-                .keys()
-                .chain(chains.constructions.keys())
-                .copied()
-                .collect();
-            every.sort();
-            every.dedup();
-            for (file, lo, hi) in every {
-                if let Some(target) = inputs.call_target(file, lo, hi) {
-                    chains
-                        .callers
-                        .entry(target)
-                        .or_default()
-                        .push((file.to_path_buf(), lo, hi));
-                }
+        let mut handed_by_call: HashMap<_, Vec<HandedName>> = HashMap::new();
+        for ((_, key), handed) in chains.callers.every_handed_on() {
+            if handed.optional {
+                continue;
             }
-        } else {
-            for (file, lo, hi, target) in inputs.sites.every_site() {
-                chains.callers.entry(target.clone()).or_default().push((
-                    file.to_path_buf(),
-                    lo,
-                    hi,
-                ));
-            }
+            let Some((_, at)) = chains.handing_call(handed) else {
+                continue;
+            };
+            let site = &handed.placed.call.site;
+            handed_by_call
+                .entry((
+                    handed.placed.file,
+                    matches!(at, At::New(_)),
+                    site.lo,
+                    site.hi,
+                ))
+                .or_default()
+                .push((handed.arg, handed.keys.clone(), key.clone()));
         }
-        for callers in chains.callers.values_mut() {
-            callers.sort();
-        }
+        chains.handed_by_call = handed_by_call;
         chains
     }
 
@@ -2162,11 +2393,10 @@ impl<'a> Chains<'a> {
     pub(super) fn is_entry(&self, node: usize) -> bool {
         let current = &self.nodes[node];
         current.exported
-            && current.key.as_ref().is_some_and(|key| {
-                self.callers
-                    .get(&(current.file.to_path_buf(), key.clone()))
-                    .is_none_or(|callers| callers.is_empty())
-            })
+            && current
+                .key
+                .as_ref()
+                .is_some_and(|key| self.callers.callers_of(current.file, key).is_empty())
             && self.handed_at(node).is_empty()
     }
 
@@ -2180,24 +2410,18 @@ impl<'a> Chains<'a> {
             .collect()
     }
 
-    /// The functions one call above `node` (carrick#2474 R4b, the census's
-    /// what-if arm alone): its in-repo callers and the functions that hand
-    /// it on.
-    pub(super) fn one_call_up(&self, node: usize) -> Vec<usize> {
+    /// The functions that call `node`'s definition, in the repository.
+    pub(super) fn calling_nodes(&self, node: usize) -> Vec<usize> {
         let current = &self.nodes[node];
         let mut up = Vec::new();
-        if let Some(key) = &current.key
-            && let Some(callers) = self.callers.get(&(current.file.to_path_buf(), key.clone()))
-        {
-            for (file, lo, hi) in callers {
-                if let Some(&(caller, _)) = self.calls.get(&(file.as_path(), *lo, *hi)) {
+        if let Some(key) = &current.key {
+            for placed in self.callers.callers_of(current.file, key) {
+                let at = (placed.file, placed.call.site.lo, placed.call.site.hi);
+                if let Some(&(caller, _)) = self.calls.get(&at) {
                     up.push(caller);
                 }
             }
         }
-        up.extend(self.handed_at(node).into_iter().map(|(caller, ..)| caller));
-        up.sort();
-        up.dedup();
         up
     }
 
@@ -2232,6 +2456,19 @@ impl<'a> Chains<'a> {
                 }
                 None => (written.clone(), GuardShape::Unresolved, constant.clone()),
             },
+            // Exactly one text is the literal; several, or a hole, keep the
+            // term as written (carrick#3504 S7c).
+            GuardLiteral::Term { term, written } => {
+                // Why the term is no one text is the dispatch record's gap
+                // (carrick#3688 R10): the case stays unknown on the edge.
+                match self.resolver.text_of_value(self.nodes[node].file, term) {
+                    Ok(text) => {
+                        let shape = shape_of(&text);
+                        (text, shape, None)
+                    }
+                    Err(_) => (written.clone(), GuardShape::Unresolved, None),
+                }
+            }
         }
     }
 
@@ -2261,10 +2498,22 @@ impl<'a> Chains<'a> {
     fn handed_at(&self, node: usize) -> Vec<HandedAt> {
         let current = &self.nodes[node];
         let mut handed: Vec<HandedAt> = Vec::new();
-        if let Some(key) = &current.key
-            && let Some(calls) = self.handed.get(&(current.file, key.clone()))
-        {
-            handed.extend(calls.iter().cloned());
+        if let Some(key) = &current.key {
+            handed.extend(
+                self.callers
+                    .handed_on(current.file, key)
+                    .iter()
+                    .filter(|handed| !handed.optional)
+                    .filter_map(|handed| {
+                        let (node, at) = self.handing_call(handed)?;
+                        Some((node, at, handed.arg, handed.keys.clone()))
+                    }),
+            );
+            // In node order, each node's calls before its constructions.
+            handed.sort_by_key(|(node, at, _, _)| match at {
+                At::Call(index) => (*node, 0, *index),
+                At::New(index) => (*node, 1, *index),
+            });
         }
         if let Some(written_in) = &current.ir.written_in {
             let (map, at): (_, fn(usize) -> At) = if written_in.constructed {
@@ -2278,6 +2527,18 @@ impl<'a> Chains<'a> {
             }
         }
         handed
+    }
+
+    /// The node and the call or construction `handed` is placed at.
+    fn handing_call(&self, handed: &HandedOn<'a>) -> Option<(usize, At)> {
+        let site = &handed.placed.call.site;
+        let at = (handed.placed.file, site.lo, site.hi);
+        if let Some(&(node, index)) = self.calls.get(&at) {
+            return Some((node, At::Call(index)));
+        }
+        self.constructions
+            .get(&at)
+            .map(|&(node, index)| (node, At::New(index)))
     }
 
     /// The call or construction `at` of `node`.
@@ -2446,10 +2707,173 @@ impl<'a> Chains<'a> {
         }
     }
 
+    /// For a hole at a binding (`let path; path = req.url;`, `const path =
+    /// OVERRIDE ?? req.url`), the parameters every value written to it reads
+    /// as (how many functions out from `node`, position, steps down from
+    /// it), and whether a name or member read is among the values too
+    /// (carrick#3504 S7b-1). The values are the declaring body's: its
+    /// initialiser ([`super::resolve::LocalBinding::init`]) and each write
+    /// the module's write census places ([`super::resolve::PlacedWrites`]),
+    /// lowered where it is written ([`super::resolve::BindingWrite::values`]).
+    /// A value may be read through a construction or a no-argument method
+    /// call the language library declares (`new URL(req.url, base)`,
+    /// `req.url.toLowerCase()`; S7b-2, [`Self::written_steps`]). `None`, and
+    /// the hole stays, where the compiler's rows are not read, the census
+    /// cannot place a write, a write is in another body, a value is made from
+    /// another in any other way (a call result, a `new` of the service's
+    /// own: it may be a transform of one), or no value is a parameter.
+    fn written_params(&self, node: usize, subject: &Subject) -> Option<(Vec<WrittenParam>, bool)> {
+        let (key, out) = subject.binding.as_ref()?;
+        if self.inputs.row_calls.is_none() || !matches!(subject.root, Root::Hole(_)) {
+            return None;
+        }
+        let mut declaring = node;
+        for _ in 0..*out {
+            declaring = self.nodes[declaring].parent?;
+        }
+        let body = self.nodes[declaring].ir;
+        let file = self.nodes[declaring].file;
+        let local = body.local_bindings.iter().find(|local| local.key == *key)?;
+        let writes = self.inputs.files.get(file)?.placed_writes.of(key)?;
+        let mut values: Vec<&ValueAt> = local.init.iter().collect();
+        for at in writes {
+            let write = body.binding_writes.iter().find(|write| write.at == *at)?;
+            values.extend(&write.values);
+        }
+        let mut params = Vec::new();
+        let mut unread = false;
+        for value in values {
+            for (depth, index, steps) in self.written_steps(file, value, false, &mut unread)? {
+                let param = (depth.saturating_add(*out), index, steps);
+                if !params.contains(&param) {
+                    params.push(param);
+                }
+            }
+        }
+        (!params.is_empty()).then_some((params, unread))
+    }
+
+    /// The parameters one value written to a binding reads as, each with the
+    /// steps down from it ([`Self::written_params`]). A name or member read
+    /// sets `unread` (the hole is followed too); so does any other value
+    /// beside a parameter inside a construction's argument or a method's
+    /// object (`new URL(req.url ?? "/", base)`), where it is `nested`.
+    /// `new X(a, …)` reads as `a` then [`Step::Url`] / [`Step::New`], and
+    /// `object.m()` as `object` then [`Step::Call`], only where the
+    /// compiler's row there names the language library's declaration of `X`
+    /// or `m`, the rule a `call` / `apply` is decided by
+    /// ([`super::RequestSummaryInputs::linked`]): a class or a method of the
+    /// service's own stays a value made from another. `None` where the
+    /// value is read no other way.
+    fn written_steps(
+        &self,
+        file: &Path,
+        value: &ValueAt,
+        nested: bool,
+        unread: &mut bool,
+    ) -> Option<Vec<WrittenParam>> {
+        let through = |inner: &[ValueAt], step: Step, unread: &mut bool| {
+            let mut out = Vec::new();
+            for value in inner {
+                for (depth, index, mut steps) in self.written_steps(file, value, true, unread)? {
+                    steps.push(step.clone());
+                    out.push((depth, index, steps));
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        };
+        match value {
+            ValueAt::Param { depth, index, keys } => Some(vec![(
+                *depth,
+                *index,
+                keys.iter().cloned().map(Step::Key).collect(),
+            )]),
+            ValueAt::Read { .. } => {
+                *unread = true;
+                Some(Vec::new())
+            }
+            ValueAt::Unread if nested => {
+                *unread = true;
+                Some(Vec::new())
+            }
+            ValueAt::Constructed {
+                lo,
+                hi,
+                name,
+                first,
+            } if self.language_declares(file, (*lo, *hi), name) => {
+                let step = if name == "URL" {
+                    Step::Url
+                } else {
+                    Step::New(name.clone())
+                };
+                through(first, step, unread)
+            }
+            ValueAt::Returned {
+                lo,
+                hi,
+                member: Some(call),
+                ..
+            } if call.args == 0 => {
+                let method = STRING_METHODS
+                    .iter()
+                    .find(|method| self.language_declares(file, (*lo, *hi), method))?;
+                through(&call.object, Step::Call((*method).to_string()), unread)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the compiler's row at the call or construction spanning
+    /// `lo..hi` (discovery numbering) of `file` names `name` as the language
+    /// library declares it.
+    fn language_declares(&self, file: &Path, (lo, hi): (u32, u32), name: &str) -> bool {
+        let (Some(ir), Some(positions)) = (self.inputs.files.get(file), &self.inputs.positions)
+        else {
+            return false;
+        };
+        positions
+            .lookup(
+                file,
+                ir.swc_start(lo),
+                ir.swc_start(hi),
+                crate::position_rows::Kind::Call,
+            )
+            .is_ok_and(|row| {
+                row.symbol() == Some(name)
+                    && row
+                        .decl_file()
+                        .is_some_and(|declared| declared.starts_with("lib:"))
+            })
+    }
+
     fn follow(&self, node: usize, mut trace: Trace, ends: &mut Ends) {
         trace.facts.stopped = Some(node);
         if ends.full() {
             ends.cap(self.hole(HoleReason::FanOutCap, node), trace);
+            return;
+        }
+        if let Some((params, unread)) = self.written_params(node, &trace.subject) {
+            // A binding the body sets: each value it may hold that reads as
+            // a parameter is followed as one (carrick#3504 S7b-1); a name
+            // beside them keeps the hole too.
+            let mut held = trace;
+            held.subject.binding = None;
+            if unread {
+                self.follow(node, held.clone(), ends);
+            }
+            let own = std::mem::take(&mut held.subject.steps);
+            held.subject.text = None;
+            for (depth, index, steps) in params {
+                let mut next = held.clone();
+                next.subject.root = if depth == 0 {
+                    Root::Param(index, String::new())
+                } else {
+                    Root::Outer(depth, index, String::new())
+                };
+                next.subject.steps = steps.into_iter().chain(own.clone()).collect();
+                self.follow(node, next, ends);
+            }
             return;
         }
         let steps = trace.subject.rendered_steps();
@@ -2516,12 +2940,20 @@ impl<'a> Chains<'a> {
         }
         trace.passed.push(node);
         let current = &self.nodes[node];
-        let callers = current
+        // Sorted by file and span: the order the chains' fan-out cap counts in.
+        let mut callers: Vec<(&Path, u32, u32)> = current
             .key
             .as_ref()
-            .and_then(|key| self.callers.get(&(current.file.to_path_buf(), key.clone())))
-            .filter(|callers| !callers.is_empty());
-        if let Some(callers) = callers {
+            .map(|key| {
+                self.callers
+                    .callers_of(current.file, key)
+                    .iter()
+                    .map(|placed| (placed.file, placed.call.site.lo, placed.call.site.hi))
+                    .collect()
+            })
+            .unwrap_or_default();
+        callers.sort();
+        if !callers.is_empty() {
             for (file, lo, hi) in callers {
                 if ends.full() {
                     ends.cap(self.hole(HoleReason::FanOutCap, node), trace.clone());
@@ -2537,8 +2969,7 @@ impl<'a> Chains<'a> {
                     ends.push(trace.clone(), end);
                     continue;
                 }
-                let Some(&(caller, call_index)) = self.calls.get(&(file.as_path(), *lo, *hi))
-                else {
+                let Some(&(caller, call_index)) = self.calls.get(&(file, lo, hi)) else {
                     let end = self.hole(HoleReason::CallerArgMissing, node);
                     ends.push(trace.clone(), end);
                     continue;
@@ -2909,11 +3340,17 @@ impl<'a> Chains<'a> {
                 path: path.clone(),
                 name: None,
             })
-            .chain(call.handed.iter().map(|(arg, path, name)| CallFunction {
-                arg: *arg,
-                path: path.clone(),
-                name: Some(name.clone()),
-            }))
+            .chain(
+                self.handed_by_call
+                    .get(&(file, constructed, call.site.lo, call.site.hi))
+                    .into_iter()
+                    .flatten()
+                    .map(|(arg, path, name)| CallFunction {
+                        arg: *arg,
+                        path: path.clone(),
+                        name: Some(name.clone()),
+                    }),
+            )
             .collect();
         functions.sort();
         functions.dedup();
@@ -3361,6 +3798,10 @@ mod tests {
 
     /// A route registered under an imported constant with spread handlers
     /// states the constant's text and reads the arguments before the spread.
+    /// The call is a library site of the package's `Router` instance: a call
+    /// with a spread argument is one, its later positions unread
+    /// (`library_sites::Reader::library_site`; only a `new` with a spread is
+    /// none).
     #[test]
     fn a_route_registered_under_an_imported_constant_states_its_text() {
         assert_named_calls("receive-guards/constant-routes", "constant-routes");
@@ -3772,6 +4213,28 @@ export function fixed(href: string): boolean {
         assert_eq!(
             end_of(&chains, "/fixed"),
             &serde_json::json!({ "kind": "literal", "text": "/fixed", "steps": ["URL", "pathname"] })
+        );
+    }
+
+    /// carrick#4124: a relative literal on a literal base names the URL the
+    /// two resolve to by the URL standard, the base's last segment replaced.
+    #[test]
+    fn a_relative_url_literal_on_a_literal_base_states_the_resolved_url() {
+        let chains = chains_in(&[(
+            "src/base.ts",
+            r#"export function under(): boolean {
+  const pathname = new URL("things", "https://api.example.test/v2/list").pathname;
+  return pathname === "/v2/things";
+}
+"#,
+        )]);
+        assert_eq!(
+            end_of(&chains, "/v2/things"),
+            &serde_json::json!({
+                "kind": "literal",
+                "text": "https://api.example.test/v2/things",
+                "steps": ["URL", "pathname"]
+            })
         );
     }
 

@@ -109,6 +109,14 @@ pub struct SiteRow {
     /// of them decides only where every other is known to request nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callbacks: Vec<CallbackCalls>,
+    /// The row is a fact site row the fold mirrored as a call through (its
+    /// decided call reaches the labelled call through a function), not the
+    /// model's: [`settle`] decides it with the same walk and [`apply`]
+    /// re-keys it to the request it reaches (carrick#4078). Read only in the
+    /// run that analyses the service, so never stored: a carried service's
+    /// blob already holds what it decided.
+    #[serde(skip)]
+    pub fact: bool,
 }
 
 /// The calls written in one of a site's function-valued arguments.
@@ -141,12 +149,40 @@ pub struct CallThroughSites {
     /// that analyses the service, so never stored: a carried service's blob
     /// already holds the rows they stated.
     pub leaves: Vec<LeafCall>,
+    /// Every path segment the strings and templates inside each of the
+    /// service's definitions write, lowercased ([`WrittenSegments`]): what
+    /// [`settle`] reads to say a helper writes a route (carrick#1794,
+    /// carrick#1801). Read only in the run that analyses the service, so never
+    /// stored: it decides only for a row whose helper is in the row's own
+    /// service, and a carried service's blob already holds what it decided.
+    pub written: HashMap<DefinitionSite, HashSet<String>>,
+    /// The rows (repository-relative file and line) whose call is a direct
+    /// call of a binding (`loadStats(id)`), not a member called on a value
+    /// (`api.load(id)`, where the value can be any object of its type).
+    /// [`settle`] reads a helper's route only for these. Read only in the
+    /// run that analyses the service, so never stored, like
+    /// [`Self::written`].
+    pub direct: HashSet<(String, u32)>,
+    /// The fact through-rows read off no call: their file was not walked, no
+    /// one call places them, or their call writes a request of its own. They
+    /// stay as the fact stated them, and [`settle`] counts them as left.
+    /// Never stored, like [`Self::written`].
+    pub facts_unread: usize,
+    /// The model's rows the site fold took off a call above a decided site
+    /// (carrick#2614), as `(file, line)`, one per row: where a leaf row is
+    /// stated at that line, the model's reading there is settled, as a
+    /// corrected row's is (carrick#4113). Never stored, like
+    /// [`Self::written`].
+    pub folded: Vec<(String, u32)>,
 }
 
 impl CallThroughSites {
-    /// Whether there is nothing to store. The leaf calls are never stored.
+    /// Whether there is nothing to store. The leaf calls and the fact
+    /// through-rows are never stored.
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.return_shapes.is_empty() && self.side_calls.is_empty()
+        self.rows.iter().all(|row| row.fact)
+            && self.return_shapes.is_empty()
+            && self.side_calls.is_empty()
     }
 }
 
@@ -179,6 +215,10 @@ pub struct LeafCall {
     pub file: String,
     pub line: u32,
     pub last_line: u32,
+    /// The call's span in SWC's numbering: where its type is asked
+    /// ([`Self::anchor`], carrick#4113).
+    pub span_start: u32,
+    pub span_end: u32,
     /// The lines the calls written around this one open on (`useQuery(` in
     /// `useQuery({ queryFn: () => client.getRun(id) })`): where a row of that
     /// outer call sits.
@@ -187,6 +227,72 @@ pub struct LeafCall {
     pub client: String,
     /// The function the call reaches.
     pub callee: LeafCallee,
+}
+
+/// The method word of the key a leaf call's consumer entry is asked under
+/// before [`settle`] knows which operation, if any, its row states
+/// ([`LeafCall::provisional_key`]).
+const LEAF_METHOD: &str = "LEAF";
+
+impl LeafCall {
+    /// The key the leaf call's response entry is written and asked under
+    /// before type capture (carrick#4113): no route, and one per call, so
+    /// two calls on one line keep an alias each. [`settle`] re-keys it to the
+    /// operation the leaf row states, or drops it.
+    pub fn provisional_key(&self) -> OperationKey {
+        OperationKey::http(
+            LEAF_METHOD,
+            format!("leaf:{}-{}", self.span_start, self.span_end),
+        )
+    }
+
+    /// The call, where the compiler is asked what it returns.
+    pub fn anchor(&self) -> crate::request_summary::site_record::AnchorAt {
+        crate::request_summary::site_record::AnchorAt {
+            file: self.file.clone(),
+            line: self.line,
+            span_start: self.span_start,
+            span_end: self.span_end,
+        }
+    }
+}
+
+impl CallThroughSites {
+    /// The leaf calls whose type is asked before capture (carrick#4113): a
+    /// call into another service's function, or into one of the service's
+    /// own whose return is one call's value read one way, on a line where
+    /// the fold took a model row ([`Self::folded`]). Only there did the fold
+    /// drop a model type the leaf row would otherwise lose; at any other line
+    /// the row never had one, and a row stated there never carries it
+    /// ([`ReachGraph::hands_back_body`] reads the callee's return shape
+    /// first), so nothing is asked.
+    pub fn typed_leaves(&self) -> impl Iterator<Item = &LeafCall> {
+        self.leaves.iter().filter(|leaf| {
+            self.folded
+                .iter()
+                .any(|(file, line)| *file == leaf.file && *line == leaf.line)
+                && match &leaf.callee {
+                    LeafCallee::Own(callee) => self.return_shapes.contains_key(callee),
+                    LeafCallee::Sibling { .. } => true,
+                }
+        })
+    }
+
+    /// [`Self::typed_leaves`], each ask and each line the fold took a model
+    /// row at logged at debug: what the scan asked, read from its run log.
+    pub fn asked_leaves(&self) -> Vec<&LeafCall> {
+        for (file, line) in &self.folded {
+            debug!("Call-through fold took a model row at {file}:{line}");
+        }
+        let asked: Vec<&LeafCall> = self.typed_leaves().collect();
+        for leaf in &asked {
+            debug!(
+                "Call-through leaf type asked at {}:{}",
+                leaf.file, leaf.line
+            );
+        }
+        asked
+    }
 }
 
 /// The function a [`LeafCall`] reaches.
@@ -260,7 +366,7 @@ impl StoredCallThrough {
             (&a.file, a.line, &a.definition).cmp(&(&b.file, b.line, &b.definition))
         });
         Some(Self {
-            rows: sites.rows.clone(),
+            rows: sites.rows.iter().filter(|row| !row.fact).cloned().collect(),
             return_shapes,
             side_calls,
         })
@@ -269,6 +375,10 @@ impl StoredCallThrough {
     pub fn sites(&self) -> CallThroughSites {
         CallThroughSites {
             leaves: Vec::new(),
+            written: HashMap::new(),
+            direct: HashSet::new(),
+            facts_unread: 0,
+            folded: Vec::new(),
             rows: self.rows.clone(),
             return_shapes: self
                 .return_shapes
@@ -325,31 +435,67 @@ pub enum Outer {
 /// inside it states a verb ([`call_request_verb`]), and no deterministic row
 /// sits inside it. A row whose call cannot be placed is not read either.
 ///
+/// The fact site rows the fold mirrors as a call through
+/// ([`crate::site_rows::SiteRow::through`]) are read the same way, beside the
+/// model's (carrick#4078): the fold writes each with the key the caller's
+/// service spells and no request linked, so this pass is what links it.
+///
 /// `file_results` is the service's joined rows, keyed absolute or relative to
-/// `repo_path`. `definitions` are the service's own: what each returns is read
-/// off its file ([`BodyShape`]).
+/// `repo_path`. `site_rows` are the service's site rows. `definitions` are
+/// the service's own: what each returns is read off its file ([`BodyShape`]).
 pub fn read_sites(
     file_results: &HashMap<String, FileAnalysisResult>,
+    site_rows: &[crate::site_rows::SiteRow],
     inputs: &RequestSummaryInputs,
     repo_path: &str,
     definitions: &HashMap<String, crate::visitor::FunctionDefinition>,
+    through_folded: &[(String, u32, OperationKey)],
 ) -> CallThroughSites {
     let root = repo_path.trim_end_matches('/');
-    let (side_calls, return_shapes) = read_function_facts(file_results, inputs, root, definitions);
+    let (side_calls, return_shapes, written) =
+        read_function_facts(file_results, inputs, root, definitions);
     let lines = definition_lines(definitions, root);
     let leaves = read_leaves(inputs, root, &lines);
-    let mut keys: Vec<&String> = file_results
+    let folded: Vec<(String, u32)> = through_folded
+        .iter()
+        .map(|(file, line, _)| (file.clone(), *line))
+        .collect();
+    let mut through: BTreeMap<&str, Vec<&crate::site_rows::SiteRow>> = BTreeMap::new();
+    for row in site_rows.iter().filter(|row| row.is_fact_through_call()) {
+        through.entry(row.file.as_str()).or_default().push(row);
+    }
+    if !through.is_empty() {
+        debug!(
+            "Call-through fact rows read: {} in {} file(s)",
+            through.values().map(Vec::len).sum::<usize>(),
+            through.len()
+        );
+    }
+    // Each file to read, repository-relative, with its joined rows where it
+    // has any.
+    let mut keys: BTreeMap<String, Option<&FileAnalysisResult>> = file_results
         .iter()
         .filter(|(_, result)| result.data_calls.iter().any(is_model_row))
-        .map(|(key, _)| key)
+        .map(|(key, result)| (crate::engine::repo_relative(key, root), Some(result)))
         .collect();
-    keys.sort();
+    for file in through.keys() {
+        keys.entry(file.to_string()).or_insert_with(|| {
+            file_results
+                .iter()
+                .find(|(key, _)| crate::engine::repo_relative(key, root) == *file)
+                .map(|(_, result)| result)
+        });
+    }
     if keys.is_empty() {
         return CallThroughSites {
             rows: Vec::new(),
             return_shapes,
             side_calls,
             leaves,
+            written,
+            direct: HashSet::new(),
+            facts_unread: 0,
+            folded,
         };
     }
 
@@ -357,12 +503,10 @@ pub fn read_sites(
     // not always the spelling a row's key joins to.
     let mut walked: Option<HashMap<PathBuf, &PathBuf>> = None;
     let mut rows = Vec::new();
-    for key in keys {
-        let absolute = if Path::new(key).is_absolute() {
-            PathBuf::from(key)
-        } else {
-            Path::new(root).join(key)
-        };
+    let mut direct = HashSet::new();
+    let mut facts_unread = 0;
+    for (relative, result) in keys {
+        let absolute = Path::new(root).join(&relative);
         let discovered = match inputs.files.get_key_value(&absolute) {
             Some((path, _)) => Some(path),
             None => {
@@ -379,10 +523,16 @@ pub fn read_sites(
                     .and_then(|canonical| table.get(&canonical).copied())
             }
         };
-        let Some(discovered) = discovered else {
-            continue;
-        };
-        let Some(ir) = inputs.files.get(discovered) else {
+        let Some((discovered, ir)) =
+            discovered.and_then(|discovered| Some((discovered, inputs.files.get(discovered)?)))
+        else {
+            if let Some(facts) = through.get(relative.as_str()) {
+                debug!(
+                    "  - {relative}: {} fact through-row(s) in a file discovery did not walk",
+                    facts.len()
+                );
+                facts_unread += facts.len();
+            }
             continue;
         };
         // Span start and end, in the units a row's span carries -> the
@@ -431,22 +581,43 @@ pub fn read_sites(
                 resolved.insert(span, definition);
             }
         }
-        let relative = crate::engine::repo_relative(key, root);
-        rows.extend(read_file_sites(
+        let mut wanted: Vec<Wanted> = result
+            .into_iter()
+            .flat_map(|result| &result.data_calls)
+            .filter(|call| is_model_row(call))
+            .filter_map(Wanted::model)
+            .collect();
+        wanted.extend(
+            through
+                .get(relative.as_str())
+                .into_iter()
+                .flatten()
+                .filter_map(|row| Wanted::fact(row)),
+        );
+        let (read, lines) = read_file_sites(
             &absolute,
             &relative,
-            &file_results[key],
+            result,
+            &wanted,
             &Resolution {
                 resolved: &resolved,
                 outside: &outside,
             },
-        ));
+        );
+        facts_unread += wanted.iter().filter(|row| row.fact).count()
+            - read.iter().filter(|row| row.fact).count();
+        rows.extend(read);
+        direct.extend(lines.into_iter().map(|line| (relative.clone(), line)));
     }
     CallThroughSites {
         rows,
         return_shapes,
         side_calls,
         leaves,
+        written,
+        direct,
+        facts_unread,
+        folded,
     }
 }
 
@@ -549,6 +720,8 @@ fn read_leaves(
                 file: file.clone(),
                 line: call.line,
                 last_line,
+                span_start: call.span_start,
+                span_end: call.span_end,
                 enclosing_lines,
                 client: name.rsplit('.').next().unwrap_or(name).to_string(),
                 callee,
@@ -561,9 +734,12 @@ fn read_leaves(
 }
 
 /// Every resolved call of the service whose value is not handed back by the
-/// function it is written in ([`SideCall`]), and what each of the service's
-/// definitions returns ([`BodyShape`]). Each file is parsed once; a file with
-/// no resolved call (a generated client) is read for its definitions alone.
+/// function it is written in ([`SideCall`]), what each of the service's
+/// definitions returns ([`BodyShape`]), and the path segments each one's
+/// strings and templates write ([`CallThroughSites::written`]). Each file is
+/// parsed once; a file with no resolved call (a generated client) is read for
+/// its definitions alone.
+#[allow(clippy::type_complexity)]
 fn read_function_facts(
     file_results: &HashMap<String, FileAnalysisResult>,
     inputs: &RequestSummaryInputs,
@@ -572,7 +748,26 @@ fn read_function_facts(
 ) -> (
     HashMap<SideKey, SideCall>,
     HashMap<DefinitionSite, BodyShape>,
+    HashMap<DefinitionSite, HashSet<String>>,
 ) {
+    // Each definition's first and last line, by its file.
+    let mut extents: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    for definition in definitions
+        .values()
+        .filter(|definition| definition.name != crate::visitor::MODULE_SCOPE_KEY)
+    {
+        extents
+            .entry(crate::engine::repo_relative(
+                &definition.file_path.to_string_lossy(),
+                root,
+            ))
+            .or_default()
+            .push((
+                definition.line_number,
+                definition.end_line.max(definition.line_number),
+            ));
+    }
+    let mut written: HashMap<DefinitionSite, HashSet<String>> = HashMap::new();
     let defined: HashSet<DefinitionSite> = definitions
         .values()
         .filter(|definition| definition.name != crate::visitor::MODULE_SCOPE_KEY)
@@ -624,6 +819,30 @@ fn read_function_facts(
             continue;
         };
         let positions = Positions { cm: &cm };
+        if let Some(extents) = extents.get(&relative) {
+            let mut segments = WrittenSegments {
+                positions: &positions,
+                at: Vec::new(),
+            };
+            module.visit_with(&mut segments);
+            for &(first, last) in extents {
+                let inside: HashSet<String> = segments
+                    .at
+                    .iter()
+                    .filter(|(line, _)| first <= *line && *line <= last)
+                    .map(|(_, segment)| segment.clone())
+                    .collect();
+                if !inside.is_empty() {
+                    written
+                        .entry(DefinitionSite {
+                            file: relative.clone(),
+                            line: first,
+                        })
+                        .or_default()
+                        .extend(inside);
+                }
+            }
+        }
         // The function node that opens a definition's line is the definition
         // (every kind takes its line from its node); where two open on one
         // line, the outer one.
@@ -693,7 +912,70 @@ fn read_function_facts(
             side_calls.insert((relative.clone(), extent.line, target.clone()), side);
         }
     }
-    (side_calls, return_shapes)
+    (side_calls, return_shapes, written)
+}
+
+/// Every path segment the strings and templates of a module write, lowercased,
+/// with the line each is written on: `/v1/shelves/stats?shelf=` writes `v1`,
+/// `shelves`, `stats` and `shelf`. A template's interpolations write nothing.
+struct WrittenSegments<'a> {
+    positions: &'a Positions<'a>,
+    at: Vec<(u32, String)>,
+}
+
+impl WrittenSegments<'_> {
+    fn add(&mut self, span: Span, text: &str) {
+        let line = self.positions.extent(span).line;
+        self.at.extend(
+            text.split(|c: char| matches!(c, '/' | '?' | '#' | '&' | '=') || c.is_whitespace())
+                .filter(|segment| !segment.is_empty())
+                .map(|segment| (line, segment.to_ascii_lowercase())),
+        );
+    }
+}
+
+impl Visit for WrittenSegments<'_> {
+    fn visit_str(&mut self, node: &Str) {
+        self.add(node.span, &node.value.to_string_lossy());
+    }
+
+    fn visit_tpl(&mut self, node: &Tpl) {
+        for quasi in &node.quasis {
+            match &quasi.cooked {
+                Some(cooked) => self.add(quasi.span, &cooked.to_string_lossy()),
+                None => self.add(quasi.span, &quasi.raw),
+            }
+        }
+        node.visit_children_with(self);
+    }
+}
+
+/// The last segment of a consumer path that carries literal text, lowercased,
+/// with any query dropped: the segment a helper that requests the path writes.
+/// `None` for a path with no literal segment.
+fn last_literal_segment(path: &str) -> Option<String> {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    path.split('/')
+        .rev()
+        .map(str::trim)
+        .find(|segment| {
+            !segment.is_empty()
+                && !carrick_match::is_param_segment(segment)
+                && !matches!(*segment, "*" | "**" | "(.*)")
+                && !segment.contains("${")
+        })
+        .map(str::to_ascii_lowercase)
+}
+
+/// Whether a path's last segment, past any query, is not literal text: a
+/// parameter, a wildcard or a template hole (`/v1/files/${name}`). A caller
+/// of a helper whose request ends so can fill that segment with its argument.
+fn ends_in_hole(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    path.split('/')
+        .map(str::trim)
+        .rfind(|segment| !segment.is_empty())
+        .is_some_and(|segment| last_literal_segment(segment).is_none())
 }
 
 /// A row this pass may settle: the model's own reading, with nothing linking
@@ -744,16 +1026,58 @@ impl Resolution<'_> {
     }
 }
 
+/// A row [`read_file_sites`] reads: the model's or a fact through-row's.
+struct Wanted {
+    /// The method the row is indexed under.
+    method: String,
+    /// The target the row states.
+    target: String,
+    line: u32,
+    span_start: Option<u32>,
+    span_end: Option<u32>,
+    fact: bool,
+}
+
+impl Wanted {
+    fn model(call: &DataCallResult) -> Option<Self> {
+        Some(Self {
+            method: FileOrchestrator::normalize_consumer_method(call.method.as_deref())?,
+            target: call.target.clone(),
+            line: u32::try_from(call.line_number).ok()?,
+            span_start: call.call_expression_span_start,
+            span_end: call.call_expression_span_end,
+            fact: false,
+        })
+    }
+
+    /// A fact through-row, keyed as the fold writes its graph row.
+    fn fact(row: &crate::site_rows::SiteRow) -> Option<Self> {
+        let (method, path) = row.key.as_http()?;
+        Some(Self {
+            method: method.to_string(),
+            target: path.to_string(),
+            line: row.line,
+            span_start: Some(row.lead.span_start),
+            span_end: Some(row.lead.span_end),
+            fact: true,
+        })
+    }
+}
+
 fn read_file_sites(
     absolute: &Path,
     relative: &str,
-    result: &FileAnalysisResult,
+    result: Option<&FileAnalysisResult>,
+    wanted: &[Wanted],
     resolution: &Resolution<'_>,
-) -> Vec<SiteRow> {
+) -> (Vec<SiteRow>, Vec<u32>) {
+    if wanted.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let cm: Lrc<SourceMap> = Default::default();
     let handler = Handler::with_tty_emitter(ColorConfig::Never, false, false, Some(cm.clone()));
     let Some(module) = parse_file(absolute, &cm, &handler) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let positions = Positions { cm: &cm };
 
@@ -764,16 +1088,33 @@ fn read_file_sites(
     };
     module.visit_with(&mut every);
 
-    // The call each row was recorded at.
-    let placed: Vec<(&DataCallResult, CallExtent)> = result
-        .data_calls
+    // The call each row was recorded at. A fact row's span is its decided
+    // call's; where no call of this parse sits at it, its line places it.
+    let placed: Vec<(&Wanted, CallExtent)> = wanted
         .iter()
-        .filter(|call| is_model_row(call))
-        .filter_map(|call| Some((call, place(&every.calls, call)?)))
+        .filter_map(|row| {
+            let at = place(&every.calls, row.span_start, row.span_end, row.line);
+            let at = match at {
+                None if row.fact => place(&every.calls, None, None, row.line),
+                at => at,
+            };
+            if at.is_none() && row.fact {
+                debug!(
+                    "  - {relative}:{} {} {}: a fact through-row no one call of its line places",
+                    row.line, row.method, row.target
+                );
+            }
+            Some((row, at?))
+        })
         .collect();
     if placed.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
+    let mut direct_calls = DirectCalls {
+        positions: &positions,
+        spans: HashSet::new(),
+    };
+    module.visit_with(&mut direct_calls);
 
     let mut reader = SiteReader {
         positions: &positions,
@@ -783,20 +1124,29 @@ fn read_file_sites(
     module.visit_with(&mut reader);
 
     let mut rows = Vec::new();
+    let mut direct = Vec::new();
     for (call, extent) in placed {
         let Some(site) = reader.read.get(&extent.span()) else {
             continue;
         };
-        if site.writes_a_request || holds_a_deterministic_row(result, &extent) {
+        if site.writes_a_request {
+            if call.fact {
+                debug!(
+                    "  - {relative}:{} {} {}: a fact through-row whose call writes a request of its own",
+                    call.line, call.method, call.target
+                );
+            }
             continue;
         }
-        let Some(method) = FileOrchestrator::normalize_consumer_method(call.method.as_deref())
-        else {
+        // A deterministic row inside the call is the request the source
+        // states there: the model's row beside it is not this pass's to
+        // read. A fact through-row is read whatever sits there: the row the
+        // fold replaced at its call (an imported member's reading of the same
+        // request, say) is such a row, and only the walk links the fact.
+        if !call.fact && result.is_some_and(|result| holds_a_deterministic_row(result, &extent)) {
             continue;
-        };
-        let Ok(line) = u32::try_from(call.line_number) else {
-            continue;
-        };
+        }
+        let line = call.line;
         let callbacks = match site.callbacks.as_slice() {
             [_, _, ..] => site
                 .callbacks
@@ -817,7 +1167,7 @@ fn read_file_sites(
         rows.push(SiteRow {
             file: relative.to_string(),
             line,
-            method,
+            method: call.method.clone(),
             target: call.target.clone(),
             steps: vec![
                 resolution.reached(&[extent.span()]),
@@ -826,9 +1176,30 @@ fn read_file_sites(
             ],
             receiver: resolution.receiver(extent.span(), &site.receivers),
             callbacks,
+            fact: call.fact,
         });
+        if direct_calls.spans.contains(&extent.span()) {
+            direct.push(line);
+        }
     }
-    rows
+    (rows, direct)
+}
+
+/// The spans of every call whose callee is a bare name (`loadStats(id)`).
+struct DirectCalls<'a> {
+    positions: &'a Positions<'a>,
+    spans: HashSet<(u32, u32)>,
+}
+
+impl Visit for DirectCalls<'_> {
+    fn visit_call_expr(&mut self, node: &CallExpr) {
+        if let Callee::Expr(callee) = &node.callee
+            && matches!(unwrap_expression(callee), Expr::Ident(_))
+        {
+            self.spans.insert(self.positions.extent(node.span).span());
+        }
+        node.visit_children_with(self);
+    }
 }
 
 /// Whether a deterministic row of the file sits inside the call expression:
@@ -892,10 +1263,15 @@ impl Positions<'_> {
 /// span, the one call that opens on its line and sits inside no other call
 /// opening there. A line that opens two such calls states nothing about which
 /// the row is, and answers `None`.
-fn place(calls: &[CallExtent], row: &DataCallResult) -> Option<CallExtent> {
-    if let Some(start) = row.call_expression_span_start {
+fn place(
+    calls: &[CallExtent],
+    span_start: Option<u32>,
+    span_end: Option<u32>,
+    line: u32,
+) -> Option<CallExtent> {
+    if let Some(start) = span_start {
         let mut at_start = calls.iter().filter(|call| call.lo == start);
-        return match row.call_expression_span_end {
+        return match span_end {
             Some(end) => at_start.find(|call| call.hi == end).copied(),
             None => {
                 let first = at_start.next()?;
@@ -903,7 +1279,6 @@ fn place(calls: &[CallExtent], row: &DataCallResult) -> Option<CallExtent> {
             }
         };
     }
-    let line = u32::try_from(row.line_number).ok()?;
     let on_line: Vec<&CallExtent> = calls.iter().filter(|call| call.line == line).collect();
     let mut outermost = on_line
         .iter()
@@ -970,6 +1345,7 @@ impl FileCalls {
             content.to_string(),
             &cm,
             &handler,
+            None,
         )?;
         let positions = Positions { cm: &cm };
         let mut every = EveryCall {
@@ -1002,7 +1378,12 @@ impl FileCalls {
         if row.call_expression_span_start.is_some() {
             return None;
         }
-        let call = place(&self.calls, row)?;
+        let call = place(
+            &self.calls,
+            None,
+            None,
+            u32::try_from(row.line_number).ok()?,
+        )?;
         let callee = self.callees.get(&call.span())?;
         let text = squeeze(row.call_expression_text.as_deref()?);
         // A chain (`register(…).then(…)`) opens where its first call does, and
@@ -1302,6 +1683,15 @@ pub struct Settled {
     /// Of those, the rows stated at a call straight into a function another
     /// service declares ([`LeafCallee::Sibling`]).
     pub boundary_rows: usize,
+    /// Leaf rows that kept the response type asked at their own call, and
+    /// leaf rows that lost it ([`type_leaf`], carrick#4113).
+    pub leaf_types_carried: usize,
+    pub leaf_types_dropped: usize,
+    /// Entries asked at a leaf call that states no row, dropped.
+    pub leaf_types_unstated: usize,
+    /// Model rows the fold took at a line a leaf row now states, settled as
+    /// a corrected row is for the boundary's count (carrick#4113).
+    pub folded_restated: usize,
     /// Boundary calls left alone because the function they are written in is
     /// reached by calls of the service that state the row themselves.
     pub boundary_in_wrapper: usize,
@@ -1314,9 +1704,47 @@ pub struct Settled {
     /// Rows withdrawn at a client wrapper's call once a leaf row states the
     /// request at its caller ([`withdraw_wrapped`]).
     pub wrapper_rows_withdrawn: usize,
+    /// Model rows withdrawn at a call written around a leaf call whose row
+    /// states the same request ([`withdraw_enclosing_model_rows`]).
+    pub enclosing_model_rows_withdrawn: usize,
     /// Rows skipped because a fact site row replaced the model's row at the
     /// call, and the graph no longer holds it (carrick#2795).
     pub replaced_by_site_row: usize,
+    /// Rows withdrawn at a call of a helper of the row's own service whose
+    /// body writes and states one other route ([`helper_row`],
+    /// carrick#1794): the helper's row is the request.
+    pub withdrawn_at_helper: usize,
+    /// Rows left alone whose response entry went, because the helper the call
+    /// reaches writes the row's route and hands back a value of its own, not
+    /// the request's parsed body ([`drop_copied_response`], carrick#1801).
+    pub responses_dropped: usize,
+    /// Fact through-rows ([`SiteRow::fact`]) that took the one request their
+    /// call reaches, or were confirmed by it (carrick#4078).
+    pub fact_through_settled: usize,
+    /// Fact through-rows left as the fact stated them: their call reaches
+    /// no request, several operations, or one beside a request no fact
+    /// states.
+    pub fact_through_left: usize,
+}
+
+impl Settled {
+    /// Count what [`apply`] did to one row, the model's or a fact's.
+    fn count(&mut self, change: Option<Change>) {
+        match change {
+            Some(Change::Relabelled) => self.relabelled += 1,
+            Some(Change::Corrected {
+                types_dropped,
+                types_unknown,
+                request_dropped,
+            }) => {
+                self.corrected += 1;
+                self.types_not_carried += usize::from(types_dropped);
+                self.types_unknown += usize::from(types_unknown);
+                self.requests_not_carried += usize::from(request_dropped);
+            }
+            None => {}
+        }
+    }
 }
 
 /// Settle every model call row whose call reaches exactly one request
@@ -1326,7 +1754,8 @@ pub struct Settled {
 /// |---|---|
 /// | One operation, the row's own | stays the model's and keeps its type anchors; gains `role: wrapper_call` and `reaches_request` |
 /// | One operation, another | takes the reached row's method, target, base and dispatch value; its source becomes `request_summary`; its response type entry is keyed to the reached operation where the call hands back the request's parsed body, and goes otherwise; its request type entry goes |
-/// | None, several, or one beside a request no fact states | left as it is, and counted |
+/// | One row only the model states, at a call of a helper of the row's own service that writes that row's route and not the row's ([`helper_row`]) | withdrawn: the helper's row is the request |
+/// | None, several, or one beside a request no fact states | left as it is, and counted; where its own helper writes the row's route and does not hand back a parsed body, its response entry goes ([`drop_copied_response`]) |
 ///
 /// A corrected row keeps the RESPONSE type anchored at it only where the
 /// row's call is itself the call that reaches the request (its own callee
@@ -1343,16 +1772,7 @@ pub struct Settled {
 pub fn settle(services: &mut [ServiceRows<'_>]) -> Settled {
     let mut graph = ReachGraph::of(services.iter().map(|service| &*service.data));
     let sites: Vec<&CallThroughSites> = services.iter().map(|service| service.sites).collect();
-    graph.side_calls = sites
-        .iter()
-        .flat_map(|sites| sites.side_calls.iter())
-        .map(|(key, side)| (key.clone(), side.clone()))
-        .collect();
-    graph.shapes = sites
-        .iter()
-        .flat_map(|sites| sites.return_shapes.iter())
-        .map(|(definition, shape)| (definition.clone(), *shape))
-        .collect();
+    graph.read_facts(&sites);
     let owners = file_owners(services.iter().map(|service| &*service.data));
     let siblings = SiblingLines::of(services.iter().map(|service| &*service.data));
     let mut decider = Decider::new(&graph, &sites);
@@ -1363,7 +1783,43 @@ pub fn settle(services: &mut [ServiceRows<'_>]) -> Settled {
         .filter(|(_, service)| service.writable)
     {
         let mut corrected = 0;
+        let mut withdrawn_at_helper = 0;
+        let mut fact_settled = 0;
+        settled.fact_through_left += service.sites.facts_unread;
         for row in &service.sites.rows {
+            if row.fact {
+                // A fact through-row: the same walk decides it, and only one
+                // operation re-keys it. Anything else leaves it as the fact
+                // stated it (carrick#4078).
+                match decider.decide(row) {
+                    Reach::One { request, step } => {
+                        let carries = carries_response(&graph, row, request, step);
+                        let change = apply(service.data, row, request, carries);
+                        if change.is_some() {
+                            fact_settled += 1;
+                        } else {
+                            debug!(
+                                "  - {}:{} {} {}: left as the fact stated it, the graph holds no such row",
+                                row.file, row.line, row.method, row.target
+                            );
+                            settled.fact_through_left += 1;
+                        }
+                        settled.count(change);
+                    }
+                    reach => {
+                        debug!(
+                            "  - {}:{} {} {}: left as the fact stated it, {}",
+                            row.file,
+                            row.line,
+                            row.method,
+                            row.target,
+                            reach.why()
+                        );
+                        settled.fact_through_left += 1;
+                    }
+                }
+                continue;
+            }
             let left = |why: &str| {
                 debug!(
                     "  - {}:{} {} {}: left as the model stated it, {why}",
@@ -1382,48 +1838,54 @@ pub fn settle(services: &mut [ServiceRows<'_>]) -> Settled {
                 Reach::None => {
                     left("reaches no request row");
                     settled.reaches_none += 1;
+                    settled.responses_dropped += usize::from(drop_copied_response(
+                        service.data,
+                        row,
+                        &graph,
+                        &service.sites.direct,
+                        &owners,
+                        index,
+                    ));
                 }
                 Reach::Several => {
                     left("reaches several operations");
                     settled.reaches_several += 1;
                 }
                 Reach::Unstated => {
+                    if let Some(request) =
+                        helper_row(&decider, row, &service.sites.direct, &owners, index)
+                        && withdraw_at_helper_call(service.data, row, request)
+                    {
+                        withdrawn_at_helper += 1;
+                        continue;
+                    }
                     left("reaches a request only the model states");
                     settled.reaches_unstated += 1;
+                    settled.responses_dropped += usize::from(drop_copied_response(
+                        service.data,
+                        row,
+                        &graph,
+                        &service.sites.direct,
+                        &owners,
+                        index,
+                    ));
                 }
                 Reach::One { request, step } => match apply(
                     service.data,
                     row,
                     request,
-                    // What the row's call returns is the request's body only
-                    // where its own callee decided and every definition that
-                    // callee goes through hands back that body, read one way
-                    // (carrick#2377).
-                    step == 0
-                        && row.steps.first().is_some_and(|callee| {
-                            let operation = operation_of(request);
-                            !callee.is_empty()
-                                && callee
-                                    .iter()
-                                    .all(|definition| graph.hands_back_body(definition, &operation))
-                        }),
+                    carries_response(&graph, row, request, step),
                 ) {
-                    Some(Change::Relabelled) => settled.relabelled += 1,
-                    Some(Change::Corrected {
-                        types_dropped,
-                        types_unknown,
-                        request_dropped,
-                    }) => {
+                    change @ Some(Change::Corrected { .. }) => {
                         corrected += 1;
-                        settled.types_not_carried += usize::from(types_dropped);
-                        settled.types_unknown += usize::from(types_unknown);
-                        settled.requests_not_carried += usize::from(request_dropped);
+                        settled.count(change);
                     }
-                    None => {}
+                    change => settled.count(change),
                 },
             }
         }
-        settled.corrected += corrected;
+        settled.withdrawn_at_helper += withdrawn_at_helper;
+        let corrected = corrected + withdrawn_at_helper;
         let stated = state_leaves(service, index, &owners, &siblings, &graph, &mut decider);
         settled.leaf_rows += stated.own + stated.boundary;
         settled.boundary_rows += stated.boundary;
@@ -1431,7 +1893,19 @@ pub fn settle(services: &mut [ServiceRows<'_>]) -> Settled {
         settled.boundary_third_service += stated.third_service;
         settled.boundary_unresolved += stated.unresolved;
         settled.wrapper_rows_withdrawn += stated.withdrawn;
-        if (corrected > 0 || stated.own + stated.boundary > 0)
+        settled.enclosing_model_rows_withdrawn += stated.enclosing_withdrawn;
+        settled.fact_through_settled += fact_settled;
+        settled.leaf_types_carried += stated.typed_carried;
+        settled.leaf_types_dropped += stated.typed_dropped;
+        settled.leaf_types_unstated += drop_unstated_leaf_entries(service.data);
+        settled.folded_restated += stated.restated_folded;
+        drop_unlinked_fact_entries(service.data);
+        // The boundary's model-only count falls by the model's rows alone; a
+        // settled fact row still changes which call paths stay unknown. A
+        // model row the fold took whose line a leaf row now states is
+        // settled as a corrected one is (carrick#4113).
+        let corrected = corrected + stated.restated_folded;
+        if (corrected > 0 || fact_settled > 0 || stated.own + stated.boundary > 0)
             && let Some(mut boundary) = service.data.boundary.take()
         {
             boundary.fold_settled_calls(service.data, corrected);
@@ -1451,6 +1925,10 @@ pub fn settle(services: &mut [ServiceRows<'_>]) -> Settled {
         settled.replaced_by_site_row
     );
     debug!(
+        "Call-through fact rows: {} took or confirmed the one request their call reaches, {} left as the fact stated them (carrick#4078)",
+        settled.fact_through_settled, settled.fact_through_left
+    );
+    debug!(
         "Call-through leaf rows stated: {} at calls into a function of the caller's own service that calls into another service and reaches exactly one request there (carrick#1146), and {} at calls straight into a function another service declares (carrick#2773); boundary calls left alone: {} inside a function whose callers state the row, {} whose function reaches a request a third service writes, {} whose function no one definition names",
         settled.leaf_rows - settled.boundary_rows,
         settled.boundary_rows,
@@ -1459,10 +1937,311 @@ pub fn settle(services: &mut [ServiceRows<'_>]) -> Settled {
         settled.boundary_unresolved
     );
     debug!(
-        "Call-through wrapper rows withdrawn: {} at a client wrapper's call into another service, whose caller's leaf row now states the request (carrick#2618)",
-        settled.wrapper_rows_withdrawn
+        "Call-through leaf row types asked at the leaf's own call (carrick#4113): {} kept, the chain hands back the request's body; {} dropped; {} asked at calls that state no row, dropped; {} model rows the fold took are settled by a leaf row at their line",
+        settled.leaf_types_carried,
+        settled.leaf_types_dropped,
+        settled.leaf_types_unstated,
+        settled.folded_restated
+    );
+    debug!(
+        "Call-through wrapper rows withdrawn: {} at a client wrapper's call into another service, whose caller's leaf row now states the request (carrick#2618); {} model rows at a call written around a leaf call whose row states the same request",
+        settled.wrapper_rows_withdrawn, settled.enclosing_model_rows_withdrawn
+    );
+    debug!(
+        "Call-through rows at a call of a helper of their own service: {} withdrawn, the helper writes and states one other route (carrick#1794); {} lost their response entry, the helper writes their route and hands back a value of its own (carrick#1801)",
+        settled.withdrawn_at_helper, settled.responses_dropped
     );
     settled
+}
+
+/// The one helper of `row`'s own service its own callee reaches, when the
+/// row's call is a direct call of a binding ([`CallThroughSites::direct`]) and
+/// its callee is one definition of the service at `index`.
+fn own_helper<'r>(
+    row: &'r SiteRow,
+    direct: &HashSet<(String, u32)>,
+    owners: &HashMap<String, usize>,
+    index: usize,
+) -> Option<&'r DefinitionSite> {
+    if !direct.contains(&(row.file.clone(), row.line)) {
+        return None;
+    }
+    match row.steps.first().map(Vec::as_slice) {
+        Some([helper]) if owners.get(&helper.file) == Some(&index) => Some(helper),
+        _ => None,
+    }
+}
+
+/// The row the helper `row` calls states for its request, where that row
+/// names the route the helper writes and `row` names one it does not
+/// (carrick#1794).
+///
+/// A call of an imported function writes no URL: the path is written in the
+/// function's body. The model answers the call with a route anyway, read off
+/// the function's name, and where a module declares one function per sibling
+/// route it can name the sibling. The row stays wrong unless the source says
+/// otherwise, so every guard here reads the source and says nothing when it
+/// cannot:
+///
+/// - the row's call is a direct call of a binding (`loadStats(id)`), not a
+///   member called on a value that can be any object of its type, and its own
+///   callee is ONE function of the row's own service;
+/// - the walk from it reaches no fact and exactly one row only the model
+///   states, not through a side call, written inside that function;
+/// - that row's last literal path segment is written in the function's
+///   strings, and the calling row's is not: a function that writes both may
+///   request both;
+/// - that row's path does not end in a parameter or a template hole
+///   ([`ends_in_hole`]): the calling row may name the path its argument
+///   fills in, a segment the function's strings never write.
+///
+/// The request then has its row at the line that writes it, and the calling
+/// row names a route its call never reaches.
+fn helper_row<'g>(
+    decider: &Decider<'g>,
+    row: &SiteRow,
+    direct: &HashSet<(String, u32)>,
+    owners: &HashMap<String, usize>,
+    index: usize,
+) -> Option<&'g Unstated> {
+    let helper = own_helper(row, direct, owners, index)?;
+    let (reached, unstated) = decider.reached_by(row, std::slice::from_ref(helper));
+    if !reached.is_empty() || unstated.len() != 1 {
+        return None;
+    }
+    let (rows, side) = unstated.into_values().next()?;
+    let (first, rest) = rows.split_first()?;
+    if side
+        || rest
+            .iter()
+            .any(|other| (&other.method, &other.target_url) != (&first.method, &first.target_url))
+    {
+        return None;
+    }
+    let inside = decider
+        .graph
+        .unstated
+        .get(helper)
+        .is_some_and(|rows| rows.iter().any(|inside| inside.site == first.site));
+    if ends_in_hole(&first.target_url) {
+        return None;
+    }
+    let written = decider.graph.written.get(helper)?;
+    let requested = last_literal_segment(&first.target_url)?;
+    let named = last_literal_segment(&row.target)?;
+    (inside && written.contains(&requested) && !written.contains(&named)).then_some(*first)
+}
+
+/// Withdraw the model's row `row` names, with its projection and the consumer
+/// type entries anchored at it: its call reaches `request`, whose own row
+/// states it. `false` when the blob holds no such row.
+fn withdraw_at_helper_call(data: &mut CloudRepoData, row: &SiteRow, request: &Unstated) -> bool {
+    let location = format!("{}:{}", row.file, row.line);
+    let Some(graph) = data.mount_graph.as_mut() else {
+        return false;
+    };
+    let Some(index) = graph.data_calls.iter().position(|call| {
+        call.file_location == location
+            && call.method == row.method
+            && call.target_url == row.target
+            && call.resolution_source == Some(ResolutionSource::Model)
+            && call.reaches_request.is_none()
+    }) else {
+        return false;
+    };
+    let call = withdraw_model_row(data, &row.file, row.line, index);
+    debug!(
+        "  - {location}: the model's {} {} withdrawn, the helper it calls writes {} {}, the request stated at {}",
+        call.method, call.target_url, request.method, request.target_url, request.site
+    );
+    true
+}
+
+/// Withdraw the model's row at `index` of the graph's calls, written at
+/// `file`:`line`, with its projection and the consumer type entries anchored
+/// at it. Returns the row withdrawn.
+fn withdraw_model_row(
+    data: &mut CloudRepoData,
+    file: &str,
+    line: u32,
+    index: usize,
+) -> DataFetchingCall {
+    let call = data
+        .mount_graph
+        .as_mut()
+        .expect("the caller found the row in the graph")
+        .data_calls
+        .remove(index);
+    let location = format!("{file}:{line}");
+    let before = OperationKey::http(&call.method, call.canonical_path.clone());
+    if let Some(projected) = data.calls.iter().position(|operation| {
+        operation.key == before
+            && operation.dispatch == call.dispatch
+            && operation.resolution_source == Some(ResolutionSource::Model)
+            && operation.file_path == Path::new(&location)
+    }) {
+        data.calls.remove(projected);
+    }
+    if let Some(manifest) = data.type_manifest.as_mut() {
+        manifest
+            .retain(|entry| !anchored_at(entry, file, line, &call.method, &call.canonical_path));
+    }
+    call
+}
+
+/// Withdraw each model row no fact states, written on a line a call around
+/// a leaf call opens on, that states the operation the leaf row now states
+/// (`useMutation(` in `useMutation({ mutationFn: (input) => { return
+/// startRefresh(input); } })`). The model read the request off the outer
+/// call, whose value is the outer function's own (a hook's state), not the
+/// request's; the leaf row at the call inside is the request's row, and one
+/// request keeps one row. Paths agree whatever their holes are named
+/// ([`crate::site_rows::agrees`]). The model's row stating the leaf's operation
+/// exactly goes too (carrick#3640): it does not hold the leaf
+/// ([`Occupied::holds`]). Returns how many rows went.
+fn withdraw_enclosing_model_rows(
+    data: &mut CloudRepoData,
+    stated: &[(LeafCall, OperationKey)],
+) -> usize {
+    let mut withdrawn = 0;
+    for (leaf, key) in stated {
+        for line in &leaf.enclosing_lines {
+            let location = format!("{}:{}", leaf.file, line);
+            while let Some(index) = data.mount_graph.as_ref().and_then(|graph| {
+                graph.data_calls.iter().position(|call| {
+                    call.file_location == location
+                        && is_unstated_row(call)
+                        && crate::site_rows::agrees(
+                            &OperationKey::http(&call.method, call.canonical_path.clone()),
+                            key,
+                        )
+                })
+            }) {
+                let call = withdraw_model_row(data, &leaf.file, *line, index);
+                debug!(
+                    "  - {location}: the model's {} {} withdrawn, the call inside it at line {} states the request",
+                    call.method, call.target_url, leaf.line
+                );
+                withdrawn += 1;
+            }
+        }
+    }
+    withdrawn
+}
+
+/// Drop the consumer response entry at the model's row `row` names, where the
+/// row's call is a direct call of one helper of its service that writes the row's route
+/// and does not hand back the request's parsed body (carrick#1801): the call
+/// is worth what the helper returns (a mapped copy, a wrapper, a flag), not
+/// the response, so no response type is the caller's. The request entry
+/// stays. `true` when an entry went.
+fn drop_copied_response(
+    data: &mut CloudRepoData,
+    row: &SiteRow,
+    graph: &ReachGraph,
+    direct: &HashSet<(String, u32)>,
+    owners: &HashMap<String, usize>,
+    index: usize,
+) -> bool {
+    let Some(helper) = own_helper(row, direct, owners, index) else {
+        return false;
+    };
+    let writes_route = last_literal_segment(&row.target).is_some_and(|named| {
+        graph
+            .written
+            .get(helper)
+            .is_some_and(|written| written.contains(&named))
+    });
+    if !writes_route || graph.hands_back_parse(helper) {
+        return false;
+    }
+    let location = format!("{}:{}", row.file, row.line);
+    let Some(call) = data.mount_graph.as_ref().and_then(|graph| {
+        graph.data_calls.iter().find(|call| {
+            call.file_location == location
+                && call.method == row.method
+                && call.target_url == row.target
+                && call.resolution_source == Some(ResolutionSource::Model)
+        })
+    }) else {
+        return false;
+    };
+    let (method, path) = (call.method.clone(), call.canonical_path.clone());
+    let Some(manifest) = data.type_manifest.as_mut() else {
+        return false;
+    };
+    let before = manifest.len();
+    manifest.retain(|entry| {
+        !(entry.type_kind == ManifestTypeKind::Response
+            && anchored_at(entry, &row.file, row.line, &method, &path))
+    });
+    let dropped = manifest.len() < before;
+    if dropped {
+        debug!(
+            "  - {location}: response entry dropped, the helper it calls writes {method} {path} and hands back a value of its own"
+        );
+    }
+    dropped
+}
+
+/// Drop the consumer entries of each fact through-row this pass left
+/// unlinked whose key is no bare route (`${process.env.ORIGIN}/runs/${id}`):
+/// the fold asked their type only so [`apply`] could carry it to the request
+/// the call reaches, and a row keyed so gets no entry otherwise, as a
+/// reader's would not (carrick#4078).
+fn drop_unlinked_fact_entries(data: &mut CloudRepoData) {
+    let unlinked: Vec<(String, u32, String, String)> = data
+        .mount_graph
+        .iter()
+        .flat_map(|graph| &graph.data_calls)
+        .filter(|call| {
+            call.role == Some(ConsumerRole::WrapperCall)
+                && call.reaches_request.is_none()
+                && call
+                    .resolution_source
+                    .is_some_and(|source| source != ResolutionSource::Model)
+                && !call.canonical_path.starts_with('/')
+        })
+        .filter_map(|call| {
+            let (file, line) = site_of(call)?;
+            Some((
+                file.to_string(),
+                line,
+                call.method.clone(),
+                call.canonical_path.clone(),
+            ))
+        })
+        .collect();
+    if unlinked.is_empty() {
+        return;
+    }
+    if let Some(manifest) = data.type_manifest.as_mut() {
+        manifest.retain(|entry| {
+            !unlinked
+                .iter()
+                .any(|(file, line, method, path)| anchored_at(entry, file, *line, method, path))
+        });
+    }
+}
+
+/// Whether `entry` is a consumer entry anchored at `file`:`line` under the
+/// operation `method` `path`.
+fn anchored_at(
+    entry: &crate::cloud_storage::TypeManifestEntry,
+    file: &str,
+    line: u32,
+    method: &str,
+    path: &str,
+) -> bool {
+    entry.role == ManifestRole::Consumer
+        && entry.file_path == file
+        && entry.line_number == line
+        && entry
+            .key
+            .as_http()
+            .is_some_and(|(entry_method, entry_path)| {
+                entry_method == normalize_manifest_method(method) && entry_path == path
+            })
 }
 
 /// Whether the model's row `row` names is gone from the graph because a fact
@@ -1575,6 +2354,26 @@ struct LeafOutcome {
     unresolved: usize,
     /// Fact rows withdrawn at a client wrapper's call ([`withdraw_wrapped`]).
     withdrawn: usize,
+    /// Model rows withdrawn at a call around a leaf call
+    /// ([`withdraw_enclosing_model_rows`]).
+    enclosing_withdrawn: usize,
+    /// Leaf rows that kept the type asked at their call, and that lost it
+    /// ([`type_leaf`]).
+    typed_carried: usize,
+    typed_dropped: usize,
+    /// The model's rows the fold took at a line a leaf row now states
+    /// ([`CallThroughSites::folded`]).
+    restated_folded: usize,
+}
+
+impl LeafOutcome {
+    fn typed(&mut self, typed: LeafTyped) {
+        match typed {
+            LeafTyped::None => {}
+            LeafTyped::Carried => self.typed_carried += 1,
+            LeafTyped::Dropped => self.typed_dropped += 1,
+        }
+    }
 }
 
 /// State a row at each of `service`'s leaf calls ([`LeafCall`]) that holds no
@@ -1615,8 +2414,9 @@ struct LeafOutcome {
 ///
 /// The row is the reached request's operation (method, target, base,
 /// dispatch) as a call through, `wrapper_call` with `reaches_request`, from
-/// `request_summary`. It carries no type entry: no capture anchored one at
-/// the call. A fact row the service's site questions stated inside a pass 1
+/// `request_summary`. Its type is the one asked at its own call before
+/// capture, kept where the callee hands back the request's body
+/// ([`type_leaf`]). A fact row the service's site questions stated inside a pass 1
 /// callee for the operation a leaf row was stated through, the wrapper's own
 /// call into the other service, is then withdrawn ([`withdraw_wrapped`]).
 fn state_leaves<'g>(
@@ -1638,6 +2438,7 @@ fn state_leaves<'g>(
                 steps: vec![vec![callee.clone()]],
                 receiver: Vec::new(),
                 callbacks: Vec::new(),
+                fact: false,
             };
             match decider.decide(&row) {
                 Reach::One { request, .. } => Some(request),
@@ -1656,6 +2457,16 @@ fn state_leaves<'g>(
     // The rows held before any leaf row is written: only those can be a
     // wrapper's own.
     let held = service.data.calls.len();
+    // The same, for the graph's twins of those rows.
+    let graph_held = service
+        .data
+        .mount_graph
+        .as_ref()
+        .map_or(0, |graph| graph.data_calls.len());
+    // Each leaf row stated, with its operation: the model's rows on the lines
+    // of the calls around it go once every leaf is stated, so the rows the
+    // passes below index by `held` stay where they are.
+    let mut stated: Vec<(LeafCall, OperationKey)> = Vec::new();
     for leaf in &service.sites.leaves {
         let LeafCallee::Own(callee) = &leaf.callee else {
             continue;
@@ -1690,7 +2501,19 @@ fn state_leaves<'g>(
         if !written.insert((format!("{}:{}", leaf.file, leaf.line), operation)) {
             continue;
         }
-        if state_leaf(service.data, leaf, request) {
+        let filled = filled_request(service.data, held, callee, request);
+        let reached = filled.as_ref().unwrap_or(request);
+        if state_leaf(service.data, leaf, reached) {
+            outcome.typed(type_leaf(
+                service.data,
+                leaf,
+                reached,
+                graph.hands_back_body(callee, &operation_of(request)),
+            ));
+            stated.push((
+                leaf.clone(),
+                OperationKey::http(&reached.method, reached.canonical_path.clone()),
+            ));
             outcome.own += 1;
             through.push((
                 callee.clone(),
@@ -1765,6 +2588,7 @@ fn state_leaves<'g>(
         }
         let operation = operation_of(request);
         if occupied.holds(leaf, &operation) {
+            complete_held_leaf(service.data, leaf, request);
             continue;
         }
         // A helper only its own file calls has no leaf call to make it a
@@ -1780,11 +2604,162 @@ fn state_leaves<'g>(
             continue;
         }
         if state_leaf(service.data, leaf, request) {
+            outcome.typed(type_leaf(
+                service.data,
+                leaf,
+                request,
+                graph.hands_back_body(&callee, &operation_of(request)),
+            ));
+            stated.push((
+                leaf.clone(),
+                OperationKey::http(&request.method, request.canonical_path.clone()),
+            ));
             outcome.boundary += 1;
         }
     }
-    outcome.withdrawn = withdraw_wrapped(service.data, held, &through);
+    outcome.withdrawn = withdraw_wrapped(service.data, held, graph_held, &through);
+    outcome.enclosing_withdrawn = withdraw_enclosing_model_rows(service.data, &stated);
+    let restated: HashSet<(&str, u32)> = stated
+        .iter()
+        .map(|(leaf, _)| (leaf.file.as_str(), leaf.line))
+        .collect();
+    outcome.restated_folded = service
+        .sites
+        .folded
+        .iter()
+        .filter(|(file, line)| restated.contains(&(file.as_str(), *line)))
+        .count();
     outcome
+}
+
+/// What [`type_leaf`] did with the entry asked at a leaf row's call.
+enum LeafTyped {
+    /// No entry was asked there ([`CallThroughSites::typed_leaves`]).
+    None,
+    Carried,
+    Dropped,
+}
+
+/// Key the response entry asked at `leaf`'s call before type capture
+/// (carrick#4113) to the operation its row states, `reached`, where the
+/// callee hands back that request's body and the compiler said what it is;
+/// anywhere else the call's value is the function's own result, and the
+/// entry goes. The type is the compiler's at the leaf's own call, never one
+/// copied from a row the fold took. Leaf calls that state no row lose
+/// theirs in [`drop_unstated_leaf_entries`].
+fn type_leaf(
+    data: &mut CloudRepoData,
+    leaf: &LeafCall,
+    reached: &Reached,
+    hands_back_body: bool,
+) -> LeafTyped {
+    let Some(manifest) = data.type_manifest.as_mut() else {
+        return LeafTyped::None;
+    };
+    let provisional = leaf.provisional_key();
+    let Some((method, path)) = provisional.as_http() else {
+        return LeafTyped::None;
+    };
+    let (method, path) = (method.to_string(), path.to_string());
+    let at_the_leaf = |entry: &crate::cloud_storage::TypeManifestEntry| {
+        anchored_at(entry, &leaf.file, leaf.line, &method, &path)
+    };
+    let asked: Vec<&crate::cloud_storage::TypeManifestEntry> =
+        manifest.iter().filter(|entry| at_the_leaf(entry)).collect();
+    if asked.is_empty() {
+        return LeafTyped::None;
+    }
+    let known = !asked.iter().all(|entry| is_bare_top_type(entry));
+    let location = format!("{}:{}", leaf.file, leaf.line);
+    if hands_back_body && known {
+        let carried = OperationKey::http(
+            &normalize_manifest_method(&reached.method),
+            reached.canonical_path.clone(),
+        );
+        for entry in manifest.iter_mut().filter(|entry| at_the_leaf(entry)) {
+            entry.key = carried.clone();
+        }
+        debug!("  - {location}: the leaf row's type kept, the chain hands back the request's body");
+        LeafTyped::Carried
+    } else {
+        manifest.retain(|entry| !at_the_leaf(entry));
+        debug!(
+            "  - {location}: the leaf row's type dropped, {}",
+            if hands_back_body {
+                "the compiler could not say it"
+            } else {
+                "the chain does not hand back the request's body"
+            }
+        );
+        LeafTyped::Dropped
+    }
+}
+
+/// Drop every entry asked at a leaf call under its provisional key that no
+/// leaf row took ([`type_leaf`]): the call states no row, so its entry
+/// would anchor an operation nothing holds.
+pub(crate) fn drop_unstated_leaf_entries(data: &mut CloudRepoData) -> usize {
+    let Some(manifest) = data.type_manifest.as_mut() else {
+        return 0;
+    };
+    let before = manifest.len();
+    manifest.retain(|entry| {
+        !entry
+            .key
+            .as_http()
+            .is_some_and(|(method, _)| method == LEAF_METHOD)
+    });
+    before - manifest.len()
+}
+
+/// The request a wrapper's own fact row states where it fills the callee's
+/// parameter with a value the source writes (carrick#3315): `getItem("1")`
+/// states `/api/items/1` where the callee's route is `/api/items/:id`. The
+/// leaf row at the wrapper's caller takes that path, as the row it stands in
+/// for did. Only when exactly one of the first `held` rows inside the
+/// wrapper states the operation, the callee's path matches it, and it holds
+/// more literal segments than the callee's: a wrapper that passes its own
+/// parameter on writes `${id}`, a template it has no value for, and the
+/// callee's template stands.
+fn filled_request(
+    data: &CloudRepoData,
+    held: usize,
+    callee: &DefinitionSite,
+    request: &Reached,
+) -> Option<Reached> {
+    let definition = data.function_definitions.values().find(|definition| {
+        definition.line_number == callee.line
+            && definition.file_path.to_string_lossy() == callee.file
+    })?;
+    let last = definition.end_line.max(callee.line);
+    let key = OperationKey::http(&request.method, request.canonical_path.clone());
+    let mut inside = data.calls.iter().take(held).filter(|call| {
+        call.resolution_source == Some(ResolutionSource::RequestSummary)
+            && call
+                .file_path
+                .to_str()
+                .and_then(|text| text.rsplit_once(':'))
+                .and_then(|(file, line)| Some((file, line.parse::<u32>().ok()?)))
+                .is_some_and(|(file, line)| {
+                    file == callee.file
+                        && (callee.line..=last).contains(&line)
+                        && crate::site_rows::agrees(&call.key, &key)
+                })
+    });
+    let call = inside.next()?;
+    if inside.next().is_some() {
+        return None;
+    }
+    let (_, path) = call.key.as_http()?;
+    let filled = !path.contains("${")
+        && carrick_match::path_literal_specificity(path)
+            > carrick_match::path_literal_specificity(&request.canonical_path)
+        && carrick_match::paths_match(&request.canonical_path, path);
+    filled.then(|| Reached {
+        target_url: path.to_string(),
+        canonical_path: path.to_string(),
+        ..request.clone()
+    })
 }
 
 /// Withdraw each fact row a service's site questions stated inside a callee
@@ -1792,12 +2767,13 @@ fn state_leaves<'g>(
 /// states (carrick#2618, ruled on carrick#2448): the client wrapper's call
 /// into the sibling, whose request its caller in another file now states.
 /// A wrapper no leaf row was stated through keeps its row, so each request
-/// keeps one fact row whichever call states it. Only the first `held` rows,
-/// those held before any leaf row was written, are read. Returns how many
-/// rows went.
+/// keeps one fact row whichever call states it. Only the first `held` rows
+/// of the calls and the first `graph_held` of the graph, those held before
+/// any leaf row was written, are read. Returns how many rows went.
 fn withdraw_wrapped(
     data: &mut CloudRepoData,
     held: usize,
+    graph_held: usize,
     through: &[(DefinitionSite, OperationKey)],
 ) -> usize {
     if through.is_empty() {
@@ -1856,17 +2832,39 @@ fn withdraw_wrapped(
     });
     // The graph holds a twin of each fact row the site fold stated
     // (carrick#2795): it goes with the row, or the graph keeps a request the
-    // blob's calls no longer state.
+    // blob's calls no longer state. A fact through-row the walk linked
+    // (carrick#4078) is such a twin too; the leaf rows written after
+    // `graph_held` are not.
     if let Some(graph) = data.mount_graph.as_mut() {
+        let mut index = 0;
         graph.data_calls.retain(|call| {
-            !(call.resolution_source == Some(ResolutionSource::RequestSummary)
-                && call.reaches_request.is_none()
+            let read = index < graph_held;
+            index += 1;
+            !(read
+                && call.resolution_source == Some(ResolutionSource::RequestSummary)
                 && gone.iter().any(|(place, key)| {
                     *place == call.file_location
                         && key.as_http().is_some_and(|(method, path)| {
                             call.method.eq_ignore_ascii_case(method) && call.canonical_path == path
                         })
                 }))
+        });
+    }
+    // Their consumer entries go too: they would anchor an operation no row
+    // at that call holds.
+    if let Some(manifest) = data.type_manifest.as_mut() {
+        manifest.retain(|entry| {
+            !gone.iter().any(|(place, key)| {
+                let (Some((file, line)), Some((method, path))) = (
+                    place
+                        .rsplit_once(':')
+                        .and_then(|(file, line)| Some((file, line.parse::<u32>().ok()?))),
+                    key.as_http(),
+                ) else {
+                    return false;
+                };
+                anchored_at(entry, file, line, method, path)
+            })
         });
     }
     withdrawn
@@ -1913,21 +2911,28 @@ struct Occupied {
     lines: HashSet<(String, u32)>,
     /// The operations the graph's rows state at each file and line.
     operations: HashMap<(String, u32), HashSet<Operation>>,
+    /// The same, for the rows a fact states or a pass settled: not the
+    /// model's unsettled readings ([`is_unstated_row`]).
+    stated_operations: HashMap<(String, u32), HashSet<Operation>>,
 }
 
 impl Occupied {
     fn of(data: &CloudRepoData) -> Self {
         let mut operations: HashMap<(String, u32), HashSet<Operation>> = HashMap::new();
+        let mut stated_operations: HashMap<(String, u32), HashSet<Operation>> = HashMap::new();
         for call in data.mount_graph.iter().flat_map(|graph| &graph.data_calls) {
             if let Some((file, line)) = site_of(call) {
+                let stated = operation(&call.method, &call.canonical_path, call.dispatch.as_ref());
+                if !is_unstated_row(call) {
+                    stated_operations
+                        .entry((file.to_string(), line))
+                        .or_default()
+                        .insert(stated.clone());
+                }
                 operations
                     .entry((file.to_string(), line))
                     .or_default()
-                    .insert(operation(
-                        &call.method,
-                        &call.canonical_path,
-                        call.dispatch.as_ref(),
-                    ));
+                    .insert(stated);
             }
         }
         let in_calls = data.calls.iter().filter_map(|call| {
@@ -1938,6 +2943,7 @@ impl Occupied {
         Self {
             lines: operations.keys().cloned().chain(in_calls).collect(),
             operations,
+            stated_operations,
         }
     }
 
@@ -1950,12 +2956,15 @@ impl Occupied {
 
     /// Whether a row already stands for `leaf`: one on its own lines, or one
     /// of `operation` on the line a call written around it opens on, the
-    /// outer call's row for the same request (one call, one row).
+    /// outer call's row for the same request (one call, one row). The
+    /// model's unsettled row at that outer line does not hold the leaf: the
+    /// leaf row is stated and [`withdraw_enclosing_model_rows`] withdraws the
+    /// outer one, whatever the hole names (carrick#3640).
     fn holds(&self, leaf: &LeafCall, operation: &Operation) -> bool {
         let file = &leaf.file;
         (leaf.line..=leaf.last_line).any(|line| self.lines.contains(&(file.clone(), line)))
             || leaf.enclosing_lines.iter().any(|line| {
-                self.operations
+                self.stated_operations
                     .get(&(file.clone(), *line))
                     .is_some_and(|stated| stated.contains(operation))
             })
@@ -1985,8 +2994,68 @@ fn state_leaf(data: &mut CloudRepoData, leaf: &LeafCall, reached: &Reached) -> b
     let Some(graph) = data.mount_graph.as_mut() else {
         return false;
     };
+    let call = leaf_row(graph, leaf, reached);
+    debug!(
+        "  - {}: states {} {}, the request written at {}",
+        call.file_location, call.method, call.target_url, reached.site
+    );
+    data.calls.push(crate::cloud_storage::call_details(&call));
+    graph.data_calls.push(call);
+    true
+}
+
+/// Where a line `leaf` is written on is already held, complete the site
+/// fold's fact row there for the same operation with what [`state_leaf`]
+/// would have written: the client the call is made through and the request
+/// it reaches (carrick#4445). The fold states such a call through a sibling
+/// as a fact, but reads neither; the leaf row it stands in for carried both.
+/// Any other row holding the line is left as it is, and no row is added.
+fn complete_held_leaf(data: &mut CloudRepoData, leaf: &LeafCall, reached: &Reached) {
+    let Some(graph) = data.mount_graph.as_mut() else {
+        return;
+    };
+    let stated = leaf_row(graph, leaf, reached);
+    let Some(held) = graph.data_calls.iter_mut().find(|call| {
+        call.file_location == stated.file_location
+            && call.resolution_source == stated.resolution_source
+            && call.role == stated.role
+            && call.reaches_request.is_none()
+            && call.method.eq_ignore_ascii_case(&stated.method)
+            && call.canonical_path == stated.canonical_path
+            && call.dispatch == stated.dispatch
+    }) else {
+        return;
+    };
+    if held.client.is_empty() {
+        held.client = stated.client;
+    }
+    held.reaches_request = stated.reaches_request;
+    debug!(
+        "  - {}: the fact row {} {} is the call through to {}",
+        held.file_location, held.method, held.canonical_path, reached.site
+    );
+    let twin = crate::cloud_storage::call_details(held);
+    if let Some(call) = data.calls.iter_mut().find(|call| {
+        call.key == twin.key
+            && call.dispatch == twin.dispatch
+            && call.resolution_source == twin.resolution_source
+            && call.file_path == twin.file_path
+            && call.handler_name.as_deref().is_none_or(str::is_empty)
+    }) {
+        call.handler_name = twin.handler_name;
+    }
+}
+
+/// The row `leaf` states for `reached`: the one answer [`state_leaf`] writes
+/// and [`complete_held_leaf`] completes a held row from.
+fn leaf_row(
+    graph: &crate::mount_graph::MountGraph,
+    leaf: &LeafCall,
+    reached: &Reached,
+) -> DataFetchingCall {
     let own_route = serves_own_route(graph, &reached.method, &reached.canonical_path);
-    let call = DataFetchingCall {
+    DataFetchingCall {
+        procedure: None,
         method: reached.method.clone(),
         target_url: reached.target_url.clone(),
         canonical_path: reached.canonical_path.clone(),
@@ -2005,14 +3074,9 @@ fn state_leaf(data: &mut CloudRepoData, leaf: &LeafCall, reached: &Reached) -> b
         reaches_request: Some(reached.site.clone()),
         library_semantics: Vec::new(),
         own_route,
-    };
-    debug!(
-        "  - {}: states {} {}, the request written at {}",
-        call.file_location, call.method, call.target_url, reached.site
-    );
-    data.calls.push(crate::cloud_storage::call_details(&call));
-    graph.data_calls.push(call);
-    true
+        static_asset: None,
+        claim: None,
+    }
 }
 
 /// A deterministic request row, as much of it as a corrected row takes.
@@ -2042,6 +3106,33 @@ enum Reach<'g> {
         /// the arguments, [`RECEIVER_STEP`] the call the callee is read off.
         step: usize,
     },
+}
+
+impl Reach<'_> {
+    /// Why a row this reach does not settle is left alone, as the debug
+    /// lines say it.
+    fn why(&self) -> &'static str {
+        match self {
+            Reach::None => "reaches no request row",
+            Reach::Several => "reaches several operations",
+            Reach::Unstated => "reaches a request only the model states",
+            Reach::One { .. } => "reaches one operation",
+        }
+    }
+}
+
+/// Whether what `row`'s call returns is `request`'s body: its own callee
+/// decided (`step` 0) and every definition that callee goes through hands
+/// back that body, read one way (carrick#2377).
+fn carries_response(graph: &ReachGraph, row: &SiteRow, request: &Reached, step: usize) -> bool {
+    step == 0
+        && row.steps.first().is_some_and(|callee| {
+            let operation = operation_of(request);
+            !callee.is_empty()
+                && callee
+                    .iter()
+                    .all(|definition| graph.hands_back_body(definition, &operation))
+        })
 }
 
 /// An operation as [`ReachGraph::decide`] tells two requests apart.
@@ -2109,6 +3200,9 @@ struct ReachGraph {
     makes_request: std::cell::RefCell<HashMap<DefinitionSite, bool>>,
     /// Every service's return shapes ([`CallThroughSites::return_shapes`]).
     shapes: HashMap<DefinitionSite, BodyShape>,
+    /// The path segments each analysed service's definitions write
+    /// ([`CallThroughSites::written`]).
+    written: HashMap<DefinitionSite, HashSet<String>>,
 }
 
 impl ReachGraph {
@@ -2259,6 +3353,25 @@ impl ReachGraph {
         graph
     }
 
+    /// Take every service's side calls, return shapes and written segments.
+    fn read_facts(&mut self, sites: &[&CallThroughSites]) {
+        self.side_calls = sites
+            .iter()
+            .flat_map(|sites| sites.side_calls.iter())
+            .map(|(key, side)| (key.clone(), side.clone()))
+            .collect();
+        self.shapes = sites
+            .iter()
+            .flat_map(|sites| sites.return_shapes.iter())
+            .map(|(definition, shape)| (definition.clone(), *shape))
+            .collect();
+        self.written = sites
+            .iter()
+            .flat_map(|sites| sites.written.iter())
+            .map(|(definition, segments)| (definition.clone(), segments.clone()))
+            .collect();
+    }
+
     /// Collect the requests written in `start` and in the definitions it
     /// reaches within [`MAX_EDGE_DEPTH`] call edges, and the rows no fact
     /// states there, each with whether it was reached only through a side
@@ -2378,6 +3491,56 @@ impl ReachGraph {
             .is_some_and(|steps| steps == [ShapeKind::Parsed])
     }
 
+    /// Whether a call of `start` is worth one parsed body, where no request
+    /// row says which request it is (carrick#1801): from `start`, each
+    /// definition's return shape is followed into the calls written inside
+    /// the lines of the call it returns whose value is returned, not one
+    /// handed to another call or dropped ([`SideCall`]), until a returned call
+    /// reaches no definition of the scan; and exactly one step on the way is
+    /// the Fetch standard's `Response.json()`. A definition with no return
+    /// shape, a call edge with no line, or a callee no service indexes leaves
+    /// it unproven.
+    fn hands_back_parse(&self, start: &DefinitionSite) -> bool {
+        let Some((start, _)) = self.calls.get_key_value(start) else {
+            return false;
+        };
+        let mut seen: HashSet<&DefinitionSite> = HashSet::from([start]);
+        let mut queue: VecDeque<(&DefinitionSite, usize)> = VecDeque::from([(start, 0)]);
+        let mut steps: Vec<ShapeKind> = Vec::new();
+        while let Some((definition, depth)) = queue.pop_front() {
+            let Some(shape) = self.shapes.get(definition) else {
+                return false;
+            };
+            if shape.kind != ShapeKind::Value {
+                steps.push(shape.kind);
+            }
+            if depth == MAX_EDGE_DEPTH {
+                return false;
+            }
+            for edge in self.calls.get(definition).into_iter().flatten() {
+                if edge.line == 0 {
+                    return false;
+                }
+                if !(shape.first_line <= edge.line && edge.line <= shape.last_line)
+                    || self.side_calls.contains_key(&(
+                        definition.file.clone(),
+                        edge.line,
+                        edge.to.clone(),
+                    ))
+                {
+                    continue;
+                }
+                let Some((callee, _)) = self.calls.get_key_value(&edge.to) else {
+                    return false;
+                };
+                if seen.insert(callee) {
+                    queue.push_back((callee, depth + 1));
+                }
+            }
+        }
+        steps == [ShapeKind::Parsed]
+    }
+
     /// Whether `start` returns the value of a request of `operation`, whole,
     /// parsed or read through members, as [`Self::hands_back_body`] follows
     /// the returned call (carrick#2832): a function that requests something
@@ -2495,7 +3658,13 @@ struct Decider<'g> {
 impl<'g> Decider<'g> {
     fn new(graph: &'g ReachGraph, sites: &[&'g CallThroughSites]) -> Self {
         let mut through: HashMap<String, Vec<&'g SiteRow>> = HashMap::new();
-        for row in sites.iter().flat_map(|sites| &sites.rows) {
+        // The model's rows only: a row no fact states is one of them, never
+        // a fact's through-row.
+        for row in sites
+            .iter()
+            .flat_map(|sites| &sites.rows)
+            .filter(|row| !row.fact)
+        {
             through
                 .entry(format!("{}:{}", row.file, row.line))
                 .or_default()
@@ -2772,15 +3941,25 @@ fn apply(
 ) -> Option<Change> {
     let location = format!("{}:{}", row.file, row.line);
     let graph = data.mount_graph.as_mut()?;
+    // The model's row, or the fact's through-row the fold mirrored
+    // (carrick#4078): either way one row no pass has linked yet.
     let index = graph.data_calls.iter().position(|call| {
         call.file_location == location
             && call.method == row.method
             && call.target_url == row.target
-            && call.resolution_source == Some(ResolutionSource::Model)
             && call.reaches_request.is_none()
+            && if row.fact {
+                call.resolution_source
+                    .is_some_and(|source| source != ResolutionSource::Model)
+                    && call.role == Some(ConsumerRole::WrapperCall)
+            } else {
+                call.resolution_source == Some(ResolutionSource::Model)
+            }
     })?;
 
     let call = &graph.data_calls[index];
+    let before_source = call.resolution_source;
+    let whose = if row.fact { "fact" } else { "model" };
     let own = call.method.eq_ignore_ascii_case(&reached.method)
         && call.dispatch == reached.dispatch
         && carrick_match::paths_match(&reached.canonical_path, &call.canonical_path);
@@ -2789,7 +3968,7 @@ fn apply(
         call.role = Some(ConsumerRole::WrapperCall);
         call.reaches_request = Some(reached.site.clone());
         debug!(
-            "  - {location}: the model's {} {} is the call through to {}",
+            "  - {location}: the {whose}'s {} {} is the call through to {}",
             call.method, call.canonical_path, reached.site
         );
         return Some(Change::Relabelled);
@@ -2798,7 +3977,7 @@ fn apply(
     let before = OperationKey::http(&call.method, call.canonical_path.clone());
     let before_dispatch = call.dispatch.clone();
     debug!(
-        "  - {location}: the model's {} {} becomes {} {}, the request written at {}",
+        "  - {location}: the {whose}'s {} {} becomes {} {}, the request written at {}",
         call.method, call.target_url, reached.method, reached.target_url, reached.site
     );
     // The site may already hold a row for the reached operation, stated
@@ -2859,7 +4038,7 @@ fn apply(
     let projected = data.calls.iter().position(|operation| {
         operation.key == before
             && operation.dispatch == before_dispatch
-            && operation.resolution_source == Some(ResolutionSource::Model)
+            && operation.resolution_source == before_source
             && operation.file_path == Path::new(&location)
     });
     if let Some(projected) = projected {
@@ -2932,6 +4111,40 @@ fn apply(
     })
 }
 
+/// Whether a function of the repository's own code hands back the parsed
+/// body of the request it makes, read off the scan's stored blobs: the one
+/// rule the scan applies to a wrapper's callers
+/// ([`ReachGraph::hands_back_parse`]), for a reader that holds a call's
+/// declaration and no scan (the engine's pass over model-found pairs,
+/// [`crate::matched_pass`]).
+pub(crate) struct OwnCode {
+    graph: ReachGraph,
+}
+
+impl OwnCode {
+    /// Every service's definitions and stored facts, as [`settle`] reads them.
+    pub(crate) fn of<'d>(services: impl Iterator<Item = &'d CloudRepoData> + Clone) -> Self {
+        let mut graph = ReachGraph::of(services.clone());
+        let sites: Vec<CallThroughSites> = services
+            .filter_map(|data| data.call_through.as_ref().map(StoredCallThrough::sites))
+            .collect();
+        graph.read_facts(&sites.iter().collect::<Vec<_>>());
+        Self { graph }
+    }
+
+    /// Whether the definition opening on `file:line` (where the compiler
+    /// declares the callee) hands back a parsed body. `false` where no
+    /// definition opens there: a callee held in a parameter, a local or a
+    /// property is not a definition the scan indexes, and the function
+    /// around it is not the callee.
+    pub(crate) fn hands_back_parse(&self, file: &str, line: u32) -> bool {
+        self.graph.hands_back_parse(&DefinitionSite {
+            file: file.to_string(),
+            line,
+        })
+    }
+}
+
 /// Whether a captured type says nothing: the compiler could not state it, or
 /// it is `unknown` or `any` as written.
 fn is_bare_top_type(entry: &crate::cloud_storage::TypeManifestEntry) -> bool {
@@ -2947,6 +4160,32 @@ fn is_bare_top_type(entry: &crate::cloud_storage::TypeManifestEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// carrick#1794: the segment a helper that requests a path writes is its
+    /// last literal one, read past a query, a parameter and a template hole.
+    #[test]
+    fn a_path_s_last_literal_segment_skips_parameters_holes_and_the_query() {
+        let segments: Vec<Option<String>> = [
+            "/v1/shelves/stats",
+            "/v1/shelves/shared-stats?shelfId=1",
+            "/v1/shelves/:shelfId",
+            "${API_URL}/v1/Shelves/${id}",
+            "/:id",
+        ]
+        .into_iter()
+        .map(last_literal_segment)
+        .collect();
+        assert_eq!(
+            segments,
+            vec![
+                Some("stats".to_string()),
+                Some("shared-stats".to_string()),
+                Some("shelves".to_string()),
+                Some("shelves".to_string()),
+                None,
+            ]
+        );
+    }
 
     const SOURCE: &str = r#"export async function load(id: string, target: string) {
   const run = await client.getRun(id);
@@ -3035,10 +4274,15 @@ mod tests {
                             every_call_resolved: true,
                         },
                     ],
+                    fact: false,
                 }],
                 return_shapes: order.iter().map(|&i| shapes[i].clone()).collect(),
                 side_calls: order.iter().map(|&i| side_calls[i].clone()).collect(),
                 leaves: Vec::new(),
+                written: HashMap::new(),
+                direct: HashSet::new(),
+                facts_unread: 0,
+                folded: Vec::new(),
             }
         };
         let sites = facts(&[0, 1]);
@@ -3060,6 +4304,16 @@ mod tests {
             ..CallThroughSites::default()
         };
         assert!(StoredCallThrough::of(&only_shapes).is_some());
+        // Fact through-rows are read only in the run that analyses the
+        // service: a service with nothing else stores nothing.
+        let only_facts = CallThroughSites {
+            rows: vec![SiteRow {
+                fact: true,
+                ..sites.rows[0].clone()
+            }],
+            ..CallThroughSites::default()
+        };
+        assert_eq!(StoredCallThrough::of(&only_facts), None);
     }
 
     /// A blob written before the return shapes carries the list of definitions
@@ -3104,6 +4358,9 @@ mod tests {
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         }
     }
 
@@ -3161,15 +4418,23 @@ mod tests {
             data_calls: rows,
             ..Default::default()
         };
+        let wanted: Vec<Wanted> = result
+            .data_calls
+            .iter()
+            .filter(|call| is_model_row(call))
+            .filter_map(Wanted::model)
+            .collect();
         read_file_sites(
             &file,
             "src/load.ts",
-            &result,
+            Some(&result),
+            &wanted,
             &Resolution {
                 resolved: &resolved(),
                 outside: &outside(),
             },
         )
+        .0
     }
 
     /// [`read_rows`] as (line, steps).
@@ -3325,6 +4590,9 @@ mod tests {
 
     fn blob(name: &str) -> CloudRepoData {
         CloudRepoData {
+            implementation_answers: None,
+            library_verdicts: None,
+            tried: Vec::new(),
             repo_name: name.to_string(),
             service_name: Some(name.to_string()),
             endpoints: vec![],
@@ -3351,6 +4619,12 @@ mod tests {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -3360,10 +4634,26 @@ mod tests {
             scanner_build: None,
             boundary: None,
             dispatch_tables: None,
+            graphql_types: None,
             possible_calls: None,
             possible_calls_omitted: None,
+            unread_sites: None,
+            unread_sites_total: None,
+            unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
+            unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
+            memory_peaks: None,
+            unfollowed_member_calls: Vec::new(),
+            unfollowed_member_calls_total: 0,
+            type_reach: None,
+            position_rows: None,
+            pair_outcomes: None,
         }
     }
 
@@ -3393,6 +4683,7 @@ mod tests {
                 line_number: line,
                 call_site_line: at,
                 call_count: 1,
+                possible_through: None,
             }];
         }
         definition
@@ -3401,6 +4692,7 @@ mod tests {
     /// A request written by a fact (`request_summary`) at `file:line`.
     fn request_at(file: &str, line: u32) -> DataFetchingCall {
         DataFetchingCall {
+            procedure: None,
             method: "GET".to_string(),
             target_url: "/things".to_string(),
             canonical_path: "/things".to_string(),
@@ -3419,6 +4711,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         }
     }
 
@@ -3436,6 +4730,8 @@ mod tests {
             file: "web/a.ts".to_string(),
             line: 3,
             last_line: 3,
+            span_start: 0,
+            span_end: 0,
             enclosing_lines: Vec::new(),
             client: name.to_string(),
             callee: LeafCallee::Sibling {
@@ -3443,6 +4739,49 @@ mod tests {
                 name: name.to_string(),
             },
         }
+    }
+
+    /// carrick#4113: a leaf's type is asked only where the fold took a model
+    /// row at the leaf's own line, the one place a typeless leaf row would
+    /// otherwise lose the model's type.
+    #[test]
+    fn typed_leaves_are_only_the_leaves_at_a_line_the_fold_took() {
+        let at = |line: u32, callee: LeafCallee| LeafCall {
+            line,
+            last_line: line,
+            span_start: line,
+            span_end: line + 1,
+            callee,
+            ..boundary_leaf("lib/q.ts", "load")
+        };
+        let own = DefinitionSite {
+            file: "web/b.ts".to_string(),
+            line: 1,
+        };
+        let sibling = || LeafCallee::Sibling {
+            file: "lib/q.ts".to_string(),
+            name: "load".to_string(),
+        };
+        let sites = CallThroughSites {
+            leaves: vec![
+                at(3, sibling()),
+                at(4, sibling()),
+                at(5, LeafCallee::Own(own.clone())),
+                at(6, LeafCallee::Own(own.clone())),
+            ],
+            return_shapes: HashMap::from([(
+                own,
+                BodyShape {
+                    kind: ShapeKind::Value,
+                    first_line: 2,
+                    last_line: 2,
+                },
+            )]),
+            folded: vec![("web/a.ts".to_string(), 3), ("web/a.ts".to_string(), 5)],
+            ..Default::default()
+        };
+        let asked: Vec<u32> = sites.typed_leaves().map(|leaf| leaf.line).collect();
+        assert_eq!(asked, [3, 5]);
     }
 
     /// Settle three services: `web` calls `load` of `lib/q.ts` at its line 3.
@@ -3548,6 +4887,7 @@ mod tests {
                 line_number: *line,
                 call_site_line: *at,
                 call_count: 1,
+                possible_through: None,
             })
             .collect();
         definition
@@ -3849,6 +5189,16 @@ mod tests {
     fn settle_wrappers_in_full(
         stated_items: &str,
     ) -> (Vec<(String, String)>, Vec<String>, Settled) {
+        settle_wrappers_written(stated_items, "/api/items/${id}")
+    }
+
+    /// [`settle_wrappers_in_full`], with the path the app's wrapper row at
+    /// `api.ts:6` states: `${id}` where the wrapper passes its parameter on,
+    /// a value where it fills it in.
+    fn settle_wrappers_written(
+        stated_items: &str,
+        wrapper_items: &str,
+    ) -> (Vec<(String, String)>, Vec<String>, Settled) {
         let app_definitions: serde_json::Map<String, serde_json::Value> = [
             definition_json(
                 "ItemsApi.get",
@@ -3871,11 +5221,11 @@ mod tests {
             "app",
             serde_json::Value::Object(app_definitions),
             serde_json::json!([
-                summary_call("GET", "/api/items/${id}", "services/app/src/api.ts:6"),
+                summary_call("GET", wrapper_items, "services/app/src/api.ts:6"),
                 summary_call("GET", "/api/status", "services/app/src/api.ts:10"),
             ]),
             serde_json::json!([
-                wrapper_twin("/api/items/${id}", "services/app/src/api.ts:6"),
+                wrapper_twin(wrapper_items, "services/app/src/api.ts:6"),
                 wrapper_twin("/api/status", "services/app/src/api.ts:10"),
             ]),
         );
@@ -3917,6 +5267,8 @@ mod tests {
             file: "services/app/src/commands.ts".to_string(),
             line,
             last_line: line,
+            span_start: line,
+            span_end: line,
             enclosing_lines: Vec::new(),
             client: client.to_string(),
             callee: LeafCallee::Own(definition("services/app/src/api.ts", callee)),
@@ -4012,6 +5364,7 @@ mod tests {
             steps: vec![Vec::new(), Vec::new(), Vec::new()],
             receiver: Vec::new(),
             callbacks: Vec::new(),
+            fact: false,
         }
     }
 
@@ -4175,6 +5528,31 @@ mod tests {
                     OperationKey::http("GET", "/api/items/:id").canonical()
                 ),
             ]
+        );
+    }
+
+    /// carrick#3315: where the wrapper fills the request's parameter with a
+    /// value the source states, the leaf row at its caller states that
+    /// path, as the wrapper's own row did; where the wrapper passes its
+    /// parameter on, the callee's template stands.
+    #[test]
+    fn a_leaf_row_states_the_path_the_wrapper_filled_in() {
+        let items = |wrapper: &str| {
+            let (facts, _, settled) = settle_wrappers_written("request_summary", wrapper);
+            assert_eq!(settled.leaf_rows, 1, "{facts:?}");
+            facts
+                .into_iter()
+                .find(|(at, _)| at == "services/app/src/commands.ts:6")
+                .map(|(_, key)| key)
+                .expect("a leaf row at the caller")
+        };
+        assert_eq!(
+            items("/api/items/1"),
+            OperationKey::http("GET", "/api/items/1").canonical()
+        );
+        assert_eq!(
+            items("/api/items/${id}"),
+            OperationKey::http("GET", "/api/items/:id").canonical()
         );
     }
 

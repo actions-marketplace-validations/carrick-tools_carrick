@@ -82,10 +82,8 @@ fn scan() -> serde_json::Value {
         .env("CARRICK_SKIP_INTENTS", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
-        )
-        .env("CARRICK_POSITION_ROWS", "1")
-        .env("CARRICK_SITE_QUESTIONS", "1");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
+        );
     for var in [
         "GITHUB_REPOSITORY",
         "GITHUB_REF",
@@ -97,7 +95,6 @@ fn scan() -> serde_json::Value {
         "CI",
         "CARRICK_NO_MODEL",
         "CARRICK_ALLOW_MISSING_TYPES",
-        "CARRICK_FACT_FILES",
     ] {
         cmd.env_remove(var);
     }
@@ -137,7 +134,8 @@ fn call_rows(blob: &serde_json::Value) -> Vec<String> {
 
 #[test]
 fn a_request_inside_a_handed_callback_reads_its_method_from_the_helper_s_caller() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists() {
         assert!(
             std::env::var("CI").is_err(),
@@ -154,6 +152,10 @@ fn a_request_inside_a_handed_callback_reads_its_method_from_the_helper_s_caller(
             "the caller writes PUT; the model said PATCH",
             "src/tasks-api.ts:6 PUT /v1/tasks/:id/status request_summary",
         ),
+        // The label's default GET is a fact row: the summaries cannot state
+        // a verb for a caller that writes none, and the site path's row at
+        // that caller no longer yields to the summary row a sibling caller
+        // of the same request holds (C11 T1).
         (
             "the caller writes no method: the label's GET",
             "src/tasks-api.ts:10 GET /v1/tasks/:id request_summary",

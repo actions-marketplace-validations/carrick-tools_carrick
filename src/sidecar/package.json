@@ -5,21 +5,23 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
-    "build": "node node_modules/typescript/bin/tsc",
+    "build": "node node_modules/typescript/bin/tsc && node scripts/write-engine-stamp.mjs && node scripts/lay-library.mjs && npm ci --prefix lister --no-audit --no-fund && node lister/ts7-bundle.mjs",
     "start": "node dist/index.js",
-    "test": "node --test dist/test/**/*.test.js",
+    "test": "node scripts/test-files.mjs run all --",
     "clean": "rm -rf dist",
-    "test:coverage": "node --test --experimental-test-coverage dist/test/**/*.test.js"
+    "test:coverage": "node scripts/test-files.mjs run all -- --experimental-test-coverage"
   },
   "dependencies": {
-    "ts-morph": "28.0.0",
-    "typescript": "6.0.2",
-    "typescript-native": "npm:typescript@7.0.2",
-    "zod": "^3.23.0"
+    "pnpm": "10.34.5",
+    "typescript-native": "npm:typescript@7.1.2"
   },
   "devDependencies": {
+    "@ts-morph/common": "~0.29.0",
     "@types/node": "^20.0.0",
-    "pnpm": "10.34.5"
+    "ts-morph": "28.0.0",
+    "tsrs": "7.1.0",
+    "typescript": "6.0.2",
+    "zod": "^3.23.0"
   },
   "engines": {
     "node": ">=24.0.0"

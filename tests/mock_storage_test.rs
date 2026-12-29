@@ -25,6 +25,9 @@ fn create_test_repo_data(repo_name: &str, commit_hash: &str) -> CloudRepoData {
     packages.resolve_dependencies();
 
     CloudRepoData {
+        implementation_answers: None,
+        library_verdicts: None,
+        tried: Vec::new(),
         repo_name: repo_name.to_string(),
         service_name: None,
         endpoints: vec![],
@@ -51,6 +54,12 @@ fn create_test_repo_data(repo_name: &str, commit_hash: &str) -> CloudRepoData {
         type_extraction_status: None,
         types_degraded: None,
         compat_verdicts: None,
+        type_queue: None,
+        type_queue_not_listed: None,
+        type_places: None,
+        type_places_not_listed: None,
+        pair_judgements: None,
+        pair_judgements_not_listed: None,
         capture_stub: None,
         external_call_candidates: None,
         sdk_surface: None,
@@ -60,11 +69,57 @@ fn create_test_repo_data(repo_name: &str, commit_hash: &str) -> CloudRepoData {
         scanner_build: None,
         boundary: None,
         dispatch_tables: None,
+        graphql_types: None,
         possible_calls: None,
         possible_calls_omitted: None,
+        unread_sites: None,
+        unread_sites_total: None,
+        unread_sites_not_listed: None,
+        claim_queue: None,
+        claim_queue_not_listed: None,
+        claim_queue_unresolved: None,
+        house_claims: None,
+        claim_queue_unresolved_by_cause: None,
+        unread_sites_by_reason: None,
         call_through: None,
         route_boundaries: None,
+        memory_peaks: None,
+        unfollowed_member_calls: Vec::new(),
+        unfollowed_member_calls_total: 0,
+        type_reach: None,
+        position_rows: None,
+        pair_outcomes: None,
     }
+}
+
+/// carrick#3101: the mock keeps a record beside the blob it stamps, and
+/// reads it back only for a blob that names it.
+#[tokio::test]
+async fn a_type_reach_record_is_kept_beside_its_blob_and_read_back() {
+    use carrick::cloud_storage::{TypeReachObject, TypeReachRecord};
+    let storage = MockStorage::new();
+    let blob = create_test_repo_data("orders", "4f2a1c9");
+    let record = TypeReachRecord {
+        version: 1,
+        scanner_build: None,
+        graph: serde_json::json!({ "version": 1, "strings": ["src/a.ts"], "files": [] }),
+        aliases: BTreeMap::from([(
+            "Endpoint_Response".to_string(),
+            vec!["src/a.ts".to_string()],
+        )]),
+    };
+    let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
+
+    storage
+        .upload_repo_data_with_records(&blob, Some(&object), None, true)
+        .await
+        .unwrap();
+    let (stored, _) = storage.download_all_repo_data().await.unwrap();
+    assert_eq!(stored[0].type_reach.as_ref(), Some(object.reference()));
+    let records = storage.type_reach_records(&stored).await;
+    assert_eq!(records.get("orders"), Some(&record));
+    // A blob that names no record reads none.
+    assert!(storage.type_reach_records(&[blob]).await.is_empty());
 }
 
 #[tokio::test]

@@ -1,4 +1,7 @@
-use crate::cloud_storage::{CloudRepoData, CloudStorage, StorageError, UploadOutcome};
+use crate::cloud_storage::{
+    CloudRepoData, CloudStorage, PositionRowsObject, StorageError, TypeReachObject,
+    TypeReachRecord, UploadOutcome, decode_type_reach, position_rows_match, type_reach,
+};
 use crate::packages::{PackageJson, Packages};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -9,6 +12,18 @@ use tracing::debug;
 
 /// `(repo, stage, reason)`, as one pre-scan failure was reported.
 type PreflightFailure = (Option<String>, String, String);
+
+/// `(repo, service, commit)`: where a stored type-reach object sits, beside
+/// the blob of the same key, as the cloud keys it under the blob's prefix.
+type ReachKey = (String, Option<String>, String);
+
+fn reach_key(data: &CloudRepoData) -> ReachKey {
+    (
+        data.repo_name.clone(),
+        data.service_name.clone(),
+        data.commit_hash.clone(),
+    )
+}
 
 pub struct MockStorage {
     data: Mutex<Vec<CloudRepoData>>,
@@ -21,6 +36,13 @@ pub struct MockStorage {
     preflight_failures: Mutex<Vec<PreflightFailure>>,
     /// Every run log this storage was handed, as the redaction left it.
     logs: Mutex<Vec<String>>,
+    /// The type-reach objects written beside the blobs (carrick#3101).
+    type_reach: Mutex<HashMap<ReachKey, Vec<u8>>>,
+    /// The position-rows objects written beside the blobs (carrick#3086).
+    position_rows: Mutex<HashMap<ReachKey, Vec<u8>>>,
+    /// How long a read of the position-rows objects takes, for a test of a
+    /// slow store (carrick#3086).
+    position_rows_read_delay: Mutex<Option<std::time::Duration>>,
 }
 
 impl Default for MockStorage {
@@ -37,7 +59,15 @@ impl MockStorage {
             scan_failures: Mutex::new(Vec::new()),
             preflight_failures: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
+            type_reach: Mutex::new(HashMap::new()),
+            position_rows: Mutex::new(HashMap::new()),
+            position_rows_read_delay: Mutex::new(None),
         }
+    }
+
+    /// Make every read of the position-rows objects take `delay` first.
+    pub fn delay_position_rows_reads(&self, delay: std::time::Duration) {
+        *self.position_rows_read_delay.lock().unwrap() = Some(delay);
     }
 
     /// The failures reported against this storage, in order.
@@ -75,6 +105,66 @@ impl CloudStorage for MockStorage {
         // The mock always stores what it is given — it has no freshness check
         // to short-circuit on, and no meter behind it to report a spend from.
         Ok(UploadOutcome::default())
+    }
+
+    /// Writes the objects, then stamps the blob with what it wrote, so the
+    /// blob names only an object this store holds (carrick#3101,
+    /// carrick#3086).
+    async fn upload_repo_data_with_records(
+        &self,
+        data: &CloudRepoData,
+        type_reach: Option<&TypeReachObject>,
+        position_rows: Option<&PositionRowsObject>,
+        final_in_run: bool,
+    ) -> Result<UploadOutcome, StorageError> {
+        let mut stamped = data.clone();
+        if let Some(object) = type_reach {
+            self.type_reach
+                .lock()
+                .unwrap()
+                .insert(reach_key(data), object.gz().to_vec());
+            stamped.type_reach = Some(object.reference().clone());
+        }
+        if let Some(object) = position_rows {
+            self.position_rows
+                .lock()
+                .unwrap()
+                .insert(reach_key(data), object.gz().to_vec());
+            stamped.position_rows = Some(object.reference().clone());
+        }
+        self.upload_repo_data(&stamped, final_in_run).await
+    }
+
+    async fn type_reach_records(
+        &self,
+        stored: &[CloudRepoData],
+    ) -> HashMap<String, TypeReachRecord> {
+        let objects = self.type_reach.lock().unwrap();
+        stored
+            .iter()
+            .filter_map(|data| {
+                let reference = data.type_reach.as_ref()?;
+                let record = decode_type_reach(objects.get(&reach_key(data))?, reference)?;
+                Some((type_reach::service_id(data).to_string(), record))
+            })
+            .collect()
+    }
+
+    async fn position_rows_records(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        let delay = *self.position_rows_read_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let objects = self.position_rows.lock().unwrap();
+        stored
+            .iter()
+            .filter_map(|data| {
+                let reference = data.position_rows.as_ref()?;
+                let bytes = objects.get(&reach_key(data))?;
+                position_rows_match(bytes, reference)
+                    .then(|| (type_reach::service_id(data).to_string(), bytes.clone()))
+            })
+            .collect()
     }
 
     /// What the in-memory store holds, answered from the store itself: an
@@ -151,6 +241,9 @@ impl CloudStorage for MockStorage {
             // Create mock repos for testing
             let mock_repos = vec![
                 CloudRepoData {
+                    implementation_answers: None,
+                    library_verdicts: None,
+                    tried: Vec::new(),
                     repo_name: "repo-a".to_string(),
                     service_name: None,
                     endpoints: vec![],
@@ -177,6 +270,12 @@ impl CloudStorage for MockStorage {
                     type_extraction_status: None,
                     types_degraded: None,
                     compat_verdicts: None,
+                    type_queue: None,
+                    type_queue_not_listed: None,
+                    type_places: None,
+                    type_places_not_listed: None,
+                    pair_judgements: None,
+                    pair_judgements_not_listed: None,
                     capture_stub: None,
                     external_call_candidates: None,
                     sdk_surface: None,
@@ -186,12 +285,31 @@ impl CloudStorage for MockStorage {
                     scanner_build: None,
                     boundary: None,
                     dispatch_tables: None,
+                    graphql_types: None,
                     possible_calls: None,
                     possible_calls_omitted: None,
+                    unread_sites: None,
+                    unread_sites_total: None,
+                    unread_sites_not_listed: None,
+                    claim_queue: None,
+                    claim_queue_not_listed: None,
+                    claim_queue_unresolved: None,
+                    house_claims: None,
+                    claim_queue_unresolved_by_cause: None,
+                    unread_sites_by_reason: None,
                     call_through: None,
                     route_boundaries: None,
+                    memory_peaks: None,
+                    unfollowed_member_calls: Vec::new(),
+                    unfollowed_member_calls_total: 0,
+                    type_reach: None,
+                    position_rows: None,
+                    pair_outcomes: None,
                 },
                 CloudRepoData {
+                    implementation_answers: None,
+                    library_verdicts: None,
+                    tried: Vec::new(),
                     repo_name: "repo-b".to_string(),
                     service_name: None,
                     endpoints: vec![],
@@ -218,6 +336,12 @@ impl CloudStorage for MockStorage {
                     type_extraction_status: None,
                     types_degraded: None,
                     compat_verdicts: None,
+                    type_queue: None,
+                    type_queue_not_listed: None,
+                    type_places: None,
+                    type_places_not_listed: None,
+                    pair_judgements: None,
+                    pair_judgements_not_listed: None,
                     capture_stub: None,
                     external_call_candidates: None,
                     sdk_surface: None,
@@ -227,10 +351,26 @@ impl CloudStorage for MockStorage {
                     scanner_build: None,
                     boundary: None,
                     dispatch_tables: None,
+                    graphql_types: None,
                     possible_calls: None,
                     possible_calls_omitted: None,
+                    unread_sites: None,
+                    unread_sites_total: None,
+                    unread_sites_not_listed: None,
+                    claim_queue: None,
+                    claim_queue_not_listed: None,
+                    claim_queue_unresolved: None,
+                    house_claims: None,
+                    claim_queue_unresolved_by_cause: None,
+                    unread_sites_by_reason: None,
                     call_through: None,
                     route_boundaries: None,
+                    memory_peaks: None,
+                    unfollowed_member_calls: Vec::new(),
+                    unfollowed_member_calls_total: 0,
+                    type_reach: None,
+                    position_rows: None,
+                    pair_outcomes: None,
                 },
             ];
             result.extend(mock_repos);

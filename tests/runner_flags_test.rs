@@ -391,13 +391,41 @@ fn service_repo(root: &Path, services: &[&str]) -> PathBuf {
 /// meets a full heap: V8's fatal line on stderr, then an abort. It writes
 /// `died` first, so the test knows the death happened rather than guessing.
 fn sidecar_that_runs_out_of_heap_in_beta(home: &Path, died: &Path) {
-    sidecar_stand_in(home, died, false);
+    sidecar_stand_in(home, died, false, BetaDies::Always);
+}
+
+/// Which of `beta`'s processes the stand-in kills with a full heap.
+#[derive(Clone, Copy)]
+enum BetaDies {
+    /// Every one.
+    Always,
+    /// The first, the one that finds no `died` file. A run that writes
+    /// `died` beforehand has a `beta` that lives.
+    Once,
+    /// Only the compiler walk's record-only process, every time; the
+    /// analysis process lives.
+    Walk,
+    /// Only the compiler walk's record-only process, and only the first: the
+    /// one that finds no `died` file. Its second process lives.
+    WalkOnce,
+    /// Only the compiler walk's record-only process, every time: it answers
+    /// an error and dies of nothing (carrick#4247). Every other process lives.
+    WalkFails,
+    /// Only at type resolution (`infer` or `bundle`), and only while
+    /// `home/die` exists: `capture` in it spares resolution and kills every
+    /// `capture_v2` request instead, with a full heap (carrick#4145);
+    /// `plain` in it is a plain `exit(1)`, `under <N>` a
+    /// full heap in a process started with a heap cap below `N` MB only
+    /// (carrick#4180), anything else a full heap. Every `beta` request writes `died`, so a run whose `beta`
+    /// lives still shows it was asked (carrick#3992).
+    AtResolution,
 }
 
 /// The stand-in, and with `alpha_waits` its `alpha` process holds its first
 /// type request until `beta`'s has died (30 seconds at most), and two
 /// seconds more: `alpha` is still being analysed when the death is recorded.
-fn sidecar_stand_in(home: &Path, died: &Path, alpha_waits: bool) {
+/// Every process notes its scope and its V8 flags in `home/argv` at `init`.
+fn sidecar_stand_in(home: &Path, died: &Path, alpha_waits: bool, beta_dies: BetaDies) {
     let dir = home.join("sidecar/dist/src");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -405,6 +433,21 @@ fn sidecar_stand_in(home: &Path, died: &Path, alpha_waits: bool) {
         format!(
             r#"const fs = require("fs");
 const pause = new Int32Array(new SharedArrayBuffer(4));
+// A rows file with one line per file and no rows, each file's hash taken
+// from its bytes, so the file changes when the source does (carrick#4183).
+const walk_rows = (request) => {{
+  const lines = request.files.map((file) => JSON.stringify({{
+    f: require("path").relative(request.scan_root, file).split(require("path").sep).join("/"),
+    h: require("crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex"),
+    r: [],
+  }}));
+  const header = JSON.stringify({{ v: {rows_version}, typescript: "stand-in", service: request.service, files: lines.length }});
+  const bytes = require("zlib").gzipSync([header, ...lines].join("\n") + "\n");
+  fs.mkdirSync(require("path").dirname(request.out_path), {{ recursive: true }});
+  fs.writeFileSync(request.out_path, bytes);
+  return {{ files: lines.length, rows: 0, resolved: 0, any: 0, error_type: 0, jsx: 0, bytes: bytes.length, load_ms: 0, walk_ms: 0 }};
+}};
+const dies = {always} || !fs.existsSync({died:?});
 let waited = false;
 let root = "";
 let buffered = "";
@@ -422,6 +465,7 @@ process.stdin.on("data", (chunk) => {{
     if (request.action === "shutdown") process.exit(0);
     if (request.action === "init") {{
       root = request.repo_root || "";
+      fs.appendFileSync({argv:?}, root + "\t" + process.execArgv.join(" ") + "\n");
       answer({{ status: "ready", init_time_ms: 1 }});
       continue;
     }}
@@ -431,12 +475,36 @@ process.stdin.on("data", (chunk) => {{
       Atomics.wait(pause, 0, 0, 2000);
       waited = true;
     }}
-    if (root.endsWith("beta")) {{
+    if ({at_resolution} && root.endsWith("beta")) {{
+      fs.writeFileSync({died:?}, request.action);
+      const how = fs.existsSync({die:?}) ? fs.readFileSync({die:?}, "utf8").trim() : "";
+      const under = /^under (\d+)$/.exec(how);
+      const cap = Number((/--max-old-space-size=(\d+)/.exec(process.execArgv.join(" ")) || [])[1] || 0);
+      const atCapture = how === "capture";
+      const asked = atCapture
+        ? request.action === "capture_v2"
+        : request.action === "infer" || request.action === "bundle";
+      if (asked && how && (!under || cap < Number(under[1]))) {{
+        if (how === "plain") process.exit(1);
+        fs.writeSync(2, "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n");
+        process.abort();
+      }}
+    }}
+    const walking = request.action === "position_rows";
+    if (!{at_resolution} && root.endsWith("beta") && (walking ? {walk_dies} : !{walk_only} && dies)) {{
       fs.writeFileSync({died:?}, request.action);
       fs.writeSync(2, "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n");
       process.abort();
     }}
     switch (request.action) {{
+      case "position_rows":
+        if (!{walk_answers}) {{
+          if ({walk_fails} && root.endsWith("beta")) fs.writeFileSync({died:?}, request.action);
+          answer({{ status: "error", errors: ["the stand-in answers nothing else"] }});
+          break;
+        }}
+        answer({{ status: "success", result: walk_rows(request) }});
+        break;
       case "bundle":
         answer({{ status: "success", dts_content: "", manifest: [], symbol_failures: [] }});
         break;
@@ -456,6 +524,28 @@ process.stdin.resume();
 "#,
             died = died.to_string_lossy(),
             alpha_waits = alpha_waits,
+            always = matches!(beta_dies, BetaDies::Always),
+            walk_dies = match beta_dies {
+                BetaDies::Walk => "true".to_string(),
+                BetaDies::WalkOnce => format!("!fs.existsSync({:?})", died.to_string_lossy()),
+                _ => "false".to_string(),
+            },
+            walk_only = matches!(
+                beta_dies,
+                BetaDies::Walk | BetaDies::WalkOnce | BetaDies::WalkFails
+            ),
+            // The walk modes write rows for every service that lives, so a
+            // walk that did not die is a walk that wrote its rows; the rest
+            // answer the walk with an error (carrick#4247).
+            walk_fails = matches!(beta_dies, BetaDies::WalkFails),
+            walk_answers = matches!(
+                beta_dies,
+                BetaDies::Walk | BetaDies::WalkOnce | BetaDies::AtResolution
+            ),
+            at_resolution = matches!(beta_dies, BetaDies::AtResolution),
+            die = home.join("die").to_string_lossy(),
+            argv = home.join("argv").to_string_lossy(),
+            rows_version = carrick::position_rows::FORMAT_VERSION,
         ),
     )
     .unwrap();
@@ -465,6 +555,8 @@ process.stdin.resume();
 struct TypedScan {
     code: Option<i32>,
     stderr: String,
+    /// What the run printed to standard output.
+    stdout: String,
     /// Every line of the run's own log (`~/.carrick/logs`).
     log: String,
 }
@@ -497,8 +589,21 @@ fn typed_scan_of(
     fail_on_type_memory: bool,
     env: &[(&str, &str)],
 ) -> TypedScan {
+    typed_scan_into(repo, home, died, fail_on_type_memory, env, None)
+}
+
+/// [`typed_scan_of`], its blobs written to `store` when given
+/// (`CARRICK_LOCAL_STORAGE_DIR`) instead of the mock's log, and `env` set
+/// last, so it can replace the 512 MB heap cap.
+fn typed_scan_into(
+    repo: &Path,
+    home: &Path,
+    died: &Path,
+    fail_on_type_memory: bool,
+    env: &[(&str, &str)],
+    store: Option<&Path>,
+) -> TypedScan {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrick"));
-    cmd.envs(env.iter().copied());
     cmd.arg(repo)
         .args(["--allow-unprepared", "--upload"])
         .env("HOME", home)
@@ -519,12 +624,19 @@ fn typed_scan_of(
         "CI",
         "CARRICK_OUTPUT_JSON",
         "CARRICK_LOCAL_STORAGE_DIR",
+        "CARRICK_LOCAL_STORAGE_ISOLATE",
         "CARRICK_ALLOW_MISSING_TYPES",
         "CARRICK_RUN_ID",
+        "CARRICK_SERVICE_CONCURRENCY",
+        "CARRICK_MEMORY_LIMIT_MB",
         "ACTIONS_ID_TOKEN_REQUEST_URL",
         "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     ] {
         cmd.env_remove(var);
+    }
+    cmd.envs(env.iter().copied());
+    if let Some(store) = store {
+        cmd.env("CARRICK_LOCAL_STORAGE_DIR", store);
     }
     let output = cmd.output().expect("failed to spawn carrick");
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -547,6 +659,7 @@ fn typed_scan_of(
     TypedScan {
         code: output.status.code(),
         stderr,
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         log,
     }
 }
@@ -599,19 +712,20 @@ fn without_the_variable_a_memory_death_costs_only_the_types() {
     );
 }
 
-/// carrick#1066 with carrick#2208: services analysed side by side, and the
-/// type checker of the second dies of memory while the first is still being
-/// analysed. The run still stops with exit 3 and names the service whose
-/// checker died; the first, whose own checker lived, lands although it ends
-/// after the death; and the third, not yet started when the death was
-/// recorded, is never started.
+/// carrick#1066 with carrick#2208 and carrick#3084: services analysed side by
+/// side, and the type checker of the second dies of memory, every time,
+/// while the first is still being analysed. A death beside another service
+/// no longer stops the run: the third starts, and the second is analysed
+/// again alone at the run's cap after the pass. It dies there too, alone at
+/// the run's cap, and that stops the run with exit 3, naming it. The first
+/// and the third, whose checkers lived, land.
 #[test]
 fn a_memory_death_in_one_of_several_workers_stops_the_run_with_exit_3() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = service_repo(tmp.path(), &["alpha", "beta", "gamma"]);
     let home = tmp.path().join("home");
     let died = tmp.path().join("died");
-    sidecar_stand_in(&home, &died, true);
+    sidecar_stand_in(&home, &died, true, BetaDies::Always);
     let run = typed_scan_of(
         &repo,
         &home,
@@ -629,16 +743,815 @@ fn a_memory_death_in_one_of_several_workers_stops_the_run_with_exit_3() {
         "{}",
         run.stderr
     );
-    assert_eq!(run.uploaded(), ["alpha"], "{}", run.log);
-    assert!(
-        run.log.contains("Analyzing service alpha (1/3)")
-            && run.log.contains("Analyzing service beta (2/3)"),
-        "alpha and beta were analysed:\n{}",
+    assert_eq!(run.uploaded(), ["alpha", "gamma"], "{}", run.log);
+    assert_eq!(
+        run.log.matches("Analyzing service beta (2/3)").count(),
+        2,
+        "beta was analysed beside alpha, then alone:\n{}",
         run.log
     );
     assert!(
-        !run.log.contains("Analyzing service gamma"),
-        "gamma was started after the death:\n{}",
+        run.log.contains(
+            "Service beta died of memory beside another service; analysing it again alone at \
+             512 MB"
+        ),
+        "{}",
         run.log
+    );
+}
+
+/// Every blob in a local store, by service, without the fields that state
+/// the run rather than the service: when it ran and what it measured.
+fn stored_blobs(store: &Path) -> std::collections::BTreeMap<String, serde_json::Value> {
+    std::fs::read_dir(store)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| {
+            let mut blob: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+            let service = blob["service_name"].as_str()?.to_string();
+            let object = blob.as_object_mut()?;
+            object.remove("last_updated");
+            object.remove("memory_peaks");
+            Some((service, blob))
+        })
+        .collect()
+}
+
+/// carrick#3084: told to stop on a memory death, a run whose second service's
+/// type checker dies of memory beside the first does not stop. The second is
+/// analysed again alone after the pass, its process lives there, and every
+/// service lands with its types and exit 0. What it lands is what a run one
+/// at a time, in which its process lived, lands.
+#[test]
+fn a_memory_death_beside_another_service_is_analysed_again_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = service_repo(tmp.path(), &["alpha", "beta", "gamma"]);
+    let home = tmp.path().join("home");
+    let died = tmp.path().join("died");
+    let store = tmp.path().join("store");
+    sidecar_stand_in(&home, &died, true, BetaDies::Once);
+    let run = typed_scan_into(
+        &repo,
+        &home,
+        &died,
+        true,
+        &[("CARRICK_SERVICE_CONCURRENCY", "2")],
+        Some(&store),
+    );
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    assert!(
+        run.log.contains(
+            "Service beta died of memory beside another service; analysing it again alone at \
+             512 MB"
+        ),
+        "{}",
+        run.log
+    );
+    let landed = stored_blobs(&store);
+    assert_eq!(
+        landed.keys().collect::<Vec<_>>(),
+        ["alpha", "beta", "gamma"],
+        "{}",
+        run.log
+    );
+    for (service, blob) in &landed {
+        assert!(
+            blob.get("types_degraded").is_none_or(|v| v.is_null()),
+            "{service} lost its types: {}\n{}",
+            blob["types_degraded"],
+            run.log
+        );
+    }
+
+    // The same fixture one at a time, in a run whose beta lives.
+    let one_home = tmp.path().join("one-home");
+    let one_store = tmp.path().join("one-store");
+    let lived = tmp.path().join("lived");
+    std::fs::write(&lived, "written first, so beta lives").unwrap();
+    sidecar_stand_in(&one_home, &lived, false, BetaDies::Once);
+    let one = typed_scan_into(
+        &repo,
+        &one_home,
+        &lived,
+        true,
+        &[("CARRICK_SERVICE_CONCURRENCY", "1")],
+        Some(&one_store),
+    );
+    assert_eq!(one.code, Some(0), "{}\n{}", one.stderr, one.log);
+    assert_eq!(
+        serde_json::to_string_pretty(&landed["beta"]).unwrap(),
+        serde_json::to_string_pretty(&stored_blobs(&one_store)["beta"]).unwrap()
+    );
+}
+
+/// carrick#3084: a service whose previous scan stored a 1,000 MB peak starts
+/// its sidecar with a 2,048 MB heap cap, under a run cap of 4,096 MB; one
+/// with no stored peak starts at the run's cap.
+#[test]
+fn a_stored_peak_caps_the_service_s_sidecar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = two_service_repo(tmp.path());
+    let home = tmp.path().join("home");
+    let lived = tmp.path().join("lived");
+    let store = tmp.path().join("store");
+    std::fs::write(&lived, "written first, so beta lives").unwrap();
+    sidecar_stand_in(&home, &lived, false, BetaDies::Once);
+    let run_cap = [("CARRICK_SIDECAR_MAX_OLD_SPACE_MB", "4096")];
+    let first = typed_scan_into(&repo, &home, &lived, false, &run_cap, Some(&store));
+    assert_eq!(first.code, Some(0), "{}\n{}", first.stderr, first.log);
+
+    // Beta's stored peak, as a previous scan measured it; alpha's, none.
+    for (service, peaks) in [
+        ("beta", serde_json::json!({ "analysis_mb": 1000 })),
+        ("alpha", serde_json::Value::Null),
+    ] {
+        let (path, mut blob) = stored_blob_file(&store, service);
+        blob["memory_peaks"] = peaks;
+        std::fs::write(&path, serde_json::to_string_pretty(&blob).unwrap()).unwrap();
+    }
+    std::fs::remove_file(home.join("argv")).unwrap();
+
+    let second = typed_scan_into(&repo, &home, &lived, false, &run_cap, Some(&store));
+    assert_eq!(second.code, Some(0), "{}\n{}", second.stderr, second.log);
+    let argv = std::fs::read_to_string(home.join("argv")).unwrap();
+    let flags_of = |service: &str| -> Vec<String> {
+        argv.lines()
+            .filter(|line| line.split('\t').next().unwrap_or("").ends_with(service))
+            .map(|line| line.split('\t').nth(1).unwrap_or("").to_string())
+            .collect()
+    };
+    // Every process of each, the one a capture restarts included.
+    let (beta, alpha) = (flags_of("beta"), flags_of("alpha"));
+    assert!(
+        !beta.is_empty()
+            && beta
+                .iter()
+                .all(|flags| flags == "--max-old-space-size=2048"),
+        "{argv}\n{}",
+        second.log
+    );
+    assert!(
+        !alpha.is_empty()
+            && alpha
+                .iter()
+                .all(|flags| flags == "--max-old-space-size=4096"),
+        "{argv}"
+    );
+    assert!(
+        second
+            .log
+            .contains("Service beta started: heap cap 2048 MB (stored peak 1000 MB)"),
+        "{}",
+        second.log
+    );
+}
+
+/// The path and the parsed blob of `service` in a local store.
+fn stored_blob_file(store: &Path, service: &str) -> (PathBuf, serde_json::Value) {
+    std::fs::read_dir(store)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .find_map(|path| {
+            let blob: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+            (blob["service_name"] == service).then_some((path, blob))
+        })
+        .unwrap_or_else(|| panic!("{service}'s blob is stored"))
+}
+
+/// Scans a two-service repo twice under a run cap of 4,096 MB: first with
+/// nothing dying, so the store holds beta's blob; then, with beta's stored
+/// analysis peak at 1,000 MB (no walk peak), so its walk starts at 2,048 MB,
+/// with `beta_dies` and position rows on. Returns the second scan and the
+/// folder holding its store, which lives as long as the folder does.
+fn walk_scan_from_a_stored_peak(beta_dies: BetaDies) -> (TypedScan, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = service_repo(tmp.path(), &["alpha", "beta"]);
+    let home = tmp.path().join("home");
+    let lived = tmp.path().join("lived");
+    let died = tmp.path().join("died");
+    let store = tmp.path().join("store");
+    std::fs::write(&lived, "written first, so beta lives").unwrap();
+    sidecar_stand_in(&home, &lived, false, BetaDies::Once);
+    let env = [("CARRICK_SIDECAR_MAX_OLD_SPACE_MB", "4096")];
+    let first = typed_scan_into(&repo, &home, &lived, false, &env, Some(&store));
+    assert_eq!(first.code, Some(0), "{}\n{}", first.stderr, first.log);
+    let (path, mut blob) = stored_blob_file(&store, "beta");
+    blob["memory_peaks"] = serde_json::json!({ "analysis_mb": 1000 });
+    std::fs::write(&path, serde_json::to_string_pretty(&blob).unwrap()).unwrap();
+    sidecar_stand_in(&home, &died, false, beta_dies);
+    let run = typed_scan_into(&repo, &home, &died, false, &env, Some(&store));
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    (run, tmp)
+}
+
+/// What `service`'s stored blob says about its compiler walk
+/// (`boundary.walk_rows_lost`, carrick#4247).
+fn walk_rows_lost_of(tmp: &tempfile::TempDir, service: &str) -> serde_json::Value {
+    stored_blob_file(&tmp.path().join("store"), service).1["boundary"]["walk_rows_lost"].clone()
+}
+
+/// carrick#3283: a compiler walk that dies of memory at a cap below the
+/// run's is walked again alone at the run's cap. It lives there, so its
+/// rows are kept and nothing is counted as a gap.
+#[test]
+fn a_walk_that_dies_below_the_run_s_cap_is_walked_again_and_keeps_its_rows() {
+    let (run, tmp) = walk_scan_from_a_stored_peak(BetaDies::WalkOnce);
+    assert!(
+        run.log.contains(
+            "Walk beta died of memory at a heap cap of 2048 MB; walking it again alone at 4096 MB"
+        ),
+        "{}",
+        run.log
+    );
+    assert!(
+        !run.log.contains("its rows are lost")
+            && !run.stdout.contains("per-position compiler rows"),
+        "{}",
+        run.log
+    );
+    // Walked again and written: a known zero, not an absent key (carrick#4247).
+    assert_eq!(
+        walk_rows_lost_of(&tmp, "beta"),
+        serde_json::json!({"total": 0})
+    );
+}
+
+/// carrick#3283: a compiler walk that dies of memory below the run's cap and
+/// again at it loses that service's rows; the run log says so, the scan's
+/// health counts them as a gap of their own, and the analysis is untouched:
+/// the run lands every service.
+#[test]
+fn a_walk_that_dies_of_memory_is_stated_in_the_log() {
+    let (run, tmp) = walk_scan_from_a_stored_peak(BetaDies::Walk);
+    assert!(
+        run.log.contains(
+            "Walk beta died of memory at a heap cap of 2048 MB; walking it again alone at 4096 MB"
+        ) && run
+            .log
+            .contains("Walk beta died of memory at a heap cap of 4096 MB; its rows are lost"),
+        "{}",
+        run.log
+    );
+    // The one answer is the boundary on the blob, and the CLI's closing
+    // lines read it (carrick#4247).
+    assert_eq!(
+        walk_rows_lost_of(&tmp, "beta"),
+        serde_json::json!({
+            "total": 1,
+            "reasons": ["the compiler walk died of memory at a heap cap of 4096 MB"]
+        })
+    );
+    assert_eq!(
+        walk_rows_lost_of(&tmp, "alpha"),
+        serde_json::json!({"total": 0})
+    );
+    assert!(
+        run.stdout
+            .contains("No compiler rows for this service because the compiler walk died of memory at a heap cap of 4096 MB."),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        !run.log.contains("service(s) have no per-position rows"),
+        "{}",
+        run.log
+    );
+}
+
+/// carrick#4247: a compiler walk that fails for any other reason also writes
+/// no rows. The blob says so with a reason from a fixed set, never the error
+/// text, which can carry an absolute path.
+#[test]
+fn a_walk_that_fails_is_saved_on_the_boundary() {
+    let (_run, tmp) = walk_scan_from_a_stored_peak(BetaDies::WalkFails);
+    let lost = walk_rows_lost_of(&tmp, "beta");
+    assert_eq!(
+        lost,
+        serde_json::json!({"total": 1, "reasons": ["the compiler walk failed"]})
+    );
+    assert!(!lost.to_string().contains('/'), "{lost}");
+}
+
+/// What a run says when it keeps a service's stored index because it lost
+/// that service's types, and uploads the others (carrick#3992).
+const KEPT_FOR_TYPES: &str = "Kept the stored index of beta because this run lost their types. The \
+                              other services were uploaded. Set CARRICK_ALLOW_MISSING_TYPES=1 to upload \
+                              without types.";
+
+/// The same, when every service the run analysed was kept.
+const KEPT_ALL_FOR_TYPES: &str = "Kept the stored index of beta because this run lost their types. \
+                                  Nothing was uploaded. Set CARRICK_ALLOW_MISSING_TYPES=1 to \
+                                  upload without types.";
+
+/// The warning line of a service kept for its types.
+const NOT_UPLOADING_BETA: &str = "Not uploading beta because this run lost its types (";
+
+/// carrick#3992: the two-service repo, scanned into one local store by a
+/// stand-in whose `beta` process dies at type resolution while `home/die`
+/// exists, and only then.
+struct LateTypeLoss {
+    _tmp: tempfile::TempDir,
+    repo: PathBuf,
+    home: PathBuf,
+    died: PathBuf,
+    store: PathBuf,
+}
+
+impl LateTypeLoss {
+    fn new() -> Self {
+        Self::of(&["alpha", "beta"])
+    }
+
+    /// The fixture over a repo of `services`.
+    fn of(services: &[&str]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = service_repo(tmp.path(), services);
+        let home = tmp.path().join("home");
+        let died = tmp.path().join("died");
+        let store = tmp.path().join("store");
+        sidecar_stand_in(&home, &died, false, BetaDies::AtResolution);
+        Self {
+            _tmp: tmp,
+            repo,
+            home,
+            died,
+            store,
+        }
+    }
+
+    /// One scan. `death` is `None` for a `beta` that lives, `"heap"` or
+    /// `"plain"` for how it dies at resolution.
+    fn scan(
+        &self,
+        death: Option<&str>,
+        fail_on_type_memory: bool,
+        env: &[(&str, &str)],
+    ) -> TypedScan {
+        let die = self.home.join("die");
+        match death {
+            Some(how) => std::fs::write(&die, how).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&die);
+            }
+        }
+        typed_scan_into(
+            &self.repo,
+            &self.home,
+            &self.died,
+            fail_on_type_memory,
+            env,
+            Some(&self.store),
+        )
+    }
+
+    /// A commit that changes every service's source.
+    fn change_both(&self) -> String {
+        for service in ["alpha", "beta"] {
+            let path = self.repo.join(format!("services/{service}/src/server.ts"));
+            if !path.exists() {
+                continue;
+            }
+            let mut source = std::fs::read_to_string(&path).unwrap();
+            source.push_str("\n// changed\n");
+            std::fs::write(&path, source).unwrap();
+        }
+        run_git(&self.repo, &["commit", "-q", "-am", "change both"]);
+        git_out(&self.repo, &["rev-parse", "HEAD"])
+    }
+
+    fn blob(&self, service: &str) -> serde_json::Value {
+        stored_blob_file(&self.store, service).1
+    }
+}
+
+/// The stage a stored blob says its types were lost at, if any.
+fn degraded_stage(blob: &serde_json::Value) -> Option<String> {
+    blob["types_degraded"]["stage"].as_str().map(str::to_string)
+}
+
+/// A first scan in which `beta` lives stores both services typed: the case
+/// the hold protects, checked so a test cannot pass on an untyped store.
+fn typed_first_index(fixture: &LateTypeLoss) {
+    let first = fixture.scan(None, false, &[]);
+    assert_eq!(first.code, Some(0), "{}\n{}", first.stderr, first.log);
+    let beta = fixture.blob("beta");
+    assert!(beta["types_degraded"].is_null(), "{beta}");
+    assert!(
+        beta["type_manifest"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty()),
+        "beta's first index has no type manifest: {beta}"
+    );
+}
+
+/// carrick#3992: a run that loses a service's types at resolution, with a
+/// stored index that has them, keeps that index and uploads the others. On
+/// CI the exit code is the only place that shows, so it is 1.
+#[test]
+fn a_late_type_loss_keeps_the_stored_typed_index() {
+    let fixture = LateTypeLoss::new();
+    typed_first_index(&fixture);
+    let stored = stored_blobs(&fixture.store);
+    let head = fixture.change_both();
+
+    let run = fixture.scan(Some("heap"), false, &[]);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stderr, run.log);
+    assert!(run.stderr.contains(KEPT_FOR_TYPES), "{}", run.stderr);
+    assert!(run.log.contains("Type resolution failed"), "{}", run.log);
+    assert!(run.log.contains(NOT_UPLOADING_BETA), "{}", run.log);
+    let landed = stored_blobs(&fixture.store);
+    assert_eq!(
+        serde_json::to_string_pretty(&landed["beta"]).unwrap(),
+        serde_json::to_string_pretty(&stored["beta"]).unwrap(),
+        "beta's typed index was replaced"
+    );
+    assert_eq!(landed["alpha"]["commit_hash"], head.as_str());
+}
+
+/// carrick#3992: a death at resolution that is not of memory holds the
+/// service too, also on a run told to stop on a memory death, which never
+/// sees one here.
+#[test]
+fn a_crash_that_is_not_memory_holds_it_too() {
+    let fixture = LateTypeLoss::new();
+    typed_first_index(&fixture);
+    let stored = stored_blobs(&fixture.store);
+    let head = fixture.change_both();
+
+    let run = fixture.scan(Some("plain"), true, &[]);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stderr, run.log);
+    assert!(run.stderr.contains(KEPT_FOR_TYPES), "{}", run.stderr);
+    let landed = stored_blobs(&fixture.store);
+    assert_eq!(
+        serde_json::to_string_pretty(&landed["beta"]).unwrap(),
+        serde_json::to_string_pretty(&stored["beta"]).unwrap(),
+        "beta's typed index was replaced"
+    );
+    assert_eq!(landed["alpha"]["commit_hash"], head.as_str());
+}
+
+/// carrick#4145: an engine that dies at the capture, not at resolution, with
+/// a typed stored index: the stored index stays, the other service uploads,
+/// and the run says what it kept and why. Exit codes are the resolution
+/// hold's: 1 on CI.
+#[test]
+fn a_death_at_the_capture_keeps_the_stored_typed_index() {
+    let fixture = LateTypeLoss::new();
+    typed_first_index(&fixture);
+    let stored = stored_blobs(&fixture.store);
+    let head = fixture.change_both();
+
+    let run = fixture.scan(Some("capture"), false, &[]);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stderr, run.log);
+    assert!(run.stderr.contains(KEPT_FOR_TYPES), "{}", run.stderr);
+    assert!(run.log.contains(NOT_UPLOADING_BETA), "{}", run.log);
+    assert!(
+        run.log.contains("during the capture"),
+        "the held line names the stage: {}",
+        run.log
+    );
+    let landed = stored_blobs(&fixture.store);
+    assert_eq!(
+        serde_json::to_string_pretty(&landed["beta"]).unwrap(),
+        serde_json::to_string_pretty(&stored["beta"]).unwrap(),
+        "beta's typed index was replaced"
+    );
+    // The other service is unaffected and uploads at this run's commit.
+    assert_eq!(landed["alpha"]["commit_hash"], head.as_str());
+    assert!(
+        landed["alpha"]["types_degraded"].is_null(),
+        "{}",
+        landed["alpha"]
+    );
+
+    // The opt-out lands the capture's loss, as it does for resolution.
+    let let_through = fixture.scan(
+        Some("capture"),
+        false,
+        &[("CARRICK_ALLOW_MISSING_TYPES", "1")],
+    );
+    assert_eq!(
+        let_through.code,
+        Some(0),
+        "{}\n{}",
+        let_through.stderr,
+        let_through.log
+    );
+    assert_eq!(
+        degraded_stage(&fixture.blob("beta")).as_deref(),
+        Some("capture")
+    );
+}
+
+/// carrick#4145: no stored index, nothing to keep: the first index lands
+/// with the capture's loss stated.
+#[test]
+fn a_first_index_that_died_at_the_capture_lands_degraded() {
+    let fixture = LateTypeLoss::new();
+    let run = fixture.scan(Some("capture"), false, &[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    let beta = fixture.blob("beta");
+    assert_eq!(degraded_stage(&beta).as_deref(), Some("capture"), "{beta}");
+    assert!(fixture.blob("alpha")["types_degraded"].is_null());
+}
+
+/// carrick#4145: a stored index that already lost its types has none to
+/// keep, so a run that loses them at the capture replaces it.
+#[test]
+fn a_typeless_stored_index_is_replaced_by_a_death_at_the_capture() {
+    let fixture = LateTypeLoss::new();
+    let first = fixture.scan(Some("capture"), false, &[]);
+    assert_eq!(first.code, Some(0), "{}\n{}", first.stderr, first.log);
+    let head = fixture.change_both();
+
+    let run = fixture.scan(Some("capture"), false, &[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    let beta = fixture.blob("beta");
+    assert_eq!(beta["commit_hash"], head.as_str(), "{beta}");
+    assert_eq!(degraded_stage(&beta).as_deref(), Some("capture"), "{beta}");
+}
+
+/// Every file in the store's `positions/` directory, by name, with its bytes.
+fn positions_of(store: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(store.join("positions"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The commit the walk record of `service`'s rows in `store` names.
+fn walked_commit(store: &Path, service: &str) -> Option<String> {
+    let record = positions_of(store)
+        .into_iter()
+        .find(|(name, _)| name.ends_with(&format!("{service}.jsonl.gz.at")))?
+        .1;
+    String::from_utf8(record)
+        .ok()?
+        .lines()
+        .nth(1)
+        .map(str::to_string)
+}
+
+/// carrick#4183: a service held for its types keeps the stored generation's
+/// per-position rows and their walk record, byte for byte, rather than rows
+/// of this run beside the old blob.
+#[test]
+fn a_held_service_keeps_its_stored_position_rows() {
+    let fixture = LateTypeLoss::of(&["beta"]);
+    typed_first_index(&fixture);
+    let seed = positions_of(&fixture.store);
+    for wanted in ["beta.jsonl.gz", "beta.jsonl.gz.at"] {
+        assert!(
+            seed.keys().any(|name| name.ends_with(wanted)),
+            "the seed run left no {wanted}: {:?}",
+            seed.keys()
+        );
+    }
+    fixture.change_both();
+
+    let run = fixture.scan(Some("heap"), false, &[]);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stderr, run.log);
+    assert!(run.stderr.contains(KEPT_ALL_FOR_TYPES), "{}", run.stderr);
+    let landed = positions_of(&fixture.store);
+    assert_eq!(
+        landed.keys().collect::<Vec<_>>(),
+        seed.keys().collect::<Vec<_>>(),
+        "positions/ holds other files than the seed's"
+    );
+    assert!(
+        landed == seed,
+        "beta's rows or their record are not the seed's"
+    );
+}
+
+/// carrick#4183: in the same held run the service that uploads lands its
+/// rows at this run's commit, and a held service let through with
+/// `CARRICK_ALLOW_MISSING_TYPES` does too.
+#[test]
+fn a_service_that_uploads_lands_its_position_rows() {
+    let fixture = LateTypeLoss::new();
+    typed_first_index(&fixture);
+    let seeded = walked_commit(&fixture.store, "beta");
+    assert!(seeded.is_some(), "the seed run left no record for beta");
+    let head = fixture.change_both();
+
+    // One service at a time: a death beside alpha would not stop the run, so
+    // nothing would be held.
+    let run = fixture.scan(Some("heap"), false, &[("CARRICK_SERVICE_CONCURRENCY", "1")]);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stderr, run.log);
+    assert_eq!(walked_commit(&fixture.store, "alpha"), Some(head.clone()));
+    assert_eq!(walked_commit(&fixture.store, "beta"), seeded);
+
+    let let_through = fixture.scan(Some("heap"), false, &[("CARRICK_ALLOW_MISSING_TYPES", "1")]);
+    assert_eq!(
+        let_through.code,
+        Some(0),
+        "{}\n{}",
+        let_through.stderr,
+        let_through.log
+    );
+    assert_eq!(walked_commit(&fixture.store, "beta"), Some(head));
+}
+
+/// carrick#3992: `CARRICK_ALLOW_MISSING_TYPES` uploads the service without
+/// its types and exits 0.
+#[test]
+fn allow_missing_types_uploads_the_typeless_service() {
+    let fixture = LateTypeLoss::new();
+    typed_first_index(&fixture);
+    let head = fixture.change_both();
+
+    let run = fixture.scan(Some("heap"), false, &[("CARRICK_ALLOW_MISSING_TYPES", "1")]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    let beta = fixture.blob("beta");
+    assert_eq!(degraded_stage(&beta).as_deref(), Some("resolve"), "{beta}");
+    assert_eq!(beta["commit_hash"], head.as_str());
+}
+
+/// carrick#3992: with no stored index there is nothing to keep, so the first
+/// index lands with its types stated as lost.
+#[test]
+fn a_first_index_that_lost_types_lands_them_degraded() {
+    let fixture = LateTypeLoss::new();
+    let run = fixture.scan(Some("heap"), false, &[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    let beta = fixture.blob("beta");
+    assert_eq!(degraded_stage(&beta).as_deref(), Some("resolve"), "{beta}");
+}
+
+/// carrick#3992: a stored index that already lost its types has none to
+/// keep, so a run that loses them again replaces it.
+#[test]
+fn a_stored_index_without_types_is_replaced() {
+    let fixture = LateTypeLoss::new();
+    let first = fixture.scan(Some("heap"), false, &[]);
+    assert_eq!(first.code, Some(0), "{}\n{}", first.stderr, first.log);
+    assert_eq!(
+        degraded_stage(&fixture.blob("beta")).as_deref(),
+        Some("resolve")
+    );
+    let head = fixture.change_both();
+
+    let run = fixture.scan(Some("heap"), false, &[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    let beta = fixture.blob("beta");
+    assert_eq!(beta["commit_hash"], head.as_str(), "{beta}");
+    assert_eq!(degraded_stage(&beta).as_deref(), Some("resolve"), "{beta}");
+}
+
+/// carrick#3992: when every service the run analysed is kept, the CI error
+/// says nothing was uploaded rather than that the others were.
+#[test]
+fn a_run_that_keeps_every_service_says_nothing_was_uploaded() {
+    let fixture = LateTypeLoss::of(&["beta"]);
+    typed_first_index(&fixture);
+    let stored = stored_blobs(&fixture.store);
+    fixture.change_both();
+
+    let run = fixture.scan(Some("heap"), false, &[]);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stderr, run.log);
+    assert!(run.stderr.contains(KEPT_ALL_FOR_TYPES), "{}", run.stderr);
+    assert!(!run.stderr.contains("other services"), "{}", run.stderr);
+    assert_eq!(
+        serde_json::to_string_pretty(&stored_blobs(&fixture.store)["beta"]).unwrap(),
+        serde_json::to_string_pretty(&stored["beta"]).unwrap(),
+        "beta's typed index was replaced"
+    );
+}
+
+/// carrick#3992: the local indexer's facts-only pass (`CARRICK_NO_MODEL`,
+/// with the hosted previous generation handed in) is a laptop run: it keeps
+/// the typed service, says so in its log and exits 0.
+#[test]
+fn the_local_indexer_keeps_the_typed_service_and_exits_0() {
+    let fixture = LateTypeLoss::new();
+    typed_first_index(&fixture);
+    let stored = stored_blobs(&fixture.store);
+    let previous: Vec<serde_json::Value> = std::fs::read_dir(&fixture.store)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .collect();
+    let previous_file = fixture.home.join("previous.json");
+    std::fs::write(&previous_file, serde_json::to_vec(&previous).unwrap()).unwrap();
+    fixture.change_both();
+
+    let previous_path = previous_file.to_string_lossy().to_string();
+    let run = fixture.scan(
+        Some("heap"),
+        false,
+        &[
+            ("CARRICK_NO_MODEL", "1"),
+            ("CARRICK_LOCAL_HOSTED_PREVIOUS", previous_path.as_str()),
+            // One service at a time: a death beside alpha would not stop the
+            // run, so nothing would be held.
+            ("CARRICK_SERVICE_CONCURRENCY", "1"),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    assert!(run.log.contains(NOT_UPLOADING_BETA), "{}", run.log);
+    assert!(
+        !run.stderr.contains("Kept the stored index"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        serde_json::to_string_pretty(&stored_blobs(&fixture.store)["beta"]).unwrap(),
+        serde_json::to_string_pretty(&stored["beta"]).unwrap(),
+        "beta's typed index was replaced"
+    );
+}
+
+/// The run cap of the carrick#4180 tests: beta's stored peak of 1,000 MB
+/// starts its process at 2,048 MB, below it. One service at a time, so its
+/// death is never beside alpha's analysis.
+const RUN_CAP_4096: [(&str, &str); 2] = [
+    ("CARRICK_SIDECAR_MAX_OLD_SPACE_MB", "4096"),
+    ("CARRICK_SERVICE_CONCURRENCY", "1"),
+];
+
+const AGAIN_AT_THE_RUN_CAP: &str = "Service beta died of memory under its heap cap of 2048 MB; analysing it again alone at 4096 MB";
+
+/// carrick#4180: a first scan under a run cap of 4,096 MB in which nothing
+/// dies, so nothing is analysed again; then beta's stored analysis peak is
+/// set to 1,000 MB and both services change. Returns the new head.
+fn typed_index_with_a_stored_peak(fixture: &LateTypeLoss) -> String {
+    let first = fixture.scan(None, false, &RUN_CAP_4096);
+    assert_eq!(first.code, Some(0), "{}\n{}", first.stderr, first.log);
+    assert!(
+        !first.log.contains("analysing it again alone"),
+        "a run in which nothing died analysed a service again:\n{}",
+        first.log
+    );
+    assert_eq!(
+        first.log.matches("Analyzing service beta").count(),
+        1,
+        "{}",
+        first.log
+    );
+    let (path, mut blob) = stored_blob_file(&fixture.store, "beta");
+    assert!(blob["types_degraded"].is_null(), "{blob}");
+    blob["memory_peaks"] = serde_json::json!({ "analysis_mb": 1000 });
+    std::fs::write(&path, serde_json::to_string_pretty(&blob).unwrap()).unwrap();
+    fixture.change_both()
+}
+
+/// carrick#4180: without `CARRICK_FAIL_ON_TYPE_MEMORY` (the Action, the CLI),
+/// a service whose checker dies of memory under its own cap, one below the
+/// run's, is analysed again alone at the run's cap. It lives there, so it
+/// lands typed at this run's commit, and the run exits 0.
+#[test]
+fn a_memory_death_under_the_service_s_cap_is_analysed_again_at_the_run_s_cap() {
+    let fixture = LateTypeLoss::new();
+    let head = typed_index_with_a_stored_peak(&fixture);
+
+    let run = fixture.scan(Some("under 4096"), false, &RUN_CAP_4096);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stderr, run.log);
+    assert!(run.log.contains(AGAIN_AT_THE_RUN_CAP), "{}", run.log);
+    let beta = fixture.blob("beta");
+    assert_eq!(beta["commit_hash"], head.as_str(), "{beta}");
+    assert!(beta["types_degraded"].is_null(), "{beta}");
+    // Its walk lived; only the checker died. The boundary of the pass that
+    // ran again carries the same known zero (carrick#4247).
+    assert_eq!(
+        beta["boundary"]["walk_rows_lost"],
+        serde_json::json!({"total": 0}),
+        "{beta}"
+    );
+}
+
+/// carrick#4180: the same death, again at the run's cap, is the real loss:
+/// alone at the run's cap, so the stored typed index is kept (carrick#3992).
+#[test]
+fn a_memory_death_under_the_service_s_cap_and_at_the_run_s_keeps_the_typed_index() {
+    let fixture = LateTypeLoss::new();
+    typed_index_with_a_stored_peak(&fixture);
+    let stored = stored_blobs(&fixture.store);
+
+    let run = fixture.scan(Some("heap"), false, &RUN_CAP_4096);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stderr, run.log);
+    assert!(run.log.contains(AGAIN_AT_THE_RUN_CAP), "{}", run.log);
+    assert!(run.stderr.contains(KEPT_FOR_TYPES), "{}", run.stderr);
+    assert_eq!(
+        serde_json::to_string_pretty(&stored_blobs(&fixture.store)["beta"]).unwrap(),
+        serde_json::to_string_pretty(&stored["beta"]).unwrap(),
+        "beta's typed index was replaced"
     );
 }

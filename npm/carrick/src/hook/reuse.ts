@@ -1,13 +1,6 @@
-// What one session has added that the index does not hold, and the one line
-// the agent is told about it at the end of the task (carrick#1330).
-//
-// The measured problem: a reuse check that waits to be remembered does not
-// run. Prose alone reached the index in none of five runs; a hook reached it
-// in all five. So the check has to be delivered, not documented — but delivery
-// costs a model turn, and most edits add no function, so it cannot ride the
-// edit. The split is: the post-edit hook RECORDS silently (it already re-checks
-// the edited file, and the list of new functions comes back in that answer),
-// and the Stop hook SPEAKS once, with everything the task accumulated.
+// What one session's hooks remember between calls: which files' uses lines it
+// has been shown, which files the Read hook has asked about, and when it last
+// edited each workspace.
 //
 // The store is a file per session under `~/.carrick/sessions`, outside every
 // repository: a scratch file about one conversation is not a thing to put in a
@@ -15,39 +8,88 @@
 // Nothing here ever throws at its caller — an edit and a stop must not fail
 // because a state file could not be written.
 //
-// Reference: `docs/reference/task-skills.md`, "The reuse nudge".
+// It no longer lists the functions a session added: the end-of-task reuse
+// nudge that read that list is gone (carrick#3436). A file an older install
+// wrote still loads; `readSession` keeps only the fields below.
 
+import { writeAtomic } from "../fs-util.ts";
+import { snapshotProjects } from "../hosted-snapshot.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { CheckResult } from "../contract.ts";
-
-/** One function the working tree declares and the index does not. */
-export type NewFunction = {
-  /** As the source spells it. */
-  name: string;
-  /** Repo-relative path of the file that declares it. */
-  file: string;
-  /** The commit the index this was compared against was taken at. */
-  indexCommit: string;
-};
+import { safeId } from "./session-key.ts";
+import { linkedCheckoutTop } from "./worktree.ts";
 
 /** A session's accumulated record. */
 export type SessionRecord = {
-  /** Every new function this session has seen, in the order it saw them. */
-  found: NewFunction[];
-  /** `file::name` for the ones a nudge has already listed. */
-  nudged: string[];
   /**
    * `repo::file` for every file whose uses lines this session has been shown
    * (carrick#2067), so the post-edit hook prints them once per file.
    */
   told: string[];
   /**
+   * `lead::repo::file::name` for every new function whose lead line this
+   * session has been shown (carrick#3249): each function is told of once.
+   */
+  led: string[];
+  /**
    * Absolute paths the Read hook has already asked about (carrick#2069): it
    * asks once per file per session, whatever the answer was.
    */
   read: string[];
+  /**
+   * Absolute path -> the mtime (epoch ms) the shell hook last saw on a source
+   * file a command wrote. A later command names the file again and the hook
+   * sends it to the edit flow only when this moved.
+   */
+  written: Record<string, number>;
+  /**
+   * Workspace root -> epoch ms of this session's newest recorded edit there.
+   * `checked.ts` compares it with the last `carrick check --changed`.
+   */
+  edited: Record<string, number>;
+  /**
+   * Absolute path -> the workspace root it was edited in and epoch ms of its
+   * newest edit: the files the Stop hook states the session's check for
+   * (`sessionCoverage` in `stop-wait.ts`, carrick#3466).
+   */
+  files: Record<string, { root: string; at: number; checkout?: string }>;
+  /**
+   * Workspace root -> the newest edit there the Stop hook has already spoken
+   * about (checked, or queued `check --changed` for): it speaks once per change.
+   */
+  stated: Record<string, number>;
+  /**
+   * Workspace root -> the newest edit there that Stop saw with every gap still
+   * running. Not stated: a later Stop names a gap that landed since, and says
+   * nothing of one that answered clean (`stopAnswers`).
+   */
+  waiting: Record<string, number>;
+  /**
+   * Workspace root -> the newest edit there whose every file the per-file
+   * re-checks answered, as Stop stated it. `checked.ts` reads it like a clean
+   * `check --changed` marker.
+   */
+  covered: Record<string, number>;
+  /**
+   * `root::<sorted operations>` for every clean or not-checked line Stop has
+   * printed: the same set of operations is named once per session.
+   */
+  said: string[];
+  /**
+   * Fact-file row key -> when its line was delivered and the absolute paths
+   * that line pointed at (`facts/lines.ts`): each row is said once per session,
+   * claimed only once the line is printed.
+   */
+  facts: Record<string, { at: number; named: string[] }>;
+  /**
+   * Absolute path -> the workspace root it was read in, for every file a Read
+   * answered while the workspace had no fact file. Its Read lines are owed: the
+   * first Read, shell read or edit after the file lands says them once
+   * (`owed.ts`).
+   */
+  owed: Record<string, string>;
   /** RFC 3339, when this file was last written. Drives the prune below. */
   updated: string;
 };
@@ -55,10 +97,9 @@ export type SessionRecord = {
 /** Session files older than this are removed on the next write. */
 const KEEP_DAYS = 7;
 
-/** A file name a session id can never escape from. */
-function safeId(sessionId: string): string | null {
-  return /^[A-Za-z0-9._-]{1,128}$/.test(sessionId) ? sessionId : null;
-}
+/** A write prunes at most this often; the stamp file below holds the last time. */
+const PRUNE_EVERY_MS = 60 * 60 * 1000;
+const PRUNE_STAMP = ".pruned-at";
 
 /** Where one session's record lives. */
 export function sessionFile(sessionId: string, home: string = os.homedir()): string | null {
@@ -71,18 +112,31 @@ export function sessionsDir(home: string = os.homedir()): string {
   return path.join(home, ".carrick", "sessions");
 }
 
-/** The key a `nudged` list holds an entry under. */
-function key(entry: NewFunction): string {
-  return `${entry.file}::${entry.name}`;
+/** The `root -> epoch ms` entries of a record field that are numbers. */
+function stamps(raw: unknown): Record<string, number> {
+  if (typeof raw !== "object" || raw === null) return {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(
+      (entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]),
+    ),
+  );
 }
 
 /** A session's record, or an empty one. Never throws. */
 export function readSession(sessionId: string, home?: string): SessionRecord {
   const empty: SessionRecord = {
-    found: [],
-    nudged: [],
     told: [],
+    led: [],
     read: [],
+    written: {},
+    edited: {},
+    files: {},
+    stated: {},
+    waiting: {},
+    covered: {},
+    said: [],
+    facts: {},
+    owed: {},
     updated: "",
   };
   const file = sessionFile(sessionId, home);
@@ -98,21 +152,41 @@ export function readSession(sessionId: string, home?: string): SessionRecord {
     if (typeof parsed !== "object" || parsed === null) return empty;
     const record = parsed as Partial<SessionRecord>;
     return {
-      found: Array.isArray(record.found)
-        ? record.found.filter(
-            (entry): entry is NewFunction =>
-              typeof entry?.name === "string" && typeof entry?.file === "string",
-          )
-        : [],
-      nudged: Array.isArray(record.nudged)
-        ? record.nudged.filter((entry): entry is string => typeof entry === "string")
-        : [],
       told: Array.isArray(record.told)
         ? record.told.filter((entry): entry is string => typeof entry === "string")
         : [],
+      led: Array.isArray(record.led) ? record.led.filter((entry): entry is string => typeof entry === "string") : [],
       read: Array.isArray(record.read)
         ? record.read.filter((entry): entry is string => typeof entry === "string")
         : [],
+      written: stamps(record.written),
+      edited: stamps(record.edited),
+      files: Object.fromEntries(
+        Object.entries(record.files ?? {}).filter(
+          (entry): entry is [string, { root: string; at: number; checkout?: string }] =>
+            typeof entry[1] === "object" &&
+            entry[1] !== null &&
+            typeof entry[1].root === "string" &&
+            (entry[1].checkout === undefined || typeof entry[1].checkout === "string") &&
+            typeof entry[1].at === "number" &&
+            Number.isFinite(entry[1].at),
+        ),
+      ),
+      stated: stamps(record.stated),
+      waiting: stamps(record.waiting),
+      covered: stamps(record.covered),
+      said: Array.isArray(record.said) ? record.said.filter((entry): entry is string => typeof entry === "string") : [],
+      facts: Object.fromEntries(
+        Object.entries(record.facts ?? {}).filter(
+          (entry): entry is [string, { at: number; named: string[] }] =>
+            typeof entry[1] === "object" &&
+            entry[1] !== null &&
+            typeof entry[1].at === "number" &&
+            Array.isArray(entry[1].named) &&
+            entry[1].named.every((named) => typeof named === "string"),
+        ),
+      ),
+      owed: Object.fromEntries(Object.entries(record.owed ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
       updated: typeof record.updated === "string" ? record.updated : "",
     };
   } catch {
@@ -122,30 +196,34 @@ export function readSession(sessionId: string, home?: string): SessionRecord {
   }
 }
 
+export { writeAtomic } from "../fs-util.ts";
+
 function write(sessionId: string, record: SessionRecord, home?: string): void {
   const file = sessionFile(sessionId, home);
   if (file === null) return;
-  // Written beside the record and renamed over it: Claude Code runs Reads in
-  // parallel, so several hook processes read, change and write one file at
-  // once, and a writer that empties the file first lets a reader parse an
-  // empty record and write that back over `found` and `told` (carrick#2069).
-  // Two complete writes can still overwrite each other, which costs one
-  // repeated print or one repeated check.
-  const temp = `${file}.${process.pid}.tmp`;
+  writeAtomic(file, `${JSON.stringify(record, null, 2)}\n`);
+  pruneIfDue(home);
+}
+
+/**
+ * Prune when `.pruned-at` is missing or an hour old, touching it first so a
+ * second writer racing this one skips. The stamp has no `.json` suffix, so
+ * `sessionRecords` does not count it and `removeSessions` deletes it.
+ */
+function pruneIfDue(home?: string, now: number = Date.now()): void {
+  const stamp = path.join(sessionsDir(home), PRUNE_STAMP);
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(temp, file);
+    if (now - fs.statSync(stamp).mtimeMs < PRUNE_EVERY_MS) return;
   } catch {
-    // Nothing to do and nothing to say: the nudge is a nicety and the edit it
-    // rides behind is not.
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      // No temp file was left.
-    }
+    // No stamp yet: due.
   }
-  prune(home);
+  try {
+    fs.writeFileSync(stamp, "");
+    fs.utimesSync(stamp, now / 1000, now / 1000);
+  } catch {
+    return;
+  }
+  prune(home, now);
 }
 
 /**
@@ -180,7 +258,11 @@ export function prune(home?: string, now: number = Date.now()): void {
  */
 export function sessionRecords(home?: string): number {
   try {
-    return fs.readdirSync(sessionsDir(home)).length;
+    // Only `<id>.json`: the flat `<id>.recheck.<seq>.*` files beside it
+    // belong to one record and are not records of their own.
+    return fs
+      .readdirSync(sessionsDir(home))
+      .filter((name) => name.endsWith(".json") && !name.includes(".recheck.")).length;
   } catch {
     return 0;
   }
@@ -205,7 +287,7 @@ export function removeSessions(home?: string): number {
   for (const name of names) {
     try {
       fs.unlinkSync(path.join(dir, name));
-      removed += 1;
+      if (name !== PRUNE_STAMP) removed += 1;
     } catch {
       // Already gone, or not ours to remove.
     }
@@ -219,50 +301,12 @@ export function removeSessions(home?: string): number {
 }
 
 /**
- * Add what one edit found, keeping the first sighting of each function.
- *
- * Deduplicated on file and name: an agent edits one file several times in a
- * task, and every one of those edits re-reports the same new function.
- */
-export function record(sessionId: string, found: NewFunction[], home?: string): SessionRecord {
-  const current = readSession(sessionId, home);
-  const seen = new Set(current.found.map(key));
-  for (const entry of found) {
-    if (seen.has(key(entry))) continue;
-    seen.add(key(entry));
-    current.found.push(entry);
-  }
-  current.updated = new Date().toISOString();
-  write(sessionId, current, home);
-  return current;
-}
-
-/** What a nudge has not yet named, oldest first. */
-export function pending(record: SessionRecord): NewFunction[] {
-  const nudged = new Set(record.nudged);
-  return record.found.filter((entry) => !nudged.has(key(entry)));
-}
-
-/** Mark entries as named, so the next stop of the same task says nothing. */
-export function markNudged(sessionId: string, entries: NewFunction[], home?: string): void {
-  const current = readSession(sessionId, home);
-  const nudged = new Set(current.nudged);
-  for (const entry of entries) nudged.add(key(entry));
-  current.nudged = [...nudged];
-  current.updated = new Date().toISOString();
-  write(sessionId, current, home);
-}
-
-/**
  * The key a file's uses lines are remembered under: its repo and its
  * repo-relative path, so one path in two repos is two files.
  */
 export function toldKey(result: CheckResult, fallbackFile: string): string {
   return `${result.repo ?? ""}::${result.file ?? fallbackFile}`;
 }
-
-/** The `told` key for the post-edit "not re-checked here" line, said once per session. */
-export const NOTED_KEY = "carrick::noted-line";
 
 /** Whether this session has already been shown the uses lines under `key`. */
 export function wasTold(sessionId: string, key: string, home?: string): boolean {
@@ -276,6 +320,142 @@ export function markTold(sessionId: string, keys: string[], home?: string): void
   const told = new Set(current.told);
   for (const key of keys) told.add(key);
   current.told = [...told];
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/** Whether this session has already been shown the lead line under `key`. */
+export function wasLed(sessionId: string, key: string, home?: string): boolean {
+  return readSession(sessionId, home).led.includes(key);
+}
+
+/** Remember that this session has been shown the lead lines under `keys`. */
+export function markLed(sessionId: string, keys: string[], home?: string): void {
+  if (keys.length === 0) return;
+  const current = readSession(sessionId, home);
+  current.led = [...new Set([...current.led, ...keys])];
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/** The fact-row keys this session has already been given a line for. */
+export function factsSaid(sessionId: string, home?: string): Set<string> {
+  return new Set(Object.keys(readSession(sessionId, home).facts));
+}
+
+/** Remember that this session has been given the fact lines under `claims`. */
+export function markFacts(sessionId: string, claims: Record<string, { at: number; named: string[] }>, home?: string): void {
+  if (Object.keys(claims).length === 0) return;
+  const current = readSession(sessionId, home);
+  Object.assign(current.facts, claims);
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/**
+ * Forget every fact line this session has been given, so each may be said once
+ * more. For a context compaction (carrick#5174): the session id survives it, the
+ * summary keeps none of a line's file:line, and the record would otherwise
+ * keep the line from ever being said again. Nothing else in the record moves.
+ */
+export function clearFacts(sessionId: string, home?: string): void {
+  const current = readSession(sessionId, home);
+  if (Object.keys(current.facts).length === 0) return;
+  current.facts = {};
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/** The most files one session is owed Read lines for; the newest are kept. */
+export const MAX_OWED = 20;
+
+/** The files (absolute paths) this session read in `root` while it had no fact file. */
+export function factsOwed(sessionId: string, root: string, home?: string): string[] {
+  return Object.entries(readSession(sessionId, home).owed).flatMap(([file, at]) => (at === root ? [file] : []));
+}
+
+/** Whether this session is owed Read lines for any file. */
+export function hasOwed(sessionId: string, home?: string): boolean {
+  return Object.keys(readSession(sessionId, home).owed).length > 0;
+}
+
+/** The workspace roots this session is owed Read lines in. */
+export function owedRoots(sessionId: string, home?: string): string[] {
+  return [...new Set(Object.values(readSession(sessionId, home).owed))];
+}
+
+/** Remember that `files` were read in `root` while it had no fact file. */
+export function markOwed(sessionId: string, files: readonly string[], root: string, home?: string): void {
+  if (files.length === 0) return;
+  const current = readSession(sessionId, home);
+  for (const file of files) {
+    delete current.owed[file];
+    current.owed[file] = root;
+  }
+  current.owed = Object.fromEntries(Object.entries(current.owed).slice(-MAX_OWED));
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/** These files' Read lines are no longer owed. */
+export function clearOwed(sessionId: string, files: readonly string[], home?: string): void {
+  if (files.length === 0) return;
+  const current = readSession(sessionId, home);
+  for (const file of files) delete current.owed[file];
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/**
+ * Remember that this session edited `files` (absolute paths) in the workspace
+ * at `root` at `at` (epoch ms).
+ */
+export function recordEdit(sessionId: string, root: string, at: number, home?: string, files: string[] = []): void {
+  const current = readSession(sessionId, home);
+  current.edited[root] = Math.max(at, current.edited[root] ?? 0);
+  for (const file of files) {
+    // The linked worktree top is recorded now: once it is removed, nothing
+    // can recover it from the path (carrick#3595).
+    const checkout = linkedCheckoutTop(file) ?? current.files[file]?.checkout;
+    current.files[file] = {
+      root,
+      at: Math.max(at, current.files[file]?.at ?? 0),
+      ...(checkout === undefined ? {} : { checkout }),
+    };
+  }
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/**
+ * Remember that Stop spoke about the change in `root` up to the edit at
+ * `upTo`, and whether every file of it was answered (`covered`).
+ */
+export function markStated(sessionId: string, root: string, upTo: number, covered: boolean, home?: string): void {
+  const current = readSession(sessionId, home);
+  current.stated[root] = Math.max(upTo, current.stated[root] ?? 0);
+  if (covered) current.covered[root] = Math.max(upTo, current.covered[root] ?? 0);
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/** Remember that Stop saw the change in `root` up to `upTo` with every gap still running. */
+export function markWaiting(sessionId: string, root: string, upTo: number, home?: string): void {
+  const current = readSession(sessionId, home);
+  current.waiting[root] = Math.max(upTo, current.waiting[root] ?? 0);
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
+/** Whether Stop has already printed a clean or not-checked line for `key` in `root`. */
+export function wasSaid(sessionId: string, root: string, key: string, home?: string): boolean {
+  return readSession(sessionId, home).said.includes(`${root}::${key}`);
+}
+
+/** Remember that Stop printed the line for the operations under `key` in `root`. */
+export function markSaid(sessionId: string, root: string, key: string, home?: string): void {
+  const current = readSession(sessionId, home);
+  current.said.push(`${root}::${key}`);
   current.updated = new Date().toISOString();
   write(sessionId, current, home);
 }
@@ -294,53 +474,26 @@ export function markRead(sessionId: string, file: string, home?: string): void {
   write(sessionId, current, home);
 }
 
-/** What one delivery of the nudge said, for the hook that delivered it. */
-export type Drained = {
-  /** The line to hand the model. */
-  line: string;
-  /** How many functions it names. */
-  named: number;
-  /** How many the session has recorded in all, named or not. */
-  found: number;
-};
+/** The mtime the shell hook last recorded for this absolute path, or undefined. */
+export function writtenMtime(sessionId: string, file: string, home?: string): number | undefined {
+  return readSession(sessionId, home).written[file];
+}
 
-/**
- * The nudge for one session, marked as spoken, or nothing to say (carrick#1335).
- *
- * The one place the sequence lives, because two hooks deliver it: Claude Code's
- * `Stop`, and Codex's `UserPromptSubmit`, which is the only non-blocking
- * model-visible event Codex gives us. Both read the same store, speak the same
- * line and mark the same set; only the event name on the wire differs.
- *
- * The marking happens here, before the caller writes anything, and that order
- * is the point: a nudge that is written and not recorded fires again on the
- * next stop, and a task is several stops.
- */
-export function drain(sessionId: string, home?: string): Drained | null {
+/** Remember the mtime of each source file a shell command wrote. */
+export function markWritten(sessionId: string, mtimes: Record<string, number>, home?: string): void {
   const current = readSession(sessionId, home);
-  const waiting = pending(current);
-  if (waiting.length === 0) return null;
-  const line = nudge(waiting);
-  markNudged(sessionId, waiting, home);
-  return { line, named: waiting.length, found: current.found.length };
+  Object.assign(current.written, mtimes);
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
 }
 
 /**
- * The one line the Stop hook hands the model: how many functions, at most two
- * names, and the ask. Short on purpose, and it starts with "Carrick:" so the
- * user can tell where it came from. The two limits on the answer (what the
- * index was taken at, and that the match is on what a function is described as
- * doing) live in the `carrick-reuse` skill, where the answer is read.
+ * The one project slug the workspace's cached hosted snapshot names, or ""
+ * when there is none or more than one (a tool call needs one project).
+ * `snapshot.json` is written by the hosted refresh: `resolution.repos[]`
+ * carries each connected repo's `project_slug`.
  */
-export function nudge(entries: NewFunction[]): string {
-  const total = entries.length;
-  const shown = entries.slice(0, 2).map((entry) => entry.name);
-  const rest = total - shown.length;
-  const list =
-    rest > 0
-      ? `${shown.join(", ")} and ${rest} more`
-      : shown.length === 2
-        ? `${shown[0]} and ${shown[1]}`
-        : shown[0]!;
-  return `Carrick: this task added ${total} new function${total === 1 ? "" : "s"} (${list}). Check them for existing copies with one find_similar call, then tell the user in one line what Carrick found.`;
+export function snapshotProjectSlug(root: string): string {
+  const projects = snapshotProjects(root) ?? [];
+  return projects.length === 1 ? projects[0]!.slug : "";
 }

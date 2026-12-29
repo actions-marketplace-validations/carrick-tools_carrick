@@ -1,9 +1,5 @@
 //! File-centric analyzer agent for high-speed static analysis using Gemini 3.0 Flash.
 //!
-//! NOTE: This module is part of a refactoring effort. The public API will be integrated
-//! with the orchestrator in subsequent commits.
-#![allow(dead_code)]
-//!
 //! This agent implements a "one-shot" analysis approach where an entire file is sent
 //! to the LLM along with framework-specific patterns. The LLM returns structured
 //! findings that can be directly deserialized into graph structures.
@@ -251,8 +247,8 @@ pub enum ResolutionSource {
     /// as a PATH is a route prefix, and what is written after it is not
     /// another service's route.
     LiteralBasePath,
-    /// The path a `new URL(path, base)` states for the call's target
-    /// (carrick#610).
+    /// Retired: the `new URL(path, base)` rule is deleted (C11); the request
+    /// summaries state these rows. Kept until the paired variant retirement.
     NewUrl,
     /// A route declared by file location (Next.js app router, etc.).
     FileBasedRoute,
@@ -294,6 +290,27 @@ pub enum ResolutionSource {
     /// source does not contain, and it is a fact for the same reason a
     /// declared internal domain is: the repo said so.
     DeclaredOperation,
+    /// A GraphQL field the schema states (carrick#3091): a root field of the
+    /// SDL the `graphqlSchemas` setting names, or a code-first schema read as
+    /// printed SDL. The source names who stated the key, so a producer whose
+    /// resolver line the model located is still the schema's row.
+    GraphqlSchema,
+    /// A GraphQL operation a client document states (carrick#3091): the
+    /// consumer side of [`Self::GraphqlSchema`].
+    GraphqlDocument,
+    /// A socket listener or emitter the socket pass reads (carrick#3091),
+    /// with no library row stating the same call.
+    SocketCall,
+    /// A publish or subscribe on an in-process event bus the bus pass reads
+    /// (carrick#3091).
+    EventBus,
+    /// An HTTP request a function builds and returns for a caller to send
+    /// (carrick#3470): `return { url: `${base}/v2/orders/${id}`, method:
+    /// "GET", headers }` in a function nothing in its service calls. A
+    /// candidate: the code states the target, not that anything sends it,
+    /// and its base is a parameter nothing fills. See
+    /// [`crate::request_summary::descriptors`].
+    RequestDescriptor,
 }
 
 impl ResolutionSource {
@@ -304,6 +321,8 @@ impl ResolutionSource {
     ///
     /// `InlineLiteral` is a candidate: the literal fixes the path of a row the
     /// model returned (#332), so the row exists because the model stated it.
+    /// `RequestDescriptor` is one because the code builds the request and
+    /// sends it nowhere the scan sees (carrick#3470).
     ///
     /// The cloud's `isCandidateSource` (carrick-cloud
     /// `lambdas/mcp-server/src/utils/resolution-source.ts`) states the same
@@ -312,7 +331,24 @@ impl ResolutionSource {
     /// `matches!` over the candidate variants; any other shape fails that
     /// check.
     pub fn is_candidate(self) -> bool {
-        matches!(self, Self::Model | Self::InlineLiteral)
+        matches!(
+            self,
+            Self::Model | Self::InlineLiteral | Self::RequestDescriptor
+        )
+    }
+
+    /// Whether a row with this source is a request line's own reading of
+    /// its call: the model's, or a base-path rule's ([`Self::EnvBasePath`],
+    /// [`Self::LiteralBasePath`]). Where the line leaves its path to its
+    /// callers and their rows state the request (carrick#3961,
+    /// carrick#4121), such a row is that request stated once more, and goes
+    /// (carrick#4531). The one test the PHASE 3 join, the held request lines,
+    /// the site fold's held-open step and the removal after it read.
+    pub fn reads_its_own_line(self) -> bool {
+        matches!(
+            self,
+            Self::Model | Self::EnvBasePath | Self::LiteralBasePath
+        )
     }
 }
 
@@ -575,6 +611,123 @@ pub struct DataCallResult {
     /// the body, as on a request's own line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_body: Option<crate::forwarded_body::CallBody>,
+    /// The repo-relative file this call requests when the service serves it
+    /// from a static folder its routing convention names
+    /// ([`crate::file_based_router::StaticRoot`], carrick#1989): the call is
+    /// a request for a static asset of the service, not a call to a route.
+    ///
+    /// Never from the model: stamped by `stamp_static_assets` on every scan
+    /// over the folded rows (so it is rewritten, never carried), and absent
+    /// unless the file exists, so a blob without it is unchanged. The cloud
+    /// reads it as the unmatched reason `static_asset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_asset: Option<String>,
+    /// The type anchors of the request this row's call reaches, at the
+    /// request's own line, where that line states no row of its own because
+    /// its callers' rows state the request (carrick#3961). The model's row
+    /// there carried them, and they move to every caller row that states the
+    /// request: the alias is this row's, the place the type is read is the
+    /// request line. A side this row already types from its own call keeps
+    /// its own anchor. The response moves only where the caller's function
+    /// hands back the request's own value ([`RequestLineAnchors::response`]).
+    ///
+    /// Never from the model and never on the wire: set after the join, read
+    /// by the type requests and the manifest on the same run.
+    #[serde(skip)]
+    pub request_line: Option<Box<RequestLineAnchors>>,
+    /// A row at a caller whose function can hand back its request's
+    /// transport response held inside its value: a member, an element, an
+    /// argument, or what a `.then` callback returns, here or through a
+    /// function it calls ([`crate::request_summary::SummaryRow::holds_transport`],
+    /// carrick#4270). Only such a row's own call is worth asking for the body
+    /// member it read: any other caller's value holds no wire response.
+    ///
+    /// Never from the model and never on the wire: the request summaries set
+    /// it on the rows they rebuild every scan, read by the type requests on
+    /// the same run.
+    #[serde(skip)]
+    pub holds_transport: bool,
+}
+
+/// The model's row at a request line its callers' rows state
+/// ([`DataCallResult::request_line`], carrick#3961), with the file it sits
+/// in: its call span, call text, payload and type symbol locate the request
+/// and response types there.
+#[derive(Debug, Clone)]
+pub struct RequestLineAnchors {
+    /// The request line's file, as the scan keys its results.
+    pub file: String,
+    /// The model's row at the request line.
+    pub call: DataCallResult,
+    /// The response read at the request line is the one the caller's row
+    /// holds: the caller's function hands back the request's own value
+    /// unread ([`crate::request_summary::SummaryRow::returns_request_value`]).
+    /// A function that hands back anything else (an envelope, a field, a
+    /// `Response`) leaves its callers no response type and no response
+    /// verdict; only the request moves.
+    pub response: bool,
+}
+
+/// Where the model read the body a request line sends: its line, the
+/// payload's text, and the line that text is written on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestLineBody<'a> {
+    pub line: u32,
+    pub text: &'a str,
+    pub expression_line: Option<u32>,
+}
+
+impl RequestLineAnchors {
+    /// The body the request line sends, as the model read it there
+    /// (carrick#3961, carrick#4121): the one place a caller's row that
+    /// states no body of its own asks its request type. `None` where the
+    /// model read no payload text. A payload line not above zero is the
+    /// request line's own.
+    pub fn request_body(&self) -> Option<RequestLineBody<'_>> {
+        let line = u32::try_from(self.call.line_number.max(1)).unwrap_or(1);
+        let text = self
+            .call
+            .payload_expression_text
+            .as_deref()
+            .filter(|text| !text.is_empty())?;
+        let expression_line = self
+            .call
+            .payload_expression_line
+            .map(|at| u32::try_from(at).ok().filter(|at| *at > 0).unwrap_or(line));
+        Some(RequestLineBody {
+            line,
+            text,
+            expression_line,
+        })
+    }
+}
+
+/// A request line whose every caller is read, save calls the summaries state
+/// no row for (carrick#4121, carrick#4127,
+/// [`crate::request_summary::RequestSummaryIndex::held_at_fact_calls`]). The
+/// model's row there stays through the analysis: whether it goes is decided
+/// by the site fold, once it knows whether each such call's fact row
+/// stands. Files are spelled as the analysis keys its results until the
+/// engine normalises them, once.
+#[derive(Debug, Clone)]
+pub struct HeldRequestLine {
+    /// The request line's file.
+    pub file: String,
+    pub span_start: u32,
+    pub line: u32,
+    /// The row that reads the request line itself: the model's, or a
+    /// base-path rule's ([`ResolutionSource::reads_its_own_line`]). Its type
+    /// anchors move to the stating callers.
+    pub model: DataCallResult,
+    /// The calls whose summary rows state the request and take its type
+    /// anchors, by file and span start, each with whether its function hands
+    /// back the request's own value ([`RequestLineAnchors::response`]) and
+    /// the verb of its row there, which picks the call's one result row that
+    /// takes them (carrick#4532). A stating call whose verb another row at
+    /// it shares keeps the line out of the held set: it keeps its model row.
+    pub stating: Vec<(String, u32, bool, String)>,
+    /// The calls the summaries state no row for, by file and line.
+    pub fact_calls: Vec<(String, u32)>,
 }
 
 /// A GraphQL resolver the file-analyzer found: the schema field it answers and
@@ -785,6 +938,7 @@ fn prompt_fingerprint(user_message: &str) -> String {
 /// This agent sends the full content of a file to the LLM along with patterns
 /// derived from framework guidance. The LLM acts purely as a pattern matcher
 /// and alias resolver.
+#[derive(Clone)]
 pub struct FileAnalyzerAgent {
     agent_service: AgentService,
 }
@@ -792,6 +946,21 @@ pub struct FileAnalyzerAgent {
 impl FileAnalyzerAgent {
     pub fn new(agent_service: AgentService) -> Self {
         Self { agent_service }
+    }
+
+    /// The same agent, sending each request once: no retry, no re-send
+    /// after a lease wait or a refusal ([`crate::agent_service::RetryPolicy::ONCE`]).
+    pub fn once(&self) -> Self {
+        Self::new(
+            self.agent_service
+                .clone()
+                .with_retry_policy(crate::agent_service::RetryPolicy::ONCE),
+        )
+    }
+
+    /// The policy this agent's requests retry under.
+    pub fn retry_policy(&self) -> crate::agent_service::RetryPolicy {
+        self.agent_service.retry_policy()
     }
 
     /// Eval-harness diagnostics (off in normal runs). When `CARRICK_EVAL_DUMP_DIR`
@@ -881,7 +1050,7 @@ impl FileAnalyzerAgent {
         file_path: &str,
         prompt: &AnalysisPrompt,
         guidance: &FrameworkGuidance,
-    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>> {
         self.send_prompt(file_path, None, prompt, guidance).await
     }
 
@@ -899,7 +1068,7 @@ impl FileAnalyzerAgent {
         part: &str,
         prompt: &AnalysisPrompt,
         guidance: &FrameworkGuidance,
-    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>> {
         self.send_prompt(file_path, Some(part), prompt, guidance)
             .await
     }
@@ -910,7 +1079,7 @@ impl FileAnalyzerAgent {
         part: Option<&str>,
         prompt: &AnalysisPrompt,
         guidance: &FrameworkGuidance,
-    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>> {
         let user_message = prompt.text.clone();
         // Present only when every guidance answer carried an id; without one
         // the cloud keys the whole message, exactly as it did before
@@ -1266,27 +1435,6 @@ impl FileAnalyzerAgent {
     // (lambdas/file-analyzer/system_prompt.txt). This orchestrator only
     // builds the structured user_message and POSTs to /analyze-file via
     // AgentService::analyze_with_lambda.
-
-    /// Build the dynamic user message with patterns and file content (legacy).
-    #[allow(dead_code)]
-    fn build_user_message(
-        &self,
-        file_path: &str,
-        file_content: &str,
-        guidance: &FrameworkGuidance,
-    ) -> AnalysisPrompt {
-        self.build_user_message_with_candidates(
-            file_path,
-            file_content,
-            guidance,
-            &[],
-            &[],
-            &HashMap::new(),
-            &[],
-            &[],
-            &[],
-        )
-    }
 
     /// Build the dynamic user message with patterns, file content, and candidate targets.
     #[allow(clippy::too_many_arguments)]
@@ -2113,6 +2261,9 @@ mod tests {
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         };
 
         let json = serde_json::to_string(&data_call).unwrap();
@@ -2178,6 +2329,9 @@ mod tests {
                 library_semantics: Vec::new(),
                 at_caller: false,
                 call_body: None,
+                static_asset: None,
+                request_line: None,
+                holds_transport: false,
             }],
             graphql_operations: vec![],
             pubsub_operations: vec![],
@@ -2556,7 +2710,17 @@ app.get('/health', (req, res) => res.json({ status: 'ok' }));
 "#;
 
         let message = agent
-            .build_user_message("test.ts", file_content, &guidance)
+            .build_user_message_with_candidates(
+                "test.ts",
+                file_content,
+                &guidance,
+                &[],
+                &[],
+                &HashMap::new(),
+                &[],
+                &[],
+                &[],
+            )
             .text;
 
         assert!(message.contains("ACTIVE PATTERNS"));
@@ -2579,7 +2743,17 @@ app.get('/health', (req, res) => res.json({ status: 'ok' }));
         let guidance = create_test_guidance();
 
         let message = agent
-            .build_user_message("test.ts", "const x = 1;", &guidance)
+            .build_user_message_with_candidates(
+                "test.ts",
+                "const x = 1;",
+                &guidance,
+                &[],
+                &[],
+                &HashMap::new(),
+                &[],
+                &[],
+                &[],
+            )
             .text;
 
         assert!(message.contains(
@@ -3525,5 +3699,40 @@ const data = await fetch('/api/users').then(resp => resp.json());
                 "   8| const line8 = 8;",
             ]
         );
+    }
+
+    fn bare_call_json() -> serde_json::Value {
+        serde_json::json!({
+            "candidate_id": "c1",
+            "line_number": 3,
+            "target": "/images/banner.svg",
+            "method": "GET",
+            "pattern_matched": "fetch",
+            "payload_expression_text": null,
+            "payload_expression_line": null,
+            "primary_type_symbol": null,
+            "type_import_source": null
+        })
+    }
+
+    /// The blob spelling of the static-asset mark (carrick#1989): the cloud
+    /// reads `static_asset` as written here.
+    #[test]
+    fn a_static_asset_row_serialises_its_file_under_static_asset() {
+        let mut json = bare_call_json();
+        json["static_asset"] = serde_json::json!("public/images/banner.svg");
+        let call: DataCallResult = serde_json::from_value(json).unwrap();
+        let out = serde_json::to_value(&call).unwrap();
+        assert_eq!(out["static_asset"], "public/images/banner.svg");
+    }
+
+    /// A row from before the field existed reads, and a row without a mark
+    /// writes nothing, so a blob without it is unchanged.
+    #[test]
+    fn a_row_without_a_static_asset_reads_and_writes_no_field() {
+        let call: DataCallResult = serde_json::from_value(bare_call_json()).unwrap();
+        assert_eq!(call.static_asset, None);
+        let out = serde_json::to_value(&call).unwrap();
+        assert!(out.get("static_asset").is_none(), "{out}");
     }
 }

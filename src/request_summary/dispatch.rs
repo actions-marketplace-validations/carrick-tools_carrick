@@ -23,8 +23,10 @@
 //! operand of the same test, or a guard (an `if` test operand or a `case`)
 //! whose branch holds the path comparison. For a
 //! predicate the comparison is first looked for in the predicate, then at
-//! the caller's call that tests it. A `startsWith` literal states a scope,
-//! never a route. Every comparison that reaches no handler is counted by a
+//! the caller's call that tests it. A `startsWith` literal with a method
+//! that qualifies for it states a route, the prefix and one trailing
+//! parameter segment (`/items/:param`); with none, it states a scope. Every
+//! comparison that reaches no handler is counted by a
 //! reason from a closed list.
 //!
 //! [`handler_records`] (in `dispatch/records.rs`) groups the comparisons by
@@ -488,6 +490,11 @@ mod tests {
     /// reads its own, whichever order the store lists them in.
     fn scoped_pair() -> (SiteLabel, SiteLabel, LabelledEnd, LabelledEnd) {
         let label = |scope: Option<&str>, handler: usize, name: bool, param: u32| SiteLabel {
+            new: false,
+            by_origin: false,
+            yields: None,
+            name_scope: None,
+            name_at_maker: false,
             package: "fixture-router".into(),
             export: "Router".into(),
             member: Some("get".into()),
@@ -528,6 +535,7 @@ mod tests {
             span_end: 1,
             new: false,
             scope: scope.map(str::to_string),
+            procedure: None,
         };
         (
             label(None, 1, true, 0),
@@ -572,6 +580,58 @@ mod tests {
 
     fn the_fixture() -> Option<Walked> {
         walked("dispatch-routes", ".", "web", &[], true)
+    }
+
+    /// carrick#4176: a handler another file imports and hands to a labelled
+    /// registration by name (`route("/admin", stats)`) is that
+    /// registration's, as the same handler written in the registering file
+    /// is (`dispatch-routes` `src/mounted.ts`): the compiler's row at the
+    /// name says which definition it hands on, which the registering
+    /// file's syntax cannot. Its record carries the label, not an entry.
+    #[test]
+    fn an_imported_handler_registered_by_name_is_its_registrations() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/handed-imported-handler");
+        let on = walked("handed-imported-handler", ".", "web", &[], true)
+            .expect("the fixture walks with rows: a skipped test proves nothing");
+        let answer: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture.join("library-claims.json")).unwrap(),
+        )
+        .unwrap();
+        let answer = crate::library_store::parse_answer(&answer.to_string());
+        assert_eq!(answer.dropped, 0, "every fixture claim parses");
+        let got = records_of(&on, &answer.exports, HoleReach::Nested);
+        let subjects: Vec<serde_json::Value> = got["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| {
+                serde_json::json!({
+                    "at": record["subject"]["at"],
+                    "key": record["subject"]["key"],
+                    "kind": record["subject"]["kind"],
+                    "label": record["subject"]["label"],
+                    "literals": record["comparisons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|c| c["literal"].clone())
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        assert_eq!(
+            subjects,
+            vec![serde_json::json!({
+                "at": "src/handlers.ts:3",
+                "key": "stats",
+                "kind": "label",
+                "label": { "export": "route", "member": null, "package": "fixture-router" },
+                "literals": ["/stats"],
+            })],
+            "records:\n{}",
+            serde_json::to_string_pretty(&got).unwrap()
+        );
     }
 
     /// Two reads of one tree state the same records.
@@ -714,6 +774,103 @@ mod tests {
         );
     }
 
+    fn subjects_fixture() -> Option<Walked> {
+        walked("dispatch-subjects", ".", "web", &[], true)
+    }
+
+    /// carrick#3504 S7b-1: a binding the handler sets (`let path; path =
+    /// req.url`) or a constant holding a `??` with one readable arm is the
+    /// request's path, read through every value written to it, and through
+    /// a `new URL(…)` the language library declares (S7b-2). The helper
+    /// that returns the member, a normalised `let`, a `split` and a field of
+    /// a class the handler constructs stay as they were.
+    #[test]
+    fn a_compared_binding_reads_every_value_written_to_it() {
+        let Some(on) = subjects_fixture() else {
+            return;
+        };
+        let got = records_of(&on, &claims(|_| {}), HoleReach::Nested);
+        // Each comparison's file, and whether its record asks the model.
+        let mut stands: std::collections::BTreeMap<String, bool> = Default::default();
+        for record in got["records"].as_array().unwrap() {
+            for c in record["comparisons"].as_array().unwrap() {
+                let file = c["at"].as_str().unwrap().split(':').next().unwrap();
+                let asked = record["asked"].as_array().unwrap().contains(&c["id"]);
+                stands.insert(file.trim_start_matches("src/").to_string(), asked);
+            }
+        }
+        let settled = [
+            "s-coalesce.ts",
+            "s-const-local.ts",
+            "s-direct.ts",
+            "s-imported-route.ts",
+            // S7b-2: `let url; try { url = new URL(req.url ?? "/", base) }`.
+            "s-late.ts",
+            "s-let-later.ts",
+            "s-method-alias.ts",
+            "s-named-handler.ts",
+            "s-module-let.ts",
+            "s-reexport.ts",
+            "s-route-let.ts",
+            "s-route-table.ts",
+        ];
+        let asked = ["s-helper-return.ts", "s-let-normalised.ts", "s-split.ts"];
+        for file in settled {
+            assert_eq!(stands.get(file), Some(&false), "{file}: {stands:?}");
+        }
+        for file in asked {
+            assert_eq!(stands.get(file), Some(&true), "{file}: {stands:?}");
+        }
+        // The class the handler constructs compares outside the handler:
+        // no record holds it.
+        assert!(!stands.contains_key("s-this-field.ts"), "{stands:?}");
+        // A `let` the module sets again states no one route (S7c's control).
+        assert!(!stands.contains_key("s-route-let-written.ts"), "{stands:?}");
+        assert_eq!(stands.len(), settled.len() + asked.len(), "{stands:?}");
+    }
+
+    /// carrick#3504 S7c: a route compared with a module `let`, or with text
+    /// built over one, is the one text the resolver's text reader states.
+    /// A `let` the module sets again to another route states two, and the
+    /// comparison stays unresolved: no record holds it.
+    #[test]
+    fn a_compared_constant_the_text_reader_states_is_its_text() {
+        let Some(on) = subjects_fixture() else {
+            return;
+        };
+        let got = records_of(&on, &claims(|_| {}), HoleReach::Nested);
+        let mut literals: std::collections::BTreeMap<String, (String, bool)> = Default::default();
+        for record in got["records"].as_array().unwrap() {
+            for c in record["comparisons"].as_array().unwrap() {
+                let file = c["at"].as_str().unwrap().split(':').next().unwrap();
+                let asked = record["asked"].as_array().unwrap().contains(&c["id"]);
+                literals.insert(
+                    file.trim_start_matches("src/").to_string(),
+                    (c["literal"].as_str().unwrap().to_string(), asked),
+                );
+            }
+        }
+        for (file, route) in [
+            ("s-route-let.ts", "/s-route-let"),
+            ("s-module-let.ts", "/s-module-let"),
+        ] {
+            assert_eq!(
+                literals.get(file),
+                Some(&(route.to_string(), false)),
+                "{file}: {literals:?}"
+            );
+        }
+        assert!(
+            !literals.contains_key("s-route-let-written.ts"),
+            "{literals:?}"
+        );
+        assert!(
+            got["not_attached"]["unresolved_constant"].as_u64() >= Some(1),
+            "{}",
+            got["not_attached"]
+        );
+    }
+
     /// What the answer key is written against: today's chains and
     /// discovery's sites on the fixture, and this pass's output.
     #[test]
@@ -737,10 +894,9 @@ mod tests {
 }
 
 /// The handler records and dispatch rows on real repos (carrick#2474 R4b):
-/// offline. Each repo needs a flag-on scan's rows (`<blobs>/positions`),
-/// discovery's sites for it written by `discovery_census` with
-/// `CARRICK_RECEIVER_TRACE=1`, the store's answer for its packages, and the
-/// scan's blobs:
+/// offline. Each repo needs a scan's rows (`<blobs>/positions`),
+/// discovery's sites for it written by `discovery_census`, the store's
+/// answer for its packages, and the scan's blobs:
 ///
 /// `CARRICK_DISPATCH_CENSUS='<label>=<repo>=<positions dir>=<sites.json>=<store answer>=<blobs dir>[;…]'
 /// [CARRICK_DISPATCH_CENSUS_OUT=<file>] [CARRICK_DISPATCH_CENSUS_RECORDS_DIR=<dir>]

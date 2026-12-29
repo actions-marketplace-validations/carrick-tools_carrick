@@ -1,24 +1,30 @@
 name: Release
 
-# Two entry points:
-#   - push to main, where release-please decides whether a release was created
-#   - workflow_dispatch against an existing tag, to publish a release that was
-#     tagged but never shipped (carrick#1242)
+# Entry points:
+#   - push to `release`: the cut. `release` is a pointer branch that only ever
+#     moves (fast-forward) to a main commit main's check passed. The `cut` job
+#     asks scripts/release-cut-check.py whether that sha may be cut, and fails
+#     closed; on "cut" it tags the sha, writes the GitHub Release and relabels
+#     the version PR (scripts/release-cut.sh). release-please runs on main in
+#     release-pr.yml and only writes the version PR.
+#   - workflow_dispatch with `cut_sha`: the same cut, for a push run that never
+#     started. Without `dry_run` the sha must be where `release` points.
+#   - workflow_dispatch with `tag`: publish an existing tag that was tagged but
+#     never shipped (carrick#1242).
 #
-# A transient GitHub API error inside release-please strands a release: the tag
-# and the GitHub Release exist, but every publish job is gated on
-# `release_created`, and on a re-run release-please sees the release already
-# exists and answers `false`, so they all skip again — for ever. 0.3.74 was only
-# rescued because 0.3.75 carried its content.
+# A cut that fails half way is resumed by running it again: every write in
+# release-cut.sh skips what already exists, and the check says "resume" for a
+# tag already at the sha whose version PR is still `autorelease: pending`.
 #
-# Both paths resolve through the `target` job, which is the ONLY place a tag,
+# Every path resolves through the `target` job, which is the ONLY place a tag,
 # its commit and the decision to publish are decided. Every later job builds
 # from `target`'s resolved commit sha, so a dispatch run cannot build one commit
 # and publish it under another commit's version.
 #
 # Nothing but a real release exercises the jobs below `target`, so the dispatch
-# form takes a `dry_run` input: it resolves the tag, checks the commit carries
-# that version, and stops. That is the way to rehearse this path.
+# form takes a `dry_run` input. With `tag` it resolves the tag, checks the
+# commit carries that version, and stops. With `cut_sha` it prints the cut
+# decision and stops before any write. That is the way to rehearse both paths.
 #
 # The dispatch is ONE step, not two: it needs no run approval. The
 # first-time-contributor policy that holds the release PR's checks at
@@ -29,15 +35,21 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    branches: [release]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to publish, e.g. carrick-v0.3.74. Must already exist; nothing here creates a tag."
-        required: true
+        description: "Existing release tag to publish, e.g. carrick-v0.3.74. Must already exist; this path creates no tag. Leave empty with cut_sha."
+        required: false
+        default: ""
+        type: string
+      cut_sha:
+        description: "Full sha to cut. Without dry_run it must be where the release branch points. Leave empty with tag."
+        required: false
+        default: ""
         type: string
       dry_run:
-        description: "Resolve and check the tag, then stop. Nothing is built, published, attached or moved."
+        description: "Resolve and check the tag or the cut, then stop. Nothing is tagged, built, published, attached, relabelled or moved."
         required: false
         default: false
         type: boolean
@@ -51,45 +63,174 @@ permissions:
 env:
   GLIBC_FLOOR: "2.28"
 
-# One release at a time: a push to main and a `workflow_dispatch` rescue of an
-# older tag would otherwise publish npm packages and move release assets
-# concurrently. Queued rather than cancelled, because an npm publish killed
-# half way through cannot be re-run (carrick#1140).
+# One release at a time: a cut and a `workflow_dispatch` rescue of an older tag
+# would otherwise publish npm packages and move release assets concurrently.
+# Queued rather than cancelled, because an npm publish killed half way through
+# cannot be re-run (carrick#1140).
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release-please:
-    if: ${{ github.event_name == 'push' }}
-    runs-on: ubuntu-latest
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-    steps:
-      # With the default GITHUB_TOKEN the release PR is authored by
-      # `app/github-actions`, which has no merged commit of its own, so GitHub's
-      # first-time-contributor approval parks every workflow run on the release
-      # branch at `action_required` until a maintainer approves it by hand
-      # (carrick#1270; it bit 0.3.74 through 0.3.78). A token owned by a
-      # contributor makes the PR theirs and the runs start on their own. Falls
-      # back to GITHUB_TOKEN when the secret is absent, so nothing breaks
-      # before it exists.
-      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
-        id: release
-        with:
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
-
-  # The single resolver for both entry points. Everything downstream reads
-  # `needs.target.outputs.*` and nothing downstream reads release-please, so the
-  # two paths cannot drift.
+  # Decides whether the sha may be cut, and cuts it. The decision is
+  # scripts/release-cut-check.py's, the one answerer to "may this sha be cut"
+  # (also read by the advance command and auto-release); nothing here restates
+  # its rules. Exit 0 = cut (or resume), 3 = nothing to cut (green, publishes
+  # nothing), anything else = red: a hold, a check that could not run, or a
+  # missing script all fail closed.
   #
-  # `always()` because on the dispatch path release-please is skipped, and a
-  # skipped dependency would skip this job too. A release-please that FAILED
-  # must not publish anything, hence the explicit `result == 'success'`.
+  # Runs on every push to `release`, and on a dispatch unless it names only a
+  # `tag` (the rescue path, which skips it). A dispatch naming both, or
+  # neither, fails here.
+  cut:
+    if: ${{ github.event_name == 'push' || inputs.tag == '' || inputs.cut_sha != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: read
+    outputs:
+      release_created: ${{ steps.write.outputs.release_created }}
+      tag_name: ${{ steps.write.outputs.tag_name }}
+    steps:
+      - name: Pick the sha to cut
+        id: pick
+        env:
+          # Through the environment, never interpolated into the script.
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_CUT_SHA: ${{ inputs.cut_sha }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            SHA="$PUSH_SHA"
+          else
+            if [ -n "$INPUT_TAG" ] || [ -z "$INPUT_CUT_SHA" ]; then
+              echo "::error::Give exactly one of tag (publish an existing tag) and cut_sha (cut a sha)."
+              exit 1
+            fi
+            SHA="$INPUT_CUT_SHA"
+            case "$SHA" in
+              *[!0-9a-f]*|"")
+                echo "::error::cut_sha must be a full lower-case sha (40 hex characters)."
+                exit 1
+                ;;
+            esac
+            if [ "${#SHA}" -ne 40 ]; then
+              echo "::error::cut_sha must be a full lower-case sha (40 hex characters)."
+              exit 1
+            fi
+            # A real cut publishes only what `release` points at, so the
+            # branch stays the record of what is released.
+            if [ "$DRY_RUN" != "true" ]; then
+              if ! AT=$(gh api "repos/$REPO/git/ref/heads/release" --jq '.object.sha' 2>"$RUNNER_TEMP/ref.txt"); then
+                cat "$RUNNER_TEMP/ref.txt"
+                echo "::error::The release branch could not be read. A cut without dry_run cuts only where release points."
+                exit 1
+              fi
+              if [ "$AT" != "$SHA" ]; then
+                echo "::error::release points at $AT, not $SHA. Advance release to the sha instead; its push cuts it."
+                exit 1
+              fi
+            fi
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "cut candidate: $SHA"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.pick.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The scripts from this workflow's own commit, not the cut sha's, so the
+      # rules that decide are the ones this run was started with.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: |
+            scripts/release-cut-check.py
+            scripts/release-cut.sh
+          sparse-checkout-cone-mode: false
+
+      - name: May this sha be cut
+        id: check
+        env:
+          SHA: ${{ steps.pick.outputs.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin main
+          set +e
+          python3 release-tools/scripts/release-cut-check.py --json "$SHA" >"$RUNNER_TEMP/check.out"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/check.out"
+          case "$code" in
+            0) ;;
+            3)
+              echo "::notice::Nothing to cut at $SHA; nothing is tagged or published."
+              echo "decision=none" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            1) echo "::error::release-cut-check holds $SHA (reasons above). Nothing was tagged or published."; exit 1 ;;
+            *) echo "::error::release-cut-check could not decide on $SHA (exit $code). Nothing was tagged or published."; exit 1 ;;
+          esac
+          JSON=$(grep '^{' "$RUNNER_TEMP/check.out" | tail -1)
+          VERSION=$(jq -er '.version' <<<"$JSON")
+          PR=$(jq -er '.pr' <<<"$JSON")
+          RELEASE_COMMIT=$(jq -er '.release_commit' <<<"$JSON")
+          {
+            echo "decision=cut"
+            echo "version=$VERSION"
+            echo "pr=$PR"
+            echo "release_commit=$RELEASE_COMMIT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Tag, write the Release, relabel the version PR
+        id: write
+        env:
+          SHA: ${{ steps.pick.outputs.sha }}
+          DECISION: ${{ steps.check.outputs.decision }}
+          VERSION: ${{ steps.check.outputs.version }}
+          PR: ${{ steps.check.outputs.pr }}
+          RELEASE_COMMIT: ${{ steps.check.outputs.release_commit }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$DECISION" != "cut" ]; then
+            printf 'release_created=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "::notice::Dry run: $SHA would be cut as carrick-v$VERSION (version PR #$PR). Nothing was written."
+            printf 'release_created=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bash release-tools/scripts/release-cut.sh "$SHA" "$VERSION" "$PR" "$RELEASE_COMMIT"
+          printf 'release_created=true\ntag_name=carrick-v%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+
+  # The single resolver for every entry point. Everything downstream reads
+  # `needs.target.outputs.*` and nothing downstream reads `cut`, so the paths
+  # cannot drift.
+  #
+  # `always()` because on the tag rescue path `cut` is skipped, and a skipped
+  # dependency would skip this job too. A `cut` that FAILED must not publish
+  # anything, hence the explicit results; a skipped `cut` counts only on the
+  # tag path. The same holds for every job below: GitHub looks at all the jobs
+  # before it, not only at `needs`, so each names a status function and asks for
+  # its own needs' results (scripts/publish-tarball.test.sh checks it).
   target:
-    needs: release-please
-    if: ${{ always() && (github.event_name == 'workflow_dispatch' || needs.release-please.result == 'success') }}
+    needs: cut
+    if: ${{ always() && (needs.cut.result == 'success' || (needs.cut.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -112,15 +253,16 @@ jobs:
           # input is attacker-controlled text as far as the shell is concerned.
           INPUT_TAG: ${{ inputs.tag }}
           DRY_RUN: ${{ inputs.dry_run }}
-          RELEASE_CREATED: ${{ needs.release-please.outputs.release_created }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
-          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_CREATED: ${{ needs.cut.outputs.release_created }}
+          RELEASE_TAG: ${{ needs.cut.outputs.tag_name }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          # The tag path is the one dispatch that skips `cut`; every other run
+          # publishes only what `cut` tagged.
+          if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
             case "$TAG" in
               *[!A-Za-z0-9.+-]*)
@@ -135,7 +277,7 @@ jobs:
             esac
           else
             if [ "$RELEASE_CREATED" != "true" ]; then
-              echo "release-please created no release; nothing to publish."
+              echo "The cut created no release; nothing to publish."
               printf 'resolved=false\npublish=false\n' >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -230,9 +372,40 @@ jobs:
   # One binary per platform npm can install. The names are the npm platform and
   # arch strings, because that is what `carrick`'s resolver asks for
   # (npm/carrick/src/native.ts) — a rust target triple is a detail of this job.
+  # The compiler engine, built once for every job that ships it (L9-4): the
+  # customer package, the cloud package and the Action tarball.
+  engine:
+    needs: target
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+
+      - id: engine
+        uses: ./.github/actions/build-engine
+        with:
+          sha: ${{ needs.target.outputs.sha }}
+
+      - name: Upload the engine
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: carrick-engine-${{ needs.target.outputs.sha }}
+          path: ${{ steps.engine.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 1
+
   binaries:
     needs: target
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -257,9 +430,10 @@ jobs:
             runner: macos-latest
             target: x86_64-apple-darwin
           # Nothing in this repo has ever been built or run on Windows. It is
-          # allowed to fail rather than hold up a release: a platform package
-          # that does not publish leaves an optional dependency that resolves
-          # to nothing, which npm skips with a warning.
+          # allowed to fail its build, but the `publish` job then refuses to
+          # publish `carrick` (it names all five platform packages, and one
+          # that is not on npm would resolve to nothing), so a failed win32
+          # build holds the release until it is rerun.
           - platform: win32
             arch: x64
             runner: windows-latest
@@ -376,13 +550,30 @@ jobs:
           path: dist/tarballs/*.tgz
           retention-days: 1
 
+      # The same binary for the cloud package (`publish-cloud`, carrick#5701). Not
+      # named platform-*: the customer publish takes every artifact that is.
+      - name: Stage the cloud package's parts
+        if: matrix.platform == 'linux' && matrix.arch == 'arm64'
+        run: |
+          mkdir -p cloud-parts
+          cp "target/${{ matrix.target }}/release/carrick" cloud-parts/carrick
+
+      - name: Upload the cloud package's parts
+        if: matrix.platform == 'linux' && matrix.arch == 'arm64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cloud-parts
+          path: cloud-parts
+          if-no-files-found: error
+          retention-days: 1
+
   # The release asset the Action has always downloaded. It stays until the npm
   # path is proven on a mirror: a first publish that fails, or publishes four
   # platforms out of five, must not take every customer's scan with it.
   # Its own job, so a failed publish cannot stop the asset being attached.
   action-tarball:
-    needs: target
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    needs: [target, engine]
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.engine.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -440,18 +631,14 @@ jobs:
       - name: The binary starts on older glibc
         run: bash scripts/glibc-floor-start.sh target/x86_64-unknown-linux-gnu/release/carrick
 
-      - name: Build sidecar
-        run: cd src/sidecar && npm ci && npm run build
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.target.outputs.sha }}
 
+      # The scanner and the engine with its compiler and pnpm installed (L9-7):
+      # the Action installs nothing. Same script as release-build.yml.
       - name: Create release archive
-        run: |
-          mkdir -p release/sidecar
-          cp target/x86_64-unknown-linux-gnu/release/carrick release/
-          cp -r src/sidecar/dist release/sidecar/dist
-          cp src/sidecar/package.json release/sidecar/
-          cp src/sidecar/package-lock.json release/sidecar/
-          cd release
-          tar -czf carrick-action-linux.tar.gz carrick sidecar
+        run: bash scripts/action-tarball.sh target/x86_64-unknown-linux-gnu/release/carrick src/sidecar/dist/engine release
 
       - name: Upload release artifact
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -483,11 +670,11 @@ jobs:
   # trusted publisher on a package that exists, and none of these six do yet.
   # The token is a granular, short-lived one; after the first publish the six
   # packages move to trusted publishing and the token is deleted, which is
-  # carrick#874. `id-token: write` stays either way — provenance is
+  # carrick#874 (`publish-cloud` below uses the same token). `id-token: write` stays either way — provenance is
   # generated from it, token or no token.
   publish:
-    needs: [target, binaries]
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    needs: [target, binaries, engine]
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.binaries.result == 'success' && needs.engine.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -518,7 +705,7 @@ jobs:
           path: dist/tarballs
           merge-multiple: true
 
-      # Every step from here to `Publish carrick` is safe to re-run: a version
+      # Every step from here to the end of this job is safe to re-run: a version
       # the registry already holds is skipped rather than published again, so
       # re-running a failed job resumes where it stopped (carrick#1140). Before
       # that, npm's 403 on the first already-live tarball killed every re-run.
@@ -540,7 +727,7 @@ jobs:
           for tarball in "${tarballs[@]}"; do
             # Name and version from the tarball itself rather than from its
             # filename, so the check and the wait below ask about exactly what
-            # is published — and only about that, since win32 is allowed to fail.
+            # is published.
             manifest=$(tar -xzOf "$tarball" package/package.json)
             name=$(node -p "JSON.parse(process.argv[1]).name" "$manifest")
             version=$(node -p "JSON.parse(process.argv[1]).version" "$manifest")
@@ -600,63 +787,95 @@ jobs:
             echo "$pkg@$VERSION is readable"
           done < "$RUNNER_TEMP/published.txt"
 
-      - name: Build the type sidecar
-        run: cd src/sidecar && npm ci && npm run build
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.target.outputs.sha }}
 
-      # prepack builds the emit and bundles the sidecar, and fails when the
-      # sidecar imports something the package does not declare.
-      - name: Publish carrick
+      # prepack builds the emit and copies in the engine, and fails when the
+      # engine needs something the package does not declare.
+      - name: Pack carrick as it is published
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          cd npm/carrick
-          VERSION="${{ needs.target.outputs.version }}"
-          if [ "$(curl -sS -o /dev/null -w '%{http_code}' \
-            "https://registry.npmjs.org/carrick/$VERSION")" = "200" ]; then
-            echo "carrick@$VERSION is already on the registry, skipping"
-            exit 0
-          fi
-          # `npm install`, not `npm ci`: nothing here needs a lockfile that
-          # agrees with the manifest, and at a release no lockfile can. The
-          # pins name the exact version being released, so a committed
-          # lockfile's entries are always a release behind, and a regenerate is
-          # only as good as what the registry served that second — 0.3.54 and
-          # 0.3.55 both died here, one on stale entries and one on an entry
-          # that vanished while the registry caught up. `npm install` resolves
-          # fresh, tolerates an optional dependency it cannot reach, and gives
-          # prepack the toolchain it needs. `npm publish` reads the manifest,
-          # never the lock, and the lock is not published.
-          npm install --ignore-scripts --no-audit --no-fund
-          if ! out=$(npm publish --access public 2>&1); then
-            echo "$out"
-            grep -qE "previously (published|staged)" <<<"$out" || exit 1
-            echo "::warning::carrick@$VERSION was already accepted and is still being processed"
-          else
-            echo "$out"
-          fi
-
-      # npm queues the main package for processing too (0.3.72), so a publish
-      # that returned is not yet an install that works. Waiting here makes a
-      # green job mean `npx carrick@<version>` resolves, and a stall a red job
-      # that a re-run resumes.
-      - name: Wait until carrick is readable
-        timeout-minutes: 50
+          SHA: ${{ needs.target.outputs.sha }}
         run: |
           set -euo pipefail
-          VERSION="${{ needs.target.outputs.version }}"
-          DEADLINE=$(( $(date +%s) + 2700 ))
-          delay=5
-          until [ "$(curl -sS -o /dev/null -w '%{http_code}' \
-            "https://registry.npmjs.org/carrick/$VERSION")" = "200" ]; do
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "::error::carrick@$VERSION was published but is still not readable after 45 minutes. Nothing here publishes twice, so re-run this job once the registry serves it."
-              exit 1
-            fi
-            echo "waiting for carrick@$VERSION (${delay}s)"
-            sleep "$delay"
-            if [ "$delay" -lt 60 ]; then delay=$(( delay * 2 )); else delay=60; fi
-          done
-          echo "carrick@$VERSION is readable"
+          # The checked-in manifest and lockfile name no platform package
+          # (carrick#5116): the pins would name a version that is not on npm
+          # until this job has run, which is what kept the lockfile red on
+          # every release commit. So the lockfile always agrees with the
+          # manifest and `npm ci` installs the toolchain prepack needs.
+          (cd npm/carrick && npm ci --ignore-scripts --no-audit --no-fund)
+          # The five packages go in here, at the version being published, from
+          # the one list the binary lookup uses. It refuses to publish when one
+          # of them is not on the registry: win32 is allowed to fail its build,
+          # but a `carrick` that names a package nobody can install is worse
+          # than a release that waits for it.
+          node npm/platform/stamp-optional-dependencies.mjs npm/carrick/package.json \
+            --expect-version "${{ needs.target.outputs.version }}" --registry https://registry.npmjs.org
+          # npm writes gitHead only when it publishes a folder. The tarball is
+          # what is published, and the cloud's runner pin checks the commit,
+          # so it is stated here (publish-tarball.sh refuses one without it).
+          (cd npm/carrick && npm pkg set "gitHead=$SHA")
+          mkdir -p pack
+          (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
+
+      # Before the publish, not after: customers' machines upgrade themselves
+      # to the newest version on npm.
+      - name: Install the package as a customer would and run it
+        run: bash scripts/prove-cli-tarball.sh ./pack/carrick-*.tgz
+
+      # A green job means `npx carrick@<version>` resolves, and a stall is a red
+      # job that a re-run resumes.
+      - name: Publish carrick and wait until it is readable
+        timeout-minutes: 50
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bash scripts/publish-tarball.sh ./pack/carrick-*.tgz
+
+  # The second package of the release (carrick#5701): what Carrick's cloud
+  # runner installs, from the same commit and the same linux-arm64 binary as the
+  # customer packages. Its own job, so a failure here leaves the customer
+  # publish alone. Re-running a failed job resumes it.
+  publish-cloud:
+    needs: [target, binaries, engine]
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.binaries.result == 'success' && needs.engine.result == 'success' && needs.target.outputs.publish == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      # Provenance is generated from this.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download the cloud package's parts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cloud-parts
+          path: cloud-parts
+
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.target.outputs.sha }}
+
+      - id: package
+        uses: ./.github/actions/build-cloud-package
+        with:
+          parts: cloud-parts
+          sha: ${{ needs.target.outputs.sha }}
+
+      - name: Publish the cloud package and wait until it is readable
+        timeout-minutes: 50
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ steps.package.outputs.tarball }}
+        run: bash scripts/publish-tarball.sh "$TARBALL"
 
   # Builds the carrick-match wasm artifact and the surface lister
   # (carrick#1660), attaches them to the release, and dispatches the pin
@@ -665,7 +884,7 @@ jobs:
   # which never fires `release:`-triggered workflows.
   wasm-artifact:
     needs: target
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
     uses: ./.github/workflows/wasm-artifact.yml
     with:
       tag: ${{ needs.target.outputs.tag_name }}
@@ -674,10 +893,13 @@ jobs:
   # Tells carrick-cloud this version is installable, for the runner's scanner
   # pin (carrick-cloud#1936). After `publish`, which waits until npm serves the
   # version; only for the latest release, so a backfill of an older tag never
-  # moves the runner backwards.
+  # moves the runner backwards. It waits for `publish-cloud` to end, so the pin
+  # never reads the registry before the cloud package is on it. It also runs when
+  # that job failed: carrick-cloud decides what a release without the cloud
+  # package means, and re-running the failed job announces again.
   announce-cli:
-    needs: [target, publish]
-    if: ${{ needs.target.outputs.publish == 'true' && needs.target.outputs.is_latest == 'true' }}
+    needs: [target, publish, publish-cloud]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.target.outputs.publish == 'true' && needs.target.outputs.is_latest == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -703,7 +925,7 @@ jobs:
   # already carries it and `vsce package` names the file from it.
   extension:
     needs: target
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

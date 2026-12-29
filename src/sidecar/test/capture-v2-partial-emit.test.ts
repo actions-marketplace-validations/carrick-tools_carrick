@@ -164,6 +164,8 @@ describe('capture v2: partially skipped declaration emit keeps the emitted subse
     assert.strictEqual(reply.serialization, 'structural_fallback');
     assert.strictEqual(reply.self_check, 'decayed_internal');
     assert.match(reply.capture_failure_reason ?? '', /declaration emit was skipped for module/);
+    // carrick#3995: the site was named, and no type could be read through it.
+    assert.strictEqual(reply.unread_cause, 'site_unreadable');
   });
 
   it('the demoted surface line is `unknown`, never a dangling import', () => {
@@ -175,6 +177,42 @@ describe('capture v2: partially skipped declaration emit keeps the emitted subse
     assert.ok(!surface.includes('src/http/routes'), surface);
     // The healthy alias keeps its real emitted reference.
     assert.match(surface, /export type P_Event = import\(.\.\/src\/types\/events.\)\.OrderPlacedEvent;/);
+  });
+});
+
+describe('capture v2: a skipped emit of a dead file is not a partial emit', () => {
+  it('stays quiet when no emitted declaration names the TS4023 file', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-dead-skip-'));
+    try {
+      const repoRoot = writeRepo(path.join(root, 'dead-repo'), {
+        'tsconfig.json': TSCONFIG,
+        'src/types/stubs.d.ts': FASTIFY_STUB,
+        // The TS4023 file, in the program through a value import only.
+        'src/server.ts':
+          'import fastify from "fastify";\n' +
+          'const app = fastify();\n' +
+          'export default app;\n',
+        'src/util.ts': 'import app from "./server";\nexport function boot(): unknown { return app; }\n',
+        'src/types/events.ts':
+          'import { boot } from "../util";\n' +
+          'export interface OrderPlacedEvent { id: string; }\n' +
+          'export const started = boot();\n',
+      });
+      const result = captureStub({
+        repoRoot,
+        serviceName: 'dead-skip-svc',
+        outDir: path.join(root, 'dead-stub'),
+        anchors: [
+          { kind: 'symbol', alias: 'P_Event', symbol_name: 'OrderPlacedEvent', source_file: 'src/types/events.ts', anchor_origin: 'llm-symbol' },
+        ],
+      });
+      assert.strictEqual(result.success, true, JSON.stringify(result.errors));
+      assert.ok(!result.errors.some((e) => /declaration emit was partial/.test(e)), JSON.stringify(result.errors));
+      assert.ok(!result.emitted_files.includes('types/src/server.d.ts'), JSON.stringify(result.emitted_files));
+      assert.ok(result.aliases.every((a) => a.self_check === 'ok'), JSON.stringify(result.aliases));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

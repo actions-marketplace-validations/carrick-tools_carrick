@@ -16,6 +16,7 @@ import {
   inspectMcpClients,
   mcpLine,
   mergeServerEntry,
+  CODEX_ADD_LINE,
   removeServerEntry,
   MCP_URL,
   type McpEnvironment,
@@ -41,6 +42,12 @@ type Machine = {
   outputs?: Record<string, string>;
   /** This machine's install id; null is a machine that could not make one. */
   installId?: string | null;
+  /** Whether a person is at a terminal; Codex's add asks for one. */
+  terminal?: boolean;
+  /** Environment variables this machine sets. */
+  variables?: Record<string, string>;
+  platform?: NodeJS.Platform;
+  appData?: string;
 };
 
 function machine(state: Machine): { env: McpEnvironment; written: Record<string, string>; ran: string[] } {
@@ -59,9 +66,15 @@ function machine(state: Machine): { env: McpEnvironment; written: Record<string,
       ran.push(line);
       return { status: state.statuses?.[line] ?? 0, stdout: state.outputs?.[line] ?? "" };
     },
+    runInteractive: (command, args) => {
+      const line = [command, ...args].join(" ");
+      ran.push(`interactive: ${line}`);
+      return state.statuses?.[line] ?? 0;
+    },
+    hasTerminal: () => state.terminal ?? false,
     home: HOME,
-    platform: "linux",
-    appData: null,
+    platform: state.platform ?? "linux",
+    appData: state.appData ?? null,
     installId: () => (state.installId === undefined ? INSTALL_ID : state.installId),
     storedInstallId: () => (state.installId === undefined ? INSTALL_ID : state.installId),
     readFile: (file) => files[file] ?? null,
@@ -70,6 +83,7 @@ function machine(state: Machine): { env: McpEnvironment; written: Record<string,
       written[file] = body;
     },
     exists: (target) => (state.directories ?? []).includes(target) || target in files,
+    variable: (name) => state.variables?.[name],
   };
   return { env, written, ran };
 }
@@ -631,4 +645,205 @@ test("a client with no entry, one whose file will not parse, and one this machin
       ["Cursor", "unreadable"],
     ],
   );
+});
+
+// Codex: its own `mcp add`, which starts a browser sign-in, so it runs only
+// with a terminal handed over, and never over an entry that is already there.
+const CODEX_GET = "codex mcp get carrick --json";
+const CODEX_ADD = `codex mcp add carrick --url ${MCP_URL}`;
+const codexEntry = (url: string): string =>
+  JSON.stringify({ name: "carrick", enabled: true, transport: { type: "streamable_http", url } });
+
+test("Codex is connected by its own add, with the terminal handed over", () => {
+  const { env, ran } = machine({ commands: ["codex"], terminal: true, statuses: {} });
+  // The read before the add finds nothing; the read after it finds the entry.
+  let reads = 0;
+  const capture = env.capture;
+  env.capture = (command, args) => {
+    const result = capture(command, args);
+    if ([command, ...args].join(" ") === CODEX_GET) return { status: reads++ === 0 ? 1 : 0, stdout: codexEntry(MCP_URL) };
+    return result;
+  };
+  assert.deepEqual(connectMcpClients([], env), [
+    { client: "Codex", state: "written", detail: "connected for this user" },
+  ]);
+  assert.deepEqual(ran, [CODEX_GET, `interactive: ${CODEX_ADD}`, CODEX_GET]);
+  assert.equal(CODEX_ADD_LINE, CODEX_ADD);
+});
+
+test("Codex with no terminal is not run, and gets the line to paste", () => {
+  const { env, ran } = machine({ commands: ["codex"], terminal: false, statuses: { [CODEX_GET]: 1 } });
+  assert.deepEqual(connectMcpClients([], env), [{ client: "Codex", state: "failed", detail: CODEX_ADD }]);
+  assert.deepEqual(ran, [CODEX_GET]);
+});
+
+test("a Codex entry that is already there is left as it is", () => {
+  const { env, ran } = machine({ commands: ["codex"], terminal: true, outputs: { [CODEX_GET]: codexEntry(MCP_URL) } });
+  assert.deepEqual(connectMcpClients([], env), [
+    { client: "Codex", state: "present", detail: 'already connected as "carrick"' },
+  ]);
+  assert.deepEqual(ran, [CODEX_GET]);
+});
+
+test("no codex command, no Codex outcome", () => {
+  const { env, ran } = machine({ commands: [], terminal: true });
+  assert.deepEqual(connectMcpClients([], env), []);
+  assert.deepEqual(disconnectMcpClients(env), []);
+  assert.deepEqual(ran, []);
+});
+
+test("Codex is disconnected by its own command, and only on our URL", () => {
+  const ours = machine({ commands: ["codex"], outputs: { [CODEX_GET]: codexEntry(MCP_URL) } });
+  assert.deepEqual(disconnectMcpClients(ours.env), [
+    { client: "Codex", state: "removed", detail: "codex mcp remove carrick" },
+  ]);
+  assert.deepEqual(ours.ran, [CODEX_GET, "codex mcp remove carrick"]);
+
+  const other = machine({ commands: ["codex"], outputs: { [CODEX_GET]: codexEntry("https://mcp.example.test/mcp") } });
+  const [removal] = disconnectMcpClients(other.env);
+  assert.equal(removal?.state, "kept");
+  assert.match(removal?.detail ?? "", /left alone/);
+  assert.deepEqual(other.ran, [CODEX_GET]);
+});
+
+test("doctor reads the Codex entry and writes nothing", () => {
+  const read = (outputs: Record<string, string>, statuses: Record<string, number> = {}) => {
+    const m = machine({ commands: ["codex"], outputs, statuses });
+    return { found: inspectMcpClients(m.env), m };
+  };
+  const ours = read({ [CODEX_GET]: codexEntry(MCP_URL) });
+  assert.deepEqual(ours.found.map((c) => [c.client, c.state]), [["Codex", "connected"]]);
+  assert.deepEqual(ours.m.ran, [CODEX_GET]);
+  assert.deepEqual(ours.m.written, {});
+  assert.equal(read({ [CODEX_GET]: codexEntry("https://mcp.example.test/mcp") }).found[0]?.state, "elsewhere");
+  assert.equal(read({}, { [CODEX_GET]: 1 }).found[0]?.state, "absent");
+});
+
+// T2a H1: which coding agents this developer uses, read off a stated machine.
+test("an agent is here by its command or its settings folder, and neither found means both, guessed", async () => {
+  // A namespace read, so a source without the detector fails this test alone.
+  const { harnessesHere } = (await import("../src/init/mcp.ts")) as { harnessesHere?: (env: McpEnvironment) => unknown };
+  assert.equal(typeof harnessesHere, "function", "mcp.ts exports harnessesHere");
+  const here = (state: Machine): unknown => harnessesHere!(machine(state).env);
+  assert.deepEqual(here({ commands: ["claude"] }), { claudeCode: true, codex: false, guessed: false });
+  // Claude Code in an editor or the desktop app: no command, its folder named by $CLAUDE_CONFIG_DIR.
+  assert.deepEqual(here({ directories: ["/opt/claude-config"], variables: { CLAUDE_CONFIG_DIR: "/opt/claude-config" } }), {
+    claudeCode: true,
+    codex: false,
+    guessed: false,
+  });
+  // $CLAUDE_CONFIG_DIR set elsewhere: ~/.claude is not where Claude Code keeps it.
+  assert.deepEqual(here({ directories: [path.join(HOME, ".claude"), path.join(HOME, ".codex")], variables: { CLAUDE_CONFIG_DIR: "/opt/none" } }), {
+    claudeCode: false,
+    codex: true,
+    guessed: false,
+  });
+  assert.deepEqual(here({ directories: [path.join(HOME, ".codex")] }), { claudeCode: false, codex: true, guessed: false });
+  assert.deepEqual(here({ directories: ["/opt/codex"], variables: { CODEX_HOME: "/opt/codex" } }), { claudeCode: false, codex: true, guessed: false });
+  assert.deepEqual(here({ commands: ["codex"], directories: [path.join(HOME, ".claude")] }), { claudeCode: true, codex: true, guessed: false });
+  assert.deepEqual(here({}), { claudeCode: true, codex: true, guessed: true });
+});
+
+// Devin Desktop and Antigravity (carrick#5241).
+
+const devinDir = path.join(HOME, ".config", "devin");
+const devinFile = path.join(devinDir, "mcp_config.json");
+const antigravityDir = path.join(HOME, ".gemini", "config");
+const antigravityFile = path.join(antigravityDir, "mcp_config.json");
+
+test("Devin Desktop and Antigravity are offered, each with its own file, on darwin, linux and win32", () => {
+  const appData = "C:\\Users\\dev\\AppData\\Roaming";
+  for (const platform of ["darwin", "linux"] as const) {
+    const { env } = machine({ platform, directories: [devinDir, antigravityDir] });
+    assert.deepEqual(
+      offeredFileClients(env).map((client) => [client.name, client.file, client.installed]),
+      [
+        ["Devin Desktop", devinFile, false],
+        ["Antigravity", antigravityFile, false],
+      ],
+      platform,
+    );
+  }
+  const windows = machine({ platform: "win32", appData, directories: [path.join(appData, "devin"), antigravityDir] });
+  assert.deepEqual(
+    offeredFileClients(windows.env).map((client) => [client.name, client.file]),
+    [
+      ["Devin Desktop", path.join(appData, "devin", "mcp_config.json")],
+      ["Antigravity", antigravityFile],
+    ],
+  );
+  // No APPDATA on win32: Devin has no folder to look in, so it is not offered.
+  assert.deepEqual(offeredFileClients(machine({ platform: "win32", directories: [devinDir] }).env), []);
+});
+
+test("each new client's file is written in its own shape, with the install id", () => {
+  const { env, written } = machine({ directories: [devinDir, antigravityDir] });
+  const outcomes = connectMcpClients(["Devin Desktop", "Antigravity"], env);
+  assert.deepEqual(outcomes.map((outcome) => [outcome.client, outcome.state]), [
+    ["Devin Desktop", "written"],
+    ["Antigravity", "written"],
+  ]);
+  assert.deepEqual(JSON.parse(written[devinFile]!), {
+    mcpServers: { carrick: { url: MCP_URL, headers: { [INSTALL_ID_HEADER]: INSTALL_ID } } },
+  });
+  assert.deepEqual(JSON.parse(written[antigravityFile]!), {
+    mcpServers: { carrick: { serverUrl: MCP_URL, headers: { [INSTALL_ID_HEADER]: INSTALL_ID } } },
+  });
+});
+
+test("the installed signal is the command on PATH, or the app on darwin; a directory alone only offers", () => {
+  const installed = (state: Machine): Record<string, boolean> =>
+    Object.fromEntries(
+      offeredFileClients(machine({ directories: [devinDir, antigravityDir], ...state }).env).map((c) => [c.name, c.installed]),
+    );
+  assert.deepEqual(installed({}), { "Devin Desktop": false, Antigravity: false });
+  assert.deepEqual(installed({ commands: ["devin", "agy"] }), { "Devin Desktop": true, Antigravity: true });
+  // Installing Devin Desktop puts no `devin` command on PATH: its app is the signal on a Mac.
+  assert.deepEqual(
+    installed({ platform: "darwin", directories: [devinDir, antigravityDir, "/Applications/Devin.app", "/Applications/Antigravity.app"] }),
+    { "Devin Desktop": true, Antigravity: true },
+  );
+  // The same folder on linux is not a signal.
+  assert.deepEqual(installed({ directories: [devinDir, antigravityDir, "/Applications/Devin.app"] }), {
+    "Devin Desktop": false,
+    Antigravity: false,
+  });
+});
+
+test("an invalid existing file is never overwritten, and an empty one is read as {}", () => {
+  for (const [file, name] of [
+    [devinFile, "Devin Desktop"],
+    [antigravityFile, "Antigravity"],
+  ] as const) {
+    const broken = machine({ directories: [path.dirname(file)], files: { [file]: "{ not json" } });
+    const outcome = connectMcpClients([name], broken.env)[0]!;
+    assert.equal(outcome.state, "failed");
+    assert.match(outcome.detail, /not valid JSON/);
+    assert.deepEqual(broken.written, {});
+    const empty = machine({ directories: [path.dirname(file)], files: { [file]: "" } });
+    assert.equal(connectMcpClients([name], empty.env)[0]?.state, "written");
+  }
+});
+
+test("remove and doctor cover both new clients", () => {
+  const { env, written } = machine({ directories: [devinDir, antigravityDir] });
+  connectMcpClients(["Devin Desktop", "Antigravity"], env);
+  const held = machine({ directories: [devinDir, antigravityDir], files: written });
+  assert.deepEqual(
+    inspectMcpClients(held.env).map((c) => [c.client, c.state]),
+    [
+      ["Devin Desktop", "connected"],
+      ["Antigravity", "connected"],
+    ],
+  );
+  const removals = disconnectMcpClients(held.env);
+  assert.deepEqual(
+    removals.map((r) => [r.client, r.state]),
+    [
+      ["Devin Desktop", "removed"],
+      ["Antigravity", "removed"],
+    ],
+  );
+  assert.deepEqual(JSON.parse(held.written[devinFile]!), {});
+  assert.deepEqual(JSON.parse(held.written[antigravityFile]!), {});
 });

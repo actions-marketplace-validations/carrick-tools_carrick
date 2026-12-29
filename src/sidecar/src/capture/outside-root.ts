@@ -16,7 +16,8 @@
  */
 
 import * as path from 'node:path';
-import { withoutExtension } from './installed-package.js';
+import { commonDirectory } from './checkout.js';
+import { toPosix, withoutExtension } from './installed-package.js';
 import { rewriteSpecifiers } from './specifiers.js';
 
 /** Tree directory holding declarations of sources outside rootDir. */
@@ -56,7 +57,7 @@ export function placeEmittedTree(args: {
   const outsideFiles: string[] = [];
   for (const fileName of args.emitted.keys()) {
     sourceSideOf.set(fileName, sourceSidePath(fileName, args.staging, args.entryDir));
-    const rel = posix(path.relative(args.staging, fileName));
+    const rel = toPosix(path.relative(args.staging, fileName));
     if (escapes(rel)) {
       outsideFiles.push(fileName);
       continue;
@@ -66,9 +67,9 @@ export function placeEmittedTree(args: {
   const outside = new Map<string, string>();
   if (outsideFiles.length === 0) return { relOf, textOf, outside, rewrites: 0 };
 
-  const shared = commonDirectory([args.entryDir, ...outsideFiles.map((f) => path.dirname(path.resolve(f)))]);
+  const shared = commonDirectory([args.entryDir, ...outsideFiles.map((f) => path.dirname(path.resolve(f)))]) ?? args.entryDir;
   for (const fileName of outsideFiles) {
-    const rel = path.posix.join(OUTSIDE_DIR, posix(path.relative(shared, path.resolve(fileName))));
+    const rel = path.posix.join(OUTSIDE_DIR, toPosix(path.relative(shared, path.resolve(fileName))));
     relOf.set(fileName, rel);
     outside.set(path.resolve(fileName).replace(DECLARATION_EXT, ''), rel);
   }
@@ -110,7 +111,7 @@ export function placeEmittedTree(args: {
  * source's own path.
  */
 function sourceSidePath(fileName: string, staging: string, entryDir: string): string {
-  const rel = posix(path.relative(staging, fileName));
+  const rel = toPosix(path.relative(staging, fileName));
   return escapes(rel) ? path.resolve(fileName) : path.join(entryDir, rel);
 }
 
@@ -149,22 +150,6 @@ export function surfaceModuleInTree(args: {
   };
 }
 
-function posix(p: string): string {
-  return p.split(path.sep).join('/');
-}
-
 function escapes(rel: string): boolean {
   return rel === '..' || rel.startsWith('../') || path.isAbsolute(rel);
-}
-
-/** The deepest directory containing every one of `dirs` (absolute). */
-function commonDirectory(dirs: string[]): string {
-  let shared = path.resolve(dirs[0]);
-  for (const dir of dirs.slice(1)) {
-    const resolved = path.resolve(dir);
-    while (shared !== path.dirname(shared) && path.relative(shared, resolved).startsWith('..')) {
-      shared = path.dirname(shared);
-    }
-  }
-  return shared;
 }

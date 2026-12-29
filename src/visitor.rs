@@ -16,7 +16,6 @@ use swc_ecma_visit::{Visit, VisitWith};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FunctionArgument {
-    #[allow(dead_code)]
     pub name: String,
     #[serde(skip)]
     pub type_ann: Option<TsTypeAnn>, // swc_ecma_ast::TsTypeAnn
@@ -47,7 +46,6 @@ pub struct FunctionArgument {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypeReference {
     pub file_path: PathBuf,
-    #[allow(dead_code)]
     #[serde(skip)]
     pub type_ann: Option<Box<TsType>>,
     pub start_position: usize,
@@ -166,9 +164,7 @@ impl<'de> serde::Deserialize<'de> for FunctionNodeType {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FunctionDefinition {
-    #[allow(dead_code)]
     pub name: String,
-    #[allow(dead_code)]
     pub file_path: PathBuf,
     pub node_type: FunctionNodeType,
     pub arguments: Vec<FunctionArgument>,
@@ -269,6 +265,13 @@ pub struct FunctionCallRef {
     /// case, and read as 1 from an index written before the field existed.
     #[serde(default = "one_u32", skip_serializing_if = "is_one_u32")]
     pub call_count: u32,
+    /// The callee as the call writes it (`normalize`, `deps.get`), where the
+    /// call goes through a value (a parameter, a local, a key) the walk did
+    /// not prove is this function: a possible caller, not a proven one
+    /// (carrick-cloud#4322). The value may hold this function, or another
+    /// the walk could not read. Absent on a proven edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub possible_through: Option<String>,
 }
 
 fn one_u32() -> u32 {
@@ -302,6 +305,10 @@ pub enum CalleeShape {
     /// compiler's `call` row says which definition it reaches
     /// ([`crate::call_graph::add_row_edges`], carrick#2822).
     CallResult,
+    /// `a.b.c(...)`, `this.a.b.c(...)`: a member called on a longer member
+    /// chain. Like [`CalleeShape::CallResult`], only the compiler's `call`
+    /// row says which definition it reaches.
+    Chain,
 }
 
 /// One call site inside a function body, as written in the AST.
@@ -321,6 +328,10 @@ pub struct CalleeRef {
     pub span: swc_common::Span,
     /// Lexically resolved receiver facts; never serialized.
     pub receiver: ReceiverBinding,
+    /// For a member call, the receiver's source text (`store` in
+    /// `store.read()`), cut to [`crate::unfollowed_calls::RECEIVER_CHARS`];
+    /// empty for a bare call. Read only by the unfollowed-calls rows.
+    pub receiver_text: String,
 }
 
 /// The binding visible at one member call, independently of its indexed owner.
@@ -337,11 +348,6 @@ pub struct ReceiverBinding {
     /// declares the receiver's class and the callee is not itself a parameter
     /// or a destructured name (carrick#1146).
     pub factory: Option<FactoryCall>,
-    /// A `const` receiver initialised by a call (`const client =
-    /// make(id)`), with no class declared for it: what the call returns is
-    /// the compiler's to say, through the member call's `call` row
-    /// (carrick#2615).
-    pub call_bound: bool,
 }
 
 /// SWC gives each lexical binding a distinct Id, including unknown and
@@ -414,7 +420,6 @@ impl LexicalReceivers {
         };
         let mut receiver = binding.receiver.clone();
         receiver.declared = binding.declared_id.is_some();
-        receiver.call_bound = binding.factory.is_some() && !receiver.declared;
         // A callee bound by a pattern is a value handed in, not the function
         // a same-named declaration or import would resolve to.
         receiver.factory = binding
@@ -465,7 +470,6 @@ impl Visit for LexicalReceivers {
                         declared: false,
                         local_member: None,
                         factory: None,
-                        call_bound: false,
                         origin: (!import.type_only && !type_only)
                             .then(|| import.src.value.to_string_lossy().into_owned()),
                     },
@@ -489,7 +493,6 @@ impl Visit for LexicalReceivers {
                     declared: false,
                     local_member: None,
                     factory: None,
-                    call_bound: false,
                     origin: Some(external.expr.value.to_string_lossy().into_owned()),
                 },
                 ..Default::default()
@@ -553,7 +556,6 @@ impl Visit for LexicalReceivers {
                                 declared: false,
                                 local_member: None,
                                 factory: None,
-                                call_bound: false,
                                 origin: Some(specifier.clone()),
                             },
                             ..Default::default()
@@ -835,16 +837,21 @@ impl CalleeCollector<'_> {
         self.source_map.lookup_char_pos(span.lo).line as u32
     }
 
-    /// Record the callee of one call site. Four shapes are kept: a bare
-    /// identifier, a member access on an identifier or on `this`, and
-    /// `this.field.foo()` — a two-level chain whose root the enclosing class
-    /// body declares (carrick#782).
+    /// Record the callee of one call site. Kept: a bare identifier; a member
+    /// access on an identifier, on `this` or on a call's value;
+    /// `this.field.foo()` (a field the enclosing class body declares,
+    /// carrick#782); and any longer member chain (`a.b.c()`, `this.a.b.c()`,
+    /// `a?.b.c()`) as [`CalleeShape::Chain`]. An optional call (`a?.b()`)
+    /// reaches here as an `OptChain` over the member, and is read as that
+    /// member.
     ///
-    /// Everything else (`a.b.c()`, `super.x()`, `getHandler()()`) is
-    /// deliberately dropped: it cannot be resolved to a definition without
-    /// type information, and a guess here is exactly the false edge this pass
-    /// exists to remove. `this.field` is the one two-level receiver the file
-    /// itself makes a statement about.
+    /// A chain, like a call's value, is never resolved by name: `a.b.c()`
+    /// needs the VALUE of `a.b`, which no statement in the file gives, and a
+    /// guess is exactly the false edge this pass exists to remove. It is
+    /// recorded so the compiler's `call` row for the site can state the edge
+    /// ([`crate::call_graph::add_row_edges`]). Dropped: `super.x()`, a
+    /// computed member (`a[b].c()`) and a callee that is itself a call
+    /// (`getHandler()()`).
     fn record(&mut self, callee: &Expr, span: swc_common::Span) {
         let line = self.line(span);
         match Self::unwrap_expr(callee) {
@@ -854,69 +861,83 @@ impl CalleeCollector<'_> {
                 line,
                 span,
                 receiver: ReceiverBinding::default(),
+                receiver_text: String::new(),
             }),
-            Expr::Member(member) => {
-                let name = match &member.prop {
-                    MemberProp::Ident(prop) => prop.sym.to_string(),
-                    MemberProp::PrivateName(prop) => format!("#{}", prop.name),
-                    MemberProp::Computed(_) => return,
-                };
-                match Self::unwrap_expr(&member.obj) {
-                    Expr::This(_) => {
-                        if let Some(class) = self.enclosing_class.clone() {
-                            self.out.push(CalleeRef {
-                                name,
-                                shape: CalleeShape::ThisMember(class),
-                                line,
-                                span,
-                                receiver: ReceiverBinding::default(),
-                            });
-                        }
-                    }
-                    Expr::Ident(obj) => self.out.push(CalleeRef {
-                        name,
-                        shape: CalleeShape::Member(obj.sym.to_string()),
-                        line,
-                        span,
-                        receiver: ReceiverBinding::default(),
-                    }),
-                    // `this.field.foo()`. Nothing wider: `a.b.c()` needs the
-                    // VALUE of `a.b`, which no statement in the file gives.
-                    Expr::Member(inner) => {
-                        let Some(class) = self.enclosing_class.clone() else {
-                            return;
-                        };
-                        if !matches!(Self::unwrap_expr(&inner.obj), Expr::This(_)) {
-                            return;
-                        }
-                        let field = match &inner.prop {
-                            MemberProp::Ident(prop) => prop.sym.to_string(),
-                            MemberProp::PrivateName(prop) => format!("#{}", prop.name),
-                            MemberProp::Computed(_) => return,
-                        };
-                        self.out.push(CalleeRef {
-                            name,
-                            shape: CalleeShape::ThisFieldMember { class, field },
-                            line,
-                            span,
-                            receiver: ReceiverBinding::default(),
-                        });
-                    }
-                    // `make().foo()`: no name join can say what `make()`
-                    // returns, so resolution states no edge; the compiler's
-                    // `call` row for the site does (carrick#2822).
-                    Expr::Call(_) => self.out.push(CalleeRef {
-                        name,
-                        shape: CalleeShape::CallResult,
-                        line,
-                        span,
-                        receiver: ReceiverBinding::default(),
-                    }),
-                    _ => {}
+            other => {
+                if let Some(member) = Self::as_member(other) {
+                    self.record_member(member, line, span);
                 }
             }
-            _ => {}
         }
+    }
+
+    /// The member access an expression is, reading through the optional-chain
+    /// wrapper (`a?.b` is an `OptChain` over the member `a.b`).
+    fn as_member(expr: &Expr) -> Option<&MemberExpr> {
+        match Self::unwrap_expr(expr) {
+            Expr::Member(member) => Some(member),
+            Expr::OptChain(chain) => match &*chain.base {
+                OptChainBase::Member(member) => Some(member),
+                OptChainBase::Call(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The name a member property gives, or `None` for a computed one.
+    fn member_name(prop: &MemberProp) -> Option<String> {
+        match prop {
+            MemberProp::Ident(prop) => Some(prop.sym.to_string()),
+            MemberProp::PrivateName(prop) => Some(format!("#{}", prop.name)),
+            MemberProp::Computed(_) => None,
+        }
+    }
+
+    /// One `obj.name(...)` call: the shape follows what `obj` is.
+    fn record_member(&mut self, member: &MemberExpr, line: u32, span: swc_common::Span) {
+        let Some(name) = Self::member_name(&member.prop) else {
+            return;
+        };
+        let shape = match Self::unwrap_expr(&member.obj) {
+            Expr::This(_) => {
+                let Some(class) = self.enclosing_class.clone() else {
+                    return;
+                };
+                CalleeShape::ThisMember(class)
+            }
+            Expr::Ident(obj) => CalleeShape::Member(obj.sym.to_string()),
+            // `make().foo()`: no name join can say what `make()` returns, so
+            // resolution states no edge; the compiler's `call` row for the
+            // site does (carrick#2822).
+            Expr::Call(_) => CalleeShape::CallResult,
+            obj => {
+                let Some(inner) = Self::as_member(obj) else {
+                    return;
+                };
+                let Some(field) = Self::member_name(&inner.prop) else {
+                    return;
+                };
+                match (Self::unwrap_expr(&inner.obj), self.enclosing_class.clone()) {
+                    // `this.field.foo()`: the class body says what the field is.
+                    (Expr::This(_), Some(class)) => CalleeShape::ThisFieldMember { class, field },
+                    // Anything deeper (`a.b.c()`): only the compiler can say.
+                    _ => CalleeShape::Chain,
+                }
+            }
+        };
+        let receiver_text = self
+            .source_map
+            .span_to_snippet(member.obj.span())
+            .map(|text| crate::unfollowed_calls::cut_receiver(&text))
+            .unwrap_or_default();
+        self.out.push(CalleeRef {
+            name,
+            shape,
+            line,
+            span,
+            receiver: ReceiverBinding::default(),
+            receiver_text,
+        });
     }
 
     /// Record the component a JSX element renders (carrick#1149). Compiled,
@@ -962,6 +983,7 @@ impl CalleeCollector<'_> {
             line,
             span,
             receiver: ReceiverBinding::default(),
+            receiver_text: String::new(),
         });
     }
 }
@@ -1078,9 +1100,7 @@ pub enum SymbolKind {
 /// across two scans of an unchanged checkout (carrick#954).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImportedSymbol {
-    #[allow(dead_code)]
     pub local_name: String,
-    #[allow(dead_code)]
     pub imported_name: String,
     pub source: String,
     pub kind: SymbolKind,
@@ -1236,6 +1256,10 @@ pub struct FunctionDefinitionExtractor {
     current_class_collisions: HashSet<String>,
     /// Members whose AST accessibility prevents callers outside the class hierarchy.
     inaccessible_members: HashSet<String>,
+    /// Spans of callbacks already defined under the exported-object member a
+    /// wrapper call is the value of ([`Self::insert_wrapped_member`],
+    /// carrick#4083). `visit_call_expr` names no synthetic row for them.
+    member_callbacks: HashSet<swc_common::Span>,
 }
 
 impl FunctionDefinitionExtractor {
@@ -1254,6 +1278,7 @@ impl FunctionDefinitionExtractor {
             current_class: None,
             current_class_collisions: HashSet::new(),
             inaccessible_members: HashSet::new(),
+            member_callbacks: HashSet::new(),
         }
     }
 
@@ -1689,6 +1714,25 @@ impl FunctionDefinitionExtractor {
         }
     }
 
+    /// Walk a class expression with `name` as its class: the class's own
+    /// identifier, else the binding the language names it by.
+    fn visit_class_expr_as(&mut self, name: Option<String>, class: &ClassExpr) {
+        let prev = match name {
+            Some(name) => {
+                self.record_field_types(&name, &class.class);
+                self.current_class.replace(name)
+            }
+            None => self.current_class.take(),
+        };
+        let prev_collisions = std::mem::replace(
+            &mut self.current_class_collisions,
+            Self::static_instance_collisions(&class.class),
+        );
+        class.visit_children_with(self);
+        self.current_class = prev;
+        self.current_class_collisions = prev_collisions;
+    }
+
     /// Member names defined as BOTH a static and an instance member of the
     /// class — the one shape where `Class.member` would collide on a single
     /// map key. Private members are tracked with their `#` prefix, so they
@@ -1860,7 +1904,12 @@ impl FunctionDefinitionExtractor {
                         Expr::Ident(ident) => {
                             self.exported_names.insert(ident.sym.to_string());
                         }
-                        _ => {}
+                        // `{ list: wrap(async (req, res) => { … }) }`.
+                        value => {
+                            if let Expr::Call(call) = crate::swc_scanner::unwrap_expr(value) {
+                                self.insert_wrapped_member(name, call);
+                            }
+                        }
                     }
                 }
                 // `{ list, create }`: the shorthand form of the line above.
@@ -1869,6 +1918,71 @@ impl FunctionDefinitionExtractor {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Index the callback a wrapper call hands in as an exported object's
+    /// member, keyed `owner.member` (carrick#4083): `{ list: wrap(async (req,
+    /// res) => { … }) }` offers the same function as `{ list: async (req, res)
+    /// => { … } }`, wrapped, and the member's name is the name the module
+    /// gives it.
+    ///
+    /// Named for the wrapper instead ([`derive_handler_name`] reads the
+    /// callee), every member of such an object was `wrap_handler`, and the
+    /// first-wins guard in `visit_call_expr` kept one row per file: a
+    /// controller of twelve routes read as one function.
+    ///
+    /// Only a call of a bare name (`wrap(…)`) with exactly one function literal
+    /// among its arguments is read. With two there is no saying which is the
+    /// member's. A method call (`rows.map((r) => r.id)`, `z.string().refine(…)`)
+    /// is how a value is computed from a callback far more often than how a
+    /// handler is wrapped, and without types the scanner cannot tell the two
+    /// apart, so it keeps today's synthetic naming. The callback's span is recorded so
+    /// `visit_call_expr` names no second row for the same body. A local object
+    /// exported by a later statement is collected after the walk
+    /// ([`Self::collect_exported_local_objects`]), by which time that
+    /// synthetic row exists, so it is dropped here. A callback elsewhere in the
+    /// file that the dropped row's name kept out stays unnamed.
+    fn insert_wrapped_member(&mut self, name: String, call: &CallExpr) {
+        let Callee::Expr(callee) = &call.callee else {
+            return;
+        };
+        if !matches!(crate::swc_scanner::unwrap_expr(callee), Expr::Ident(_)) {
+            return;
+        }
+        let mut callbacks = call
+            .args
+            .iter()
+            .filter(|arg| matches!(&*arg.expr, Expr::Arrow(_) | Expr::Fn(_)));
+        let (Some(callback), None) = (callbacks.next(), callbacks.next()) else {
+            return;
+        };
+        let span = match &*callback.expr {
+            Expr::Arrow(arrow) => {
+                self.insert_arrow_definition(name, arrow);
+                arrow.span
+            }
+            Expr::Fn(fn_expr) => {
+                self.insert_method_definition(name, &fn_expr.function);
+                fn_expr.function.span
+            }
+            _ => return,
+        };
+        self.member_callbacks.insert(span);
+        let stale: Vec<String> = self
+            .synthetic_names
+            .iter()
+            .filter(|key| {
+                self.function_definitions
+                    .get(*key)
+                    .is_some_and(|def| def.node_type.span() == span)
+            })
+            .cloned()
+            .collect();
+        for key in stale {
+            self.synthetic_names.remove(&key);
+            self.function_definitions.remove(&key);
+            self.callee_refs.remove(&key);
         }
     }
 
@@ -2238,6 +2352,12 @@ impl Visit for FunctionDefinitionExtractor {
                             },
                         );
                     }
+                    // `const Api = class {}`: the language names the class by
+                    // its binding, so its methods key as `Api.method`.
+                    Expr::Class(class) if class.ident.is_none() => {
+                        self.visit_class_expr_as(Some(name), class);
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -2273,24 +2393,14 @@ impl Visit for FunctionDefinitionExtractor {
         self.current_class_collisions = prev_collisions;
     }
 
-    /// Class expressions (`const Foo = class { ... }`, `export default class Foo`).
-    /// An anonymous class expression clears the tracked name: its members have
+    /// Class expressions (`export default class Foo`, `class Named {}`). An
+    /// anonymous class expression clears the tracked name: its members have
     /// no stable qualified name and must not be attributed to an outer class.
+    /// A `const` declarator names its anonymous class expression itself (see
+    /// `visit_var_declarator`).
     fn visit_class_expr(&mut self, class: &ClassExpr) {
-        let prev = match &class.ident {
-            Some(ident) => {
-                self.record_field_types(ident.sym.as_ref(), &class.class);
-                self.current_class.replace(ident.sym.to_string())
-            }
-            None => self.current_class.take(),
-        };
-        let prev_collisions = std::mem::replace(
-            &mut self.current_class_collisions,
-            Self::static_instance_collisions(&class.class),
-        );
-        class.visit_children_with(self);
-        self.current_class = prev;
-        self.current_class_collisions = prev_collisions;
+        let name = class.ident.as_ref().map(|ident| ident.sym.to_string());
+        self.visit_class_expr_as(name, class);
     }
 
     /// Index class methods (static and instance) as `Class.method` (see
@@ -2377,6 +2487,16 @@ impl Visit for FunctionDefinitionExtractor {
         if let Some((method_name, first_str_arg)) = extract_call_context(call) {
             // Look for function/arrow arguments (skip the first string arg)
             for arg in &call.args {
+                let callback_span = match &*arg.expr {
+                    Expr::Arrow(arrow) => arrow.span,
+                    Expr::Fn(fn_expr) => fn_expr.function.span,
+                    _ => continue,
+                };
+                // Already defined under the exported member it is the value
+                // of (`insert_wrapped_member`, carrick#4083).
+                if self.member_callbacks.contains(&callback_span) {
+                    continue;
+                }
                 match &*arg.expr {
                     Expr::Arrow(arrow) => {
                         let synthetic_name =
@@ -2583,6 +2703,89 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_line_signature_is_stored_on_one_line_with_its_separators() {
+        let mut defs = extract(
+            r#"
+            export function members(rule: {
+              kind: 'exact' | 'prefix'
+              path?: string
+              weight: number
+            }): void {}
+            export function commented(opts: {
+              // where the files live
+              root: string;
+              readOnly?: boolean; // defaults to false
+            }): void {}
+            export function mixed(input: {
+              /** rows to read */
+              rows: string[]
+              mode:
+                | 'fast'
+                | 'full'
+            }): {
+              total: number
+              byMode: { fast: number, full: number }
+            } { return null as any; }
+            export function methods(svc: {
+              run(): void
+              stop(): void
+            }): void {}
+            export function stringy(cfg: {
+              url: 'https://x'
+              name: string
+            }): void {}
+            export function mapped(m: {
+              [K in Keys]: V
+            }): void {}
+            export function destructured({
+              a,
+              b,
+            }: { a: string; b: string }): void {}
+            export function single(x: { a: string; b: number }): void {}
+        "#,
+        );
+        crate::signature_pass::populate_function_signatures(None, &mut defs, "/tmp");
+        let sig = |name: &str| defs[name].signature.clone().unwrap();
+        assert_eq!(
+            sig("members"),
+            "(rule: { kind: 'exact' | 'prefix'; path?: string; weight: number }) => void"
+        );
+        assert_eq!(
+            sig("commented"),
+            "(opts: { root: string; readOnly?: boolean; }) => void"
+        );
+        assert_eq!(
+            sig("mixed"),
+            "(input: { rows: string[]; mode: | 'fast' | 'full' }) => { total: number; byMode: { fast: number, full: number } }"
+        );
+        assert_eq!(
+            sig("methods"),
+            "(svc: { run(): void; stop(): void }) => void"
+        );
+        assert_eq!(
+            sig("stringy"),
+            "(cfg: { url: 'https://x'; name: string }) => void"
+        );
+        assert_eq!(sig("mapped"), "(m: { [K in Keys]: V }) => void");
+        assert_eq!(
+            sig("destructured"),
+            "({ a, b }: { a: string; b: string }) => void"
+        );
+        assert_eq!(sig("single"), "(x: { a: string; b: number }) => void");
+        for name in defs.keys() {
+            assert!(!sig(name).contains('\n'), "{name} holds a line break");
+        }
+        // The argument records keep the raw source text.
+        assert!(
+            defs["members"].arguments[0]
+                .type_string
+                .as_deref()
+                .unwrap()
+                .contains('\n')
+        );
+    }
+
+    #[test]
     fn parameter_facts_survive_signature_projection_and_storage() {
         let mut defs = extract(
             r#"
@@ -2757,6 +2960,62 @@ second`): void {}
                 .tokens
                 .contains(&"café".to_string())
         );
+    }
+
+    /// The shape and name of every callee recorded in `source`'s functions.
+    fn callee_shapes(source: &str) -> Vec<(CalleeShape, String)> {
+        let (cm, module) = parse_ts(source);
+        let mut extractor = FunctionDefinitionExtractor::new(PathBuf::from("test.ts"), cm);
+        module.visit_with(&mut extractor);
+        let mut shapes: Vec<_> = extractor
+            .callee_refs
+            .values()
+            .flatten()
+            .map(|call| (call.shape.clone(), call.name.clone()))
+            .collect();
+        shapes.sort_by_key(|(_, name)| name.clone());
+        shapes
+    }
+
+    #[test]
+    fn a_member_chain_call_is_recorded_as_a_chain() {
+        assert_eq!(
+            callee_shapes("function f(a: any) { a.b.c(); }"),
+            vec![(CalleeShape::Chain, "c".to_string())]
+        );
+        assert_eq!(
+            callee_shapes("class K { f() { this.a.b.c(); } }"),
+            vec![(CalleeShape::Chain, "c".to_string())]
+        );
+        assert_eq!(
+            callee_shapes("function f(a: any) { a?.b.c(); a.b?.c(); }"),
+            vec![
+                (CalleeShape::Chain, "c".to_string()),
+                (CalleeShape::Chain, "c".to_string())
+            ]
+        );
+        // `this.field.x()` keeps its own shape.
+        assert_eq!(
+            callee_shapes("class K { f() { this.a.c(); } }"),
+            vec![(
+                CalleeShape::ThisFieldMember {
+                    class: "K".to_string(),
+                    field: "a".to_string()
+                },
+                "c".to_string()
+            )]
+        );
+        // An optional call on a plain member is that member.
+        assert_eq!(
+            callee_shapes("function f(a: any) { a?.b(); }"),
+            vec![(CalleeShape::Member("a".to_string()), "b".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_computed_member_or_super_call_is_not_recorded() {
+        assert!(callee_shapes("function f(a: any, b: string) { a[b].c(); a.b[b](); }").is_empty());
+        assert!(callee_shapes("class K extends J { f() { super.c(); } }").is_empty());
     }
 
     #[test]
@@ -3446,11 +3705,30 @@ second`): void {}
     }
 
     #[test]
-    fn anonymous_class_expression_members_are_skipped() {
+    fn const_bound_class_expression_members_key_by_the_binding() {
         let defs = extract("const Foo = class { run(): number { return 1; } };");
         assert!(
-            defs.is_empty(),
-            "anonymous class members have no stable name; got {:?}",
+            defs.contains_key("Foo.run"),
+            "the binding names the class; got {:?}",
+            defs.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn unbound_anonymous_class_expression_members_are_skipped() {
+        let defs = extract(
+            "class Outer { go(): number { return 0; } }\n\
+             use(class { run(): number { return 1; } });\n\
+             new (class { walk(): number { return 2; } })();",
+        );
+        // The top-level calls record the module itself (`<module>`); no
+        // member of an unbound class expression is credited to any class.
+        assert!(
+            defs.contains_key("Outer.go")
+                && !defs
+                    .keys()
+                    .any(|key| key.ends_with(".run") || key.ends_with(".walk")),
+            "unbound anonymous members have no stable name; got {:?}",
             defs.keys().collect::<Vec<_>>()
         );
     }

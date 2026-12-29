@@ -27,7 +27,7 @@ import {
   mcpRemovalLines,
   SCAFFOLD_FILES,
 } from "../src/init/remove.ts";
-import { writeAgentsSection } from "../src/init/agents-section.ts";
+import { writeAgentsSection, writeClaudeSection } from "../src/init/agents-section.ts";
 import { MCP_URL } from "../src/init/mcp.ts";
 import { INSTALL_ID_HEADER, installIdPath } from "../src/init/install-id.ts";
 import { sessionFile, sessionsDir } from "../src/hook/reuse.ts";
@@ -246,13 +246,13 @@ process.exit(0);
   fs.mkdirSync(path.dirname(installIdPath(home)), { recursive: true, mode: 0o700 });
   fs.writeFileSync(installIdPath(home), `${INSTALL_ID}\n`, { mode: 0o600 });
 
-  // A session record the Stop hook would have spoken from (carrick#1330). It
+  // A session record the hooks keep (carrick#1330). It
   // shares `~/.carrick` with the install id, so leaving it behind also leaves
   // that directory behind.
   fs.mkdirSync(sessionsDir(home), { recursive: true, mode: 0o700 });
   fs.writeFileSync(
     sessionFile("a-session", home)!,
-    `${JSON.stringify({ found: [{ name: "slugify", file: "src/util.ts", indexCommit: "abc" }], nudged: [], updated: "" })}\n`,
+    `${JSON.stringify({ told: [], read: ["/w/src/util.ts"], edited: {}, updated: "" })}\n`,
     { mode: 0o600 },
   );
 
@@ -303,7 +303,7 @@ process.exit(0);
 
   // The Codex half of the same install (carrick#1335), in a file that also
   // holds a hook of the user's own: the entries come out and the file stays.
-  writeCodexHooks(workspace, "carrick");
+  writeCodexHooks(workspace);
   const codex = JSON.parse(fs.readFileSync(path.join(workspace, CODEX_HOOKS_FILE), "utf8")) as {
     hooks: Record<string, unknown[]>;
   };
@@ -456,7 +456,7 @@ test("remove asks for the folder's name on a terminal, and only that name delete
 
   const right = await ask("repo");
   assert.equal(right.code, 0, right.written);
-  assert.ok(right.written.includes("◇ .carrick removed, with the proposal and the index in it"), right.written);
+  assert.ok(right.written.includes("◇ .carrick removed, with the index in it"), right.written);
   assert.equal(fs.existsSync(path.join(state.workspace, ".carrick")), false);
 });
 
@@ -469,7 +469,7 @@ test("remove takes back what init wrote in this folder, and nothing of the machi
     `Carrick's hook entries in ${SETTINGS_FILES[0]}`,
     `Carrick's hook entries in ${CODEX_HOOKS_FILE}`,
     `web from the exclude list in ${WORKSPACE_FILE}`,
-    ".carrick, with the proposal and the index in it",
+    ".carrick, with the index in it",
   ]);
 
   const run = (): Run => carrick(state, "remove", "--workspace", state.workspace, "--confirm", "repo");
@@ -484,7 +484,7 @@ test("remove takes back what init wrote in this folder, and nothing of the machi
   for (const line of [
     `◇ Carrick hook entries removed from ${SETTINGS_FILES[0]}`,
     `◇ Carrick hook entries removed from ${CODEX_HOOKS_FILE}`,
-    "◇ .carrick removed, with the proposal and the index in it",
+    "◇ .carrick removed, with the index in it",
     `  git rm ${[".github/workflows/carrick.yml", ".claude/skills/carrick/SKILL.md", "carrick.json"].join(" ")}`,
     '  by hand — AGENTS.md: the "## Carrick" section',
     "The MCP server, the install id and the sign-in belong to this machine and stay: carrick uninstall removes them.",
@@ -653,7 +653,7 @@ test("remove takes the hooks and skills back out of each repo in the folder, wit
     exclude: fs.readFileSync(excludeFile(dir)!, "utf8"),
     status: spawnSync("git", ["-C", dir, "status", "--porcelain", "--untracked-files=all"], { encoding: "utf8" }).stdout,
   }));
-  for (const dir of repos) writeRepoCopy(dir, "carrick", { slug: "shop" });
+  for (const dir of repos) writeRepoCopy(dir, { slug: "shop" });
 
   const result = carrick(state, "remove", "--workspace", state.workspace, "--confirm", "repo");
   assert.equal(result.status, 0, result.stderr);
@@ -685,7 +685,7 @@ test("remove run inside a repo takes its copy back whole, and git sees nothing l
   const status = (): string =>
     spawnSync("git", ["-C", repo, "status", "--porcelain", "--untracked-files=all"], { encoding: "utf8" }).stdout;
   const before = status();
-  writeRepoCopy(repo, "carrick", { slug: "shop" });
+  writeRepoCopy(repo, { slug: "shop" });
 
   // The copy is one item, and its settings file, Codex file and skills are not
   // listed again as this folder's own: they are the copy (carrick#1573).
@@ -714,4 +714,21 @@ test("the folder plan lists our AGENTS.md check section, and a file without it l
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the folder plan and the run name CLAUDE.md when it holds our block, and the file stays (carrick#3515)", posixFixture, (t) => {
+  const state = machine();
+  t.after(() => fs.rmSync(state.root, { recursive: true, force: true }));
+  const dir = state.workspace;
+  const claude = path.join(dir, "CLAUDE.md");
+  fs.writeFileSync(claude, "# Team rules\n");
+  assert.equal(folderPlan(dir).claude, false);
+  writeAgentsSection(dir);
+  writeClaudeSection(dir);
+  const plan = folderPlan(dir);
+  assert.equal(plan.claude, true);
+  assert.ok(folderLines(plan).includes('The "Carrick check" section in CLAUDE.md'));
+  const result = carrick(state, "remove", "--workspace", dir, "--confirm", "repo");
+  assert.match(result.stdout, /"Carrick check" section removed from CLAUDE\.md/, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(claude, "utf8"), "# Team rules\n");
 });

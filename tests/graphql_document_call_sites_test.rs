@@ -19,7 +19,7 @@
 //! |---|---|---|
 //! | `Orders` (`orders`, aliased `shippingZones`) | `CheckoutPage.tsx:6` | two rows at the hook |
 //! | `PlaceOrder` (`placeOrder`) | `CheckoutPage.tsx:7`, `RetryButton.tsx:5` | one row at each hook |
-//! | `Carriers` (`carriers`) | nowhere | stays at `orders.graphql:17` |
+//! | `Carriers` (`carriers`) | nowhere | none: the service holds its compiled declaration |
 //!
 //! The REST call in the checkout page is still a call: the page is not a
 //! document file, so the transport fold does not read it as a GraphQL POST.
@@ -110,7 +110,7 @@ fn scan(repo: &Path, types: Types) -> Scan {
         .env("CARRICK_MOCK_ALL", "1")
         .env(
             "CARRICK_MOCK_FIXTURE_DIR",
-            format!("{}/", fixture_dir().join("__llm__").display()),
+            format!("{}/", repo.join("__llm__").display()),
         )
         .env("CARRICK_SKIP_INTENTS", "1");
     match types {
@@ -146,6 +146,8 @@ fn scan(repo: &Path, types: Types) -> Scan {
     for entry in std::fs::read_dir(storage.path())
         .expect("storage dir")
         .flatten()
+        // Blobs only: a type-reach record sits beside each (carrick#3101).
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
     {
         let blob: serde_json::Value =
             serde_json::from_slice(&std::fs::read(entry.path()).expect("read blob"))
@@ -166,9 +168,30 @@ fn rows(items: &[(&str, &str)]) -> BTreeSet<(String, String)> {
         .collect()
 }
 
+/// The same tree with the web service's alias moved into `tsconfig.app.json`,
+/// which `carrick.json` names (carrick#3497). Cassettes are the original's.
+fn named_config_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/graphql-document-call-sites-named-config")
+}
+
 #[test]
 fn consumer_rows_sit_at_the_calls_that_execute_compiled_documents() {
-    let scan = scan(&fixture_dir(), Types::Optional);
+    assert_answer_key(&fixture_dir());
+}
+
+/// The `@/` import resolves under the config `carrick.json` names, not only
+/// under a `tsconfig.json` beside the service: the three document passes
+/// (GraphQL sites, schema-builder reader, document-site HTTP drop) read the
+/// service's module index (carrick#3497). Affects GraphQL rows (the document
+/// sites) and the HTTP twin drop.
+#[test]
+fn document_rows_resolve_aliases_under_the_named_config() {
+    assert_answer_key(&named_config_fixture_dir());
+}
+
+fn assert_answer_key(repo: &Path) {
+    let scan = scan(repo, Types::Optional);
 
     assert_eq!(
         scan.rows("shop-web", "calls", "graphql"),
@@ -186,10 +209,9 @@ fn consumer_rows_sit_at_the_calls_that_execute_compiled_documents() {
                 "mutation|placeOrder",
                 "apps/web/src/components/RetryButton.tsx:5"
             ),
-            ("query|carriers", "apps/web/src/graphql/orders.graphql:17"),
         ]),
         "an executed operation is indexed at each call that executes it; one no call \
-         executes stays in its document file"
+         executes is no consumer, its compiled declaration being held by the service"
     );
     // A row at a call is attributed like the document it came from.
     let bindings: BTreeSet<String> = scan.blob("shop-web")["calls"]

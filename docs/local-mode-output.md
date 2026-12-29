@@ -22,15 +22,15 @@ change bumps it to `carrick.check/1` and both are emitted for one release.
 
 | command | reads | writes | budget |
 |---|---|---|---|
-| `carrick index --workspace <dir>` | detected local repos, optional workspace overrides, authenticated hosted indexes, and Carrick Cloud, which classifies what the deterministic passes could not | `<dir>/.carrick/`, plus `.carrick/last-scan.json` | the scan that builds the index, and the one a first run makes; minutes, cold |
+| `carrick index --workspace <dir>` | detected local repos, optional workspace overrides, authenticated hosted indexes, and Carrick Cloud, which classifies what the deterministic passes could not | `<dir>/.carrick/` (including `.carrick/probe/`), plus `.carrick/last-scan.json` | the scan that builds the index, and the one a first run makes; minutes, cold |
 | `carrick index --detach` | the same | the same, plus `.carrick/scan-<id>.log` and `.carrick/scan-<id>.json` | returns at once |
 | `carrick index --dispatch` | the same | `.carrick/jobs.json`, and no index — unless there was nothing to hand over, in which case it indexes here and says so (carrick#1251) | returns when the prompts are built, minutes on a large repo |
 | `carrick resume` | `.carrick/jobs.json`, Carrick Cloud, local source | `<dir>/.carrick/` | minutes; the analysis is already done |
 | `carrick status [--json]` | local index, credential identity, and Carrick Cloud when a job is recorded | nothing | < 300 ms, plus one network read for each job recorded, in turn |
 | `carrick touch <file> [--json]` | local index, credential identity | nothing | < 300 ms |
 | `carrick check <file> [--json]` | local index, credential identity | nothing | < 300 ms |
-| `carrick check <file> --recheck` | the same, plus this repo's working tree and the blobs already on disk | nothing outside a temp directory it deletes | 10 s budget |
-| `carrick refresh [--service <name>]` | local source and authenticated hosted indexes | `<dir>/.carrick/` | seconds |
+| `carrick check <file> --recheck` | the same, plus the file's service in this repo's working tree and the blobs already on disk | `.carrick/working/`, `.carrick/judged/`, `.carrick/probe/` (replaced by the next index), and a temporary directory it deletes | 10 s budget |
+| `carrick refresh [--service <name>]` | local source and authenticated hosted indexes | `<dir>/.carrick/` (including `.carrick/probe/`) | seconds |
 
 `status` answers about the workspace and takes no file; it is what a surface
 opening a session asks. `touch` and `check` never call a model and never call
@@ -48,21 +48,76 @@ is missing. The refusal body is printed either way, so a reader parsing the
 JSON is unaffected by the code.
 
 `carrick check --recheck` is the one read that recomputes (carrick#1036). When
-the file has changed since the index, it re-scans **that file's repo only** —
-deterministic extraction and the sidecar's type capture, no model, nothing on
-the wire — and re-runs the join over the blobs already in `.carrick/repos`
-plus the cached hosted snapshot, so the verdicts it prints are about the
-working tree rather than the tree the index was built on. It writes nothing:
-`.carrick/index.json` is untouched and the temporary generation is deleted on
-every path. The whole re-check has a budget (10 s, `CARRICK_RECHECK_BUDGET_MS`);
-past it the answer is the indexed one, and the `recheck` block below says so.
+the file has changed since the index, it re-scans **the file's own service**
+and the services that hold an operation reading a type declared in that file
+(`recheck.scope.reread`) — deterministic extraction and the sidecar's type
+capture, no model, nothing on the wire — and re-runs the join over the blobs
+already in `.carrick/repos` plus the cached hosted snapshot, so the verdicts it
+prints are about the working tree rather than the tree the index was built on.
+A file in no service's directory has no service of its own. It re-scans every
+service that reads it through its roots (`include` roots too) or an import, or
+every service of the repo when that cannot be worked out.
+Every other service is judged at its newest known version: the copy the last
+re-check of it left in `.carrick/working/<index generation>/`, when its edits
+since the index are exactly the ones that copy was read for, else the index's
+own (named in `recheck.scope.stale`). It never writes `.carrick/index.json` or
+`.carrick/repos`; the temporary generation is deleted on every path. The one thing
+it keeps is the compiler rows of a service it carried and had to walk, in
+`.carrick/positions/`; a later check or re-check reuses them only while the build,
+the commit and every file's hash are the ones they were walked at (carrick#3245).
+`carrick refresh` also downloads the rows the cloud's scan stored into the same folder, but
+only rows written by the same walk (the same stamp). A service the machine did not change
+then need not be walked locally. The download is best effort with a 20 s limit, and a
+service with no downloaded rows is walked locally as before. The type
+checker's finished answers are kept per index in
+`.carrick/judged/<index generation>/`, written by `index` and `refresh` and
+read by every re-check, so an edit that moves no type skips the checker's
+dependency install. A new index replaces these folders. The whole re-check has a
+budget (10 s, `CARRICK_RECHECK_BUDGET_MS`); past it the answer is the indexed
+one, and the `recheck` block below says so (`deadline: true`). That answer is
+not a check of the edit, so it is never a clean result (carrick#3860): the
+terminal says so before any row, naming the index commit it answered from,
+
+```
+re-check: not checked, so these verdicts do not include your edits and are from the index at 1a2b3c4 (computed 2026-11-11T09:12:00Z). The re-scan ran past the budget.
+```
+
+and `check <file> --recheck` exits 2, as a check that covered nothing does. A
+`known_miss` answer (below) prints and exits the same way.
 A re-check that missed its budget is remembered in
-`.carrick/recheck-misses.json`, per repo and against the index it ran on (its
-`indexed_at`). Until `refresh` or `index` writes a new index, a later
-`--recheck` of a file in that repo starts no re-scan: it answers at once with
+`.carrick/recheck-misses.json`, per service and against the index it ran on
+(its `indexed_at`). Until `refresh` or `index` writes a new index, a later
+`--recheck` of a file in that service starts no re-scan (a re-check started in a
+linked worktree files its miss under that worktree, so it never silences the
+main checkout, and the reverse): it answers at once with
 the indexed verdicts and the new functions from the parse, and its block
-carries `known_miss: true`. On such a repo `carrick check --changed` is the
-fresh read. A repo where the re-check fits never misses and is never recorded.
+carries `known_miss: true`. A miss on a file in no service's directory is
+recorded under `files`, keyed by repo and path. It silences later re-checks of
+that file only, never the services that read it. Another service of the same
+repo is still re-checked. On such a service `carrick check --changed` is the fresh read. A
+service where the re-check fits never misses and is never recorded. A miss
+records the budget it ran under (`budget_ms`) and silences only a re-check
+whose own budget is no longer: a miss at ten seconds does not switch off a
+re-check given three minutes. A misses file written before that field existed
+reads as no misses.
+`.carrick/probe/` lets `--no-rescan` run without opening an index blob. It holds
+the functions each file of the repo declares, and the lookup that finds existing
+functions a new one resembles. `index`, `refresh` and a full `--recheck` write
+it. `--no-rescan` only reads it. Each folder inside is named for the index and
+the Carrick build that wrote it. The files are used only while the blobs, the
+hosted snapshot, your sign-in and the workspace's repo list are unchanged since
+they were written. Otherwise `--no-rescan` ignores them and reads the blobs,
+which is slower and gives the same answer. Deleting `.carrick/probe/` is safe,
+because the next `index`, `refresh` or full `--recheck` writes it again.
+`--no-rescan` (with `--recheck`, on one file or on `--each`) asks the question
+"does this edit need a re-scan" and never starts one. A file that is unchanged
+or gone, an edit that reads the same, and a known miss are answered at once. A
+path that no scan reads, such as a README or a workflow, is answered at once in
+any directory. A file in no service's directory whose edit reads the same is
+answered at once when every service of its repo was indexed at one clean commit.
+Any other edit comes back with `ran: none`, the indexed rows,
+`new_functions`, and `deferred: true`. Nothing is staged and no miss is
+recorded. Run `--recheck` alone for the fresh answer.
 `carrick check --each <file>... --recheck --json` answers several files in one
 process, each element of the printed JSON array the body `check <file>
 --recheck --json` prints for that file alone; the post-edit hook asks it for a
@@ -145,7 +200,6 @@ uploads the index it builds. No model runs on this machine.
     "commit_hash": "a1b2c3d4e5f6",
     "files_attempted": 0,
     "files_lost": { "total": 0 },
-    "unemitted_literal_candidates": 12,
     "consumers_not_resolved": { "total": 0 },
     "sdk_unresolved": { "total": 0 },
     "unknown_call_paths": { "total": 0 },
@@ -153,7 +207,7 @@ uploads the index it builds. No model runs on this machine.
     "model_rows_joined": 0,
     "model_contradictions_discarded": 0
   },
-  "boundary_note": "candidates: not classified locally (no model runs on this machine). A route registered on a typed receiver (`app.get(\"/x\", h)`) and a call whose URL is built at the call site are classified by the model in the hosted index and are absent here: 12 route-literal call site(s) counted and unclassified in this service."
+  "boundary_note": "candidates: not classified locally (no model runs on this machine). A route registered on a typed receiver (`app.get(\"/x\", h)`) and a call whose URL is built at the call site are classified by the model in the hosted index and are absent here."
 }
 ```
 
@@ -168,7 +222,8 @@ counter means this scan did not record it.
 with the rows of those files (carrick#2894). A row whose call sits on a line the
 edit left alone is carried: it moves to its new line and its types are read from
 the working tree. Every other row is counted in `model_rows_not_carried` as
-`file:line reason`, and is not checked. The reasons are
+`file:line reason`, and is not checked. `model_rows_not_carried_by_reason` holds
+the same rows as a count per reason, whole even when the site list is cut. The reasons are
 `registration_line_changed` (the edit replaced the registration line),
 `no_matching_call` (no single call on that line matches the one the answer
 named), `hint_outside_registration_changed` (a handler named at the
@@ -195,7 +250,7 @@ stored index.
 | `hosted_state` | string | `enriched`, `no_index_yet`, `not_connected`, `remote_unnamed`, `not_signed_in`, `version_mismatch`, `commit_missing`, or `read_failed`; the boundary explains any failed refresh alongside a retained copy. `not_connected` is the cloud's answer about a repo it was asked about; `remote_unnamed` is this machine unable to read `owner/repo` from the repo's git remote, so it asked about nothing |
 | `hosted_checked_at` | string \| null | when repository metadata last answered for this workspace; absent when no authenticated copy exists |
 | `changed_since_index` | int | files changed since `index_commit`: `git diff --name-only <commit>` plus what git does not track. Where git cannot answer at all (no repository, a commit a rebase dropped, no `git`), it falls back to whether the queried file's own mtime is newer than the index, and counts only that file. A rewrite that changes no bytes is not a change |
-| `stale` | bool | this file is one of them, so its rows may not describe what is on disk now |
+| `stale` | bool | this file is one of them, so its rows may not describe what is on disk now. False for an edit the scan reads the same (comments, layout): the rows stand, `changed_since_index` still counts the file, and `recheck.reason` says why |
 | `deleted` | bool | the file is in the index and no longer on disk |
 | `items` | array | routes and calls the index holds for this file, in line order |
 | `boundary` | object \| null | what this service's scan could not classify (`ServiceBoundary`, `src/boundary.rs`), verbatim |
@@ -213,12 +268,61 @@ has not moved past: nothing needed re-judging, so nothing was.
 
 | field | type | meaning |
 |---|---|---|
-| `ran` | string | `extraction+types`: the file was re-extracted, re-joined against the blobs the index holds, and at least one of its rows carries a type verdict. `extraction`: the same, and no row of this file carries one — nothing here pairs with anything, or its pairs were not both resolved, and each row's own `verdict.detail` says which. `none`: the items above are the indexed ones |
+| `ran` | string | `extraction+types`: the file was re-extracted, re-joined against the blobs the index holds, and at least one of its rows carries a type verdict. `extraction`: the same, and no row of this file carries one — nothing here pairs with anything, or its pairs were not both resolved, and each row's own `verdict.detail` says which. `none`: the items above are the indexed ones (when the edit changed nothing the scan reads, a comment or layout, no re-scan starts and each row's `line` is moved to where its node now sits) |
 | `elapsed_ms` | int | wall time of the re-check, including one that missed its budget |
 | `stale_since` | string (RFC 3339) | when the items above were computed. Present only on a `none` — otherwise the answer is now |
 | `reason` | string | why the re-check did not run, in one sentence. Present only on a `none` |
-| `new_functions` | array \| absent | functions this file declares in the working tree that the index does not hold under that name, `{ "name": string, "line": int }`, in line order, at most 20. Named from a parse of the file that does not wait on the re-scan, so it is present on a `none` that missed its budget too. Absent when the edit added no function, and when the index could not be read |
-| `known_miss` | `true` \| absent | on a `none` that did not start a re-scan, because a re-check of this repo already missed its budget against this index. Absent otherwise |
+| `new_functions` | array \| absent | functions this file declares in the working tree that the index does not hold under that name, as `{ "name": string, "line": int, "end_line": int, "similar"?: array }`, in line order, at most 20. Named from a parse of the file that does not wait on the re-scan, so present on a `none` that missed its budget too. Absent when the edit added no function and when the index could not be read |
+| `new_functions[].end_line` | int | the last line (1-based) of the new function's definition, from the same parse that names it. An editor reads it to tell a position inside the function from one in older code below it |
+| `new_functions[].similar` | array \| absent | up to 6 indexed functions, in any repo of the index and outside this file, that this one may already exist as, best first, each `{ name, repo, file, line, end_line, score, signature?, exported, called_from, intent? }`. Ranking is BM25 over a bag of words. The query is the new function's name, body tokens and written signature, and each indexed function is matched on its name, intent sentence, tokens and signature (`crates/carrick-match/src/similar.rs`). There is no score floor, so the list is empty only when no indexed function shares a word with the new one. A function that calls the new one, or is called by it, is never listed, and the member named like the new function comes first. `called_from` counts the other files whose indexed calls name the row. `signature` and `intent` are the index's own and are absent when it holds none. `score` is for logs, never for a reader's text. Read from the index on this machine, with no network call |
+| `known_miss` | `true` \| absent | on a `none` that did not start a re-scan, because a re-check of this file's service (or of this file alone, when it is in no service's directory) already missed its budget against this index. Absent otherwise |
+| `deferred` | `true` \| absent | on a `none` from `--recheck --no-rescan` when the edit was not answered without a re-scan: none was started, so the rows are the indexed ones. Absent otherwise |
+| `deadline` | `true` \| absent | on a `none` whose re-check started and ran past its budget, so the rows are the indexed ones because time ran out. With it, as with `known_miss`, `check <file> --recheck` exits 2. Absent otherwise |
+| `scope` | object \| absent | which services this re-check read: `reread` (the file's service first, then every service holding an operation that reads a type declared in the file; for a file in no service's directory, the services that read it, in index order), `not_reread` (`{ service, operations, reason }` for each other service, saying whose copy its verdicts used), and `stale` (the `not_reread` services judged at a version that predates the work: edited since the index with no copy of the last re-check to stand in, or reading a path edited since the index, which their `reason` names as `reads <path>, edited since the index`). The hook's headline is never "no contract problem" while `stale` is non-empty: it says what it re-read and names up to three of the stale services. Absent on a `none` that decided no scope |
+| `moved` | array \| absent | rows outside the edited file whose state this edit moved (below). Absent when the edit moved nothing |
+| `engine_ready` | boolean \| absent | whether the compiler engine was ready for this re-check's re-scan: `false` when it was not found or missed its ready budget. The hook writes it to its timing rows. Absent when no re-scan ran |
+
+### `recheck.moved`
+
+The rule is `carrick check --changed`'s (carrick#2998), applied to the rows of
+the edited file's repo and of every repo holding a re-read service: a row
+counts when the index held the same row at the same line with a resolved,
+compatible pair and the re-join now mismatches it, or when the index matched a
+call to a route and the re-join finds none, and a file of one of that call's
+old producers changed since the index (edited, added, deleted or renamed
+away), or the re-scan still reads that producer's route at the same line under
+another path (a mount on its chain moved it, carrick#3412). Any other call
+whose producers are all in unchanged files is re-scan drift: not listed, with
+one `rescan-drift` line in the debug log (on stderr when
+`CARRICK_RECHECK_DRIFT` is set). A mount edit that removes a router's routes,
+rather than moving them, reads the same as drift and is not listed. Neither is
+a call that a handler-less route table still documenting the old path keeps
+matched.
+The broken-callers list holds every call, in any repo, that the index paired
+with an operation the edited file served and no longer serves under the same
+name. A call is omitted if the re-join still pairs it with a route, as with a
+renamed path parameter. Covered changes are a changed HTTP method or path, a
+renamed GraphQL field, socket event or pub/sub topic, and a deleted file. A
+renamed RPC procedure is listed only when the rename changes the route's key.
+Pairing is read from the route's row, so a call whose own row names no
+producer is listed too. `reason` names the old operation and, if the same line
+still holds a route, what it serves now. The rows of the edited file itself go
+in `items`, not here.
+
+| field | type | meaning |
+|---|---|---|
+| `file`, `line` | string, int | where the row is, relative to the workspace root |
+| `role` | string | `route` or `call` |
+| `method`, `path` | string | the operation |
+| `before` | string | `compatible`; `matched` for a call that had a route; `not_judged` when the index held no resolved, compatible pair |
+| `after` | string | `type_mismatch`, `method_mismatch` or `no_route` |
+| `counterparts` | string[] | the other side as `service file:line`; empty on `no_route` |
+| `reason` | string | the compiler's or the matcher's sentence |
+| `not_judged_before` | bool | the index never judged the pair, so the edit may not be what moved it: listed, never called a break |
+| `other_build` | bool \| absent | the index was written by another carrick build, so the verdict may have moved because the build changed, not because of the edit. Absent when false |
+
+The post-edit hook prints up to three of them as problem lines after the
+file's own, naming the row and its counterpart.
 
 `new_functions` is a NAME comparison against everything the index holds for that
 file — the blobs the last local scan wrote AND the hosted record of the same
@@ -230,9 +334,7 @@ a function that was renamed appears as new and one rewritten under its old name
 does not. The synthetic `<module>` definition (this file's own top-level call
 sites, carrick#965) is never listed: nobody wrote it.
 
-It is what the end-of-task reuse nudge speaks from (carrick#1330): the
-PostToolUse hook records the names per session under `~/.carrick/sessions/` and
-prints nothing about them, and the Stop hook names the accumulated set once.
+The post-edit hook reads only each function's `similar` rows. The hook no longer names these functions at the end of the task.
 
 The items in one answer are all fresh or all indexed, never a mixture, and this
 block is the only thing that says which. `stale` and `changed_since_index` keep
@@ -315,7 +417,7 @@ Only what the edit needs acted on, a few lines per file
 | `path` | string | route path, GraphQL field, socket event, or pub/sub topic |
 | `line` | int \| null | 1-based line, when the index recorded one |
 | `col` | int \| null | 1-based column, when the index recorded one |
-| `source` | `"fact"` \| `"candidate"` \| `"not_stated"` | `fact` = a deterministic pass stated it; `candidate` = a model answer (`resolution_source` `model`, or `inline_literal`: a model row whose path is a literal in the source) from the scan that built the index, or a replayed hosted one; `not_stated` = the row recorded no source. Local facts remain authoritative when a model answer contradicts them. |
+| `source` | `"fact"` \| `"candidate"` \| `"not_stated"` | `fact` = a deterministic pass stated it; `candidate` = a model answer (`resolution_source` `model`, or `inline_literal`: a model row whose path is a literal in the source) from the scan that built the index, or a replayed hosted one, or a request the code builds and does not send (`request_descriptor`: a function nothing in its service calls returns `{ url, method, ... }`; its target is stated, nothing is seen sending it, and no response is typed for it); `not_stated` = the row recorded no source. Local facts remain authoritative when a model answer contradicts them. |
 | `resolution_source` | string \| null | the wire value from the index blob: `file_based_route`, `imported_member`, `model`, … `null` = this row does not state it |
 | `evidence` | string \| null | one line naming what the row was read off |
 | `counterparts` | array | the other side of the contract, across every repo in the workspace |
@@ -454,8 +556,7 @@ unresolved since your edit
 boundary (catalog-web): candidates: not classified locally (no model runs on
 this machine). A route registered on a typed receiver (`app.get("/x", h)`) and
 a call whose URL is built at the call site are classified by the model in the
-hosted index and are absent here: 0 route-literal call site(s) counted and
-unclassified in this service.
+hosted index and are absent here.
   catalog-web at 4b96017: 0 file(s) sent to the analyzer
 ```
 
@@ -468,6 +569,7 @@ unclassified in this service.
 | `.carrick/.gitignore` | `*` — the directory ignores itself, so no user file has to change |
 | `.carrick/repos/*.json` | local per-service blobs, including this scan's model answers and eligible replayed hosted ones |
 | `.carrick/hosted/snapshot.json` | authenticated hosted data, metadata and credential fingerprint; no bearer token |
+| `.carrick/hosted/last-sync.json` | Schema `carrick.hosted-sync/0`. It records what the last `carrick refresh --hosted-only` that the cloud answered found. Each repo is decided alone: a repo whose HEAD holds its hosted commit takes it whatever the other repos do, and `outcome` is `moved` when any repo moved, `kept` when none moved and at least one was refused, `current` otherwise; the top-level `reason` joins the refused repos' reasons. Per repo it holds the hosted commit and its scan time, this machine's copy and its scan time, whether HEAD holds the hosted commit (and how many commits behind it is when it does not), whether HEAD is detached, the checkout `path`, and for a repo whose copy did not move: `kept_reason` (why), `kept_line` (one sentence saying the copy is kept back and what to do) and `kept_short` (the same as a clause for the end of an edit-time line); all three are null on a repo that moved or is current. A repo whose hosted or held commits are not one line of history has a row with empty commits and the same three fields. `kept_line` is the only wording of this fact: the session start prints it (at most once a day, `hostedSync` in `npm/carrick/src/hook/session-start.ts`), `carrick status` prints it every time, and the `copy_kept` field of a `check` answer carries `kept_short` for the edit-time lines. The record is ignored once a full refresh has rewritten the snapshot after it. The session start also reads it to name the hosted index the MCP answers from (`hostedLine` in `npm/carrick/src/render.ts`). |
 | `.carrick/index.json` | the joined read model `touch` and `check` answer from: every repo's absolute path, its services with their commits and boundaries, and per file the rows with their counterparts and verdicts |
 | `.carrick/build-*/` | transient per-run blobs and join result, removed when the build finishes |
 | `.carrick/scan-<id>.log` | everything a detached build printed: its banner, its per-service lines, its map, and any error. Kept after the scan ends — it is the record of a run nobody watched |
@@ -508,16 +610,17 @@ the workspace it finds the merge base of `HEAD` and the main branch
 (`origin/HEAD`, else `origin/main`, `origin/master`, `main`, `master`), and
 checks every source file the scan reads that differs from it: committed on the
 branch, uncommitted, or untracked. Each repo with such a file is scanned once
-with `--changed-only`, with no model and nothing on the wire: only the services
+with `--changed-only`, with no model. It asks Carrick's library store, read-only,
+for the installed packages (names, versions, import specifiers and the TypeScript library globals the code uses, no source
+code): only the services
 whose inputs changed are re-extracted, and every other service is carried from
 the blob the index holds for it (carrick#2826). The re-extracted services run
 side by side: each one's type sidecar is held to a 3 GB heap (unless
 `CARRICK_SIDECAR_MAX_OLD_SPACE_MB` says otherwise), and the scan runs as many
 at once as the free memory holds at that cap. One join then runs over those
 blobs and every blob the index already holds — the same two phases as
-`check --recheck`, once for all files. Untouched files are
-never reported, even when their service is re-extracted, except a call the index matched
-that now reaches no route (the work removed or moved its route).
+`check --recheck`, once for all files. A row in an untouched file
+is reported only in the two cases under "Files the work did not touch" below.
 
 Human output is one summary line, then one line per problem:
 
@@ -528,10 +631,11 @@ inventory-svc/src/client.ts:13  no route  call GET /api/v1/gadgets/:gadgetId: no
 ```
 
 `--json` prints `carrick.check-changed/0`: `files`, `routes`, `calls`,
-`services`, `repos` (each with `main_branch`, `base`, `files`, or `skipped`),
+`services`, `repos` (each with `main_branch`, `base`, `files`, `rescan`, or `skipped`),
 `problems` (`kind` `incompatible` | `no_route`, `file`, `line`, `role`,
 `method`, `path`, `other`, `reason`, `source`, `already_indexed`,
-`unconfirmed`, `other_build`, `fails`), `failing`,
+`unconfirmed`, `outside_the_change`, `other_build`, `fails`), `failing`,
+`outside_moved`,
 `elapsed_ms`, `not_checked` when nothing could be checked, and
 `index_scanner` when the index was written by another scanner build.
 
@@ -560,6 +664,34 @@ main branch (on a branch, `refresh` would take the branch's own new problems
 in as already indexed). What the index did read still decides: a call it
 matched that now reaches no route fails whichever build wrote it.
 
+**A library store that cannot be asked** (carrick#3249). The re-scan asks
+Carrick's library store which exports of the installed packages register routes
+and make calls. When the ask gets no answer, every row a library package states
+is missing: a route registered through a server package does not exist locally,
+a pass over it would read "checked 0 routes", and every caller of it would read
+as a call to no route. The check does not pass and does not fail on those
+claims. It prints one line and exits 2. With no credential, nothing is sent:
+
+```
+carrick check: not checked: library facts unavailable: this machine is not signed in. Run carrick login.
+```
+
+With a credential and a store that cannot be reached (a network error, a
+timeout, a 5xx):
+
+```
+carrick check: not checked: library facts unavailable: Carrick's library store could not be reached.
+```
+
+`--json` carries the same sentence as `not_checked`. `check <file> --recheck`
+reports it as `recheck.ran` `none` with it as `recheck.reason`, and exits 2; so does an index commit the clone does not hold (its "routes and calls are missing" sentence, carrick#3413). A
+store that answered, including with no claims for a package, and a signed-in
+run that reaches the store, print and exit as before. The CI runner is
+untouched: it signs in with OIDC, and a local-mode check does not run there.
+The mark is read from the scan of the services re-extracted for the check, and
+a service carried from an index written while offline keeps its mark until the
+next `carrick refresh`.
+
 **Pairs the check could not judge** (carrick#3012). A matched route or call in
 a changed file whose pair has no verdict, or whose verdict is unresolved
 because one side has no usable type, cannot show a type change. It is counted
@@ -567,7 +699,18 @@ on the summary line as `not type-checked`, listed with `--all` and in the JSON
 as `not_type_checked` (`file`, `line`, `role`, `method`, `path`, `reason`),
 and never counted as a pass. When the changed files hold such pairs, none was
 type-checked (`type_checked` is 0) and nothing fails, the run exits 2. A run
-that judged some pairs exits by those.
+that judged some pairs exits by those. A pair whose calls are all built
+requests (`request_descriptor`) is still counted and listed as not
+type-checked, but does not make the run exit 2: its matched method and path
+are the check it can have. That holds whichever side changed, so a branch
+that only adds request builders exits 0, and so does one that only changes a
+route those builders alone call (carrick#3532).
+
+A changed source file in no
+service's directory is checked when a service imports it, or when that cannot
+be worked out. The repo is then scanned, and the services that read it are
+re-read. When no service imports it, the file is skipped and counted as "in no
+indexed service".
 
 A check that
 covered none of the files it was asked about exits 2, which no verdict uses:
@@ -580,20 +723,66 @@ and exits 0. `carrick hook post-edit` does not run this pass and keeps its
 exit codes.
 The budget is five minutes, `CARRICK_CHECK_BUDGET_MS`.
 
+**Nothing the scan reads moved.** A repo's `rescan` is `not_needed` when every
+file that differs from the commit the index was read at (clean tree, one
+commit for the whole repo) either is not read by the scan's input rule or is a
+source file whose two copies parse, are equal ignoring positions, and hold the
+same `/** */` blocks, `@ts-` / `@jsx` comments and `///` lines in the same
+places. The check then starts no re-scan, says `nothing the scan reads
+changed in <repo>` on stderr, joins the index's own blobs, and moves each
+reported line in those files to where its code now sits. A manifest, lockfile,
+config, test file, added or deleted file, parse failure or missing base commit
+makes it `ran`, as does `CARRICK_CHECK_RESCAN=always`, a support switch that
+forces the re-scan. `rescan` is absent for a repo with no changed file to
+judge.
+
 **Quiet by default.** Only problems that fail the run are listed. The rest
 are counted on the summary line by why they do not fail, `..., plus 2 already
 in the index and 1 unconfirmed, run with --all to list them`, and `--all`
 lists them, each marked with the same reason: `[already in the index, does
 not fail]`, `[unconfirmed: the base is set at run time, does not fail]`,
-`[model candidate, does not fail]` or `[source not stated, does not fail]`.
+`[model candidate, does not fail]`, `[built request not seen sent, does not
+fail]` (a `request_descriptor` call, counted as `1 built request not seen
+sent`) or `[source not stated, does not fail]`.
 A problem the index already held is counted as that, whatever else holds for
 it. `--json` always lists every problem, with its `source`,
 `already_indexed`, `unconfirmed` and `fails`.
 
-**Files the work did not touch.** A call in such a file is reported only when
-the index matched it and no service serves it now. It is listed when it fails,
-and with `--all` otherwise; it is never counted on the summary line, which is
-about the changed files.
+**Files the work did not touch.** A row in such a file is reported in three
+cases. All three are marked `outside_the_change` and never add to `routes`,
+`calls` or `type_checked`, which are about the changed files.
+
+- A call in any repo that the index paired with an operation a changed file
+  served, when that file no longer serves the operation under the same name
+  and the re-join pairs the call with no route. These are the consumers
+  `get_operation` lists for the old operation, covering a changed HTTP method
+  or path, a renamed GraphQL field, socket event or pub/sub topic, and a
+  deleted file. A renamed RPC procedure is listed only when the rename changes
+  the route's key. The call fails the check only when both its row and the
+  route's row are facts.
+- A call that the index matched, whose old producer sits in a file changed
+  since the index or is still read at the same line under another path (a
+  mount on its chain moved it), that now reaches no route. It is listed when it
+  fails, and with `--all` otherwise. A mount edit that removes the routes,
+  rather than moving them, reads as re-scan drift and is not listed.
+- A pair in a repo this run re-scanned whose rebuilt verdict is a mismatch
+  (`type_mismatch` or `method_mismatch`) and that the index did not already hold as a mismatch at
+  the same line. If the index held it resolved and compatible, the work moved
+  it: it fails like a problem in a changed file, on a fact. If the index held
+  no such row, or an unresolved one, it may have resolved for a reason
+  unrelated to the edit, so it never fails: `--all` lists it, and the summary
+  counts it as "not judged before". `outside_moved` and the summary
+  line's "moved" clause count only the first kind, the pairs the index held
+  compatible.
+
+A pair the work moved is listed on a plain run even when it does not fail (a
+model candidate, for one), with its usual note such as `[model candidate, does
+not fail]`, and the summary counts it as `--all` does, under "do not fail the
+check". Up to 10 are listed; the rest end in `and N more: carrick check
+--changed --all lists them`. Exit codes and `--json` are unchanged. Every
+count on the summary line is either backed by listed rows or followed by
+`run with --all to list them`; the "not type-checked" count carries that
+pointer too.
 
 **Several files.** `carrick check a.ts b.ts [--all] [--json]` runs the same
 pass over the files named, in any repos of the workspace, instead of the

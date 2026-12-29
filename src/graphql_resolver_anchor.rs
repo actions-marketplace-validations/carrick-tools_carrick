@@ -38,12 +38,16 @@ use std::path::Path;
 
 use swc_common::{SourceMap, Spanned, sync::Lrc};
 use swc_ecma_ast::{
-    ClassMethod, Decl, DefaultDecl, Expr, ExprOrSpread, FnDecl, MethodProp, ModuleDecl, ModuleItem,
-    ObjectLit, Pat, Prop, PropName, PropOrSpread, Stmt, VarDeclarator,
+    ArrowFunctionBody, CallExpr, ClassMethod, Decl, DefaultDecl, Expr, ExprOrSpread, FnDecl,
+    MethodProp, ModuleDecl, ModuleItem, ObjectLit, Pat, Prop, PropName, PropOrSpread, ReturnStmt,
+    Stmt, VarDeclarator,
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
+use crate::graphql::SdlTypeFields;
+use crate::graphql_schema_builder::PackageValueReader;
 use crate::import_bindings::DEFAULT_EXPORT;
+use crate::operation::GraphqlOperationKind;
 
 /// Nested calls a field value is read through (`t.field(withAuth({ … }))`).
 const CALL_DEPTH: usize = 3;
@@ -413,6 +417,353 @@ fn prop_name(name: &PropName) -> Option<String> {
     }
 }
 
+/// A root field the service's own schema says a property of this file
+/// defines (carrick#1295): `kind`, `field` and the 1-based line of the
+/// property's key, which [`resolver_anchor`] reads down to the resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootFieldClaim {
+    pub kind: GraphqlOperationKind,
+    pub field: String,
+    pub line: u32,
+}
+
+/// The root fields the object literals of `content` define, keyed by the
+/// service's schema (carrick#1295).
+///
+/// A schema built in code states, per object, which type its keys are the
+/// fields of only through the library's own call (`kit.queryFields(...)`),
+/// which no library-agnostic reader can name. The printed schema states it
+/// instead: an object whose static keys are all fields of exactly ONE type in
+/// `schema`, and that type a root operation type, is that type's fields
+/// object. A property of it is claimed when all of these hold:
+///
+/// - The object is reached from a call that runs when the module loads,
+///   through a value that came out of a package
+///   ([`PackageValueReader::module_scope_package_calls`]), only through call
+///   arguments, function bodies and their top-level returns, parentheses and
+///   object property values. A request body built inside a handler
+///   (`client.recall({ parcel: id })`) is never one.
+/// - Its value reads as a field definition: a function, a call or config
+///   object carrying a resolver ([`ResolverAnchor::Function`], or
+///   [`ResolverAnchor::Unresolvable`] when the structure is there and the
+///   function is not), or a name that leads to a function or an import. A
+///   literal (`crates: true`), a bare member and a name bound to anything
+///   else define no field.
+///
+/// An object that is a root's fields object is not read further: its values
+/// are field definitions, and the objects inside them (arguments, configs,
+/// query shapes) are not fields objects.
+pub fn root_field_claims(
+    file_path: &Path,
+    content: &str,
+    schema: &SdlTypeFields,
+    reader: &mut PackageValueReader,
+) -> Vec<RootFieldClaim> {
+    root_field_claims_per_schema(
+        file_path,
+        content,
+        &[schema],
+        ClaimReading::Declared,
+        reader,
+    )
+    .pop()
+    .unwrap_or_default()
+}
+
+/// How [`root_field_claims_per_schema`] reads a schema's fields objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimReading {
+    /// A schema the service states it serves (declared or its own SDL): the
+    /// rules of [`root_field_claims`].
+    Declared,
+    /// A committed printed schema the scan asks the code about
+    /// (carrick#5307). Nothing states the service serves it, so a property
+    /// counts only as a SERVER's definition of a root field
+    /// ([`ClaimWalk::server_definition`]); and since a print can lag the code,
+    /// a fields object may hold keys the print lacks
+    /// ([`ClaimWalk::root_fields_object`]).
+    Printed,
+}
+
+/// [`root_field_claims`] keyed on each of `schemas` in turn, with the file
+/// parsed once: one list of claims per schema, in order (carrick#5307 asks
+/// every committed schema of the repository of one file).
+pub fn root_field_claims_per_schema(
+    file_path: &Path,
+    content: &str,
+    schemas: &[&SdlTypeFields],
+    reading: ClaimReading,
+    reader: &mut PackageValueReader,
+) -> Vec<Vec<RootFieldClaim>> {
+    let mut per_schema = vec![Vec::new(); schemas.len()];
+    if schemas.iter().all(|schema| schema.roots.is_empty()) {
+        return per_schema;
+    }
+    let Some((source_map, module)) =
+        crate::swc_scanner::parse_standalone_module(file_path, content)
+    else {
+        return per_schema;
+    };
+    let calls = reader.module_scope_package_calls(file_path, &module);
+    if calls.is_empty() {
+        return per_schema;
+    }
+    for (schema, claims) in schemas.iter().zip(per_schema.iter_mut()) {
+        if schema.roots.is_empty() {
+            continue;
+        }
+        let mut walk = ClaimWalk {
+            file_path,
+            content,
+            schema,
+            reading,
+            reader: &mut *reader,
+            source_map: source_map.clone(),
+            named: HashMap::new(),
+            claims: Vec::new(),
+        };
+        for call in &calls {
+            walk.call_arguments(call);
+        }
+        *claims = walk.claims;
+    }
+    per_schema
+}
+
+struct ClaimWalk<'a> {
+    file_path: &'a Path,
+    content: &'a str,
+    schema: &'a SdlTypeFields,
+    reading: ClaimReading,
+    reader: &'a mut PackageValueReader,
+    source_map: Lrc<SourceMap>,
+    /// Binding name -> whether it leads to a function or an import.
+    named: HashMap<String, bool>,
+    claims: Vec<RootFieldClaim>,
+}
+
+impl ClaimWalk<'_> {
+    fn call_arguments(&mut self, call: &CallExpr) {
+        for ExprOrSpread { spread, expr } in &call.args {
+            if spread.is_none() {
+                self.reach(expr, None);
+            }
+        }
+    }
+
+    /// Read `expr` for the objects it reaches. `under` is the key of the
+    /// object property `expr` is the value of, when it is one.
+    fn reach(&mut self, expr: &Expr, under: Option<&str>) {
+        match unwrap_expr(expr) {
+            Expr::Object(object) => self.object(object, under),
+            Expr::Call(call) => self.call_arguments(call),
+            Expr::Arrow(arrow) => match &*arrow.body {
+                ArrowFunctionBody::Expr(body) => self.reach(body, None),
+                ArrowFunctionBody::FunctionBody(block) => self.returns(&block.stmts),
+            },
+            Expr::Fn(function) => {
+                if let Some(body) = &function.function.body {
+                    self.returns(&body.stmts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A function body's own `return` values; nested blocks and functions
+    /// are not read.
+    fn returns(&mut self, statements: &[Stmt]) {
+        for statement in statements {
+            if let Stmt::Return(ReturnStmt { arg: Some(arg), .. }) = statement {
+                self.reach(arg, None);
+            }
+        }
+    }
+
+    fn object(&mut self, object: &ObjectLit, under: Option<&str>) {
+        let keyed: Vec<(String, &Prop)> = object
+            .props
+            .iter()
+            .filter_map(|prop| match prop {
+                PropOrSpread::Prop(prop) => static_key(prop).map(|key| (key, &**prop)),
+                PropOrSpread::Spread(_) => None,
+            })
+            .collect();
+        if keyed.is_empty() {
+            return;
+        }
+        let Some(kind) = self.root_fields_object(&keyed, under) else {
+            for (key, prop) in keyed {
+                if let Prop::KeyValue(kv) = prop {
+                    self.reach(&kv.value, Some(&key));
+                }
+            }
+            return;
+        };
+        for (field, prop) in keyed {
+            let defines = match self.reading {
+                ClaimReading::Declared => self.defines_a_field(prop),
+                // A key the print lacks is a field added in code since the
+                // schema was printed (carrick#5307): not stated here.
+                ClaimReading::Printed => {
+                    self.schema.root_declares(kind, &field)
+                        && self.server_definition(prop, under, kind)
+                }
+            };
+            if !defines {
+                continue;
+            }
+            let key_span = match prop {
+                Prop::KeyValue(kv) => kv.key.span(),
+                Prop::Method(method) => method.key.span(),
+                other => other.span(),
+            };
+            self.claims.push(RootFieldClaim {
+                kind,
+                field,
+                line: self.source_map.lookup_char_pos(key_span.lo).line as u32,
+            });
+        }
+    }
+
+    /// The root kind `keyed` is the fields object of: every key is a field of
+    /// that one root type. Reading a printed schema (carrick#5307), a print
+    /// made before the code gained a field also holds: the keys the schema
+    /// declares anywhere are all fields of that one root type and outnumber
+    /// the other keys, and every other key's value is a server's field
+    /// definition.
+    fn root_fields_object(
+        &mut self,
+        keyed: &[(String, &Prop)],
+        under: Option<&str>,
+    ) -> Option<GraphqlOperationKind> {
+        let schema = self.schema;
+        if let Some(kind) = schema.sole_root_holding(keyed.iter().map(|(key, _)| key.as_str())) {
+            return Some(kind);
+        }
+        if self.reading == ClaimReading::Declared {
+            return None;
+        }
+        let (known, unprinted): (Vec<_>, Vec<_>) =
+            keyed.iter().partition(|(key, _)| schema.declares(key));
+        // Printed keys must be the larger part: an object of other things that
+        // shares one name with a root field (an RPC router's `health`
+        // procedure) is not a fields object.
+        if unprinted.is_empty() || unprinted.len() >= known.len() {
+            return None;
+        }
+        let kind = schema.sole_root_holding(known.iter().map(|(key, _)| key.as_str()))?;
+        unprinted
+            .iter()
+            .all(|(_, prop)| self.server_definition(prop, under, kind))
+            .then_some(kind)
+    }
+
+    /// Whether a property of a root's fields object is a SERVER's definition
+    /// of that root field, in the two shapes a GraphQL server is handed
+    /// (carrick#5307), with no library named:
+    ///
+    /// - a field config carrying a `resolve` property, the GraphQL reference
+    ///   implementation's field-config vocabulary that schema builders mirror
+    ///   (`t.field({ resolve })`, `{ type, resolve }`), written in the value
+    ///   or in a call's arguments ([`carries_resolve`]);
+    /// - a resolver map: the fields object is the value of a key that names
+    ///   the root type itself (`Query: { … }`), and the property's value is a
+    ///   function this repo declares: a literal, a method, a module-scope
+    ///   function of this file, or one import hop to a module of this repo
+    ///   that declares it.
+    ///
+    /// A client's operation-keyed wrapper (`rates: build.query({ query })`)
+    /// carries no `resolve` and sits under no root type's name, and a
+    /// permissions map keyed by root type (`Query: { widgets: allow }`) holds
+    /// values out of a package, so neither defines a field.
+    fn server_definition(
+        &mut self,
+        prop: &Prop,
+        under: Option<&str>,
+        kind: GraphqlOperationKind,
+    ) -> bool {
+        if let Prop::KeyValue(kv) = prop
+            && carries_resolve(unwrap_expr(&kv.value), CALL_DEPTH)
+        {
+            return true;
+        }
+        if under.is_none_or(|name| self.schema.roots.get(name) != Some(&kind)) {
+            return false;
+        }
+        match anchor_from_prop(prop) {
+            ResolverAnchor::Function { .. } => true,
+            ResolverAnchor::Named(name) => {
+                match named_resolver(self.file_path, self.content, &name) {
+                    Some(NamedResolver::Declared { .. }) => true,
+                    Some(NamedResolver::Imported {
+                        specifier,
+                        imported,
+                    }) => self.reader.imports_a_declared_function(
+                        self.file_path,
+                        &specifier,
+                        &imported,
+                    ),
+                    None => false,
+                }
+            }
+            ResolverAnchor::Unresolvable | ResolverAnchor::Absent => false,
+        }
+    }
+}
+
+/// Whether `value` is a field config carrying a `resolve` property, or a call
+/// with one among its arguments, read through up to `depth` nested calls.
+fn carries_resolve(value: &Expr, depth: usize) -> bool {
+    match value {
+        Expr::Object(object) => object.props.iter().any(|prop| {
+            matches!(prop, PropOrSpread::Prop(prop) if static_key(prop).as_deref() == Some("resolve"))
+        }),
+        Expr::Call(call) if depth > 0 => call
+            .args
+            .iter()
+            .any(|ExprOrSpread { expr, .. }| carries_resolve(unwrap_expr(expr), depth - 1)),
+        _ => false,
+    }
+}
+
+impl ClaimWalk<'_> {
+    /// Whether a property of a root's fields object reads as a field
+    /// definition.
+    fn defines_a_field(&mut self, prop: &Prop) -> bool {
+        match anchor_from_prop(prop) {
+            ResolverAnchor::Function { .. } => true,
+            // Structure found and its function not: a call or a config object
+            // carrying the resolver (`t.field({ resolve: store.run })`). A bare
+            // member (`crates: store.list`) is a value, not a definition.
+            ResolverAnchor::Unresolvable => matches!(
+                prop,
+                Prop::KeyValue(kv) if matches!(unwrap_expr(&kv.value), Expr::Call(_) | Expr::Object(_))
+            ),
+            ResolverAnchor::Named(name) => {
+                let (file_path, content) = (self.file_path, self.content);
+                *self
+                    .named
+                    .entry(name)
+                    .or_insert_with_key(|name| named_resolver(file_path, content, name).is_some())
+            }
+            ResolverAnchor::Absent => false,
+        }
+    }
+}
+
+/// A property's key when it is written as a name or a string.
+fn static_key(prop: &Prop) -> Option<String> {
+    match prop {
+        Prop::KeyValue(kv) => prop_name(&kv.key),
+        Prop::Method(method) => prop_name(&method.key),
+        Prop::Getter(getter) => prop_name(&getter.key),
+        Prop::Setter(setter) => prop_name(&setter.key),
+        Prop::Shorthand(ident) => Some(ident.sym.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,5 +1109,322 @@ function countParcels(): number {
             None,
             "a default export that republishes a binding is one hop too far"
         );
+    }
+
+    // ---- root_field_claims (carrick#1295) ----
+
+    const CRATE_SCHEMA: &str = "\
+type Query {
+  crate(id: ID!): Crate
+  crates: [Crate!]!
+  health: String!
+}
+
+type Mutation {
+  sealCrate(id: ID!): Crate!
+  relabelCrate(id: ID!, label: String!): Crate!
+}
+
+type Crate {
+  id: ID!
+  label: String!
+  crate: Crate
+}
+";
+
+    /// `(kind field, line)` for every claim the reader makes on `content`.
+    fn claims(content: &str) -> Vec<(String, u32)> {
+        claims_reading(content, ClaimReading::Declared)
+    }
+
+    /// The claims read as a printed schema the scan asks about (carrick#5307).
+    fn printed_claims(content: &str) -> Vec<(String, u32)> {
+        claims_reading(content, ClaimReading::Printed)
+    }
+
+    fn claims_reading(content: &str, reading: ClaimReading) -> Vec<(String, u32)> {
+        let schema = crate::graphql::extract_from_document_text(
+            CRATE_SCHEMA,
+            &PathBuf::from("schema.graphql"),
+            1,
+        )
+        .schema_types;
+        let mut reader = PackageValueReader::new(None);
+        root_field_claims_per_schema(
+            &PathBuf::from("crates.ts"),
+            content,
+            &[&schema],
+            reading,
+            &mut reader,
+        )
+        .pop()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|claim| (format!("{:?} {}", claim.kind, claim.field), claim.line))
+        .collect()
+    }
+
+    fn at_lines(items: &[(&str, u32)]) -> Vec<(String, u32)> {
+        items
+            .iter()
+            .map(|(field, line)| (field.to_string(), *line))
+            .collect()
+    }
+
+    /// (a) A keyed builder's fields object claims each field at its property.
+    #[test]
+    fn a_root_fields_object_claims_each_field_at_its_property() {
+        let content = "\
+import { kit } from '@example/kit';
+import { listCrates } from './store';
+
+kit.queryFields((t) => ({
+  crate: t.field({
+    type: 'Crate',
+    resolve: (_root, args) => ({ id: args.id }),
+  }),
+  crates: t.field({
+    type: ['Crate'],
+    resolve: listCrates,
+  }),
+}));
+";
+        assert_eq!(
+            claims(content),
+            at_lines(&[("Query crate", 5), ("Query crates", 9)])
+        );
+    }
+
+    /// carrick#5307: reading a printed schema, a field the code gained since
+    /// the print does not hide the printed fields beside it, and is not
+    /// claimed. A schema the service states it serves is read as before: an
+    /// unprinted key makes the object no fields object.
+    #[test]
+    fn a_fields_object_with_one_unprinted_key_claims_its_printed_fields() {
+        let content = "\
+import { kit } from '@example/kit';
+
+kit.queryFields((t) => ({
+  crates: t.field({ resolve: () => [] }),
+  health: t.string({ resolve: () => 'ok' }),
+  crateCount: t.int({ resolve: () => 0 }),
+}));
+";
+        assert_eq!(
+            printed_claims(content),
+            at_lines(&[("Query crates", 4), ("Query health", 5)])
+        );
+        assert_eq!(
+            claims(content),
+            Vec::new(),
+            "a declared schema reads as on main"
+        );
+    }
+
+    /// carrick#5307: an object of other things that shares one name with a
+    /// root field (an RPC router's `health` procedure) is no fields object.
+    #[test]
+    fn an_object_mostly_of_unprinted_keys_claims_nothing() {
+        let content = "\
+import { kit } from '@example/kit';
+
+export const appRouter = kit.router({
+  health: kit.procedure.query(() => 'ok'),
+  processDocument: kit.procedure.mutation(() => 'done'),
+});
+";
+        assert_eq!(printed_claims(content), Vec::new());
+    }
+
+    /// carrick#5307: the tie, as many unprinted keys as printed ones, is no
+    /// fields object.
+    #[test]
+    fn as_many_unprinted_keys_as_printed_ones_claims_nothing() {
+        let content = "\
+import { kit } from '@example/kit';
+
+kit.queryFields((t) => ({
+  crates: t.field({ resolve: () => [] }),
+  health: t.string({ resolve: () => 'ok' }),
+  crateCount: t.int({ resolve: () => 0 }),
+  crateLabels: t.field({ resolve: () => [] }),
+}));
+";
+        assert_eq!(printed_claims(content), Vec::new());
+    }
+
+    /// carrick#5307: a client's operation-keyed wrapper, whose keys happen
+    /// to be every root field of a printed schema, defines none of them: it
+    /// carries no `resolve` and sits under no root type's name.
+    #[test]
+    fn a_client_wrapper_keyed_by_root_fields_defines_none_of_them() {
+        let content = "\
+import { createClient } from '@example/fetch';
+
+export const crateApi = createClient({
+  endpoints: (build) => ({
+    crates: build.query({ query: () => '/crates' }),
+    crate: build.query({ query: (id: string) => `/crates/${id}` }),
+    health: build.query({ query: () => '/health' }),
+  }),
+});
+";
+        assert_eq!(printed_claims(content), Vec::new());
+        assert_eq!(
+            claims(content).len(),
+            3,
+            "a declared schema still reads the wrapper as main does"
+        );
+    }
+
+    /// carrick#5307: a permissions map keyed by root type holds values out
+    /// of a package, not resolvers; a resolver map of functions this file
+    /// declares defines its fields.
+    #[test]
+    fn a_root_type_keyed_map_defines_a_field_only_with_a_declared_function() {
+        let permissions = "\
+import { allow, shield } from '@example/guard';
+
+export const permissions = shield({
+  Query: { crates: allow, health: allow },
+});
+";
+        assert_eq!(printed_claims(permissions), Vec::new());
+        let resolvers = "\
+import { makeSchema } from '@example/server';
+
+function listCrates() {
+  return [];
+}
+
+export const schema = makeSchema({
+  resolvers: {
+    Query: {
+      crates: listCrates,
+      health: () => 'ok',
+    },
+  },
+});
+";
+        assert_eq!(
+            printed_claims(resolvers),
+            at_lines(&[("Query crates", 10), ("Query health", 11)])
+        );
+    }
+
+    /// (b) A fields callback inside a config object is reached too.
+    #[test]
+    fn a_fields_callback_in_a_config_object_claims_its_fields() {
+        let content = "\
+import { kit } from '@example/kit';
+
+kit.queryType({
+  fields: (t) => ({
+    health: t.string({ resolve: () => 'ok' }),
+  }),
+});
+";
+        assert_eq!(claims(content), at_lines(&[("Query health", 5)]));
+    }
+
+    /// (c) An object built inside a function body is not a fields object,
+    /// whatever its keys are.
+    #[test]
+    fn an_object_inside_a_function_body_claims_nothing() {
+        let content = "\
+import { kit } from '@example/kit';
+
+export function register() {
+  kit.queryFields(() => ({ crates: () => [] }));
+}
+";
+        assert_eq!(claims(content), at_lines(&[]));
+    }
+
+    /// (d) A property whose value is a literal or a plain data object
+    /// defines no field.
+    #[test]
+    fn literal_and_data_values_claim_nothing() {
+        let content = "\
+import { kit } from '@example/kit';
+
+kit.select({ crates: true });
+kit.select({ crates: { select: { id: true } } });
+";
+        assert_eq!(claims(content), at_lines(&[]));
+    }
+
+    /// (e) Keys that two types declare are ambiguous between them.
+    #[test]
+    fn keys_two_types_declare_claim_nothing() {
+        let content = "\
+import { kit } from '@example/kit';
+
+kit.resolvers({ crate: (x: unknown) => x });
+";
+        assert_eq!(claims(content), at_lines(&[]));
+    }
+
+    /// (f) A non-root type's fields object claims nothing.
+    #[test]
+    fn a_non_root_fields_object_claims_nothing() {
+        let content = "\
+import { kit } from '@example/kit';
+
+kit.objectType('Crate', {
+  fields: (t) => ({
+    id: t.exposeID('id'),
+    label: t.exposeString('label'),
+    crate: t.field({ type: 'Crate', resolve: (c) => c }),
+  }),
+});
+";
+        assert_eq!(claims(content), at_lines(&[]));
+    }
+
+    /// (g) A field call whose resolver is a member the reader cannot follow
+    /// is still a field definition.
+    #[test]
+    fn a_field_call_with_a_member_resolver_claims_the_field() {
+        let content = "\
+import { kit } from '@example/kit';
+import * as store from './store';
+
+kit.mutationFields((t) => ({
+  sealCrate: t.field({
+    type: 'Crate',
+    resolve: store.run,
+  }),
+}));
+";
+        assert_eq!(claims(content), at_lines(&[("Mutation sealCrate", 5)]));
+    }
+
+    /// (h) A name bound to an object, not a function, defines no field; nor
+    /// does a bare member.
+    #[test]
+    fn a_name_bound_to_an_object_or_a_bare_member_claims_nothing() {
+        let content = "\
+import { kit } from '@example/kit';
+import * as store from './store';
+
+const crateShape = { id: true };
+
+kit.select({ crates: crateShape });
+kit.select({ health: store.health });
+";
+        assert_eq!(claims(content), at_lines(&[]));
+    }
+
+    /// A call through a value of this module's own making is not a schema
+    /// builder's.
+    #[test]
+    fn a_call_through_a_local_value_claims_nothing() {
+        let content = "\
+const kit = { queryFields: (f: unknown) => f };
+
+kit.queryFields(() => ({ crates: () => [] }));
+";
+        assert_eq!(claims(content), at_lines(&[]));
     }
 }

@@ -17,18 +17,38 @@
 //!   any service is read: a sibling's own discovery may not exist yet when a
 //!   service asks.
 //! - A sibling with no compiler rows is no sibling: its code cannot be walked.
+//! - **Read from its walk's slot** ([`walk_lane::Slots`]), filled as the walk
+//!   ends. A service's analysis starts once the walks it may read have
+//!   ended ([`SiblingRegistry::walks_read_by`], carrick#3085).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::{Read, canonical_repo_path, discover_with_positions, service_ignore_patterns};
 use super::{service_scan_root, walk_lane};
 use crate::config::Config;
 use crate::request_summary::RequestSummaryInputs;
+
+/// A service's name in the run log.
+fn label_of(service: &Config) -> &str {
+    service.service_name.as_deref().unwrap_or("(root)")
+}
+
+/// The run-log line saying which services a read waits for, split by why:
+/// `by_the_rows` hold calls its rows declare, `by_the_rule` are waited for
+/// only because its rows may call through an unresolved import. Debug, never
+/// the terminal: the reason is not shown there.
+fn gate_line(label: &str, by_the_rows: &[&str], by_the_rule: &[&str]) -> String {
+    format!(
+        "gate: a read of {label} waits for {} service(s) its rows declare calls in {by_the_rows:?}, and {} only by the unresolved-import rule {by_the_rule:?}",
+        by_the_rows.len(),
+        by_the_rule.len(),
+    )
+}
 
 /// One service of the run, read for another's walk.
 pub(super) struct Sibling {
@@ -45,21 +65,11 @@ pub(super) struct Sibling {
 
 impl Sibling {
     /// What this service asks the library store, once per run.
-    pub(super) fn asked(
-        &self,
-        repo_root: &Path,
-        site_questions: bool,
-    ) -> Option<crate::library_store::Asked> {
+    pub(super) fn asked(&self, repo_root: &Path) -> Option<crate::library_store::Asked> {
         self.asked
             .get_or_init(|| {
                 let sites = crate::request_summary::library_sites(&self.inputs);
-                super::LibraryAsk::asked_by(
-                    &self.inputs,
-                    &sites,
-                    &self.root,
-                    repo_root,
-                    site_questions,
-                )
+                super::LibraryAsk::asked_by(&self.inputs, &sites, &self.root, repo_root)
             })
             .clone()
     }
@@ -88,18 +98,12 @@ pub(super) struct Neighbours<'a> {
     pub(super) registry: &'a SiblingRegistry,
     /// The service's declared position.
     pub(super) own: usize,
-    /// The analysed services' compiler walks, when the run walks.
-    pub(super) walks: Option<&'a [walk_lane::Walked]>,
 }
 
 impl Neighbours<'_> {
     /// The siblings the service whose read is `inputs` may walk into.
     pub(super) fn reached(&self, inputs: &RequestSummaryInputs) -> Siblings {
-        // Nothing reads a walk into a sibling unless the site questions run.
-        if !crate::site_questions::enabled() {
-            return Siblings::default();
-        }
-        self.registry.reached(self.own, inputs, self.walks)
+        self.registry.reached(self.own, inputs)
     }
 }
 
@@ -115,10 +119,11 @@ pub(super) struct SiblingRegistry {
     /// (as the walk's list of siblings is ordered).
     owners: OnceLock<HashMap<PathBuf, usize>>,
     slots: Vec<OnceLock<Option<Arc<Sibling>>>>,
-    /// The compiler walks of the services this run carries (`--changed-only`)
-    /// that an analysed service's calls enter, by declared position
-    /// ([`walk_carried`]).
-    carried: Vec<Option<walk_lane::Walked>>,
+    /// Every declared service's compiler walk, analysed or carried, once it
+    /// has ended (carrick#3085); `None` only in tests that walk nothing. A
+    /// carried service has
+    /// one only when some walked service's rows reach it.
+    walks: Option<Arc<walk_lane::Slots>>,
 }
 
 impl SiblingRegistry {
@@ -126,6 +131,7 @@ impl SiblingRegistry {
         repo_path: &str,
         services: &[Config],
         analysed_at: Vec<Option<usize>>,
+        walks: Option<Arc<walk_lane::Slots>>,
     ) -> Self {
         Self {
             repo_path: canonical_repo_path(repo_path),
@@ -133,8 +139,63 @@ impl SiblingRegistry {
             analysed_at,
             owners: OnceLock::new(),
             slots: services.iter().map(|_| OnceLock::new()).collect(),
-            carried: services.iter().map(|_| None).collect(),
+            walks,
         }
+    }
+
+    /// The walk of the declared service `service`, once it has ended, when
+    /// the run walks.
+    pub(super) fn walked(&self, service: usize) -> Option<&walk_lane::Walked> {
+        self.walks.as_ref()?.get(service)
+    }
+
+    /// The declared services whose walks a read of the declared service
+    /// `service`, whose rows are `positions`, may enter: the walks its
+    /// analysis waits for, and those of every service that reads it
+    /// (carrick#3085). The services its rows' calls are declared in, closed
+    /// over theirs by the gate.
+    ///
+    /// A call through an import the compiler did not resolve is followed on
+    /// the call graph instead (carrick#2557), into any service, named by no
+    /// row. Rows that may hold one read every other declared service's walk,
+    /// analysed or carried (a carried one filled with the rows the last pass
+    /// kept, or walked): a changed-only scan then reads the same services a
+    /// full scan reads, and its walks stop where a full scan's stop
+    /// (carrick#3688 U3).
+    pub(super) fn walks_read_by(
+        &self,
+        service: usize,
+        positions: &crate::position_rows::PositionIndex,
+    ) -> BTreeSet<usize> {
+        let mut reads = self.declared_in(positions);
+        if positions.may_call_through_an_unresolved_import() {
+            // The run log, not the terminal: which services a read waits for
+            // because its rows declare calls in them, and which only because
+            // of the unresolved-import rule (the reason is never shown).
+            let by_the_rule: Vec<&str> = (0..self.services.len())
+                .filter(|index| *index != service && !reads.contains(index))
+                .map(|index| label_of(&self.services[index]))
+                .collect();
+            let by_the_rows: Vec<&str> = reads
+                .iter()
+                .map(|index| label_of(&self.services[*index]))
+                .collect();
+            debug!(
+                "{}",
+                gate_line(
+                    label_of(&self.services[service]),
+                    &by_the_rows,
+                    &by_the_rule
+                )
+            );
+            info!(
+                "The rows of {} may call through an unresolved import; a read of it waits for \
+                 every service's walk",
+                label_of(&self.services[service])
+            );
+            reads.extend((0..self.services.len()).filter(|index| *index != service));
+        }
+        reads
     }
 
     /// The declared services whose files the calls the rows `positions` hold
@@ -149,56 +210,6 @@ impl SiblingRegistry {
             .into_iter()
             .filter_map(|file| owners.get(&positions.path_of(file)).copied())
             .collect()
-    }
-
-    /// Walk the services this run carries that the analysed services' calls
-    /// enter (`--changed-only`, carrick#2618): a carried service has no walk
-    /// yet, and a scan that stopped at it would report the cross-service rows
-    /// of a change to the consumer alone as removed. Run in a lane round of
-    /// its own after the analysed services' walks and before any analysis, so
-    /// no walk process is alive beside an analysis sidecar. Rows only: the
-    /// service is neither analysed nor uploaded. A carried service one of
-    /// those reaches in turn is walked in the next round.
-    pub(super) async fn walk_carried(
-        &mut self,
-        walks: &[walk_lane::Walked],
-        recipe: Option<crate::services::type_sidecar::SidecarRecipe>,
-        width: usize,
-    ) {
-        if self.analysed_at.iter().all(Option::is_some) || !crate::site_questions::enabled() {
-            return;
-        }
-        let mut wanted: BTreeSet<usize> = walks
-            .iter()
-            .flat_map(|walked| self.declared_in(&walked.index()))
-            .collect();
-        loop {
-            let next: Vec<usize> = wanted
-                .iter()
-                .copied()
-                .filter(|index| {
-                    self.analysed_at[*index].is_none() && self.carried[*index].is_none()
-                })
-                .collect();
-            if next.is_empty() {
-                return;
-            }
-            let configs: Vec<Config> = next
-                .iter()
-                .map(|index| self.services[*index].clone())
-                .collect();
-            debug!(
-                "Walking {} carried service(s) the analysed services call into",
-                configs.len()
-            );
-            let done =
-                walk_lane::walk_all(recipe.clone(), &self.repo_path, &configs, width, Vec::new())
-                    .await;
-            for (index, walked) in next.into_iter().zip(done) {
-                wanted.extend(self.declared_in(&walked.index()));
-                self.carried[index] = Some(walked);
-            }
-        }
     }
 
     /// The declared position of the analysed service `analysed`.
@@ -234,30 +245,32 @@ impl SiblingRegistry {
 
     /// The siblings of the declared service `own`, whose read is `inputs`:
     /// every service its calls are declared in, and those theirs are in turn.
-    /// `walks` are the analysed services' compiler walks; without them (a run
-    /// that does not walk) no service can be walked into.
-    pub(super) fn reached(
-        &self,
-        own: usize,
-        inputs: &RequestSummaryInputs,
-        walks: Option<&[walk_lane::Walked]>,
-    ) -> Siblings {
-        let Some(walks) = walks else {
+    /// A run that does not walk can walk into no service.
+    pub(super) fn reached(&self, own: usize, inputs: &RequestSummaryInputs) -> Siblings {
+        let Some(walks) = self.walks.as_deref() else {
             return Siblings::default();
         };
         let declared_in = inputs.outside_declarations();
         if declared_in.is_empty() {
             return Siblings::default();
         }
-        let mut pending: Vec<usize> = self.owners_of(&declared_in).into_iter().collect();
+        // Each service to read, and whether the rows that named it were
+        // joined: without them every call was read from the call graph.
+        let joined = inputs.row_calls.is_some();
+        let mut pending: Vec<(usize, bool)> = self
+            .owners_of(&declared_in)
+            .into_iter()
+            .map(|index| (index, joined))
+            .collect();
         let mut reached: BTreeMap<usize, Arc<Sibling>> = BTreeMap::new();
         let mut passed: BTreeSet<usize> = BTreeSet::from([own]);
-        while let Some(index) = pending.pop() {
+        while let Some((index, joined)) = pending.pop() {
             if !passed.insert(index) {
                 continue;
             }
-            if let Some(sibling) = self.sibling(index, walks) {
-                pending.extend(sibling.outside.iter().copied());
+            if let Some(sibling) = self.sibling(own, index, joined, walks) {
+                let joined = sibling.inputs.row_calls.is_some();
+                pending.extend(sibling.outside.iter().map(|next| (*next, joined)));
                 reached.insert(index, sibling);
             }
         }
@@ -266,19 +279,47 @@ impl SiblingRegistry {
         }
     }
 
-    /// The declared service `index` read for a walk, once for the run.
-    fn sibling(&self, index: usize, walks: &[walk_lane::Walked]) -> Option<Arc<Sibling>> {
+    /// The declared service `index` read for a walk of `own`, once for the
+    /// run, from its walk.
+    ///
+    /// The analysis of `own` waits for every walk it may read
+    /// ([`Self::walks_read_by`], carrick#3085), so with the rows that named
+    /// `index` `joined`, its walk has ended. Rows whose join missed its
+    /// deadline (carrick#2574) read every call from the call graph, which the
+    /// gate, decided at the walk's end, cannot foresee: then a walk that has
+    /// not ended is read as not walked, this once, and the next read tries
+    /// again.
+    fn sibling(
+        &self,
+        own: usize,
+        index: usize,
+        joined: bool,
+        walks: &walk_lane::Slots,
+    ) -> Option<Arc<Sibling>> {
+        let Some(walked) = walks.get(index) else {
+            if self.analysed_at[index].is_some() || walks.is_walking(index) {
+                info!(
+                    "Service {} read service {} before its walk ended; {} is read as not \
+                     walked",
+                    label_of(&self.services[own]),
+                    label_of(&self.services[index]),
+                    label_of(&self.services[index]),
+                );
+                debug_assert!(
+                    !joined,
+                    "{} was read before its walk ended: the gate missed it",
+                    label_of(&self.services[index])
+                );
+            }
+            return None;
+        };
         self.slots[index]
-            .get_or_init(|| self.read(index, walks))
+            .get_or_init(|| self.read(index, walked))
             .clone()
     }
 
-    fn read(&self, index: usize, walks: &[walk_lane::Walked]) -> Option<Arc<Sibling>> {
+    fn read(&self, index: usize, walked: &walk_lane::Walked) -> Option<Arc<Sibling>> {
         let service = &self.services[index];
-        let walked = match self.analysed_at[index] {
-            Some(analysed) => walks.get(analysed)?,
-            None => self.carried[index].as_ref()?,
-        };
         let label = service.service_name.as_deref().unwrap_or("(root)");
         let started = Instant::now();
         let discovery = discover_with_positions(
@@ -289,6 +330,7 @@ impl SiblingRegistry {
             crate::request_summary::ROWS_JOIN_BUDGET,
             // The files only tests import matter to this service's own trace.
             false,
+            &Default::default(),
             Read::Sibling,
         )
         .ok()?;
@@ -318,6 +360,101 @@ mod tests {
     use super::*;
 
     fn shared<T: Send + Sync>() {}
+
+    /// A rows file with one error-typed call to a symbol declared in its own
+    /// file: the shape that may go through an unresolved import.
+    fn unresolved_rows() -> crate::position_rows::PositionIndex {
+        use crate::position_rows::{FLAG_ERROR_TYPE, FileRows, Header, Kind, Row, RowsFile};
+        let text = "f();\n";
+        crate::position_rows::PositionIndex::of(
+            Path::new("/repo"),
+            RowsFile {
+                header: Header {
+                    v: crate::position_rows::FORMAT_VERSION,
+                    typescript: "6.0.2".to_string(),
+                    service: "app".to_string(),
+                    files: 1,
+                },
+                files: vec![FileRows {
+                    f: "src/a.ts".to_string(),
+                    h: Some(crate::position_rows::content_hash(text.as_bytes())),
+                    skip: None,
+                    r: vec![Row(
+                        Kind::Call,
+                        0,
+                        3,
+                        Some("f".to_string()),
+                        Some("src/a.ts".to_string()),
+                        Some(1),
+                        None,
+                        Some("string".to_string()),
+                        FLAG_ERROR_TYPE,
+                    )],
+                }],
+            },
+        )
+    }
+
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+        type Writer = Logged;
+        fn make_writer(&'a self) -> Logged {
+            self.clone()
+        }
+    }
+
+    /// A read whose rows may call through an unresolved import says, in the
+    /// run log only, how many services it waits for by that rule alone.
+    #[test]
+    fn the_gate_names_the_services_read_only_by_the_unresolved_import_rule() {
+        let named = |name: &str| Config {
+            service_name: Some(name.to_string()),
+            ..Default::default()
+        };
+        let services = [named("app"), named("client"), named("worker")];
+        let registry = SiblingRegistry::new("/repo-that-is-not-there", &services, vec![], None);
+        let log = Logged::default();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish(),
+        );
+        let reads = tracing::dispatcher::with_default(&dispatch, || {
+            registry.walks_read_by(0, &unresolved_rows())
+        });
+        assert_eq!(reads, BTreeSet::from([1, 2]));
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains(
+                "gate: a read of app waits for 0 service(s) its rows declare calls in [], \
+                 and 2 only by the unresolved-import rule [\"client\", \"worker\"]"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_gate_line_splits_the_services_by_why_they_are_read() {
+        assert_eq!(
+            gate_line("app", &["client"], &["worker", "cron"]),
+            "gate: a read of app waits for 1 service(s) its rows declare calls in [\"client\"], \
+             and 2 only by the unresolved-import rule [\"worker\", \"cron\"]"
+        );
+    }
 
     /// Services are analysed on threads of their own, and a sibling one of
     /// them builds is read by the others.

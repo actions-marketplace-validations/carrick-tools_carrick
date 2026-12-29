@@ -37,9 +37,13 @@ if (nodeMajor() < NODE_FLOOR) {
 
 const HOOKS = {
   "post-edit": "../dist/hook/post-edit.js",
+  "post-bash": "../dist/hook/post-bash.js",
   "post-read": "../dist/hook/post-read.js",
+  "post-search": "../dist/hook/post-search.js",
+  "recheck-run": "../dist/hook/recheck-run.js",
   "session-start": "../dist/hook/session-start.js",
   stop: "../dist/hook/stop.js",
+  "subagent-stop": "../dist/hook/subagent-stop.js",
   "user-prompt": "../dist/hook/user-prompt.js",
 };
 
@@ -54,7 +58,7 @@ const [command, ...rest] = argv;
  * the commands that write, audit and undo the very files the notice would be
  * about, so each of them says it better in its own words.
  */
-const NO_NOTICE = new Set(["hook", "lsp", "init", "doctor", "remove", "uninstall"]);
+const NO_NOTICE = new Set(["hook", "lsp", "init", "doctor", "remove", "uninstall", "telemetry"]);
 
 /**
  * One line a day, on stderr, naming what an upgrade left behind here.
@@ -198,11 +202,17 @@ async function renderNative(args) {
     process.kill(process.pid, outcome.signal);
     return;
   }
+  // The fact file the edit hooks answer from belongs to the project this
+  // index was just read for (carrick#5094).
+  if (args[0] === "refresh" && outcome.code === 0) {
+    const { factsAfterRefresh } = await import("../dist/facts/after-refresh.js");
+    await factsAfterRefresh(args);
+  }
   process.exit(outcome.code);
 }
 
 /** Run the scanner binary, streaming its output and answering with its code. */
-async function runNative(args) {
+async function runNative(args, { after } = {}) {
   const { resolveNativeBinary, nativeEnv, overrideLine } = await import("../dist/native.js");
   const { relaySignals } = await import("../dist/scan.js");
   const lookup = resolveNativeBinary();
@@ -232,6 +242,16 @@ async function runNative(args) {
     // through this shim looks like a Ctrl-C of the scanner.
     if (signal) {
       process.kill(process.pid, signal);
+      return;
+    }
+    // `after` is this package's own line under the binary's answer.
+    if (after && code === 0) {
+      Promise.resolve(after())
+        .then((line) => {
+          if (line) process.stdout.write(`${line}\n`);
+        })
+        .catch(() => {})
+        .finally(() => process.exit(code));
       return;
     }
     process.exit(code ?? 1);
@@ -283,6 +303,7 @@ function extraHelp() {
     "ACCOUNT:",
     "    login                        sign in to a Carrick workspace",
     "    logout                       sign this machine out and revoke its key",
+    "    telemetry on|off|status      daily usage counts sent to Carrick",
     "",
     "INTEGRATION:",
     "    lsp --stdio                  the language server, for an editor or an agent",
@@ -292,12 +313,10 @@ function extraHelp() {
     "    hook post-read               Claude Code PostToolUse hook for Read (who",
     "                                 depends on the file, once per file per session)",
     "    hook session-start           Claude Code SessionStart hook",
-    "    hook stop                    Claude Code Stop hook (one reuse nudge per",
-    "                                 task, silent when the task added no function)",
-    "    hook user-prompt             Codex UserPromptSubmit hook (the same nudge,",
-    "                                 delivered on the next prompt)",
-    "    templates <name>             print a file to add to a repo: workflow, or",
-    "                                 carrick.json",
+    "    hook stop                    Claude Code Stop hook (delivers background",
+    "                                 re-checks)",
+    "    hook user-prompt             UserPromptSubmit hook (finished",
+    "                                 re-checks, delivered on the next prompt)",
     "    --version                    the version of this package",
     "",
     "ENVIRONMENT:",
@@ -306,10 +325,41 @@ function extraHelp() {
     "                                 one cached file and refreshes it in the",
     "                                 background; it never installs anything.",
     "",
-    "`carrick init [--project SLUG]` sets this folder up; `carrick init --help`",
+    "`carrick init` sets this folder up for your agent; `carrick init --help`",
     "prints its own arguments.",
     "",
   ].join("\n");
+}
+
+/**
+ * `lsp --help` prints its own help and exits 0. Before this, `lsp` started the
+ * language server on any argument (carrick-cloud#2884).
+ */
+const SUBCOMMAND_HELP = {
+  lsp: [
+    "carrick lsp --stdio",
+    "",
+    "Run the language server on stdin and stdout, for an editor or an agent that",
+    "speaks LSP. It reads the index this folder already holds and writes nothing",
+    "into the repository.",
+    "",
+  ],
+  telemetry: [
+    "carrick telemetry on|off|status",
+    "",
+    "Carrick sends daily usage counts: how often each hook ran on this machine,",
+    "never code, file names, paths or repository names.",
+    "  on      count and send",
+    "  off     send nothing",
+    "  status  show the setting and the last body sent from this folder",
+    "CARRICK_TELEMETRY=0 and DO_NOT_TRACK=1 also turn it off.",
+    "",
+  ],
+};
+const helpLines = SUBCOMMAND_HELP[command];
+if (helpLines && rest.some((argument) => argument === "--help" || argument === "-h")) {
+  process.stdout.write(helpLines.join("\n"));
+  process.exit(0);
 }
 
 switch (command) {
@@ -355,16 +405,16 @@ switch (command) {
     const { uninstall } = await import("../dist/init/remove.js");
     process.exit(await uninstall(rest));
   }
-  // Also this package's own: the hook, MCP and workflow halves of the check
+  // Also this package's own: the hook and MCP halves of the check
   // are things this package wrote, and the binary answers for the rest of it
   // through `carrick status`.
   case "doctor": {
     const { doctor } = await import("../dist/init/doctor.js");
     process.exit(await doctor(rest));
   }
-  case "templates": {
-    const { templates } = await import("../dist/init/run.js");
-    process.exit(templates(rest));
+  case "telemetry": {
+    const { telemetry } = await import("../dist/init/telemetry.js");
+    process.exit(telemetry(rest));
   }
   case "--version":
   case "-V": {
@@ -393,7 +443,17 @@ switch (command) {
   }
   default: {
     const { isRendered } = await import("../dist/scan.js");
-    if (isRendered(command, rest)) await renderNative(argv);
+    // The binary answers `status`; this package adds the hooks' own timing line
+    // under it (`hook/timings.ts`), never to `--json`, which a hook parses.
+    if (command === "status" && !rest.some((a) => a === "--json" || a === "--help" || a === "-h")) {
+      await runNative(argv, {
+        after: async () => {
+          const { statusTimingsLine } = await import("../dist/hook/timings.js");
+          const at = rest.indexOf("--workspace");
+          return statusTimingsLine((at >= 0 && rest[at + 1]) || process.cwd());
+        },
+      });
+    } else if (isRendered(command, rest)) await renderNative(argv);
     else await runNative(argv);
   }
 }

@@ -1,0 +1,95 @@
+name: Auto release
+
+# Marks the open release PR ready and puts it in the merge queue when the
+# release check passed on its base, its diff is version-only and no merged PR
+# since the last tag carries `release-hold`. All logic is in
+# scripts/auto-release.py (tests: scripts/auto-release.test.py); this file only
+# wires it. Plan: speed-cleanup T15.
+#
+# Ships OFF: the job acts only when the repo variable AUTO_RELEASE_ENABLED is
+# 'true'. The step readies and enqueues with secrets.RELEASE_PLEASE_TOKEN, as
+# release.yml does: a PR readied or enqueued with the default token starts no
+# merge_group CI. A workflow_dispatch with dry_run (the default) prints the decision
+# and enqueues nothing, whatever the variable says.
+#
+# The second step moves the `release` branch once the version PR has merged:
+# it takes the newest merged release PR's merge commit, asks
+# scripts/release-cut-check.py about it, and when that says cut it
+# fast-forwards `release` to it (never forced; a branch that cannot
+# fast-forward is a hold). That push starts release.yml, so it uses the same
+# release token; the default token's push would start nothing. Same variable,
+# same dry run.
+
+# A version PR's merge commit inherits its release-check status from
+# release-check-inherit.yml, posted with GITHUB_TOKEN, and a status posted with
+# that token starts no `status` run. The workflow_run trigger fires whatever
+# token that workflow used, so it starts the advance step after a version PR
+# merges and the enqueue step after a docs or test merge. A workflow_run job
+# runs the default branch's file with secrets: the checkout stays on main and
+# never takes the triggering run's head.
+
+on:
+  status:
+  workflow_run:
+    workflows: ["Release check inherit"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the decision and enqueue nothing."
+        required: false
+        default: true
+        type: boolean
+  schedule:
+    # A release PR can open after its base's status was posted; this catches it.
+    - cron: "17 * * * *"
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: read
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    # Status events fire for every context; only the release check matters.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.AUTO_RELEASE_ENABLED == 'true' &&
+       (github.event_name == 'schedule' ||
+        github.event.context == 'release-check' ||
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.conclusion == 'success')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Decide and enqueue
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          AUTO_RELEASE_ENABLED: ${{ vars.AUTO_RELEASE_ENABLED }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 scripts/auto-release.py --dry-run
+          else
+            python3 scripts/auto-release.py
+          fi
+      - name: Advance release
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          AUTO_RELEASE_ENABLED: ${{ vars.AUTO_RELEASE_ENABLED }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 scripts/auto-release.py advance --dry-run
+          else
+            python3 scripts/auto-release.py advance
+          fi

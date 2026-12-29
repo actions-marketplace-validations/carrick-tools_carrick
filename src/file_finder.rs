@@ -60,6 +60,45 @@ pub fn has_source_extension(path: &Path) -> bool {
         .is_some_and(is_source_extension)
 }
 
+/// Single-file component extensions the scan never opens (carrick#5824). Such
+/// a file holds a script block and a template the scan has no reader for, so
+/// the calls, imports and functions in it are missing from the index. The walk
+/// lists them so the service's boundary can say how many there are. Add a
+/// format here only while no reader opens it; one a reader learns to open
+/// moves to [`SOURCE_EXTENSIONS`].
+const COMPONENT_EXTENSIONS: [&str; 3] = ["vue", "svelte", "astro"];
+
+/// Whether `path` ends in one of [`COMPONENT_EXTENSIONS`], any case.
+fn is_component_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            COMPONENT_EXTENSIONS
+                .iter()
+                .any(|component| component.eq_ignore_ascii_case(extension))
+        })
+}
+
+/// File-name endings of a minified bundle, lower case (carrick#5167).
+const MINIFIED_SUFFIXES: &[&str] = &[".min.js", ".min.mjs", ".min.cjs", "-min.js"];
+
+/// Whether `path` names a minified bundle: a file name ending in
+/// [`MINIFIED_SUFFIXES`], any case. A browser library committed beside the
+/// project's own code is not the project's source, and the scan would pay to
+/// describe every function in it. The name is the whole test: `admin.min.helpers.ts`
+/// and `minify.ts` are the project's own. Read by [`is_scanned_source`], so every
+/// walk, [`service_would_read`] and the excluded count agree.
+pub fn is_minified(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            MINIFIED_SUFFIXES
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
+        })
+}
+
 /// File-name infixes that mark a source file as a test or a story, matched
 /// before any [`SOURCE_EXTENSIONS`] entry: `x.test.mjs` is as much a test as
 /// `x.test.ts`.
@@ -85,6 +124,31 @@ const TEST_FILE_INFIXES: &[&str] = &[
 /// [`TEST_DIR_NAMES`]; the rest is kept and tagged rather than skipped, so the
 /// file set a scan reads does not change.
 const MOCK_DIR_NAMES: &[&str] = &["mocks", "mock", "cypress"];
+
+/// File stems of a test-support helper, compared after lowercasing and
+/// dropping `-` and `_`, so `test-utils`, `test_helpers`, `testUtils` and
+/// `TestHelper` all read as one name. The WHOLE stem must match: `testimonials`
+/// or `contest-utils` is product code. A helper of this name registers
+/// handlers for the suite that imports it, never routes the service serves
+/// (carrick#3967). Kept and tagged like [`MOCK_DIR_NAMES`] trees.
+const MOCK_FILE_STEMS: &[&str] = &["testutils", "testutil", "testhelpers", "testhelper"];
+
+/// Whether `path`'s file stem names a test-support helper ([`MOCK_FILE_STEMS`]).
+fn has_test_helper_name(path: &Path) -> bool {
+    if !has_source_extension(path) {
+        return false;
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            let normal: String = stem
+                .chars()
+                .filter(|c| *c != '-' && *c != '_')
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            MOCK_FILE_STEMS.contains(&normal.as_str())
+        })
+}
 
 /// Whether any directory segment of `path`, relative to the scanned
 /// `root_dir`, matches one of `dir_names` (case-insensitive). Only checked
@@ -151,7 +215,7 @@ fn is_test_path(path: &Path, root_dir: &Path) -> bool {
 /// user who had just finished onboarding that six files had moved under their
 /// brand-new index (carrick#1007 item 5).
 pub fn is_scanned_source(path: &Path, root_dir: &Path) -> bool {
-    has_source_extension(path) && !is_test_path(path, root_dir)
+    has_source_extension(path) && !is_test_path(path, root_dir) && !is_minified(path)
 }
 
 /// Whether `path` is a test source below `root_dir` (a source file under a
@@ -228,7 +292,10 @@ pub fn endpoint_provenance(path: &Path, root_dir: &Path) -> EndpointProvenance {
     if path.strip_prefix(root_dir).is_err() {
         return EndpointProvenance::Route;
     }
-    if has_dir_named(path, root_dir, MOCK_DIR_NAMES) || is_test_path(path, root_dir) {
+    if has_dir_named(path, root_dir, MOCK_DIR_NAMES)
+        || has_test_helper_name(path)
+        || is_test_path(path, root_dir)
+    {
         EndpointProvenance::Mock
     } else {
         EndpointProvenance::Route
@@ -554,6 +621,14 @@ pub fn git_boundary(entry: &walkdir::DirEntry) -> Option<GitBoundary> {
 
 /// [`git_boundary`] for `path`, a directory or not, below a walk's root.
 fn boundary_at(path: &Path, is_dir: bool) -> Option<GitBoundary> {
+    boundary_other_than_ignored(path, is_dir)
+        .or_else(|| is_git_ignored(path).then_some(GitBoundary::Ignored))
+}
+
+/// [`boundary_at`] without the ignore rule: the stops no `.gitignore` edit
+/// can move. A change scope asks it of the folders above a path an edit may
+/// un-ignore.
+pub fn boundary_other_than_ignored(path: &Path, is_dir: bool) -> Option<GitBoundary> {
     if is_dir {
         if path.file_name().is_some_and(|name| name == ".git") {
             return Some(GitBoundary::Records);
@@ -565,7 +640,7 @@ fn boundary_at(path: &Path, is_dir: bool) -> Option<GitBoundary> {
             return Some(GitBoundary::UntrackedDotFolder);
         }
     }
-    is_git_ignored(path).then_some(GitBoundary::Ignored)
+    None
 }
 
 /// Whether a walk rooted at `root` would stop before it reached `path`
@@ -696,6 +771,12 @@ struct Stopped {
     /// Links whose real path is outside the checkout, in untrusted mode
     /// (carrick#2230).
     outside: Vec<PathBuf>,
+    /// Minified bundles the walk met and did not read ([`is_minified`],
+    /// carrick#5167): source files by extension, left out by name.
+    minified: Vec<PathBuf>,
+    /// Component files the walk met and has no reader for
+    /// ([`is_component_file`], carrick#5824).
+    components: Vec<PathBuf>,
 }
 
 /// What a service's carrick.json `exclude` leaves out (carrick#1990): paths
@@ -944,6 +1025,22 @@ fn find_files_leaving_out(
             continue;
         }
 
+        if !ignored
+            && has_source_extension(path)
+            && is_minified(path)
+            && !is_test_path(path, root_path)
+        {
+            stopped.borrow_mut().minified.push(path.to_path_buf());
+            continue;
+        }
+
+        // The folders whose tests the scan leaves out are left out here too:
+        // a test's component is no caller the index would have held.
+        if !ignored && is_component_file(path) && !has_test_dir(path, root_path) {
+            stopped.borrow_mut().components.push(path.to_path_buf());
+            continue;
+        }
+
         if is_scanned_source(path, root_path) {
             js_ts_files.push(Found {
                 path: path.to_path_buf(),
@@ -990,7 +1087,7 @@ fn count_excluded(
 
 /// Where a service's own tree starts: its `directory` under the repo root, or
 /// the repo root itself for a single-service repo.
-fn service_root(repo_root: &Path, service: &crate::config::Config) -> PathBuf {
+pub(crate) fn service_root(repo_root: &Path, service: &crate::config::Config) -> PathBuf {
     match &service.directory {
         Some(dir) => repo_root.join(dir),
         None => repo_root.to_path_buf(),
@@ -1074,6 +1171,12 @@ pub struct ServiceWalk {
     pub ignored_left_out: Vec<PathBuf>,
     /// What the service's `exclude` left out (carrick#1990).
     pub excluded: ExcludedFiles,
+    /// How many minified bundles the walk did not read (carrick#5167),
+    /// each once however many roots reach it.
+    pub minified: usize,
+    /// The component files the walk found and did not open (carrick#5824),
+    /// sorted, each once however many roots reach it.
+    pub component_files_unread: Vec<PathBuf>,
     /// In untrusted mode, the links the walk did not follow because their
     /// real path is outside the checkout (carrick#2230), sorted, each under
     /// `repo_path` as given.
@@ -1193,6 +1296,22 @@ pub fn walk_service(
     walk
 }
 
+/// The nested services' directories, relative to this service's own: what
+/// the service's directory walk leaves out (carrick#553), because each is
+/// read by its own service. Its `include` roots are walked whole. Every walk
+/// of a service's directory reads this, the source walk and the GraphQL walk
+/// ([`crate::graphql::WalkRoot`]) alike.
+pub(crate) fn nested_left_out(service: &crate::config::Config) -> Vec<PathBuf> {
+    let own = crate::config::directory_segments(service.directory.as_deref());
+    service
+        .nested_directories
+        .iter()
+        .map(|nested| crate::config::directory_segments(Some(nested)))
+        .filter(|nested| nested.len() > own.len() && nested.starts_with(&own))
+        .map(|nested| nested[own.len()..].iter().collect())
+        .collect()
+}
+
 /// [`walk_service`], saying nothing.
 pub fn walk_service_quietly(
     repo_path: &str,
@@ -1202,16 +1321,7 @@ pub fn walk_service_quietly(
     let root = Path::new(repo_path);
     let service_root = service_root(root, service);
 
-    // The nested services' directories, relative to this service's own, which
-    // is how the walk below sees them.
-    let own = crate::config::directory_segments(service.directory.as_deref());
-    let left_out: Vec<PathBuf> = service
-        .nested_directories
-        .iter()
-        .map(|nested| crate::config::directory_segments(Some(nested)))
-        .filter(|nested| nested.len() > own.len() && nested.starts_with(&own))
-        .map(|nested| nested[own.len()..].iter().collect())
-        .collect();
+    let left_out = nested_left_out(service);
 
     // The carrick.json lives at the repo root, not per service directory, so the
     // config returned here is ignored — config resolution is handled separately.
@@ -1250,6 +1360,8 @@ pub fn walk_service_quietly(
         stopped.dot_folders.extend(included.stopped.dot_folders);
         stopped.ignored.extend(included.stopped.ignored);
         stopped.outside.extend(included.stopped.outside);
+        stopped.minified.extend(included.stopped.minified);
+        stopped.components.extend(included.stopped.components);
         // Only what the directory walk did not already count.
         let new: Vec<PathBuf> = included
             .stopped
@@ -1276,12 +1388,9 @@ pub fn walk_service_quietly(
         file.ignored &= !named_here.contains(&file.path);
     }
     let (files, ignored_files) = keep_what_is_imported(files, || {
-        let service_tsconfig = service.alias_tsconfig();
         crate::workspace_resolver::WorkspaceIndex::build_with_aliases(
             root,
-            service_tsconfig
-                .as_ref()
-                .map(|(directory, tsconfig)| (directory.as_path(), tsconfig.as_path())),
+            service.alias_scope(root).as_ref(),
         )
     });
 
@@ -1311,6 +1420,16 @@ pub fn walk_service_quietly(
     links_outside.sort();
     links_outside.dedup();
 
+    // Not under a path the service's `exclude` already counts.
+    let not_excluded = |mut paths: Vec<PathBuf>| {
+        paths.sort();
+        paths.dedup();
+        paths.retain(|path| !stopped.excluded.iter().any(|seen| path.starts_with(seen)));
+        paths
+    };
+    let minified = not_excluded(stopped.minified);
+    let component_files_unread = not_excluded(stopped.components);
+
     ServiceWalk {
         files,
         manifest,
@@ -1321,6 +1440,8 @@ pub fn walk_service_quietly(
             patterns: exclusion.patterns(),
             files: excluded_files,
         },
+        minified: minified.len(),
+        component_files_unread,
         links_outside,
     }
 }
@@ -1907,6 +2028,40 @@ mod tests {
             endpoint_provenance(Path::new("src/api/mocks.ts"), root),
             EndpointProvenance::Route
         );
+    }
+
+    /// carrick#3967: a route registered only in a test-support helper is not
+    /// served; a product file whose name merely starts with "test" is.
+    #[test]
+    fn endpoint_provenance_tags_test_helper_files_not_lookalikes() {
+        use crate::operation::EndpointProvenance;
+
+        let root = Path::new("");
+        for tagged in [
+            "src/orders/test-utils.ts",
+            "src/test-helpers.ts",
+            "src/testUtils.js",
+            "src/test_helper.ts",
+        ] {
+            assert_eq!(
+                endpoint_provenance(Path::new(tagged), root),
+                EndpointProvenance::Mock,
+                "{tagged}"
+            );
+        }
+        for served in [
+            "src/testimonials.ts",
+            "src/contest-utils.ts",
+            "src/test-utils-docs/routes.ts",
+            "src/latest.ts",
+            "src/testing/routes.ts",
+        ] {
+            assert_eq!(
+                endpoint_provenance(Path::new(served), root),
+                EndpointProvenance::Route,
+                "{served}"
+            );
+        }
     }
 
     #[test]
@@ -2670,6 +2825,118 @@ mod tests {
                 files: 4
             }
         );
+    }
+
+    const MINIFIED: [&str; 3] = [
+        "public/js/chart.min.js",
+        "static/vendor-lib-min.js",
+        "src/legacy/widget.min.mjs",
+    ];
+    const OWN: [&str; 4] = [
+        "src/minify.ts",
+        "src/admin.min.helpers.ts",
+        "public/js/app.js",
+        "src/api/client.ts",
+    ];
+
+    /// carrick#5167. Minified bundles are not read by the walk, the path
+    /// question or the excluded count, and the walk says how many it left out.
+    #[test]
+    fn minified_bundles_are_left_out_and_counted() {
+        let tmp = tempdir().expect("temp dir");
+        let root = tmp.path();
+        for file in MINIFIED.iter().chain(&OWN) {
+            touch(root, file);
+        }
+        touch(root, "public/js/UPPER.MIN.JS");
+        touch(root, "lib/x.min.cjs");
+        let services = resolved(&[(".", "")]);
+        let service = &services[0];
+        let mut want: Vec<&str> = OWN.to_vec();
+        want.sort();
+        assert_eq!(read_by(root, service), want);
+        let walk = walk_service(root.to_str().unwrap(), service, ARTIFACT_IGNORES);
+        assert_eq!(walk.minified, 5);
+        assert_eq!(walk.excluded, ExcludedFiles::default());
+    }
+
+    /// carrick#5824. The walk lists the component files it does not open, each
+    /// once, and lists none it would not have read as source either: a test
+    /// folder, an `exclude`d folder, a nested service's own directory.
+    #[test]
+    fn component_files_are_listed_and_not_read() {
+        let tmp = tempdir().expect("temp dir");
+        let root = tmp.path();
+        for file in [
+            "web/src/main.ts",
+            "web/src/Cart.vue",
+            "web/src/Upper.VUE",
+            "web/src/Menu.svelte",
+            "web/src/page.astro",
+            "web/tests/Fixture.vue",
+            "web/old/Gone.vue",
+            "web/admin/Panel.vue",
+            "web/admin/main.ts",
+            "shared/Button.vue",
+        ] {
+            touch(root, file);
+        }
+        let mut services = resolved(&[("web", ""), ("web/admin", "")]);
+        // `shared` twice: a file two roots reach is listed once.
+        services[0].include = vec!["shared".to_string(), "shared".to_string()];
+        services[0].exclude = vec!["old/".to_string()];
+        let walk = walk_service(root.to_str().unwrap(), &services[0], ARTIFACT_IGNORES);
+        let listed: Vec<String> = walk
+            .component_files_unread
+            .iter()
+            .map(|path| path.strip_prefix(root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "shared/Button.vue",
+                "web/src/Cart.vue",
+                "web/src/Menu.svelte",
+                "web/src/Upper.VUE",
+                "web/src/page.astro",
+            ]
+        );
+        assert_eq!(read_by(root, &services[0]), ["web/src/main.ts"]);
+    }
+
+    /// One statement of what is read: the walk, `service_would_read` and the
+    /// count under an `exclude`d folder agree on every path.
+    #[test]
+    fn walk_would_read_and_excluded_count_agree_on_minified_names() {
+        let tmp = tempdir().expect("temp dir");
+        let root = tmp.path();
+        for file in MINIFIED.iter().chain(&OWN) {
+            touch(root, file);
+        }
+        touch(root, "skipme/a.ts");
+        touch(root, "skipme/b.min.js");
+        let mut services = resolved(&[(".", "")]);
+        services[0].exclude = vec!["skipme/".to_string()];
+        let service = &services[0];
+        let repo = root.to_str().unwrap();
+        let walked = read_by(root, service);
+        for file in MINIFIED.iter().chain(&OWN) {
+            assert_eq!(
+                service_would_read(repo, service, ARTIFACT_IGNORES, &root.join(file)),
+                walked.contains(&(*file).to_string()),
+                "{file}"
+            );
+        }
+        assert!(!service_would_read(
+            repo,
+            service,
+            ARTIFACT_IGNORES,
+            &root.join("skipme/b.min.js")
+        ));
+        // Only the folder's one real source file counts as excluded.
+        let walk = walk_service(repo, service, ARTIFACT_IGNORES);
+        assert_eq!(walk.excluded.files, 1);
+        assert_eq!(walk.minified, 3);
     }
 
     /// No pattern leaves nothing out and counts nothing, so a repository

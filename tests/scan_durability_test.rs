@@ -34,6 +34,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+#[path = "support/real_packages.rs"]
+mod real_packages;
+
 /// One upload, as the engine made it.
 #[derive(Clone)]
 struct Upload {
@@ -48,7 +51,6 @@ struct Upload {
 struct StubStorage {
     uploads: Arc<Mutex<Vec<Upload>>>,
     scan_failed: Arc<Mutex<Vec<(String, String)>>>,
-    kept: Arc<Mutex<Vec<String>>>,
     indexed: Option<Vec<String>>,
     /// Whether this stands for a cloud that answered
     /// `accepts_pending_services` at `start-scan`.
@@ -134,12 +136,6 @@ impl CloudStorage for StubStorage {
             .unwrap()
             .push(pending_services.to_vec());
         true
-    }
-    fn keep_served_generation(&self, data: &CloudRepoData) {
-        self.kept
-            .lock()
-            .unwrap()
-            .push(data.service_name.clone().unwrap_or_default());
     }
     async fn download_all_repo_data(
         &self,
@@ -272,7 +268,6 @@ fn offline_env() {
         std::env::set_var(carrick::engine::durability::RETRY_DELAY_ENV, "0");
         std::env::remove_var(carrick::retry_budget::BUDGET_ENV);
         std::env::remove_var(carrick::engine::setup_ahead::IN_FLIGHT_ENV);
-        std::env::remove_var(carrick::position_rows::POSITION_ROWS_ENV);
         std::env::remove_var("CARRICK_MOCK_FIXTURE_DIR");
         std::env::remove_var(carrick::scan_health::ALLOW_PARTIAL_ENV);
         std::env::remove_var("GITHUB_EVENT_NAME");
@@ -508,6 +503,84 @@ async fn a_budget_refusal_keeps_the_first_index_open() {
         *storage.pending_named.lock().unwrap(),
         [vec!["beta".to_string()]]
     );
+    assert!(storage.scan_failed.lock().unwrap().is_empty());
+}
+
+/// Only beta's `quota.ts` holds this function, and nothing calls it, so it
+/// is the needle that refuses one function's description and no other.
+const BETA_ONLY_FUNCTION: &str = "betaQuotaFor";
+
+/// The `/generate-intent` requests one first index of the three-service repo
+/// makes, beta holding one more function, with each function its own
+/// request. `refuse` has a limit refuse that function's description once.
+async fn intent_requests_of_a_first_index(refuse: bool) -> (usize, StubStorage) {
+    offline_env();
+    // SAFETY: `#[serial]`, as in `offline_env`.
+    unsafe {
+        std::env::remove_var("CARRICK_SKIP_INTENTS");
+        std::env::set_var("CARRICK_INTENT_BATCH_SIZE", "1");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = three_service_repo(tmp.path());
+    write(
+        &repo,
+        "services/beta/src/quota.ts",
+        &format!(
+            "export function {BETA_ONLY_FUNCTION}(limit: number): number {{\n  \
+             const doubled = limit * 2;\n  \
+             return doubled + 1;\n}}\n"
+        ),
+    );
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "quota"]);
+    let storage = StubStorage::laptop_on_current_cloud(&[]);
+    if refuse {
+        // Once: a second ask, if the run made one, would be answered.
+        carrick::agent_service::inject_mock_budget_refusal(
+            "/generate-intent",
+            BETA_ONLY_FUNCTION,
+            1,
+            REFUSAL_SENTENCE,
+        );
+    }
+    let before = requests_to("/generate-intent");
+    let outcome =
+        run_analysis_engine_with_sidecar(storage.clone(), repo.to_str().unwrap(), None, false)
+            .await;
+    let asked = requests_to("/generate-intent") - before;
+    offline_env();
+    // SAFETY: `#[serial]`, as in `offline_env`.
+    unsafe {
+        std::env::remove_var("CARRICK_INTENT_BATCH_SIZE");
+    }
+    outcome.expect("a refused description does not fail a laptop run");
+    (asked, storage)
+}
+
+/// carrick#2558: a description a limit refused (`llm_disabled`, `retriable:
+/// false`) is not asked again in the same run. The service that owes only
+/// that is not analysed a second time; it lands, and the next scan asks.
+#[tokio::test]
+#[serial]
+async fn a_description_a_limit_refused_is_not_asked_again_in_the_run() {
+    let (unrefused, _) = intent_requests_of_a_first_index(false).await;
+    let (refused, storage) = intent_requests_of_a_first_index(true).await;
+
+    let losses = carrick::scan_health::service_losses(Some("beta"));
+    // The run's losses are the process's: what this scan leaves on beta
+    // would be owed by beta in every later scan of this binary.
+    carrick::scan_health::forget_service_losses(Some("beta"));
+    assert!(unrefused > 0, "the repo's functions are described");
+    assert_eq!(
+        refused, unrefused,
+        "the refused description is asked once, and beta is not analysed again"
+    );
+    assert_eq!(
+        (losses.intents, losses.refused_intents),
+        (1, 1),
+        "{losses:?}"
+    );
+    assert_eq!(storage.uploaded_services(), ["alpha", "beta", "gamma"]);
     assert!(storage.scan_failed.lock().unwrap().is_empty());
 }
 
@@ -825,12 +898,11 @@ async fn on_ci_a_pending_service_with_an_index_is_held_back_and_named() {
 }
 
 /// The laptop half of holding a service back: a rescan whose detection for a
-/// service that already has an index never answers keeps that index, keeps
-/// its served generation for the local read model, lands the other two, and
-/// still exits 0 with the scan closed by the fail marker.
+/// service that already has an index never answers keeps that index, lands
+/// the other two, and still exits 0 with the scan closed by the fail marker.
 #[tokio::test]
 #[serial]
-async fn on_a_laptop_a_held_back_service_keeps_its_served_generation() {
+async fn on_a_laptop_a_held_back_service_keeps_its_index() {
     offline_env();
     let tmp = tempfile::tempdir().unwrap();
     let repo = three_service_repo(tmp.path());
@@ -859,8 +931,178 @@ async fn on_a_laptop_a_held_back_service_keeps_its_served_generation() {
         ["alpha", "gamma"],
         "beta's index is kept, not thinned"
     );
-    assert_eq!(*rescan.kept.lock().unwrap(), ["beta"]);
     assert!(rescan.uploads()[landed..].iter().all(|u| !u.final_in_run));
+    let markers = rescan.scan_failed.lock().unwrap().clone();
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    assert!(markers[0].1.contains("beta"), "{markers:?}");
+}
+
+/// A stand-in compiler engine under `dir`: it answers every request, except
+/// that `beta`'s process exits at type resolution (`infer` or `bundle`) while
+/// `die` exists, after writing `died`. Returns its entry point.
+fn engine_that_dies_at_beta_resolution(dir: &Path, die: &Path, died: &Path) -> PathBuf {
+    let entry = dir.join("dist/src/index.js");
+    std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    std::fs::write(
+        &entry,
+        format!(
+            r#"const fs = require("fs");
+let root = "";
+let buffered = "";
+process.stdin.on("data", (chunk) => {{
+  buffered += chunk;
+  let end;
+  while ((end = buffered.indexOf("\n")) >= 0) {{
+    const line = buffered.slice(0, end);
+    buffered = buffered.slice(end + 1);
+    if (!line.trim()) continue;
+    let request;
+    try {{ request = JSON.parse(line); }} catch (e) {{ continue; }}
+    const answer = (fields) =>
+      fs.writeSync(1, JSON.stringify(Object.assign({{ request_id: request.request_id }}, fields)) + "\n");
+    if (request.action === "shutdown") process.exit(0);
+    if (request.action === "init") {{
+      root = request.repo_root || "";
+      answer({{ status: "ready", init_time_ms: 1 }});
+      continue;
+    }}
+    if (root.endsWith("beta") && (request.action === "infer" || request.action === "bundle") && fs.existsSync({die:?})) {{
+      fs.writeFileSync({died:?}, request.action);
+      process.exit(1);
+    }}
+    switch (request.action) {{
+      case "bundle":
+        answer({{ status: "success", dts_content: "", manifest: [], symbol_failures: [] }});
+        break;
+      case "infer":
+        answer({{ status: "success", inferred_types: [] }});
+        break;
+      case "resolve_definitions":
+        answer({{ status: "success", definitions: [] }});
+        break;
+      default:
+        answer({{ status: "error", errors: ["the stand-in answers nothing else"] }});
+    }}
+  }}
+}});
+process.stdin.on("end", () => process.exit(0));
+process.stdin.resume();
+"#,
+            die = die.to_string_lossy(),
+            died = died.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    entry
+}
+
+/// A laptop first index of `repo` (its services `indexed`) in which beta's
+/// types land, then a rescan in which the compiler engine dies at beta's
+/// type resolution; the rescan exits 0. Returns the rescan's storage and how
+/// many uploads the first index made.
+async fn laptop_rescan_that_loses_beta_types(
+    tmp: &Path,
+    repo: &Path,
+    indexed: &[&str],
+) -> (StubStorage, usize) {
+    let die = tmp.join("die");
+    let died = tmp.join("died");
+    let entry = engine_that_dies_at_beta_resolution(&tmp.join("engine"), &die, &died);
+    let sidecar =
+        carrick::services::type_sidecar::TypeSidecar::spawn(&entry).expect("the stand-in spawns");
+    sidecar.start_init(repo, None);
+    sidecar
+        .wait_ready(std::time::Duration::from_secs(60))
+        .expect("the stand-in is ready");
+
+    let first = StubStorage::laptop(&[]);
+    run_analysis_engine_with_sidecar(first.clone(), repo.to_str().unwrap(), Some(&sidecar), false)
+        .await
+        .expect("a clean first index");
+    let landed = first.uploads().len();
+    let typed = first.latest("beta").expect("beta landed");
+    assert!(typed.types_degraded.is_none(), "{:?}", typed.types_degraded);
+    assert!(
+        typed.type_manifest.as_ref().is_some_and(|m| !m.is_empty()),
+        "beta's first index has no type manifest"
+    );
+
+    let rescan = StubStorage {
+        indexed: Some(indexed.iter().map(|s| s.to_string()).collect()),
+        ..first.clone()
+    };
+    std::fs::write(&die, "plain").unwrap();
+    run_analysis_engine_with_sidecar(rescan.clone(), repo.to_str().unwrap(), Some(&sidecar), true)
+        .await
+        .expect("a laptop run that kept a service's types exits 0");
+    assert!(
+        died.exists(),
+        "the stand-in never died at beta's resolution"
+    );
+    (rescan, landed)
+}
+
+/// carrick#3992 on the laptop path: a rescan whose compiler engine dies at
+/// beta's type resolution, where beta's stored index has its types, keeps
+/// that index, lands the other two, and exits 0.
+/// The last write closes the scan, so no fail marker is written.
+#[tokio::test]
+#[serial]
+async fn on_a_laptop_a_service_that_lost_its_types_keeps_its_index() {
+    offline_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = three_service_repo(tmp.path());
+    let (rescan, landed) =
+        laptop_rescan_that_loses_beta_types(tmp.path(), &repo, &["alpha", "beta", "gamma"]).await;
+
+    let mut fresh: Vec<String> = rescan.uploads()[landed..]
+        .iter()
+        .filter_map(|u| u.data.service_name.clone())
+        .collect();
+    fresh.sort();
+    assert_eq!(fresh, ["alpha", "gamma"], "beta's typed index is kept");
+    let markers = rescan.scan_failed.lock().unwrap().clone();
+    assert!(markers.is_empty(), "{markers:?}");
+}
+
+/// carrick#4157: a laptop rescan of a single-service repo whose only
+/// service is kept for its types writes nothing, so no write closes the
+/// scan: the fail marker does, naming the service.
+#[tokio::test]
+#[serial]
+async fn on_a_laptop_a_run_that_keeps_every_service_closes_with_the_marker() {
+    offline_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("monorepo");
+    write(
+        &repo,
+        "carrick.json",
+        r#"{ "services": [ { "name": "beta", "directory": "services/beta" } ] }"#,
+    );
+    write(
+        &repo,
+        "package.json",
+        r#"{ "name": "monorepo", "private": true }"#,
+    );
+    write(
+        &repo,
+        "services/beta/package.json",
+        r#"{ "name": "beta", "dependencies": { "express": "4.18.2" } }"#,
+    );
+    write(
+        &repo,
+        "services/beta/src/server.ts",
+        "import express from \"express\";\n\nconst app = express();\n\n\
+         app.get(\"/beta/status\", async (_req, res) => {\n  \
+         const upstream = await fetch(\"http://localhost:9000/api/health\");\n  \
+         res.json({ ok: upstream.ok });\n});\n\napp.listen(3000);\n",
+    );
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let (rescan, landed) = laptop_rescan_that_loses_beta_types(tmp.path(), &repo, &["beta"]).await;
+    assert_eq!(rescan.uploads().len(), landed, "beta's typed index is kept");
     let markers = rescan.scan_failed.lock().unwrap().clone();
     assert_eq!(markers.len(), 1, "{markers:?}");
     assert!(markers[0].1.contains("beta"), "{markers:?}");
@@ -1033,6 +1275,19 @@ async fn scan_with_one_owed_file(
     }
     let tmp = tempfile::tempdir().unwrap();
     let repo = three_service_repo(tmp.path());
+    // Each service imports `express`, installed from the public registry (the
+    // one install at the repo root serves all three), and the store labels its
+    // routes, so the one route a file holds is a candidate.
+    real_packages::install(&repo, &["express"]);
+    let cassettes = tmp.path().join("cassettes");
+    real_packages::write_claims(&cassettes, &["express"]);
+    // SAFETY: as in `offline_env`; the next `offline_env` removes it.
+    unsafe {
+        std::env::set_var(
+            "CARRICK_MOCK_FIXTURE_DIR",
+            format!("{}/", cassettes.display()),
+        );
+    }
     let storage = StubStorage::laptop_on_current_cloud(&[]);
 
     fail();
@@ -1395,31 +1650,6 @@ async fn asking_ahead_makes_the_requests_the_loop_made_and_writes_the_same_index
     assert_eq!(asked_ahead, asked_in_the_loop);
     assert_eq!(index_written(&ahead), index_written(&in_the_loop));
     for storage in [&ahead, &in_the_loop] {
-        assert!(storage.scan_failed.lock().unwrap().is_empty());
-    }
-}
-
-/// carrick#2413 slice G1: with the walks on, each service's setup is asked
-/// once its own walk has ended, before the loop. That changes when a setup
-/// is asked and nothing else: a first index with the walks makes the
-/// requests and writes the index a first index without them does.
-#[tokio::test]
-#[serial]
-async fn walking_before_the_loop_makes_the_same_setup_requests_and_index() {
-    offline_env();
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = three_service_repo(tmp.path());
-
-    let (unwalked, asked_unwalked) = first_index(&repo).await;
-    // SAFETY: every test in this binary is `#[serial]`.
-    unsafe { std::env::set_var(carrick::position_rows::POSITION_ROWS_ENV, "1") };
-    let (walked, asked_walked) = first_index(&repo).await;
-    unsafe { std::env::remove_var(carrick::position_rows::POSITION_ROWS_ENV) };
-
-    assert_eq!(asked_unwalked, [3, 18, 3]);
-    assert_eq!(asked_walked, asked_unwalked);
-    assert_eq!(index_written(&walked), index_written(&unwalked));
-    for storage in [&walked, &unwalked] {
         assert!(storage.scan_failed.lock().unwrap().is_empty());
     }
 }

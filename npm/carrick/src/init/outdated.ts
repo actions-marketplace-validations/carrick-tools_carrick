@@ -37,13 +37,15 @@ import path from "node:path";
 
 import { ancestors, hasMarker } from "../root.ts";
 import { installShape, isNewer } from "../update.ts";
-import { CODEX_HOOKS_FILE, codexInUse, expectedCodexHooks, readHooksFile } from "./codex.ts";
+import { CODEX_DIR, CODEX_HOOKS_FILE, codexInUse, expectedCodexHooks, readHooksFile } from "./codex.ts";
 import {
   expectedCarrickHooks,
   installedCarrickHooks,
+  launcherCallFor,
   SETTINGS_FILES,
   type InstalledHook,
 } from "./settings.ts";
+import { launcherDiffers } from "./launcher.ts";
 import { inspectTaskSkills } from "./task-skills.ts";
 
 /** What is installed here and is not what this version writes. */
@@ -62,13 +64,12 @@ export function outdatedFiles(found: Outdated): string[] {
 /**
  * Whether a hook document holds entries this version no longer writes.
  *
- * The prefix is the file's own, as `carrick doctor` reads it: an install on a
- * machine with no `carrick` on PATH wrote absolute paths, and comparing those
- * against a bare `carrick` would report every entry as wrong on every run.
+ * Compared with what this version writes, so a bare `carrick` or an absolute
+ * path written by an older version reads as stale (carrick#4759).
  * A file holding no entry of ours is not out of date — it is a file init has
  * never written to, which is a different finding and not this one.
  */
-function entriesAreStale(body: string, expected: (prefix: string) => InstalledHook[]): boolean {
+export function entriesAreStale(body: string, expected: () => InstalledHook[]): boolean {
   let installed: InstalledHook[];
   try {
     installed = installedCarrickHooks(body);
@@ -78,8 +79,7 @@ function entriesAreStale(body: string, expected: (prefix: string) => InstalledHo
     return false;
   }
   if (installed.length === 0) return false;
-  const prefix = installed[0]!.command.split(/\s+hook\s+/)[0]!;
-  return expected(prefix).some(
+  return expected().some(
     (want) =>
       !installed.some(
         (have) =>
@@ -89,6 +89,15 @@ function entriesAreStale(body: string, expected: (prefix: string) => InstalledHo
           have.timeout === want.timeout,
       ),
   );
+}
+
+/** Whether a hook file holds our entries and the launcher beside it is missing or not this version's. */
+function launcherIsStale(body: string, folder: string): boolean {
+  try {
+    return installedCarrickHooks(body).length > 0 && launcherDiffers(folder);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -112,11 +121,22 @@ export function outdatedInstall(workspace: string): Outdated {
     } catch {
       continue;
     }
-    if (entriesAreStale(body, expectedCarrickHooks)) hooks.push(relative);
+    // Whether git tracks the file is not asked here (no subprocess), so either call
+    // is current in the local file: self-update, which asks, moves an untracked one.
+    const calls = [launcherCallFor(workspace, relative), launcherCallFor(workspace, relative, true)];
+    const stale = calls.every((call) => entriesAreStale(body, () => expectedCarrickHooks(call)));
+    if (stale || launcherIsStale(body, path.join(workspace, path.dirname(relative)))) {
+      hooks.push(relative);
+    }
   }
   if (codexInUse(workspace)) {
     const body = readHooksFile(workspace);
-    if (body !== null && entriesAreStale(body, expectedCodexHooks)) hooks.push(CODEX_HOOKS_FILE);
+    if (
+      body !== null &&
+      (entriesAreStale(body, expectedCodexHooks) || launcherIsStale(body, path.join(workspace, CODEX_DIR)))
+    ) {
+      hooks.push(CODEX_HOOKS_FILE);
+    }
   }
   return { skills, hooks };
 }
@@ -124,8 +144,9 @@ export function outdatedInstall(workspace: string): Outdated {
 /**
  * The nearest folder at or above this one that `carrick init` has run in.
  *
- * The same marker every other surface roots on — the `.carrick` directory, not
- * a settings file or a git repository — so a command typed inside one repo of
+ * The same marker every other surface roots on — a `.carrick` directory holding
+ * an index or the version `carrick init` records, not a settings file or a git
+ * repository, so a folder set up but not yet indexed counts — so a command typed inside one repo of
  * a folder asks about the folder's install, which is the install there is.
  * Null where there is none, and a machine that never ran init never hears from
  * this.
@@ -211,8 +232,9 @@ export function versionNoticeFile(workspace: string): string {
 /**
  * The same line, at most once a day in one workspace.
  *
- * For the hooks that fire on every edit and at the end of every task. Session
- * start says it without a throttle: it is one line per session, in the one
+ * For the hooks that fire on every edit and at the end of every task. Silent
+ * where this carrick is newer than the files: session start owns that case.
+ * Session start says it without a throttle: it is one line per session, in the one
  * place an agent reads before it does anything.
  *
  * The day is recorded only when there is a line, so a mismatch that appears an
@@ -226,6 +248,11 @@ export function throttledVersionMismatch(
   try {
     const line = versionMismatch(workspace, running);
     if (line === null) return null;
+    // A carrick newer than the files is the state right after an upgrade: the
+    // next session start refreshes them (`bringUpToDate`) and names any file it
+    // cannot. Sending someone to `carrick init` now is a false prompt.
+    const recorded = recordedCliVersion(workspace);
+    if (recorded !== null && running !== null && isNewer(running, recorded)) return null;
     const file = versionNoticeFile(workspace);
     let last: string | null;
     try {

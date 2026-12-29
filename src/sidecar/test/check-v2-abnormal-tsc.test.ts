@@ -29,8 +29,8 @@ import {
   carriesHeapLimitLine,
   childHeap,
   judgeTscPath,
-  resolveVendored,
 } from '../src/capture/check.js';
+import { NO_NATIVE_COMPILER } from '../src/native-compiler.js';
 import { buildProbe, decisiveAssignmentLine } from '../src/capture/check-probe.js';
 import type { CheckPairSpec, CheckStubInput } from '../src/capture/api.js';
 
@@ -262,31 +262,25 @@ describe('check_v2: abnormal tsc termination is never read as compatible', () =>
     }
   });
 
-  // The same with the real compilers: a tsconfig carrying an option neither
-  // knows. TypeScript 6 reports it and checks the probes anyway; neither run
-  // is a check of the configuration the judge wrote.
-  for (const [label, real] of [
-    ['TypeScript 6', () => resolveVendored(path.join('typescript', 'bin', 'tsc'))],
-    ['the native judge', () => judgeTscPath()],
-  ] as const) {
-    it(`${label}, handed a tsconfig it rejects, clears no pair`, async () => {
-      const tscPath = fakeTsc(
-        `tsc-bad-config-${label.replace(/\W+/g, '-')}`,
-        [
-          'cfg=packages/carrick-probes/tsconfig.json',
-          'sed \'s/"compilerOptions": {/"compilerOptions": { "notARealOption": true,/\' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"',
-          `exec "${real()}" "$@"`,
-        ].join('\n')
-      );
-      const result = await runCheck({ stubs, pairs: PAIRS, tscPath });
-      assert.strictEqual(result.success, false, JSON.stringify(result.verdicts));
-      for (const v of result.verdicts) {
-        assert.strictEqual(v.bucket, 'unverifiable', JSON.stringify(v));
-        assert.strictEqual(v.gate, 'tsc:abnormal-termination');
-        assert.match(v.diagnostic ?? '', /TS5023/);
-      }
-    });
-  }
+  // The same with the real compiler: a tsconfig carrying an option it does not
+  // know. The run is not a check of the configuration the judge wrote.
+  it('the native judge, handed a tsconfig it rejects, clears no pair', async () => {
+    const tscPath = fakeTsc(
+      'tsc-bad-config-the-native-judge',
+      [
+        'cfg=packages/carrick-probes/tsconfig.json',
+        'sed \'s/"compilerOptions": {/"compilerOptions": { "notARealOption": true,/\' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"',
+        `exec "${judgeTscPath()}" "$@"`,
+      ].join('\n')
+    );
+    const result = await runCheck({ stubs, pairs: PAIRS, tscPath });
+    assert.strictEqual(result.success, false, JSON.stringify(result.verdicts));
+    for (const v of result.verdicts) {
+      assert.strictEqual(v.bucket, 'unverifiable', JSON.stringify(v));
+      assert.strictEqual(v.gate, 'tsc:abnormal-termination');
+      assert.match(v.diagnostic ?? '', /TS5023/);
+    }
+  });
 
   it('an option code in a stub source file poisons that stub, not the run', async () => {
     const plan = buildProbe(PAIRS[0], (s) => `@carrick/${s}`);
@@ -324,13 +318,8 @@ describe('check_v2: abnormal tsc termination is never read as compatible', () =>
     }
   });
 
-  it('a host with no native compiler is judged by TypeScript 6, and says so', async () => {
-    const tscPath = judgeTscPath(undefined, 'aix', 'ppc64');
-    const result = await runCheck({ stubs, pairs: PAIRS, tscPath });
-    assert.strictEqual(result.success, true, JSON.stringify(result.errors));
-    assert.strictEqual(result.ts_version, '6.0.2');
-    assert.strictEqual(result.judge, 'TypeScript 6.0.2 (native compiler not installed)');
-    for (const v of result.verdicts) assert.strictEqual(v.bucket, 'compatible', JSON.stringify(v));
+  it('a host with no native compiler gets the error that names the fix, and no judge', () => {
+    assert.throws(() => judgeTscPath(undefined, 'aix', 'ppc64'), { message: NO_NATIVE_COMPILER });
   });
 });
 
@@ -385,7 +374,7 @@ describe('check_v2: heap-death evidence and the compiler heap cap', () => {
     });
   });
 
-  it("the judge runs the host's native executable where the walk finds it, else TypeScript 6", () => {
+  it("the judge runs the host's native executable where the walk finds it, and nothing else", () => {
     const layout = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-judge-tsc-'));
     try {
       const sidecar = path.join(layout, 'node_modules', 'carrick', 'sidecar');
@@ -393,13 +382,32 @@ describe('check_v2: heap-death evidence and the compiler heap cap', () => {
       const six = path.join(layout, 'node_modules', 'typescript', 'bin', 'tsc');
       fs.mkdirSync(path.dirname(six), { recursive: true });
       fs.writeFileSync(six, '');
-      assert.strictEqual(judgeTscPath(sidecar, 'linux', 'x64'), six);
+      const missing = { message: NO_NATIVE_COMPILER };
+      // TypeScript 6 in the layout is never the judge.
+      assert.throws(() => judgeTscPath(sidecar, 'linux', 'x64'), missing);
       const native = path.join(layout, 'node_modules', '@typescript', 'typescript-linux-x64', 'lib', 'tsc');
       fs.mkdirSync(path.dirname(native), { recursive: true });
       fs.writeFileSync(native, '');
+      fs.writeFileSync(
+        path.join(path.dirname(native), '..', 'package.json'),
+        JSON.stringify({ name: '@typescript/typescript-linux-x64', version: '7.0.0' })
+      );
+      assert.throws(() => judgeTscPath(sidecar, 'linux', 'x64'), missing, 'the executable without its API');
+      const api = path.join(layout, 'node_modules', 'typescript-native');
+      fs.mkdirSync(api);
+      fs.writeFileSync(path.join(api, 'package.json'), JSON.stringify({ name: 'typescript', version: '7.0.0' }));
       assert.strictEqual(judgeTscPath(sidecar, 'linux', 'x64'), native);
-      assert.strictEqual(judgeTscPath(sidecar, 'darwin', 'arm64'), six);
-      assert.strictEqual(judgeTscPath(sidecar, 'win32', 'x64'), six);
+      // Beside another version at the root, npm nests the one the API needs.
+      const nested = path.join(api, 'node_modules', '@typescript', 'typescript-linux-x64', 'lib', 'tsc');
+      fs.mkdirSync(path.dirname(nested), { recursive: true });
+      fs.writeFileSync(nested, '');
+      fs.writeFileSync(
+        path.join(path.dirname(nested), '..', 'package.json'),
+        JSON.stringify({ name: '@typescript/typescript-linux-x64', version: '7.0.0' })
+      );
+      assert.strictEqual(judgeTscPath(sidecar, 'linux', 'x64'), nested);
+      assert.throws(() => judgeTscPath(sidecar, 'darwin', 'arm64'), missing);
+      assert.throws(() => judgeTscPath(sidecar, 'win32', 'x64'), missing);
     } finally {
       fs.rmSync(layout, { recursive: true, force: true });
     }

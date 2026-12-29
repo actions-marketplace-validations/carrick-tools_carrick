@@ -31,12 +31,8 @@ npm install -g carrick
 In the folder that holds your repositories:
 
 ```bash
-# Finds the repos, writes the service proposal, wires up the hooks. Runs no scan.
+# Signs you in, wires up the hooks and downloads your index. Runs no scan.
 carrick init
-
-# Builds the index: Carrick classifies what the deterministic passes could not.
-# This is the scan, and it runs once. Your agent writes carrick.json first.
-carrick index
 ```
 
 > **Note:** If the CLI is installed somewhere that is not on `PATH`, point the `carrick.binary` setting at it. Without a usable binary or an index, the server publishes nothing and says why in the **Carrick** output channel.
@@ -54,6 +50,8 @@ Each setting turns off its own surface and leaves the others standing. Changes t
 | `carrick.definition` | `true` | Cross-service *Go to Definition* between routes and their callers. |
 | `carrick.boundary` | `true` | The status bar item (service, commit) and its tooltip. |
 | `carrick.codeLens` | `true` | The lens above a route or call the index holds a counterpart or a mismatch for. |
+| `carrick.breakOnSave` | `true` | At each save, shows an error on a route whose reply no longer matches what another service reads, checked by Carrick's compiler engine. |
+| `carrick.callersLens` | `true` | The lens above a function or type that code in another service uses, with the count. |
 
 The full table, including what a non-VS-Code client sends instead and the cap on how many rows one check may publish, is in [the plugin README](../README.md).
 

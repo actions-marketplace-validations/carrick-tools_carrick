@@ -5,6 +5,7 @@
 
 import type { ResponseModes } from './response-modes.js';
 import type { ResultLabel } from './capture/api.js';
+import type { ShadowResult } from './held-shadow.js';
 
 // ============================================================================
 // Inference Kind Enum
@@ -169,6 +170,13 @@ export interface InitRequest extends BaseRequest {
   tsconfig_snapshot?: TsconfigSnapshot;
   /** Optional pinned dependencies for this repo */
   pinned_dependencies?: PinnedDependencySnapshot;
+  /**
+   * Set only on the position rows' process (carrick#1910): its programs read
+   * the workspace packages the install links into the checkout from their
+   * source. Every other process leaves it unset, so infer's text, which the
+   * compat judge anchors on, never moves with it.
+   */
+  workspace_source?: boolean;
 }
 
 /**
@@ -200,6 +208,14 @@ export interface CaptureV2Request extends BaseRequest {
   tsconfig_path?: string;
   /** The scanned repo's root, as on `init` (carrick#1776). */
   scan_root?: string;
+  /**
+   * carrick#2041: alias -> literal type text the scanner can stand behind. A
+   * demoted alias with a text here is captured again in this request,
+   * re-anchored on the text, into `backfill_out_dir`.
+   */
+  backfill_texts?: Record<string, string>;
+  /** Where the backfilled stub is written; sent with `backfill_texts`. */
+  backfill_out_dir?: string;
 }
 
 /**
@@ -207,6 +223,32 @@ export interface CaptureV2Request extends BaseRequest {
  */
 export interface CaptureV2Response extends BaseResponse {
   result?: import('./capture/api.js').CaptureStubResult;
+  errors?: string[];
+}
+
+/**
+ * Request to read, ahead of a capture, the files its analysis program is built
+ * from (carrick#5422). The capture that follows in the same process finds them
+ * parsed and bound. Changes nothing on disk and answers once the files are read.
+ */
+export interface WarmCaptureRequest extends BaseRequest {
+  action: 'warm_capture';
+  /** Absolute path to the service root the capture will be asked of */
+  repo_root: string;
+  /** The tsconfig the capture will be asked with, as on `capture_v2` */
+  tsconfig_path?: string;
+  /** The scanned repo's root, as on `init` */
+  scan_root?: string;
+  /** Files the capture's anchors will be read from (absolute, or relative to `repo_root`) */
+  files: string[];
+}
+
+/** Response for the warm_capture action */
+export interface WarmCaptureResponse extends BaseResponse {
+  /** Files read and kept for the capture */
+  kept?: number;
+  /** Why nothing was kept, when nothing was */
+  skipped?: string;
   errors?: string[];
 }
 
@@ -235,6 +277,8 @@ export interface CheckV2Request extends BaseRequest {
 export interface CheckV2Response extends BaseResponse {
   result?: import('./capture/api.js').CheckResult;
   errors?: string[];
+  /** `compiler_stopped` when the compiler stopped twice on the check (`compiler-process.ts`). */
+  code?: 'compiler_stopped';
 }
 
 /**
@@ -259,6 +303,13 @@ export interface InferRequest extends BaseRequest {
    * receive op's `request.body` path names. Absent or empty, nothing is read.
    */
   server_claims?: ServerClaims;
+  /**
+   * Blueprint row N8: the packages the store labels `server_framework` for
+   * this service, as the service imports them. A type one of them declares is
+   * framework machinery (`InferredType.machinery`). Absent or empty, only the
+   * structural test decides.
+   */
+  framework_packages?: string[];
 }
 
 /** The server-framework claims an `infer` request reads handler parameters through (carrick#2674). */
@@ -330,6 +381,107 @@ export interface ListProgramFilesRequest extends BaseRequest {
 }
 
 /**
+ * Write the init'd service's program as a shadow tree a held-open TypeScript 7
+ * compiler reads (see held-shadow.ts). `out_dir` must lie outside the checkout.
+ */
+export interface WriteShadowRequest extends BaseRequest {
+  action: 'write_shadow';
+  out_dir: string;
+  /**
+   * The service's SDL output types and the root fields its GraphQL producer
+   * rows answer. With it the answer carries the judge's GraphQL rules and a
+   * scalar-form leaf per root whose form the judge reads that way.
+   */
+  graphql?: {
+    types: import('./capture/api.js').GraphqlTypes;
+    roots: import('./capture/api.js').GraphqlRoot[];
+  };
+}
+
+/**
+ * Find again, in a file's new text, the node the old text's span `[start, end)`
+ * named, with the capture's own exact-text finder (see site-find.ts). `file`
+ * only names the file (its extension picks JavaScript or TypeScript syntax);
+ * both texts are the caller's, so nothing is read from disk.
+ */
+export interface FindSiteRequest extends BaseRequest {
+  action: 'find_site';
+  file: string;
+  oldText: string;
+  newText: string;
+  start: number;
+  end: number;
+}
+
+/**
+ * The import graph without statement texts. Every name and path is an index
+ * into `strings`. Per file: its path, whether it is a script, its declared
+ * names, the identifiers each declared name mentions that can matter (a
+ * binding, a whole-module local or one of the file's own declared names), the
+ * same for each loose statement, its exports, its export targets, its
+ * bindings (local, imported name or -1, origin file and name pairs), its
+ * whole-module locals, and its stems (target file or -1, locals, stems).
+ *
+ * Two repos read this format (carrick#3101): the PR scan, from its own build
+ * only, and carrick-cloud, from every build, to answer who uses a type
+ * (carrick-cloud#3414). So any change to a key, a value's shape or what a
+ * value means bumps `version`; a reader treats any other version as no graph.
+ * `test/type-users-graph.test.ts` pins version 1 against
+ * `test/fixtures/type-users/graph.expected.json`, which carrick-cloud vendors
+ * by sha256. What version 1 means, beyond the shape below:
+ * - Paths are relative to the scan root (`getScanRoot`), with `/` separators.
+ * - `d` is every top-level name, import bindings included: a name the file
+ *   declares is in `d` and is not a binding. A default export adds `default`.
+ * - Each `r` row is a declared name, then every identifier its statements
+ *   hold that is a binding or a name of `d`, the name itself first. Any
+ *   identifier counts: an object key or a shadowing local spelled like a
+ *   binding is kept, a string is not, and a type the compiler only infers is
+ *   never there.
+ * - A binding's origins are resolved through re-exports to the declaring
+ *   file. Name `*` is the whole module; a namespace import lists `*` and then
+ *   each export. An `import('m').T` type binds a local that starts with NUL,
+ *   imports no name, and is mentioned by the statement holding it.
+ * - An `export * from 'm'` is the `e` entry `*` followed by the quoted
+ *   specifier; it adds no binding.
+ * - Order inside an array is the walk's and is not part of the format.
+ */
+export interface SerialGraph {
+  version: 1;
+  strings: string[];
+  files: Array<{
+    p: number;
+    g: 0 | 1;
+    d: number[];
+    r: number[][];
+    l: number[][];
+    e: number[];
+    t: number[][];
+    b: Array<[number, number, number[]]>;
+    w: number[];
+    s: Array<[number, number[], number[]]>;
+  }>;
+}
+
+/**
+ * The import graph of every program the process has built, without statement
+ * texts (carrick#3100). Builds the default program when none is built.
+ */
+export interface ReachGraphRequest extends BaseRequest {
+  action: 'reach_graph';
+}
+
+/**
+ * The files a set of edits can reach in a graph `reach_graph` wrote
+ * (carrick#3100). Needs no program and no `init`. Paths are relative to the
+ * scan root; a missing side of an added or deleted file is `''`.
+ */
+export interface ReachRequest extends BaseRequest {
+  action: 'reach';
+  graph: SerialGraph;
+  changes: Array<{ file: string; before: string; after: string }>;
+}
+
+/**
  * Add files to the programs that type them, in the given order
  * (carrick#2027).
  */
@@ -337,6 +489,25 @@ export interface AddProgramFilesRequest extends BaseRequest {
   action: 'add_program_files';
   /** Absolute paths, or relative to the init'd root. */
   files: string[];
+}
+
+/** How a diff changed a file, as `git diff --name-status` letters name it. */
+export type ChangeKind = 'modified' | 'added' | 'deleted' | 'renamed';
+
+/** One file a diff changed. */
+export interface ChangedFile {
+  /** Absolute, or relative to the init'd root. A rename names its new path. */
+  path: string;
+  change: ChangeKind;
+}
+
+/**
+ * Set the text of a diff's changed files, already on disk, in the programs
+ * this process has built (changed-files.ts).
+ */
+export interface ApplyChangedFilesRequest extends BaseRequest {
+  action: 'apply_changed_files';
+  files: ChangedFile[];
 }
 
 /**
@@ -348,6 +519,12 @@ export interface PositionRowsRequest extends BaseRequest {
   action: 'position_rows';
   /** Absolute paths of the service's source files, in the order written. */
   files: string[];
+  /**
+   * Absolute paths the programs are built from, a superset of `files`. When
+   * set, rows are written only for `files`; when absent the programs are
+   * built from `files` alone.
+   */
+  program_files?: string[];
   /** The scanned repo's root: every path in the file is relative to it. */
   scan_root: string;
   /** Where the rows file goes. Written beside it under a temporary name, then renamed. */
@@ -415,8 +592,39 @@ export interface ResolveDefinitionsRequest extends BaseRequest {
   action: 'resolve_definitions';
   /** Absolute path to the capture stub dir (package.json + types/ tree). */
   stub_dir: string;
-  /** Surface type alias names to resolve */
-  aliases: string[];
+  /** Surface type aliases to resolve, each with the payload it types. */
+  aliases: DefinitionAlias[];
+  /** The service's SDL output types (carrick#4403), when it serves a schema. */
+  graphql_types?: import('./capture/api.js').GraphqlTypes;
+}
+
+/**
+ * One surface alias to resolve, and the payload it types: which protocol,
+ * which kind of payload, and which side of the operation the entry is on.
+ * The resolver prints the alias's structural form in JSON wire form exactly
+ * where the judge compares that form (`wireFormFor`, carrick-cloud#3503,
+ * carrick#4275): the sending side of an `http` payload and a GraphQL producer
+ * response. A derived alias
+ * (an unwidened reading, a response-mode case) carries its base entry's facts.
+ */
+export interface DefinitionAlias {
+  alias: string;
+  protocol: import('./capture/api.js').ProbeProtocol;
+  type_kind: 'request' | 'response';
+  side: 'producer' | 'consumer';
+  /**
+   * The entry is a procedure of an RPC router (tRPC and similar). Its wire
+   * form is its router's transformer's, which may keep a `Date` a `Date`
+   * (carrick#4275), so it prints as declared until that is a known fact.
+   */
+  procedure: boolean;
+  /**
+   * The root field a GraphQL producer response answers (carrick#4403), from
+   * its manifest entry. With the request's `graphql_types`, the stored text
+   * prints each built-in scalar leaf in the type that scalar sends
+   * (`wireFormFor`).
+   */
+  graphql_root?: import('./capture/api.js').GraphqlRoot;
 }
 
 /**
@@ -424,7 +632,7 @@ export interface ResolveDefinitionsRequest extends BaseRequest {
  * The locator is the one the consumer's `call_result` inference used: a span,
  * or expression text near a line.
  */
-export interface RetypeItem {
+export interface RetypeLocatorItem {
   /** Caller key, echoed on the outcome. */
   item_id: string;
   /** Absolute path, or relative to the init'd root. */
@@ -434,6 +642,9 @@ export interface RetypeItem {
   span_end?: number;
   expression_text?: string;
   expression_line?: number;
+}
+
+export interface RetypeItem extends RetypeLocatorItem {
   /** The producer's response type as TypeScript text, fully inlined. */
   producer_type: string;
   /**
@@ -444,6 +655,46 @@ export interface RetypeItem {
   producer_unwidened_type?: string;
   /** Judge the form JSON puts on the wire (an `http` response). */
   wire: boolean;
+  /**
+   * The key path of the procedure the call names (`orders.list`): the call's
+   * own type is the router's, so the retype judges the consumer's code
+   * against it (carrick#937).
+   */
+  procedure_path?: string;
+}
+
+/**
+ * Ask, without a producer type, which consumer calls the retype abstains for
+ * before any rewrite (carrick#3132). Needs `init`: it reads the consumer's
+ * real program, as `retype_check` does.
+ */
+export interface RetypePrescreenRequest extends BaseRequest {
+  action: 'retype_prescreen';
+  items: RetypeLocatorItem[];
+}
+
+/**
+ * One call's prescreen: `reason` when the retype abstains before any rewrite.
+ * `fresh_type_reason` (carrick#3158) is the retype's "does not reach" reason
+ * for any stated type that is a new object type: the type argument it fills
+ * appears in the result only as a conditional's selector. The caller applies
+ * it only when the producer's type is such a type; it is never set beside
+ * `reason`.
+ * `undefined_free_reason` (carrick#3165) is the same sentence for a call whose
+ * result is deferred: it holds for any stated type with no top-level
+ * `undefined`, and quotes the call's own result. Never set beside either.
+ */
+export interface RetypePrescreen {
+  item_id: string;
+  reason?: string;
+  fresh_type_reason?: string;
+  undefined_free_reason?: string;
+}
+
+export interface RetypePrescreenResponse extends BaseResponse {
+  /** One per item, in request order. */
+  prescreens?: RetypePrescreen[];
+  errors?: string[];
 }
 
 /**
@@ -497,19 +748,85 @@ export interface VerifyClientSemanticsRequest extends BaseRequest {
  * Where one part of a library call sits: argument `arg` (0-based), or, with
  * `key`, the property `key` of the object passed there (carrick#1616).
  */
-export interface ClaimSlot {
+export interface SlotPosition {
   arg: number;
   key?: string;
 }
+
+/** A slot of a call (carrick#1616), with the reads amendment 7 adds. */
+export interface ClaimSlot extends SlotPosition {
+  /** A member path walked from the value there; `[]` steps into an array element (amendment 7 of carrick#2434). */
+  at?: string[];
+  /** A rest slot: every element is read (amendment 7). */
+  each?: boolean;
+  /**
+   * On a scope's `mounts` only (K1a): the slot takes a handler (a
+   * middleware), judged by the handler rule rather than the instance rule.
+   * `false` is no flag.
+   */
+  handle?: boolean;
+  /**
+   * On a `handler` slot only (QW-1): the slot takes the function that runs,
+   * or the path of a file that exports it (a string or the platform `URL`).
+   * The file parts are dropped and the rest is judged by the handler rule.
+   * `false` is no flag.
+   */
+  or_file?: boolean;
+}
+
+/** A slot that holds a name: also read as a GraphQL document, or as the name of a function or class (amendment 7). */
+export interface NameSlot extends ClaimSlot {
+  document?: 'graphql';
+  ref?: 'function' | 'class';
+}
+
+/** How a service writes an op (amendment 7); absent is `call`. */
+export type ClaimForm = 'call' | 'new' | 'set' | 'override' | 'decorate';
+
+/** The protocol an op speaks (amendment 7); absent is the role's own. */
+export type ClaimProtocol = 'http' | 'graphql' | 'rpc' | 'socket' | 'message';
+
+/** Two or three slots joined into one name (amendment 7). */
+export interface NameParts {
+  parts: ClaimSlot[];
+  join?: string;
+}
+
+/** A name the library fixes (amendment 7). */
+export interface NameLiteral {
+  literal: string;
+}
+
+/** A `first` entry (amendment 8): a plain slot, or the decorated method's name. */
+export type NameEntry = { arg: number; key?: string } | { bound: 'decorated' };
+
+/**
+ * The first entry the call fills names the op, read in order (amendment 8):
+ * two to four entries, `{ bound: 'decorated' }` only last, on a decorate
+ * receive.
+ */
+export interface NameFirst {
+  first: NameEntry[];
+}
+
+/** Where an op's name comes from. */
+export type OpNameSource = BoundName | NameParts | NameLiteral | NameFirst | NameSlot;
 
 /**
  * A name the call does not carry: the one the maker's `name` slot bound to
  * the instance (`maker`), the one the scope member bound (`scope`), or the
  * key path the op's value sits under in a `collects` object (`key`, #2474
- * R6a).
+ * R6a), or the name of the class member a decorator is applied to
+ * (`decorated`, amendment 8).
  */
 export interface BoundName {
-  bound: 'maker' | 'scope' | 'key';
+  bound: 'maker' | 'scope' | 'key' | 'path' | 'export' | 'subscribed' | 'decorated';
+  /** `path`: the property names walked on the receiver are joined by this (amendment 7). */
+  join?: string;
+  /** `subscribed`: the handler parameter that is handed the name. */
+  param?: number;
+  /** `subscribed`: the member path to the name inside that parameter. */
+  at?: string[];
 }
 
 /**
@@ -518,7 +835,7 @@ export interface BoundName {
  * whose property values are procedures or nested collections, each named by
  * its key; nested keys join with `join`.
  */
-export interface Collects extends ClaimSlot {
+export interface Collects extends SlotPosition {
   join: string;
 }
 
@@ -528,7 +845,7 @@ export interface Collects extends ClaimSlot {
  * made the receiver (a mutation object whose `mutate` runs the function its
  * maker was given).
  */
-export interface RunsSlot extends ClaimSlot {
+export interface RunsSlot extends SlotPosition {
   bound?: 'maker';
 }
 
@@ -542,6 +859,8 @@ export interface Yields {
   param: number;
   export: string;
   side: string;
+  /** The package that declares `export`, when it is not the claim's own (amendment 7). */
+  package?: string;
 }
 
 /**
@@ -567,6 +886,7 @@ export type LibraryRole =
   | 'in_process_bus'
   | 'socket'
   | 'server_framework'
+  | 'invoke_client'
   | 'none';
 
 /** What an `op` claim does on the wire. */
@@ -605,12 +925,22 @@ export type LibraryClaim =
       kind: 'make';
       form: 'call' | 'new';
       member: string | null;
+      /**
+       * Amendment 12: one maker receiver id the export lists (`instance:new`).
+       * The member is read on that receiver's type, as an op's `of` is, and its
+       * declared return is the made object. Needs `form: 'call'`, a `member`
+       * and a `name` at an argument; `base`, `prefix`, `handler`, `runs`,
+       * `protocol` and `result` beside it are `claim_invalid`.
+       */
+      of?: string;
       /** An HTTP base URL, or a broker's address. */
       base?: ClaimSlot;
       /** A prefix every name the instance sends gets. */
       prefix?: ClaimSlot;
+      /** Amendment 11: `graphql` says the maker serves GraphQL operations over HTTP (`runs` required, `server_framework` only). */
+      protocol?: ClaimProtocol;
       /** A definition's id or a queue's name: bound to every op that names `{ bound: 'maker' }`. */
-      name?: ClaimSlot;
+      name?: NameSlot;
       handler?: ClaimSlot;
       /** The function or client the maker runs (label v2). */
       runs?: ClaimSlot;
@@ -624,8 +954,13 @@ export type LibraryClaim =
       /** A member that returns a receiver bound to a name (a channel, room or queue). */
       kind: 'scope';
       member: string;
-      /** Exactly one of `name` and `collects` (#2474 R6a). */
-      name?: ClaimSlot;
+      /** Amendment 7: absent is `call`; `decorate` is a class decorator whose name prefixes its methods' ops. */
+      form?: 'call' | 'decorate';
+      /**
+       * Exactly one of `name`, `collects`, `merges` and `passes`, or none when
+       * the scope binds (`mounts`, or `runs` with `yields`) (#2474 R6a, K1a).
+       */
+      name?: NameSlot;
       path?: string[];
       on?: ClaimOn;
       of?: string;
@@ -643,6 +978,19 @@ export type LibraryClaim =
       mounts?: ClaimSlot;
       /** Procedure routers (#2474 R6a): the member collects procedures by key and returns the collection. */
       collects?: Collects;
+      /**
+       * Merged collections (amendment 9 on carrick#2434): the member takes
+       * the collections a verified `collects` member returns at `arg` and at
+       * every argument after it (`each: true`), and returns one collection
+       * serving all their procedures at the same level.
+       */
+      merges?: ClaimSlot;
+      /**
+       * A pass-through (K1a): the call's value is the receiver itself, served
+       * at the receiver's own address. Alone: no other field beside it. Its
+       * return opens no `>scope:` receiver. `false` is no flag.
+       */
+      passes?: boolean;
     }
   | {
       kind: 'op';
@@ -654,7 +1002,15 @@ export type LibraryClaim =
       on?: ClaimOn;
       /** The one receiver the op acts on, by its receiver id. */
       of?: string;
-      name?: ClaimSlot | BoundName;
+      name?: OpNameSource;
+      /** Amendment 7: how the service writes the op; absent is `call`. */
+      form?: ClaimForm;
+      /** Amendment 7: the protocol the op speaks; absent is the role's own. */
+      protocol?: ClaimProtocol;
+      /** Amendment 7: the op applies only where this slot holds this literal. */
+      when?: SlotPosition & { literal: string };
+      /** Amendment 7: the response a route's receive op sends; `{}` is a response of no stated shape. */
+      returns?: { result?: ResultShape };
       payload?: ClaimSlot;
       handler?: ClaimSlot;
       ack?: ClaimSlot;
@@ -743,6 +1099,13 @@ export interface VerifyLibraryClaimsRequest extends BaseRequest {
   checks: LibraryCheck[];
   /** Checks not reached in time come back `unchecked` with reason `budget`; null or absent is the default. */
   budget_ms?: number | null;
+  /**
+   * Another service's tsconfig (absolute, or relative to the process's repo
+   * root): the checks are judged in a program built from its compiler options
+   * with only the probe file, released after the request. Absent: judged in
+   * this process's own program (carrick#4472).
+   */
+  tsconfig_path?: string;
 }
 
 /**
@@ -761,8 +1124,12 @@ export interface ListLibrarySurfaceRequest extends BaseRequest {
   exports?: Record<string, string[]>;
   /** List each member's handler-parameter members (`handlers`, carrick#2674 S3); default false (carrick#2966). */
   handlers?: boolean;
+  /** List `types[]` widened, with `settable` (carrick#3050); default false. */
+  types?: boolean;
   /** The most handler-parameter members the whole listing lists; default 500000 (carrick#3016). */
   max_handler_members?: number;
+  /** Estimated member makers of values typed by another package past which they list only `export`; default 160000 (carrick#3745). */
+  foreign_maker_budget?: number;
   /** List each signature's `result_candidates` (carrick#2817); default false (carrick#2966). */
   result_candidates?: boolean;
 }
@@ -772,19 +1139,26 @@ export interface ListLibrarySurfaceRequest extends BaseRequest {
  */
 export type SidecarRequest =
   | RetypeCheckRequest
+  | RetypePrescreenRequest
   | VerifyClientSemanticsRequest
   | VerifyLibraryClaimsRequest
   | ListLibrarySurfaceRequest
   | InitRequest
   | BundleRequest
   | CaptureV2Request
+  | WarmCaptureRequest
   | CheckV2Request
   | InferRequest
   | ResolveDefinitionsRequest
   | HealthRequest
   | ShutdownRequest
   | ListProgramFilesRequest
+  | WriteShadowRequest
+  | FindSiteRequest
+  | ReachGraphRequest
+  | ReachRequest
   | AddProgramFilesRequest
+  | ApplyChangedFilesRequest
   | PositionRowsRequest
   | ImplementationsRequest;
 
@@ -812,6 +1186,13 @@ export interface SymbolRequest {
    * its 2xx body, never as the table.
    */
   consumer_response?: boolean;
+}
+
+/** A call's place in its file: where a request's {@link InferRequestItem.through_call} is. */
+export interface ThroughCall {
+  file_path: string;
+  span_start: number;
+  span_end: number;
 }
 
 /**
@@ -843,6 +1224,52 @@ export interface InferRequestItem {
    * part that holds the response body. Read for `call_result`.
    */
   result?: ResultLabel;
+  /**
+   * carrick#1029: the route row's own path, sent on a `response_body`,
+   * `function_return` or `request_body` request when the row's line serves
+   * more than one route. A
+   * handler registered once per element of a constant list is typed for the
+   * element this path names (`loop-element.ts`).
+   */
+  route_path?: string;
+  /**
+   * carrick#4128: the call that reaches the function this request's
+   * expression sits in, where the scanner reads a caller's payload in the
+   * wrapper that builds it. A type parameter of that function is read as
+   * this call instantiates it; one it leaves open is never published.
+   */
+  through_call?: ThroughCall;
+  /**
+   * Stale-position T2: the lines of the handler this route request is for, set
+   * where the registration hands in a function literal. A node found by
+   * `expression_text` or by line is used only inside them; otherwise the
+   * request is answered `unknown`.
+   */
+  handler_lines?: { start_line: number; end_line: number };
+  /**
+   * Model-built index T3: an `expression` request at a place a model found
+   * for one operation side. The place is read by its kind, and a serving
+   * side's reply is printed in its JSON wire form, as the reply read prints
+   * it. Absent from every other request.
+   */
+  place?: PlaceRead;
+}
+
+/** How a model-found place is read (model-built index T3). */
+export interface PlaceRead {
+  /** What the quoted node is: an expression, a type annotation, a type
+   * argument, or a schema value (or its parse call). */
+  kind: 'expression' | 'annotation' | 'type_argument' | 'schema';
+  /** Which side of the operation the place types. */
+  role: 'producer' | 'consumer';
+  /** Which part of the operation the place types. */
+  part: 'request' | 'response';
+  /**
+   * carrick#5605: the line the side's own call site starts on. A consumer
+   * request place is checked against the call there: it never quotes that
+   * call, nor another call of the same text.
+   */
+  site_line?: number;
 }
 
 // ============================================================================
@@ -1031,6 +1458,20 @@ export interface PositionRowsCounts {
   load_ms: number;
   /** Time spent walking the files and writing the rows. */
   walk_ms: number;
+  /** `program_files` entries that could not be added to a program. */
+  program_files_skipped: number;
+  /** The compiler that walked, as the stamp of its rows names it (carrick#3245). */
+  walked_with: WalkedWith;
+}
+
+/** What decides a walk's answer beyond the walk's own code: `walk-compiler.json` states it before the walk, this states it after. */
+export interface WalkedWith {
+  /** `layer`: the compiler layer (src/ts7), the engine's only compiler. */
+  engine: string;
+  /** The answering compiler's major.minor: `7.1` for TypeScript 7.1.x and tsrs 7.1.x alike. */
+  lang: string;
+  /** The version of the library files the compiler read. */
+  lib: string;
 }
 
 /**
@@ -1043,11 +1484,77 @@ export interface ListProgramFilesResponse extends BaseResponse {
 }
 
 /**
+ * Response for write_shadow action: the fields of `ShadowResult`.
+ */
+export interface WriteShadowResponse extends BaseResponse, Partial<ShadowResult> {
+  errors?: string[];
+}
+
+/**
+ * Response for find_site action: the node's new bounds (offsets into
+ * `newText`, `start` excluding leading trivia), or the reason there are none.
+ * `value_not_a_node`: no node of the new text fills the slot the old span sat in. `not_wrappable`:
+ * the node is one a call cannot wrap in place (a spread, a shorthand
+ * property's name).
+ */
+export interface FindSiteResponse extends BaseResponse {
+  start?: number;
+  end?: number;
+  reason?: 'value_not_a_node' | 'not_wrappable';
+  errors?: string[];
+}
+
+/**
+ * Response for reach_graph action
+ */
+export interface ReachGraphResponse extends BaseResponse {
+  version?: 1;
+  graph?: SerialGraph;
+  errors?: string[];
+}
+
+/**
+ * Response for reach action. `reached` is `'all'` for an installed file, a
+ * file that is not source, or a `.json` file. `augmented` lists the changed
+ * files that hold a script, global declaration or module augmentation, or read
+ * a changed name of one: the caller widens each to every file of the programs
+ * that hold it.
+ */
+export interface ReachResponse extends BaseResponse {
+  reached?: string[] | 'all';
+  augmented?: string[];
+  exports_moved?: boolean;
+  errors?: string[];
+}
+
+/**
  * Response for add_program_files action
  */
 export interface AddProgramFilesResponse extends BaseResponse {
   /** How many of the given files were added. */
   added?: number;
+  errors?: string[];
+}
+
+/** A changed file a text edit cannot express, and why. */
+export interface ChangedFileRefusal {
+  path: string;
+  reason: string;
+}
+
+/**
+ * Response for apply_changed_files. `applied: false` with `refused` changed
+ * nothing: the caller answers the diff with a cold process.
+ */
+export interface ApplyChangedFilesResponse extends BaseResponse {
+  applied?: boolean;
+  refused?: ChangedFileRefusal[];
+  /** Files whose text was set in a built program. */
+  files?: number;
+  /** Built programs rebuilt. */
+  programs?: number;
+  /** The rebuild of those programs and their checkers. */
+  rebuilt_ms?: number;
   errors?: string[];
 }
 
@@ -1057,6 +1564,8 @@ export interface AddProgramFilesResponse extends BaseResponse {
 export interface ErrorResponse extends BaseResponse {
   status: 'error';
   errors: string[];
+  /** `compiler_stopped` when the compiler stopped twice on the request (`compiler-process.ts`). */
+  code?: 'compiler_stopped';
 }
 
 /** A diagnostic the retype ADDED to the consumer file, at its original line. */
@@ -1083,6 +1592,8 @@ export interface RetypeOutcome {
   outcome: 'mismatch' | 'agrees' | 'wider' | 'abstain';
   diagnostics: RetypeDiagnostic[];
   reason?: string;
+  /** Abstained because of how the run went (out of time, a judge that threw), not because of the call: the next run judges it again (carrick#3104). */
+  run_failed?: boolean;
 }
 
 export interface RetypeCheckResponse extends BaseResponse {
@@ -1109,7 +1620,7 @@ export interface SemanticsResult {
   verdict: 'verified' | 'failed' | 'unchecked';
   /** Absent exactly when verified. */
   reason?: string;
-  /** Verified op verdicts only: the declarations its member resolves to on the receiver. */
+  /** Verified op verdicts, and a verified `of`-make's (amendment 12): the declarations its member resolves to on the receiver. */
   declarations?: SemanticsDeclaration[];
   /**
    * Verified receive op verdicts only: the op verified but its `request`
@@ -1154,6 +1665,12 @@ export interface SurfaceParam {
   accepts_string: boolean;
   /** A function type with a declared signature. */
   function: boolean;
+  /**
+   * Not a function, but one once its file parts (a string, the platform
+   * `URL`) are dropped (QW-1): a `handler` claim here carries `or_file`.
+   * Present only when true.
+   */
+  function_or_file?: true;
   /** Declared keys, when it is an object type. */
   keys?: SurfaceKey[];
   /** String literals the slot spells (an overload's literal, a `keyof` map's keys). */
@@ -1178,6 +1695,12 @@ export interface SurfaceSignature {
    * signature returns nothing.
    */
   result_candidates?: SurfaceResultCandidates;
+  /**
+   * On a `construct` entry only, and only when true: the class it constructs
+   * is abstract, so `new` on it is a type error. Absent otherwise. Part of
+   * the surface hash, so a package that declares one gets a new key.
+   */
+  abstract?: true;
 }
 
 /** What a signature's return offers as its result, by rule R (`result-candidates.ts`). */
@@ -1215,6 +1738,13 @@ export interface SurfaceMember {
    * of the hash.
    */
   scope_receiver?: SurfaceReceiver;
+  /**
+   * The event names Node's runtime gives every emitter (`error`,
+   * `newListener`, `removeListener`) that no signature of this member spells,
+   * on a member of the runtime's own `EventEmitter` that takes an event name
+   * (carrick#3032). Runtime-module surfaces only, and left out of the hash.
+   */
+  runtime_events?: string[];
   signatures: SurfaceSignature[];
 }
 
@@ -1229,13 +1759,41 @@ export interface SurfaceHandler {
   params: SurfaceHandlerParam[];
 }
 
-/** One parameter of a handler, with the members its type declares (none: not listed). */
+/**
+ * One parameter of a handler whose type declares members (none: not
+ * listed), by the id of its entry in the surface's `handler_types`
+ * (carrick#2977).
+ */
 export interface SurfaceHandlerParam {
   param: number;
   name: string;
+  type_id: number;
+}
+
+/**
+ * One handler-parameter type of a surface (carrick#2977): every parameter
+ * whose printed type, members and export name are equal refers to one entry.
+ */
+export interface SurfaceHandlerType {
+  /** From 1, in first-reference order within the surface. */
+  id: number;
   /** The parameter's type as the declarations print it, truncated. */
   type: string;
   members: SurfaceHandlerMember[];
+  /** Members the cap of 500 per type dropped (carrick#2966). */
+  dropped: number;
+  /**
+   * The specifier's type-only export that is this type (the same symbol),
+   * declared in the home of the receiver that hands it, every type
+   * parameter defaulted: what a `yields` names, and what `types` lists.
+   */
+  export?: string;
+}
+
+/** A type export some `handler_types` entry names, listed as the one receiver `type` (carrick#2977). */
+export interface SurfaceTypeExport {
+  export: string;
+  receivers: SurfaceReceiver[];
 }
 
 /** A member of a handler's parameter, by path from the parameter, to two levels. */
@@ -1253,6 +1811,39 @@ export interface SurfaceReceiver {
   call?: SurfaceSignature[];
   construct?: SurfaceSignature[];
   members: SurfaceMember[];
+  /**
+   * With `types: true`, on a `types[]` receiver only: the properties a
+   * service may assign (not a method, not readonly, an open declared type),
+   * depth 1, sorted by name (carrick#3050). Absent when none.
+   */
+  settable?: SurfaceSettable[];
+  /**
+   * Own non-callable properties of an instance receiver whose type has callable
+   * members, each with those members (carrick#3696). Reached only as an op's
+   * `path: [name]` on this receiver, never as `of`. Not `settable` (what a `set`
+   * op may assign on a type receiver). One level, sorted by name, absent when
+   * none, and outside the hash.
+   */
+  properties?: SurfaceProperty[];
+}
+
+/** A property of an instance receiver that `properties` lists (carrick#3696). */
+export interface SurfaceProperty {
+  name: string;
+  /** As a member's `own`; only `true` is listed. */
+  own: boolean;
+  /** The property's type as the declarations print it, truncated. */
+  type: string;
+  /** Outlined as any receiver's members are; no `scope_receiver` and no `properties` of their own. */
+  members: SurfaceMember[];
+}
+
+/** A property of a type receiver that `settable` answers `ok` for. */
+export interface SurfaceSettable {
+  name: string;
+  type: string;
+  /** As a member's `own`: the receiver's home declares it. */
+  own: boolean;
 }
 
 export interface SurfaceExport {
@@ -1269,13 +1860,41 @@ export interface LibrarySurface {
   reason?: string;
   /** Entries dropped by `max_entries`. */
   truncated: number;
-  /**
-   * With `handlers: true`, the handler-parameter members dropped by the cap of
-   * 500 per parameter (carrick#2966) and the parameters the listing's budget
-   * left out (`max_handler_members`, carrick#3016), summed over every parameter.
-   */
-  handlers_truncated?: number;
   exports: SurfaceExport[];
+  /** With `handlers: true`: the handler-parameter types its handlers' parameters refer to (carrick#2977). */
+  handler_types?: SurfaceHandlerType[];
+  /** With `handlers: true`: each type export a `handler_types` entry names, as receiver `type` (carrick#2977). */
+  types?: SurfaceTypeExport[];
+  /**
+   * With `handlers: true`: the handler parameters the listing's budget of
+   * handler members (`max_handler_members`, carrick#3016) left out, because
+   * their type's new entry would pass it.
+   */
+  handler_params_left_out?: number;
+  /**
+   * With `types: true`: entries of `types` the listing's budget left out
+   * (carrick#3050). `truncated` does not count them.
+   */
+  types_left_out?: number;
+  /**
+   * Entries (properties, their members and signatures) the budget of the
+   * receivers' `properties` left out (carrick#3696); absent when none.
+   * `truncated` does not count them, and it is outside `surface_sha256`.
+   */
+  properties_left_out?: number;
+  /**
+   * Member makers (`instance:<member>`, `instance:new:<member>`) left out on
+   * values typed by another package, because the request's estimate passed
+   * `foreign_maker_budget` (carrick#3745); absent when none. `truncated` does
+   * not count them, and it is outside `surface_sha256`.
+   */
+  makers_left_out?: number;
+  /**
+   * With `types: true`: per export, per receiver the surface lists, the
+   * `types` receiver ids its built type and base types are declared by
+   * (carrick#3051). Outside `surface_sha256`.
+   */
+  receiver_types?: Record<string, Record<string, string[]>>;
 }
 
 export interface ListLibrarySurfaceResponse extends BaseResponse {
@@ -1296,19 +1915,26 @@ export interface ListLibrarySurfaceResponse extends BaseResponse {
  */
 export type SidecarResponse =
   | RetypeCheckResponse
+  | RetypePrescreenResponse
   | VerifyClientSemanticsResponse
   | VerifyLibraryClaimsResponse
   | ListLibrarySurfaceResponse
   | InitResponse
   | BundleResponse
   | CaptureV2Response
+  | WarmCaptureResponse
   | CheckV2Response
   | InferResponse
   | ResolveDefinitionsResponse
   | HealthResponse
   | ShutdownResponse
   | ListProgramFilesResponse
+  | WriteShadowResponse
+  | FindSiteResponse
+  | ReachGraphResponse
+  | ReachResponse
   | AddProgramFilesResponse
+  | ApplyChangedFilesResponse
   | PositionRowsResponse
   | ImplementationsResponse
   | ErrorResponse;
@@ -1316,6 +1942,21 @@ export type SidecarResponse =
 /**
  * An entry in the type manifest
  */
+/**
+ * carrick#2148: where a named type is declared: its name, the declaring file
+ * (absolute) and the 1-based line of the declaration's name.
+ */
+export interface TypeHome {
+  symbol: string;
+  file_path: string;
+  line: number;
+  /**
+   * carrick#2148 H3: `schema` where the home is the `const` of a schema value
+   * the contract was read off, not a type declaration. Absent for a type.
+   */
+  kind?: 'schema';
+}
+
 export interface ManifestEntry {
   /** The alias or original name of the type */
   alias: string;
@@ -1327,6 +1968,8 @@ export interface ManifestEntry {
   type_string: string;
   /** Whether this was an explicit annotation or inferred */
   is_explicit: boolean;
+  /** carrick#2148: where the bundled declaration is, past any barrel. */
+  home?: TypeHome;
 }
 
 /**
@@ -1341,6 +1984,18 @@ export interface InferredType {
   is_explicit: boolean;
   /** Source location information */
   source_location: SourceLocation;
+  /**
+   * carrick#4244: the nodes the published `type_string` was built from, in
+   * source order of the reader that built it: each success send or returned
+   * expression a response joined, the annotation or schema a declared
+   * contract came from, or the one body read a request was taken from.
+   * `source_location` still names the one node the answer is located at (on
+   * a producer, usually the handler). Absent on an answer whose text is bare
+   * `any` or `unknown` and on a decided abstain: there is no value to place.
+   * One abstain is the exception (carrick#5133): `serialised_body_unread`
+   * names the sends it found, while its text stays `unknown`.
+   */
+  read_spans?: ReadSpan[];
   /** The kind of inference that was performed */
   infer_kind: InferKind;
   /** The unwrapped/extracted payload type (if different from type_string) */
@@ -1381,21 +2036,35 @@ export interface InferredType {
    */
   array_depth?: number;
   /**
-   * Declaration file of `primary_type_symbol` (absolute path), when the
-   * anchor symbol has a resolvable source declaration. Reported by every
-   * infer kind that reports the symbol (carrick#1819): it is where a reader
-   * finds the type an anchor names, and the scanner writes an anchor's home
-   * from it. The file is the one that declares the symbol the type resolves
-   * to, never a barrel that re-exports it.
+   * carrick#2148: where the type `type_string` was printed from is declared.
+   * Where `primary_type_symbol` is reported, the home is that symbol's (its
+   * `symbol` equals it); otherwise it is the printed type's, with array levels
+   * and a `| null`/`| undefined` around exactly one named type peeled. The
+   * file is the one that declares the type, never a barrel that re-exports
+   * it, and the line is the declaration's name. Absent for a shape nobody
+   * named, a TypeScript lib type, framework machinery, a type declared inside
+   * an ambient `declare module "<specifier>"` block (a package's type,
+   * wherever the stub sits) and a decided abstain.
    *
-   * The scanner's pub/sub two-anchor arbitration (carrick#413) also reads it,
-   * for a borrowed-anchor request only, to re-aim a demoted explicit
-   * `SymbolRequest` at the tsc-witnessed payload type: the bundler requires
-   * the symbol to be declared in, or re-exported by, the request's
-   * `source_file`, and the inference is the only party that knows where that
-   * is.
+   * The scanner's pub/sub two-anchor arbitration (carrick#413) reads its file
+   * to re-aim a demoted explicit `SymbolRequest` at the tsc-witnessed payload
+   * type.
    */
-  primary_type_symbol_source?: string;
+  type_home?: TypeHome;
+  /**
+   * Blueprint row N8: the type `type_string` prints is framework machinery,
+   * decided by where it is declared (a library or installed package with the
+   * transport's members, or a package the store labels a server framework),
+   * never by its name. The scanner reads such a text as `unknown`. Absent
+   * otherwise.
+   */
+  machinery?: true;
+  /**
+   * Blueprint row N8: the type `primary_type_symbol` names is framework
+   * machinery, by the same test. Machinery never anchors a row. Absent
+   * otherwise.
+   */
+  anchor_machinery?: true;
   /**
    * Why this inference carries `any`/`unknown` (carrick#376), recorded at the
    * decision point that produced it rather than reconstructed downstream.
@@ -1410,6 +2079,14 @@ export interface InferredType {
    * Sorted by `path`; absent (not empty) when the type carries no top type.
    */
   any_provenance?: TypeProvenance[];
+  /**
+   * carrick#4196: the member of the call's value this answer read as the
+   * response body, set only where the call's function hands back an object
+   * holding the transport response beside the body it read (carrick#4185).
+   * The scanner keeps an answer at a caller row the request summaries own
+   * only when it carries this; every other answer is absent of it.
+   */
+  body_member?: string;
   /**
    * carrick#1516, response inferences only: the same inference re-read with
    * every literal on the handler's path kept at its literal type
@@ -1438,9 +2115,11 @@ export interface InferredType {
    */
   stated_body?: StatedBody;
   /**
-   * carrick#2111, a producer's response read only: how the type the model
-   * named for this row relates to the type read here. Absent where the model
-   * named none, or nothing could be compared.
+   * carrick#2111, a producer's response read: how the type the model named
+   * for this row relates to the type read here. Absent where the model named
+   * none, or nothing could be compared. Blueprint row N27 (i), a consumer's
+   * `call_result`: only ever `different`, where the call's result is untyped
+   * and the symbol is the type of an argument the call sends.
    */
   model_symbol_relation?: ModelSymbolRelation;
   /**
@@ -1460,6 +2139,12 @@ export interface InferredType {
    * Absent when the body is not a raw-text read.
    */
   raw_text_read?: true;
+  /**
+   * carrick#5738, a model place read of a consumer's response: the quoted
+   * node is a member of the value the side's call returned (`r.data as T`,
+   * `r.data`), never the call. Absent for every other read.
+   */
+  place_member_read?: true;
   /**
    * carrick#2814, a route's request body or a subscriber's payload: the
    * handler is in reach and works when nothing is sent, because it defaults
@@ -1494,8 +2179,8 @@ export interface StatedBody {
    * is not a named type (an object literal type, a union of several types).
    */
   root?: string;
-  /** Declaration file (absolute path) of `root`, when it resolves to one. */
-  root_source?: string;
+  /** Where `root` is declared (carrick#2148), by `InferredType.type_home`'s rule. */
+  root_home?: TypeHome;
   /** Array levels peeled on the way to `root`. Omitted when 0. */
   array_depth?: number;
   /**
@@ -1503,6 +2188,18 @@ export interface StatedBody {
    * `root` alone does not name the body such a statement states.
    */
   root_type_arguments?: number;
+  /**
+   * Blueprint row N8: `root` is framework machinery, decided by where it is
+   * declared, as `InferredType.machinery`. Absent otherwise.
+   */
+  machinery?: true;
+  /**
+   * Blueprint row N30: how `root`'s declared type, the type bundling `root`
+   * alone publishes, relates to the stated type (`readonly User[]` against
+   * `User`: `list`, depth 1). The compiler decides; the scanner re-aims at
+   * `root` only on `same` or `list`. Absent where nothing could be compared.
+   */
+  root_relation?: ModelSymbolRelation;
 }
 
 /**
@@ -1517,10 +2214,25 @@ export type TypeProvenance = import('./capture/api.js').TypeProvenance;
 /** carrick#1836: declared in the capture bundle, which reads it on a literal anchor. */
 export type PrintedName = import('./capture/api.js').PrintedName;
 export type TypeProvenanceReason = import('./capture/api.js').TypeProvenanceReason;
+/** carrick#4275: declared in the capture bundle, where `wireFormFor` answers it. */
+export type WireFormat = import('./capture/api.js').WireFormat;
 
 /**
  * Source location information for a type
  */
+/**
+ * One node an answer read (carrick#4244), in the compiler's positions:
+ * `start`/`end` are `node.getStart()`/`getEnd()`, UTF-16 code units from the
+ * start of the file, end exclusive. `file_path` is absolute, as
+ * `source_location.file_path` is: an imported handler's values sit in
+ * another file than the ask.
+ */
+export interface ReadSpan {
+  file_path: string;
+  start: number;
+  end: number;
+}
+
 export interface SourceLocation {
   /** File path relative to repo root */
   file_path: string;
@@ -1544,7 +2256,16 @@ export interface SymbolFailure {
   source_file: string;
   /** Reason for the failure */
   reason: string;
+  /** What kind of failure, where the bundler states one (read by the scanner) */
+  kind?: SymbolFailureKind;
 }
+
+/**
+ * `not_a_type`: the symbol is declared as a value (a variable or a function),
+ * not as a type, so it never defines the alias it was asked for (blueprint
+ * row N10c).
+ */
+export type SymbolFailureKind = 'not_a_type';
 
 // ============================================================================
 // Bundle Result (internal)

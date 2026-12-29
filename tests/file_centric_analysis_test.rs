@@ -3,6 +3,9 @@
 //! These tests verify that the FileAnalyzerAgent and FileOrchestrator
 //! correctly process files and build the MountGraph.
 
+#[path = "support/fact_files.rs"]
+mod fact_files;
+
 use carrick::agent_service::AgentService;
 use carrick::agents::file_analyzer_agent::{
     DataCallResult, EndpointResult, FileAnalysisResult, FileAnalyzerAgent, MountResult,
@@ -164,6 +167,9 @@ fn test_file_analysis_result_structures() {
         library_semantics: Vec::new(),
         at_caller: false,
         call_body: None,
+        static_asset: None,
+        request_line: None,
+        holds_transport: false,
     };
     assert_eq!(data_call.target, "https://api.example.com/users");
     assert_eq!(data_call.method, Some("POST".to_string()));
@@ -265,6 +271,9 @@ fn test_file_analysis_result_serialization() {
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         }],
         dispatch_tables: Vec::new(),
     };
@@ -320,6 +329,7 @@ fn test_processing_stats_tracking() {
         fact_layer_files: 0,
         fallback_selection: Default::default(),
         deterministic_rows_emitted: Default::default(),
+        imported_members_refused: 0,
         summary_rows_withdrawn: 0,
         summary_dispatch_settled: 0,
         dispatch_guesses_cleared: 0,
@@ -328,17 +338,23 @@ fn test_processing_stats_tracking() {
         model_routes_kept_without_a_site: 0,
         model_contradictions_discarded: 0,
         model_methods_supplied: 0,
+        model_methods_from_reached_requests: 0,
         model_endpoints_discarded_in_claimed_modules: 0,
         model_endpoints_dropped_unanchored: 0,
         model_endpoints_dropped_unanchored_sites: Vec::new(),
         model_only_rows: 0,
-        unemitted_literal_candidates: 0,
-        unemitted_literal_sites: Vec::new(),
+        model_rows_stated_at_callers: 0,
+        request_lines_carried_to_callers: 0,
+        base_path_rows_stated_at_callers: 0,
         candidates_awaiting_model: 0,
         total_mounts: 3,
         total_endpoints: 10,
         pubsub_anchor_backfills: 0,
         mount_prefixes_unread: 0,
+        uri_version_unread: 0,
+        uri_version_prefix_unread: 0,
+        uri_version_prefix_unread_lead: 0,
+        uri_versioning_conflicts: 0,
         mount_prefixes_corroborated: 0,
         pubsub_phantom_topic_drops: 0,
         graphql_document_site_drops: Default::default(),
@@ -630,6 +646,9 @@ fn test_data_call_extraction() {
                 library_semantics: Vec::new(),
                 at_caller: false,
                 call_body: None,
+                static_asset: None,
+                request_line: None,
+                holds_transport: false,
             },
             DataCallResult {
                 call_kind: None,
@@ -657,6 +676,9 @@ fn test_data_call_extraction() {
                 library_semantics: Vec::new(),
                 at_caller: false,
                 call_body: None,
+                static_asset: None,
+                request_line: None,
+                holds_transport: false,
             },
             DataCallResult {
                 call_kind: None,
@@ -684,6 +706,9 @@ fn test_data_call_extraction() {
                 library_semantics: Vec::new(),
                 at_caller: false,
                 call_body: None,
+                static_asset: None,
+                request_line: None,
+                holds_transport: false,
             },
         ],
         dispatch_tables: Vec::new(),
@@ -942,12 +967,11 @@ async fn test_file_orchestrator_with_mock_agent() {
     // SAFETY: This test runs in isolation, environment variable modification is safe
     unsafe { std::env::set_var("CARRICK_MOCK_ALL", "1") };
 
-    let agent_service = AgentService::new();
-    let orchestrator = FileOrchestrator::new(agent_service);
     let guidance = create_express_guidance();
     let detection = create_express_detection();
 
-    // Create a temp file with some express-like code
+    // Create a temp file with some express-like code, express installed from
+    // its stand-in and answered by the store (carrick#3711 R2).
     let temp_dir = tempfile::tempdir().unwrap();
     let test_file = temp_dir.path().join("test.ts");
     std::fs::write(
@@ -960,6 +984,10 @@ app.post('/users', (req, res) => res.json({ created: true }));
 "#,
     )
     .unwrap();
+    fact_files::install_real(temp_dir.path(), &["express"], &["express"]);
+    let facts = fact_files::walked(temp_dir.path()).await;
+    let orchestrator =
+        FileOrchestrator::new(AgentService::new()).with_fact_files(fact_files::source(&facts));
 
     let files = vec![test_file];
     let result = orchestrator
@@ -970,6 +998,7 @@ app.post('/users', (req, res) => res.json({ created: true }));
             &detection,
             temp_dir.path(),
             temp_dir.path(),
+            &carrick::workspace_resolver::WorkspaceIndex::build_with_aliases(temp_dir.path(), None),
             &[],
             &Default::default(),
             &Default::default(),
@@ -1014,6 +1043,7 @@ async fn test_file_orchestrator_handles_empty_files() {
             &detection,
             temp_dir.path(),
             temp_dir.path(),
+            &carrick::workspace_resolver::WorkspaceIndex::build_with_aliases(temp_dir.path(), None),
             &[],
             &Default::default(),
             &Default::default(),
@@ -1057,6 +1087,10 @@ async fn test_file_orchestrator_handles_missing_files() {
             &detection,
             empty_root.path(),
             empty_root.path(),
+            &carrick::workspace_resolver::WorkspaceIndex::build_with_aliases(
+                empty_root.path(),
+                None,
+            ),
             &[],
             &Default::default(),
             &Default::default(),

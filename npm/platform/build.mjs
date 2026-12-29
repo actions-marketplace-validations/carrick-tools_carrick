@@ -16,6 +16,8 @@
 //     --platform linux --arch x64 --version 0.3.48 \
 //     --binary target/x86_64-unknown-linux-gnu/release/carrick \
 //     --out dist/platform
+//
+// A customer platform package holds the scanner alone.
 
 import fs from "node:fs";
 import path from "node:path";

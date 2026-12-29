@@ -24,9 +24,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The scans here build and test the index, so they pass the gate in
+  # src/internal_scan.rs (carrick#5321).
+  CARRICK_INTERNAL_SCAN: "1"
 
 jobs:
-  # The Rust tests run as 17 shards on 17 runners. Each shard compiles only the
+  # The Rust tests run as 22 shards on 22 runners. Each shard compiles only the
   # library and the test binaries it runs (about 40 s), so the slowest shard,
   # not the sum, is what a PR waits on. Before the split four shards of
   # 260-400 s each compiled every target they ran in one `cargo test` call.
@@ -35,10 +38,16 @@ jobs:
   # test-seconds each (about 70 s at four tests at once); scan shards hold
   # about 66 s each. Two things cut a binary across shards, both with nextest
   # `--partition slice:k/m` (even; `count:` is deprecated upstream): the
-  # library's unit tests (lib-1, lib-2) and `local_mode_test` (n2, n3) and `call_through_rows_test` (n6, n4, n5). A
+  # library's unit tests (lib-1, lib-2) and `local_mode_test` (n3, n2, n1, n9: four slices, carrick#4565) and `call_through_rows_test` (n6, n4, n5) and
+  # `pr_on_main_test` (pr-1, pr-2, lib-2 as `partitioned_b`: each of its 100+ tests is a full scan with
+  # the type sidecar, about 94% of the old n9's time). A
   # `partitioned:` target runs in its own nextest call, because `--partition`
   # slices every test of a call, not one binary of it. `local_mode_test` runs
   # first in its shard; two of its tests claim every slot (.config/nextest.toml).
+  # `answers_ahead_test` (scan-2) and `parallel_services_test` (lib-2) left n3,
+  # which they made the slowest shard (carrick#4565). carrick#4565 round 2
+  # (shed): the slowest shards gave whole binaries to the lightest ones;
+  # `previous_release_reads_blob_test` runs on scan-3 with its release fetch.
   # `scan-*` shards stay on `cargo test`. `steps` keeps one `cargo test` per
   # binary, in map order, then carrick-match last: the timing tests (readiness,
   # operation timeout, fresh process) and the signal and panic-hook tests need
@@ -71,76 +80,92 @@ jobs:
             runner: nextest
             partitioned: --lib
             partition: slice:2/2
+            partitioned_b: --test pr_on_main_test
+            partition_b: slice:3/3
+            targets: >-
+              --test parallel_services_test
           - shard: n1
             runner: nextest
+            partitioned: --test local_mode_test
+            partition: slice:3/4
             targets: >-
-              --test client_semantics_test --test url_bases_through_bindings_test --test nonhttp_source_labels_test --test literal_base_url_test --test object_export_surface_test --test file_centric_analysis_test --test output_contract_test
+              --test client_semantics_test --test url_bases_through_bindings_test --test nonhttp_source_labels_test --test literal_base_url_test --test object_export_surface_test --test file_centric_analysis_test --test output_contract_test --test feature_probes_test
           - shard: n2
             runner: nextest
             partitioned: --test local_mode_test
-            partition: slice:2/2
+            partition: slice:2/4
             targets: >-
-              --test socket_namespace_test --test new_url_target_test --test scan_durability_test --test node_module_extensions_test --test analysis_failure_keeps_deterministic_rows_test --test scan_timing_lines_test --test final_loss_scan_test
+              --test new_url_target_test --test unanswered_on_row_line_test --test scan_durability_test --test node_module_extensions_test --test analysis_failure_keeps_deterministic_rows_test --test scan_timing_lines_test --test final_loss_scan_test --test engine_stamp_test --test missing_compiler_test
           - shard: n3
             runner: nextest
             partitioned: --test local_mode_test
-            partition: slice:1/2
+            partition: slice:1/4
             targets: >-
-              --test sidecar_parent_gone_test --test library_claims_sidecar_test --test log_value_guard_test --test file_based_routing_test --test url_alias_matching_test --test parallel_services_test
+              --test sidecar_parent_gone_test --test infer_stopped_test --test library_claims_sidecar_test --test log_value_guard_test --test file_based_routing_test --test call_key_base_test --test url_alias_matching_test
           - shard: n4
             runner: nextest
             partitioned: --test call_through_rows_test
             partition: slice:2/3
             targets: >-
-              --test shadowed_binding_test --test library_store_test --test site_questions_test --test site_row_span_test --test fact_files_test --test row_call_edges_test --test site_caller_fold_test --test runtime_globals_test --test injected_callee_test --test traced_request_helper_test --test class_client_modules_test --test graphql_declared_result_types_test --test nested_service_walk_test --test graphql_code_first_resolvers_test --test wrapper_chain_const_url_test --test service_derivation_test --test llm_mock_pipeline_test --test extraction_config_test
+              --test shadowed_binding_test --test library_store_test --test site_questions_test --test site_row_span_test --test fact_files_test --test helper_argument_not_body_test --test row_call_edges_test --test bare_call_cast_edges_test --test row_call_receivers_test --test unfollowed_calls_test --test row_call_implementations_test --test discovered_edges_test --test value_callee_proof_test --test site_caller_fold_test --test old_path_gives_way_test --test base_path_gives_way_test --test base_path_request_line_test --test two_request_callers_test --test runtime_globals_test --test injected_callee_test --test traced_request_helper_test --test class_client_modules_test --test npm_alias_install_test --test graphql_declared_result_types_test --test graphql_schema_result_types_test --test nested_service_walk_test --test graphql_code_first_resolvers_test --test wrapper_chain_const_url_test --test service_derivation_test --test llm_mock_pipeline_test --test extraction_config_test --test one_row_per_operation_test --test matched_record_contract_test --test matched_pass_test --test model_rows_wire_test --test self_named_return_test --test tsq_test
           - shard: n5
             runner: nextest
             partitioned: --test call_through_rows_test
             partition: slice:3/3
             targets: >-
-              --test request_summary_test --test spread_parameter_body_test --test object_key_url_wrapper_test --test composed_strings_test --test incremental_raw_cache_test --test socket_class_field_test --test alias_shaped_type_imports_test --test const_asserted_table_types_test --test span_locator_units_test --test ask_in_parts_test --test dispatch_resume_test --test socket_extraction_test --test class_client_construction_test
+              --test spread_parameter_body_test --test object_key_url_wrapper_test --test url_local_base_test --test composed_strings_test --test incremental_raw_cache_test --test alias_shaped_type_imports_test --test const_asserted_table_types_test --test span_locator_units_test --test class_client_construction_test --test wrapper_caller_stops_test --test wrapper_url_through_helper_test --test new_url_through_wrapper_test --test model_row_runtime_base_test --test url_to_string_choices_test --test url_text_appends_test --test wrapper_sibling_callers_test --test site_places_test --test producer_value_spans_test
           - shard: n6
             runner: nextest
             partitioned: --test call_through_rows_test
             partition: slice:1/3
             targets: >-
-              --test conditional_request_url_test --test registration_veto_test --test in_process_publish_test --test listener_receivers_test --test graphql_located_operation_types_test --test wrapper_dispatch_test --test workspace_member_callers_test --test factory_receiver_test --test named_dispatch_test --test jsx_component_callers_test --test module_resolution_parity_test --test mock_storage_test --test graphql_extraction_test
+              --test conditional_request_url_test --test registration_veto_test --test in_process_publish_test --test listener_receivers_test --test yarn_folder_test --test graphql_located_operation_types_test --test graphql_schema_keyed_scalar_type_test --test wrapper_dispatch_test --test workspace_member_callers_test --test factory_receiver_test --test factory_closure_test --test generated_client_test --test named_dispatch_test --test jsx_component_callers_test --test module_resolution_parity_test --test mock_storage_test --test graphql_extraction_test
           - shard: n7
             runner: nextest
             targets: >-
-              --test paired_method_url_test --test prompt_determinism_test --test own_route_calls_test --test dispatch_file_route_test --test unanchored_route_rows_test --test graphql_schema_identity_test --test sidecar_program_files_test --test inline_registration_scope_test --test socket_generic_test --test dependency_analysis_test
+              --test paired_method_url_test --test prompt_determinism_test --test own_route_calls_test --test catch_all_type_pair_test --test handler_file_route_row_test --test dispatch_file_route_test --test helper_made_file_routes_test --test unanchored_route_rows_test --test graphql_schema_identity_test --test sidecar_program_files_test --test sidecar_reach_test --test inline_registration_scope_test --test fact_seam_test --test socket_generic_test --test socket_origin_test --test socket_per_connection_test --test store_ask_beside_test --test dependency_analysis_test --test socket_decorated_handlers_test --test graphql_decorated_resolvers_test --test unread_through_listed_client_test
           - shard: n8
             runner: nextest
             targets: >-
-              --test retype_consumer_test --test unwidened_budget_test --test socket_type_alias_test --test union_method_param_test --test graphql_schemas_setting_test --test graphql_walked_schema_evidence_test --test alias_import_callers_test --test intent_incremental_test --test framework_coverage_test --test graphql_document_call_sites_test --test workspace_package_client_test
+              --test retype_consumer_test --test unwidened_budget_test --test socket_bus_yield_test --test socket_claims_parity_test --test union_method_param_test --test graphql_schemas_setting_test --test graphql_walked_schema_evidence_test --test graphql_held_documents_test --test alias_import_callers_test --test intent_incremental_test --test framework_coverage_test --test graphql_document_call_sites_test --test graphql_object_documents_test --test graphql_document_arguments_test --test graphql_document_files_test --test graphql_nested_walk_test --test workspace_package_client_test --test graphql_undeclared_selection_test --test governing_config_callers_test --test nestjs_uri_versioning_test
           - shard: n9
             runner: nextest
+            partitioned: --test local_mode_test
+            partition: slice:4/4
             targets: >-
-              --test pr_on_main_test --test sidecar_integration_test --test position_rows_test --test action_install_test --test graphql_code_first_response_types_test --test route_request_anchor_test --test no_payload_registration_line_test --test env_var_template_call_segment_test --test commonjs_require_callers_test --test eval_xrepo --test bundle_row_id_golden_test --test derive_matches_scan_test --test derive_reach_units_test
+              --test sidecar_integration_test --test position_rows_test --test action_install_test --test graphql_code_first_response_types_test --test route_request_anchor_test --test anchor_outside_handler_test --test machinery_by_origin_test --test model_symbol_not_a_type_test --test open_type_param_state_test --test loop_route_types_test --test no_payload_registration_line_test --test env_var_template_call_segment_test --test commonjs_require_callers_test --test eval_xrepo --test derive_matches_scan_test --test derive_reach_units_test --test stated_route_response_test
+          - shard: pr-1
+            runner: nextest
+            partitioned: --test pr_on_main_test
+            partition: slice:1/3
+          - shard: pr-2
+            runner: nextest
+            partitioned: --test pr_on_main_test
+            partition: slice:2/3
           - shard: scan-1
             runner: cargo
             targets: >-
-              --test hosted_enrichment_test --test spread_options_verb_test --test scan_leaves_repo_unedited_test --test dispatch_dto_enum_test --test sibling_sites_test --test call_through_site_rows_test
+              --test hosted_enrichment_test --test hosted_refresh_test --test internal_scan_gate_test --test wrapper_fixed_verb_test --test wrapper_call_route_test --test spread_options_verb_test --test scan_leaves_repo_unedited_test --test dispatch_dto_enum_test --test sibling_sites_test --test call_through_fact_helper_test --test new_url_from_parameter_test --test builder_side_statements_test --test call_through_site_rows_test --test site_result_label_test --test expression_path_segment_test --test socket_listener_handler_anchor_test --test untyped_key_receiver_test
           - shard: scan-2
             runner: cargo
             targets: >-
-              --test keep_awake_test --test pubsub_wrapper_type_capture_test --test descriptor_route_anchor_test --test undeclared_external_host_test --test open_member_any_test
+              --test keep_awake_test --test pubsub_wrapper_type_capture_test --test descriptor_route_anchor_test --test descriptor_route_data_test --test undeclared_external_host_test --test open_member_any_test --test request_descriptor_test --test answers_ahead_test
           - shard: scan-5
             runner: cargo
             targets: >-
-              --test method_per_site_test --test payload_without_method_test --test unprepared_refusal_test --test runner_flags_test --test changed_only_test
+              --test method_per_site_test --test payload_without_method_test --test unprepared_refusal_test --test runner_flags_test --test changed_only_test --test check_changed_retype_reach_test --test recheck_one_graphql_item_test --test optional_calls_test --test declared_dispatch_handlers_test --test hook_row_over_leaf_test --test wrapper_request_line_module_test --test check_changed_layer_test
           - shard: scan-3
             runner: cargo
             targets: >-
-              --test deterministic_emission_test --test imported_request_member_test --test run_log_isolation_test --test imported_object_member_test --test call_states_its_verb_test --test props_and_hook_options_test --test interrupted_scan_test --test untrusted_tree_test --test manifest_hash_pin_test
+              --test deterministic_emission_test --test imported_request_member_test --test run_log_isolation_test --test imported_object_member_test --test call_states_its_verb_test --test props_and_hook_options_test --test interrupted_scan_test --test untrusted_tree_test --test manifest_hash_pin_test --test constant_names_test --test name_forms_test --test unread_sites_test --test unread_sites_unready_test --test version_segments_test --test trailing_slash_route_test --test decorator_route_array_test --test hosted_functions_test --test wrapper_request_line_test --test ask_in_parts_test --test previous_release_reads_blob_test --test callback_runners_test
           - shard: scan-4
             runner: cargo
             targets: >-
-              --test integration_test --test inline_handler_response_test --test xrepo_harness_test --test env_var_whole_url_test --test exclude_patterns_test --test stated_generic_body_anchor_test --test site_payloads_test --test llm_cassette_hard_gate_test --test response_init_bag_test --test one_row_per_request_test
+              --test integration_test --test inline_handler_response_test --test xrepo_harness_test --test sibling_declared_host_test --test env_var_whole_url_test --test exclude_patterns_test --test stated_generic_body_anchor_test --test site_payloads_test --test caller_built_body_test --test llm_cassette_hard_gate_test --test response_init_bag_test --test one_row_per_request_test --test deno_npm_specifier_test --test route_request_object_test --test type_homes_test --test summary_method_from_label_test --test url_local_branches_test --test request_summary_test
           - shard: steps
             runner: steps
             targets: >-
-              --test capability_sheet_test --test sidecar_readiness_test --test sidecar_operation_timeout_test --test sidecar_fresh_process_test --test shutdown_signal_test --test shutdown_drain_test --test panic_hook_test --test receiver_trace_test --test dispatch_routes_test
+              --test capability_sheet_test --test sidecar_readiness_test --test sidecar_operation_timeout_test --test sidecar_fresh_process_test --test shutdown_signal_test --test shutdown_drain_test --test panic_hook_test --test receiver_trace_test --test dispatch_routes_test --test command_object_send_test --test phase_progress_test --test queue_enum_base_class_test --test pubsub_template_hole_test --test reexport_emit_test --test receiver_role_split_test --test pr_empty_answer_test --test socket_inherited_listener_test
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -152,26 +177,80 @@ jobs:
       # downloads the prebuilt binary.
       - name: Install cargo-nextest
         if: matrix.runner == 'nextest'
-        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        uses: ./.github/actions/install-cargo-tool
         with:
-          tool: nextest@0.9.148
+          crate: cargo-nextest
+          version: "0.9.148"
+          # sha256 from the release's own cargo-nextest-0.9.148-x86_64-unknown-linux-gnu.sha256 asset.
+          prebuilt-url: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.148/cargo-nextest-0.9.148-x86_64-unknown-linux-gnu.tar.gz
+          prebuilt-sha256: 223ba936714cc861a9cdedad5a8eb664dfdd69d6fbdf6cea6aa8184f523290dc
+
+      # carrick#4349: the Yarn releases tests/action_install_test.rs pins,
+      # fetched once per version list and then read with the network off, so a
+      # registry hiccup cannot fail an unrelated PR. The test reads the same
+      # list (tests/fixtures/action-install/yarn-versions) and the same folder.
+      - name: Restore Yarn releases
+        if: matrix.shard == 'n9'
+        id: yarn-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/carrick-tests/corepack
+          key: ${{ runner.os }}-corepack-${{ hashFiles('tests/fixtures/action-install/yarn-versions') }}
+
+      - name: Prepare Yarn releases
+        if: matrix.shard == 'n9'
+        run: |
+          home="$HOME/.cache/carrick-tests/corepack"
+          for version in $(cat tests/fixtures/action-install/yarn-versions); do
+            [ -d "$home/v1/yarn/$version" ] || COREPACK_HOME="$home" corepack prepare "yarn@$version"
+          done
+          echo "CARRICK_TEST_COREPACK_HOME=$home" >> "$GITHUB_ENV"
+
+      # carrick#3762: the oldest release that must still read this build's
+      # index blobs (tests/fixtures/blob-reader-floor/FLOOR) and the latest
+      # release, for previous_release_reads_blob_test. One 16 MB release asset
+      # each; the test runs each binary once per service of a three-service
+      # fixture, under a second a run.
+      - name: Fetch the floor and latest releases for the blob reader test
+        if: matrix.shard == 'steps' || matrix.shard == 'scan-3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          floor=$(tr -d '[:space:]' < tests/fixtures/blob-reader-floor/FLOOR)
+          # Newest release that already carries the asset: a release exists
+          # before its assets do (carrick#4451).
+          latest=$(bash scripts/latest-release-with-asset.sh "$REPO" carrick-action-linux.tar.gz)
+          echo "floor=$floor latest=$latest"
+          bins=""
+          for version in $(printf '%s\n%s\n' "$floor" "$latest" | sort -u); do
+            dir="$RUNNER_TEMP/carrick-$version"
+            mkdir -p "$dir"
+            gh release download "carrick-v$version" -R "$REPO" -p carrick-action-linux.tar.gz -D "$dir"
+            tar -xzf "$dir/carrick-action-linux.tar.gz" -C "$dir" carrick
+            bins="$bins $version=$dir/carrick"
+          done
+          echo "CARRICK_PREVIOUS_RELEASE_BINS=$bins" >> "$GITHUB_ENV"
 
       # One build of every target this shard runs, before any of it runs, so
       # the test steps find their binaries Fresh.
       - name: Build this shard's targets
         env:
           PARTITIONED: ${{ matrix.partitioned }}
+          PARTITIONED_B: ${{ matrix.partitioned_b }}
           TARGETS: ${{ matrix.targets }}
         run: |
           # The variables hold several arguments each; word splitting is the point.
           # shellcheck disable=SC2086
-          cargo test --no-run $PARTITIONED $TARGETS
+          cargo test --no-run $PARTITIONED $PARTITIONED_B $TARGETS
 
       - name: Run this shard's tests
         env:
           RUNNER: ${{ matrix.runner }}
           PARTITIONED: ${{ matrix.partitioned }}
           PARTITION: ${{ matrix.partition }}
+          PARTITIONED_B: ${{ matrix.partitioned_b }}
+          PARTITION_B: ${{ matrix.partition_b }}
           TARGETS: ${{ matrix.targets }}
         run: |
           rc=0
@@ -181,6 +260,9 @@ jobs:
             nextest)
               if [ -n "$PARTITIONED" ]; then
                 cargo nextest run --no-fail-fast $PARTITIONED --partition "$PARTITION" || rc=$?
+              fi
+              if [ -n "$PARTITIONED_B" ]; then
+                cargo nextest run --no-fail-fast $PARTITIONED_B --partition "$PARTITION_B" || rc=$?
               fi
               if [ -n "$TARGETS" ]; then
                 cargo nextest run --no-fail-fast $TARGETS || rc=$?
@@ -196,6 +278,7 @@ jobs:
               # Last: it flips carrick-match's features, which would make every
               # target above Dirty if it ran first.
               cargo test -p carrick-match --verbose || rc=$?
+              cargo test -p carrick-match --features wasm --test similar_wasm --verbose || rc=$?
               ;;
             *)
               echo "::error::unknown runner $RUNNER"
@@ -275,16 +358,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: python3 scripts/ci-wired-check.py
 
+      # Installed dependencies are never committed: the ignore rules held
+      # when 2,621 files of src/sidecar/node_modules were force-added (#4018)
+      # and shipped in every tag. Only fixture trees may track one.
+      - name: No tracked node_modules outside fixtures
+        run: |
+          BAD=$(git ls-files | grep '(^|/)node_modules/' -E | grep -vE '(^|/)(test|tests)/fixtures/|^examples/' || true)
+          if [ -n "$BAD" ]; then echo "$BAD" | head -20; echo "tracked node_modules outside fixtures (git rm -r --cached)"; exit 1; fi
+
   # The one required check. A matrix job reports as many checks as it has
   # shards, and a ruleset pins each name, so a shard rename or a new job
   # would need a ruleset edit; this job fails unless every job it needs
   # succeeded, so adding a shard needs none. `always()` makes it run (and
   # fail) when a needed job failed or was cancelled instead of being skipped
   # with them. Every other job in this file must be listed in `needs`: the
-  # first step fails and names any that is not (carrick#2196). `build` runs
-  # only in the merge queue (carrick#2176), so on a pull request it is
-  # skipped and the gate accepts that one skip; a skip of any other job, or
-  # of `build` in the merge queue, still fails it.
+  # first step fails and names any that is not (carrick#2196). Every needed
+  # job must succeed: a skip fails the gate.
   ci-result:
     name: CI result
     if: always()
@@ -292,12 +381,13 @@ jobs:
       - rust-tests
       - wired
       - sidecar
-      - build
+      - build-artifacts
       - lint
       - security
       - wasm-match
       - lister-artifact
       - release-artifact-steps
+      - sidecar-layer-platforms
     runs-on: ubuntu-latest
     steps:
       # Only this file, so the checkout adds a few seconds.
@@ -339,18 +429,24 @@ jobs:
         run: |
           echo "event: $EVENT"
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if echo "$NEEDS" | jq -e --arg event "$EVENT" 'to_entries | all(.value.result == "success" or (.key == "build" and .value.result == "skipped" and $event == "pull_request"))' > /dev/null; then
+          if echo "$NEEDS" | jq -e 'to_entries | all(.value.result == "success")' > /dev/null; then
             exit 0
           fi
           echo "::error::a job CI result needs did not succeed (failure, cancelled or skipped)"
           exit 1
 
-  # The type sidecar's own unit tests, no Rust. Four shards: four files run
-  # real package managers, Deno and tsc over fixture projects (the Deno
-  # resolution test alone is two minutes), `heavy`; the other fifty-odd are
-  # quick and are dealt out to `rest-1` to `rest-3` by position in the sorted
-  # list (every third file), so a new test file lands in a shard with no
-  # workflow edit (carrick#2173).
+  # The type sidecar's own unit tests, no Rust, every shard on the compiler
+  # layer (src/sidecar/src/ts7) with no TypeScript 6 in reach, as the engine
+  # bundle runs (scripts/test-files.mjs, L9-3). Four files run real package
+  # managers, Deno and tsc over fixture projects (the Deno resolution test
+  # alone is two minutes), `heavy`; the other files are quick and are dealt
+  # out to `layer-1` to `layer-3` by position in the sorted list (every third
+  # file), so a new test file lands in a shard with no workflow edit
+  # (carrick#2173). `tsrs` runs the files that judge end to end, the walk
+  # guard and the library files again over tsrs as the cloud package installs
+  # it (tsrs from npm, the engine's own lib/, TypeScript 7 unreachable), and
+  # checks the layer's log names tsrs 7.1.0. A file that still fails on the
+  # layer is listed in scripts/ts7-layer-failing.json, which may only shrink.
   # Without `--experimental-test-coverage`: the coverage report went to the
   # job log where nobody read it, and instrumenting every file made the
   # suite three times slower (349 s against 114 s, measured on the same
@@ -358,10 +454,13 @@ jobs:
   sidecar:
     name: Sidecar tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    # A shard takes 3 to 4 minutes, 14 at most; a hang must fail, not wait for
+    # the 6-hour default (carrick#4752).
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        shard: [heavy, rest-1, rest-2, rest-3]
+        shard: [heavy, layer-1, layer-2, layer-3, tsrs]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -373,9 +472,10 @@ jobs:
           cache-dependency-path: src/sidecar/package-lock.json
 
       - name: Install Deno for the Deno project resolution tests
-        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        uses: ./.github/actions/install-deno
         with:
-          deno-version: "2.9.4"
+          version: "2.9.4"
+          sha256: c24f955d9fbfe0ea5ae2b501c8e71ae76e31e4c9782390a54a284b3364fda725
 
       - name: Build sidecar
         run: cd src/sidecar && npm ci && npm run build
@@ -383,22 +483,78 @@ jobs:
       - name: Run sidecar tests
         working-directory: src/sidecar
         run: |
-          heavy='deno-project|check-v2-corpus|capture-v2-installed-pin|sidecar\.test\.js'
-          shard="${{ matrix.shard }}"
-          if [ "$shard" = "heavy" ]; then
-            files=$(ls dist/test/*.test.js | grep -E "dist/test/($heavy)")
-          else
-            n="${shard#rest-}"
-            files=$(ls dist/test/*.test.js | grep -v -E "dist/test/($heavy)" | awk -v n="$n" 'NR % 3 == n % 3')
-          fi
-          echo "$shard: $(echo "$files" | wc -l | tr -d ' ') files"
-          echo "$files" | tr ' ' '\n'
-          # shellcheck disable=SC2086
-          node --test $files
+          # The shard lists live in scripts/test-files.mjs, the same file
+          # `npm test` reads (carrick#4310).
+          node scripts/test-files.mjs run "${{ matrix.shard }}"
+
+      # The bundle itself (dist/test/lister/, outside the shards' glob): no
+      # TypeScript 6 in it, and the answer of the build it is made from.
+      - name: Test the engine bundle
+        if: matrix.shard == 'heavy'
+        working-directory: src/sidecar
+        run: node --test dist/test/lister/ts7-bundle.test.js
+
+  # The compiler layer's tests on the other platforms customers run it on: the
+  # `heavy` and `layer-N` shards again on macOS arm64 and on Windows x64, on TypeScript
+  # 7.1.2. A file that fails on one platform only goes on
+  # scripts/ts7-layer-failing-<process.platform>.json (darwin, win32) with its
+  # cause; the list may only shrink, as the Linux one does. The Windows list
+  # holds the files that fail on TypeScript 6 on Windows too (carrick#5768).
+  # On Windows the lane reports and does not fail the run: some files there
+  # pass on one run and fail on the next (carrick#5789, #5797), and three
+  # unrelated merge-queue entries dropped on them on 21 Dec. It gates again
+  # when carrick#5768 says which Windows files are steady.
+  sidecar-layer-platforms:
+    name: Sidecar layer (${{ matrix.platform }}, ${{ matrix.shard }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [darwin-arm64, win32-x64]
+        shard: [heavy, layer-1, layer-2, layer-3]
+        include:
+          - platform: darwin-arm64
+            runner: macos-latest
+          - platform: win32-x64
+            runner: windows-latest
+          # The cloud package runs on linux-arm64: the walk guard and the library files on tsrs's own build there.
+          - platform: linux-arm64
+            shard: tsrs
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+
+      - name: Install Deno for the Deno project resolution tests
+        # The walk guard resolves no Deno project.
+        if: matrix.platform != 'linux-arm64'
+        uses: ./.github/actions/install-deno
+        with:
+          version: "2.9.4"
+          sha256: c24f955d9fbfe0ea5ae2b501c8e71ae76e31e4c9782390a54a284b3364fda725
+          sha256-darwin-arm64: 6d17647fdbf9c587a581dba205054c4ccf732dae0a196cc1e9b44c07589db412
+          sha256-windows-x64: 68ed08b05c56cf887e9aa509947dc3f468f7e12f47a13e5c1abd51d46d1453ef
+
+      - name: Build sidecar
+        shell: bash
+        run: cd src/sidecar && npm ci && npm run build
+
+      - name: Run sidecar tests on the compiler layer
+        shell: bash
+        working-directory: src/sidecar
+        continue-on-error: ${{ matrix.platform == 'win32-x64' }}
+        run: node scripts/test-files.mjs run "${{ matrix.shard }}"
 
   # The surface lister carrick-cloud's library store runs (carrick#1660): the
   # sidecar bundled into one file, on the store's Node 22 runtime. The listing
-  # tests also run on Node 24 in the `rest-*` shards above; the artifact test
+  # tests also run on Node 24 in the `layer-*` shards above; the artifact test
   # (dist/test/lister/, outside the shards' glob) needs the bundler's own
   # install. The release builds the artifact and runs both again on the bytes
   # it attaches (wasm-artifact.yml).
@@ -437,6 +593,35 @@ jobs:
       - name: Dry-run the release steps with a failed and a passed lister
         run: bash scripts/release-artifacts.test.sh
 
+      # Which pushes to main start main's check (carrick-cloud#2916).
+      - name: Main's check trigger skips docs and version-only commits
+        run: bash scripts/main-check-trigger.test.sh
+
+      # Same-key commits on main inherit the box's release-check status
+      # (scripts/release-check-inherit.sh, carrick-cloud#2916), gh stubbed.
+      - name: Same-key commits inherit the release-check verdict
+        run: bash scripts/release-check-inherit.test.sh
+
+      # The cut's write steps (scripts/release-cut.sh, release.yml `cut`), gh
+      # stubbed: in order, skip-if-done, relabel last.
+      - name: The release cut writes tag, Release and labels, relabel last
+        run: bash scripts/release-cut.test.sh
+
+      # The cloud package's publish (scripts/publish-tarball.sh, release.yml
+      # `publish-cloud`, carrick#5701), npm and the registry stubbed.
+      - name: The cloud package publishes once, beside the customer packages
+        run: bash scripts/publish-tarball.test.sh
+
+      # The blob reader test's "latest" skips a release whose assets are not
+      # uploaded yet (scripts/latest-release-with-asset.sh, carrick#4451).
+      - name: The latest-release resolver skips a release with no asset
+        run: bash scripts/latest-release-with-asset.test.sh
+
+      # What an install of either package may hold (scripts/installed-tree.mjs,
+      # L9): no TypeScript 6, and for the cloud package no TypeScript 7.
+      - name: The installed-tree check refuses TypeScript 6
+        run: bash scripts/installed-tree.test.sh
+
       # The release's glibc floor check (scripts/glibc-floor.sh, carrick#2218)
       # against stubbed objdump output: it must fail a binary above the floor.
       - name: The glibc floor check fails a binary above the floor
@@ -469,13 +654,14 @@ jobs:
         run: cargo build --target wasm32-unknown-unknown -p carrick-match --features wasm --release
 
       # Version must match the exact wasm-bindgen pin in
-      # crates/carrick-match/Cargo.toml; bump both in lockstep. The upstream
-      # release binary: `cargo install` compiled the CLI from source on every
-      # run, 82 s of a 96 s job.
+      # crates/carrick-match/Cargo.toml; bump both in lockstep. Restored from
+      # the Actions cache; compiled from crates.io only on a cache miss, never
+      # read from GitHub release downloads (504s on 2026-11-08).
       - name: Install wasm-bindgen-cli
-        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        uses: ./.github/actions/install-cargo-tool
         with:
-          tool: wasm-bindgen@0.2.126
+          crate: wasm-bindgen-cli
+          version: "0.2.126"
 
       - name: Generate Node.js glue
         run: wasm-bindgen --target nodejs --out-dir target/wasm-smoke target/wasm32-unknown-unknown/release/carrick_match.wasm
@@ -503,7 +689,57 @@ jobs:
             assert.strictEqual(m.method_matches('ALL', 'POST'), true);
             assert.strictEqual(m.method_matches('get', 'GET'), true);
             assert.strictEqual(m.method_matches('POST', 'ALL'), false);
+            assert.strictEqual(m.catch_all_prefix('/proxy{/*splat}'), '/proxy');
+            assert.strictEqual(m.catch_all_prefix('/v1/*rest'), '/v1');
+            assert.strictEqual(m.catch_all_prefix('/users/:id'), undefined);
+            assert.strictEqual(m.is_wildcard_segment('*rest'), true);
+            assert.strictEqual(m.is_wildcard_segment('*.js'), false);
+            assert.deepStrictEqual(m.literal_segments('/proxy{/*splat}'), ['proxy']);
             console.log('wasm smoke ok');
+          "
+
+      # The pairing vectors (carrick#3496) through the wasm PairingPool and
+      # canonical_path, JSON in and JSON out as the cloud calls them. The
+      # native test (crates/carrick-match/tests/pairing_vectors.rs) runs the
+      # same file, so this is the native/wasm parity proof.
+      - name: Run the pairing vectors through the wasm PairingPool
+        run: |
+          node -e "
+            const assert = require('assert');
+            const m = require('./target/wasm-smoke/carrick_match.js');
+            const file = require('./crates/carrick-match/tests/fixtures/pairing.vectors.json');
+            for (const c of file.cases) {
+              const pool = new m.PairingPool(JSON.stringify(c.input.producers));
+              const got = JSON.parse(pool.pair(JSON.stringify(c.input.call)));
+              pool.free();
+              assert.deepStrictEqual(got, c.expect, 'case ' + c.id);
+            }
+            for (const row of file.canonical) {
+              assert.strictEqual(m.canonical_path(row.path), row.canonical_path, 'canonical_path ' + row.path);
+            }
+            for (const row of file.identity) {
+              assert.strictEqual(m.route_identity(row.path), row.route_identity, 'route_identity ' + row.path);
+            }
+            assert.throws(() => new m.PairingPool('not json'));
+            console.log('pairing vectors ok: ' + file.cases.length + ' cases');
+          "
+
+      # The similar ranker (carrick-cloud#3490 T5) through the wasm
+      # SimilarRanker: the native test (tests/similar_wasm.rs) reads the same
+      # vector file.
+      - name: Run the similar ranker vectors through the wasm SimilarRanker
+        run: |
+          node -e "
+            const assert = require('assert');
+            const m = require('./target/wasm-smoke/carrick_match.js');
+            const file = require('./crates/carrick-match/tests/fixtures/similar_wasm.vectors.json');
+            const ranker = new m.SimilarRanker(JSON.stringify(file.rows));
+            const got = JSON.parse(ranker.rank(JSON.stringify(file.query)));
+            ranker.free();
+            assert.deepStrictEqual(got.map((r) => r.doc), file.expect_docs);
+            assert.strictEqual(got[1].score, got[2].score);
+            assert.throws(() => new m.SimilarRanker('not json'));
+            console.log('similar ranker ok');
           "
 
   lint:
@@ -515,7 +751,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          # Pinned so a new stable clippy cannot break the merge queue; bump on purpose.
+          toolchain: 1.100.0
           components: rustfmt, clippy
 
       - name: Cache dependencies
@@ -529,71 +766,55 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-lint-
 
+      - name: Scanner key and release-diff check tests
+        run: bash scripts/scanner-key.test.sh
+
+      # The package customers install names the five platform packages and the
+      # checked-in one does not (carrick#5116). Packs the package and compares
+      # it with what 0.3.229 published. Here, not only in plugin.yml, because
+      # that workflow skips a pull request that touches nothing under npm/, and
+      # the release job it protects is only seen at the next release.
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Published package names the platform packages as 0.3.229 did
+        run: node --test npm/carrick/test/published-manifest.test.ts
+
+      - name: Auto-release decision tests
+        run: python3 scripts/auto-release.test.py
+
+      - name: Release cut decision tests
+        run: python3 scripts/release-cut-check.test.py
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-  # The release compile (about 140 s) runs in the merge queue only: a pull
-  # request run skips it, and the `ci-result` gate accepts that skip for this
-  # job on `pull_request` alone, so a release-profile break is caught before
-  # the merge and not while a PR waits (carrick#2176).
-  build:
-    name: Build
-    if: github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-
-      - name: Cache dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-ci-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-ci-release-
-
-      # Release only. The debug build is what every Rust test shard already
-      # compiles; repeating it here doubled this job for nothing.
-      - name: Build release
-        run: cargo build --release --verbose
-
-      # Run the binary this job just built (carrick#2197), so a break that only
-      # a release build has (build.rs stamps the commit only when PROFILE is
-      # release, #2178; debug-only checks compile out) is found in the merge
-      # queue and not at the RC scan. express-single needs no `node_modules`
-      # or sidecar build to be indexed: types degrade, the count does not.
-      # Same scan and grep as the debug Endpoint smoke in `rust-tests`.
-      - name: Smoke the release binary (scan and commit stamp)
+      # A PR seed is retired, never deleted (carrick-cloud#2880): the seeds
+      # on the base commit must all still be in the head's file.
+      - name: Check no PR seed was deleted
         env:
-          CARRICK_MOCK_ALL: "true"
-          BIN: ./target/release/carrick
-          EXPECTED_ENDPOINTS: "3"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          out="$RUNNER_TEMP/express-single-release.txt"
-          "$BIN" ./examples/express-single/ > "$out" 2>&1
-          grep -F "Indexed **" "$out" || true
-          if ! grep -q "Indexed \*\*$EXPECTED_ENDPOINTS endpoints\*\*" "$out"; then
-            echo "::error::release binary: expected 'Indexed **$EXPECTED_ENDPOINTS endpoints**' from examples/express-single"
-            cat "$out"
-            exit 1
-          fi
-          # No command prints the stamp (it goes into the uploaded blob), but
-          # `env!` puts the full commit id in the binary's bytes.
-          if [ -z "$GITHUB_SHA" ] || ! grep -aqF "$GITHUB_SHA" "$BIN"; then
-            echo "::error::release binary does not carry the commit it was built from ($GITHUB_SHA)"
-            exit 1
-          fi
-          echo "release binary carries commit $GITHUB_SHA"
+          git fetch --depth=1 origin "$BASE_SHA"
+          git show "$BASE_SHA:tests/fixtures/pr-seeds/seeds.json" > "$RUNNER_TEMP/base-seeds.json"
+          python3 scripts/seed-retirement-check.py "$RUNNER_TEMP/base-seeds.json" tests/fixtures/pr-seeds/seeds.json
+
+  # The release binaries, built once per pull request head and per merge-queue
+  # commit by the reusable build.yml and uploaded as artifacts named by the
+  # commit (speed clean-up T7). `ref` is the PR head sha, never the synthetic
+  # merge ref: build.rs stamps git HEAD. In the merge queue `github.sha` is the
+  # commit that becomes main. Each leg scans examples/express-single with the
+  # binary it built and checks the commit stamp (carrick#2197, #2176).
+  build-artifacts:
+    name: Build artifacts
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
   security:
     name: Security Audit
@@ -606,12 +827,14 @@ jobs:
         with:
           toolchain: stable
 
-      # A prebuilt binary: `cargo install cargo-audit` compiled it from source
-      # on every run, three and a half minutes for a tool that changes weekly.
+      # Restored from the Actions cache; compiled from crates.io only on a
+      # cache miss (about three and a half minutes), never read from GitHub
+      # release downloads. Bump the version here to take a new cargo-audit.
       - name: Install cargo-audit
-        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        uses: ./.github/actions/install-cargo-tool
         with:
-          tool: cargo-audit
+          crate: cargo-audit
+          version: "0.22.2"
 
       - name: Run security audit
         run: cargo audit

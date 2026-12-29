@@ -1,4 +1,4 @@
-// The four task skills `carrick init` installs beside the hooks.
+// The task skills `carrick init` installs beside the hooks.
 //
 // A skill is the body a hook or an agent's own judgement points at, and these
 // four perform a task rather than remind: each one is a sequence of Carrick
@@ -38,6 +38,7 @@ export const TASK_SKILLS = [
   "carrick-reuse",
   "carrick-drift",
   "carrick-census",
+  "carrick-audit",
 ] as const;
 
 export type TaskSkill = (typeof TASK_SKILLS)[number];
@@ -47,6 +48,11 @@ export const SKILL_ROOTS = [
   path.join(".claude", "skills"),
   path.join(".agents", "skills"),
 ];
+
+/** The roots these agents read skills from: Claude Code `.claude/skills`, Codex `.agents/skills`. */
+export function skillRootsFor(agents: { claudeCode: boolean; codex: boolean }): string[] {
+  return SKILL_ROOTS.filter((root) => (root === SKILL_ROOTS[0] ? agents.claudeCode : agents.codex));
+}
 
 /** Where one skill lands under one root, relative to the workspace. */
 export function skillFile(root: string, name: TaskSkill): string {
@@ -145,7 +151,7 @@ export function skillState(existing: string | null): SkillState {
 /** How a call names the project on every Carrick tool call in a body. */
 export type SkillScope = { slug: string | null };
 
-function scopeArgument(scope: SkillScope): string {
+export function scopeArgument(scope: SkillScope): string {
   return scope.slug === null ? 'repo: "<owner/repo>"' : `project: "${scope.slug}"`;
 }
 
@@ -249,6 +255,57 @@ export function inspectTaskSkills(workspace: string): InstalledSkill[] {
   return installed;
 }
 
+/**
+ * The record of which skills this install has been given, `.carrick/task-skills-written.json`:
+ * per root, the skill names `carrick init` or a session start put there. A skill
+ * that is absent and not in it is new to this install; one that is in it and
+ * absent was removed on purpose and is not written again by self-update. An
+ * install made before the record existed has none, so its absent skills all read
+ * as new, once.
+ */
+export function writtenRecordFile(workspace: string): string {
+  return path.join(workspace, ".carrick", "task-skills-written.json");
+}
+
+function readRecord(workspace: string): Record<string, string[]> {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(writtenRecordFile(workspace), "utf8"));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, string[]>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The skill paths (relative to the workspace) the record names. */
+export function writtenSkills(workspace: string): Set<string> {
+  const record = readRecord(workspace);
+  const named = new Set<string>();
+  for (const root of SKILL_ROOTS) {
+    const names = record[root.split(path.sep).join("/")];
+    if (!Array.isArray(names)) continue;
+    for (const name of TASK_SKILLS) if (names.includes(name)) named.add(skillFile(root, name));
+  }
+  return named;
+}
+
+/** Add these skill paths to the record. A record that cannot be written costs nothing but a repeat. */
+export function recordWrittenSkills(workspace: string, relatives: string[]): void {
+  if (relatives.length === 0) return;
+  try {
+    const record = readRecord(workspace);
+    for (const root of SKILL_ROOTS) {
+      const key = root.split(path.sep).join("/");
+      const held = Array.isArray(record[key]) ? record[key]! : [];
+      const names = TASK_SKILLS.filter((name) => held.includes(name) || relatives.includes(skillFile(root, name)));
+      if (names.length > 0) record[key] = [...names];
+    }
+    fs.mkdirSync(path.dirname(writtenRecordFile(workspace)), { recursive: true });
+    fs.writeFileSync(writtenRecordFile(workspace), `${JSON.stringify(record, null, 2)}\n`);
+  } catch {
+    // The skills are written; the record only guards a later deliberate removal.
+  }
+}
+
 /** What one path did on this run. */
 export type SkillOutcome = {
   /** Relative to the workspace. */
@@ -261,15 +318,20 @@ export type SkillOutcome = {
 };
 
 /**
- * Write every skill under both roots, leaving alone anything that is not ours.
+ * Write every skill under the given roots, leaving alone anything that is not
+ * ours. Under a root not given (an agent this developer does not use), a skill
+ * of ours already there is kept current and nothing else is written or said.
  *
  * Idempotent twice over: a second run renders the same bytes, and
  * `writeIfChanged` does not touch a file that already holds them.
  */
-export function writeTaskSkills(workspace: string, scope: SkillScope): SkillOutcome[] {
+export function writeTaskSkills(workspace: string, scope: SkillScope, roots: string[] = SKILL_ROOTS): SkillOutcome[] {
   const outcomes: SkillOutcome[] = [];
+  const given: string[] = [];
   for (const root of SKILL_ROOTS) {
+    const used = roots.includes(root);
     const link = skillRootLink(workspace, root);
+    if (link !== null && !used) continue;
     for (const name of TASK_SKILLS) {
       const relative = skillFile(root, name);
       if (link !== null) {
@@ -279,14 +341,17 @@ export function writeTaskSkills(workspace: string, scope: SkillScope): SkillOutc
       const target = path.join(workspace, relative);
       const existing = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
       const state = skillState(existing);
+      if (!used && state !== "ours") continue;
       if (state === "edited" || state === "theirs") {
         outcomes.push({ path: relative, state, wrote: false });
         continue;
       }
       const result = writeIfChanged(target, renderTaskSkill(name, scope));
       outcomes.push({ path: relative, state, wrote: result === "written" });
+      given.push(relative);
     }
   }
+  recordWrittenSkills(workspace, given);
   return outcomes;
 }
 

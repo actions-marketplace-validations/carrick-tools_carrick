@@ -43,50 +43,93 @@ import {
   ts,
 } from 'ts-morph';
 import { typeToStringAsDeclared } from './print-type.js';
+import { functionBodyOf, peelValueWrappers } from './function-body.js';
 import type {
   InferRequestItem,
+  PlaceRead,
   InferResult,
   InferSlotTiming,
   InferredType,
   InferKind,
   ModelSymbol,
+  ModelSymbolRelation,
+  ReadSpan,
   SourceLocation,
   StatedBody,
   ExtractionConfig,
   ExtractionRule,
+  TypeHome,
   TypeProvenance,
+  WireFormat,
 } from './types.js';
 import { validateInferRequestItem } from './validators.js';
 import { declarationSite } from './bundler.js';
 import { printedTypeHoldsTopType, relateSymbolToRead } from './symbol-relation.js';
 import { notePrintedType, PrintedTypes } from './printed-names.js';
-import { externalImportsOf, isExternalOrigin } from './origin.js';
+import { expandOriginOf, externalImportsOf, isExternalOrigin } from './origin.js';
+import {
+  BINARY_BODY_READS,
+  isPlatformBodyRead,
+  JSON_READ,
+  RAW_TEXT_FORMAT,
+  WHOLE_BODY_READS,
+  type RuntimeFile,
+} from './platform-body-read.js';
 import { reachedOnlyOnFailure } from './failure-path.js';
-import { readResponseModes, type JoinedBody, type ResponseModes } from './response-modes.js';
+import { readResponseModes, type JoinedBody, type MessageSource, type ResponseModes } from './response-modes.js';
+import { callInto, calledFunction, narrowByArguments } from './argument-modes.js';
+import { constraintDemandsArgumentLists } from './argument-list-map.js';
 import { functionAtLine } from './function-line-index.js';
 import { attributedDeclaration, installedPackageOf } from './declaration-attribution.js';
 import { endLineOf, startLineOf } from './line-index.js';
+import { declaredTypeName, homeOfSchemaValue, homeOfTypeDeclaration, isTypeSpaceDeclaration } from './type-home.js';
 import {
+  SYNTAX_LIST,
   callsOf,
   descendantsOf,
   descendantsOnLine,
   descendantsOnLines,
   wrap,
+  wrapCompilerNode,
   type IndexedNode,
 } from './node-index.js';
 import { elapsedMs, inferTiming, phaseClock, timedPhase } from './infer-timing.js';
-import type { LabelledMembers } from './library-claims.js';
+import { importedNameOf, packageNameOf, type LabelledMembers } from './library-claims.js';
+import {
+  anchorInHandler,
+  callNamedBy,
+  callResultNamesNoCall,
+  constituentsOf,
+  isFrameworkMachinery,
+  nodeByLocatorText,
+  serialisedConditionalType,
+  normalizeLocatorText,
+  symbolDeclaredOutside,
+  typeIsOrContainsMachinery,
+  valueFromUnresolved,
+  wrapsValueTransparently,
+} from './capture/index.js';
 import { StatedParams } from './stated-params.js';
 import { bindingToleratesAbsence, handlerToleratesAbsentBody } from './absent-body.js';
+import { replaceFileText } from './program-files.js';
+import { enclosingTypeParameterIn, instantiatedAtCall } from './type-parameters.js';
+import { endsWithPath, loopElementPick, type LoopPick } from './loop-element.js';
 import {
   classifyStatusCodes,
-  constituents,
-  httpStatus,
+  STATUS_MEMBER_NAMES,
+  chainStatus,
+  isDroppedReplyStatus,
+  replyStatus,
+  statedStatusCodes,
+  statusCodesOfType,
+  valueStatus,
+  type ReplyStatus,
   statesNoBody,
   statesNoShape,
   statusKeyCode,
   statusTableOf,
   successEntries,
+  TYPE_REASONS,
 } from './capture/index.js';
 import {
   addedDiagnostics,
@@ -105,7 +148,6 @@ import {
   jsonWireType,
   type ExpandOrigin,
   type MemberOverrides,
-  type WireFormat,
 } from './type-structural-expander.js';
 
 /**
@@ -163,54 +205,6 @@ const BUILTIN_ANCHOR_SYMBOLS = new Set<string>([
 ]);
 
 /**
- * Strongly-discriminating member names of HTTP transport machinery — the
- * fetch/DOM `Response` & `Request`, a Node `http.ServerResponse`, a framework
- * reply object. A type declared in a lib or installed-dependency origin that carries
- * a subset of these is framework machinery, never a user contract: the
- * PRODUCER-side structural mirror of the consumer `machineryIndicators`
- * (ExtractionConfig), used to reject a wrapper envelope whose response field is
- * a raw `Response` (carrick#371) instead of emitting it as a comparable type.
- *
- * Framework-agnostic by construction: no framework NAME appears here, only the
- * shared HTTP-message surface. The names are deliberately the ones no
- * JSON payload ever carries (`ok`, `redirected`, `bodyUsed`, `arrayBuffer`,
- * `writeHead`, ...), so the origin gate + `MACHINERY_INDICATOR_THRESHOLD` never
- * fire on real data. Kept in lockstep with the capture-seam mirror
- * `capture/machinery.ts` (the seam forbids sharing a module across it, same as
- * `BUILTIN_ANCHOR_SYMBOLS` mirrors `socket_io.rs`). Exported so a drift-guard
- * test (`machinery-indicator-mirror.test.ts`) asserts the two sets stay equal.
- */
-export const MACHINERY_MEMBER_INDICATORS = new Set<string>([
-  // fetch / DOM Response & Request body-consumer surface
-  'ok',
-  'redirected',
-  'bodyUsed',
-  'arrayBuffer',
-  'blob',
-  'formData',
-  'clone',
-  'json',
-  'statusText',
-  // FROZEN (old path, 2026-10-21): the reply-object half below only (the
-  // fetch half above and the threshold stay). Deletions and safety fixes
-  // only. Fixes for wrong or missing types go in labelled reply objects
-  // (carrick#2472 C4) and the language library rows (carrick#2445). Delete
-  // when a delete-and-replay on the four repos moves no row wrongly, after
-  // carrick-cloud#2379 and carrick#2445 (carrick#2472, C6).
-  // Node http ServerResponse / reply-object surface
-  'statusCode',
-  'statusMessage',
-  'setHeader',
-  'getHeader',
-  'removeHeader',
-  'writeHead',
-  'flushHeaders',
-]);
-
-/** Machinery needs at least this many indicator members to be recognized. */
-const MACHINERY_INDICATOR_THRESHOLD = 3;
-
-/**
  * True when a binary expression COMPARES rather than assigns or computes: its
  * value is a `boolean` the operator manufactured, never a payload
  * (carrick#1017).
@@ -245,6 +239,25 @@ const RESPONSE_BRANCH_MAX_DEPTH = 2;
  * the body whose properties are all from this set is telling the platform how
  * to send the response, not what to send (carrick#1017).
  */
+/** The members of a schema value whose call is its parse: the call's object is the schema. */
+/** carrick#5602: the type text of a parsed JSON value (`{}` for `{}`). */
+function jsonValueTypeText(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) {
+    const items = [...new Set(value.map(jsonValueTypeText))];
+    return items.length === 0 ? 'never[]' : `(${items.join(' | ')})[]`;
+  }
+  if (typeof value === 'object') {
+    const members = Object.entries(value as Record<string, unknown>).map(
+      ([key, member]) => `${JSON.stringify(key)}: ${jsonValueTypeText(member)}`
+    );
+    return members.length === 0 ? '{}' : `{ ${members.join('; ')} }`;
+  }
+  return typeof value;
+}
+
+const PARSE_MEMBERS = new Set<string>(['parse', 'safeParse', 'parseAsync', 'safeParseAsync']);
+
 const RESPONSE_INIT_MEMBER_NAMES = new Set<string>([
   'status',
   'statusText',
@@ -257,6 +270,11 @@ const RESPONSE_INIT_MEMBER_NAMES = new Set<string>([
  * two; the bound is a backstop against a pathologically nested return.
  */
 const RESPONSE_HELPER_MAX_DEPTH = 4;
+/** Longest lead type text a provenance detail quotes (blueprint row N34). */
+const LEAD_TEXT_MAX = 200;
+
+/** The platform's raw-text read alone (carrick#1842). */
+const TEXT_READ: ReadonlySet<string> = new Set([RAW_TEXT_FORMAT]);
 
 /**
  * How many wrapper calls a handler bound to one is followed through
@@ -266,33 +284,16 @@ const RESPONSE_HELPER_MAX_DEPTH = 4;
 const WRAPPER_CALL_MAX_DEPTH = 3;
 
 /**
- * Members an options object uses to state an HTTP status. A >= 400 status marks
- * the branch an error path, whose shape is not the endpoint's contract.
+ * The reasons an `unknown` answer is a decision, not a failure to read, on the
+ * response path that reads this set: the words `capture/type-reasons.json`
+ * marks `always` (carrick#4231). A stated reply never replaces one
+ * (carrick#2674).
  */
-const STATUS_MEMBER_NAMES = ['status', 'statusCode'] as const;
-
-/**
- * What a response send's status says about its body (carrick#1161).
- * `success` (below 300) and `undecided` (no status stated anywhere) send the
- * route's contract; `error` (400 and up) and `redirect` (3xx) do not; and
- * `variable` is a status the source computes, which fails open into the
- * union so no success body is ever guessed away.
- */
-type ResponseSiteStatus = 'success' | 'error' | 'redirect' | 'variable' | 'undecided';
-
-/**
- * The reasons an `unknown` answer is a decision, not a failure to read: the
- * list `DECIDED_ABSTAIN_REASONS` in `src/engine/type_compat_v2.rs` holds
- * final. A stated reply never replaces one (carrick#2674).
- */
-const DECIDED_ABSTAIN_REASONS: ReadonlySet<string> = new Set([
-  'no_success_payload',
-  'no_request_body',
-  'projected_value_only',
-  'serialised_body_unread',
-  'body_built_by_callee',
-  'reshaped_by_callback',
-]);
+export const DECIDED_ABSTAIN_REASONS: ReadonlySet<string> = new Set(
+  Object.entries(TYPE_REASONS)
+    .filter(([, reason]) => reason.decided === 'always')
+    .map(([word]) => word)
+);
 
 /** One response branch's payload, before branches are joined. */
 interface PayloadCandidate {
@@ -315,7 +316,7 @@ interface EnvelopeBuilder {
   builder: BuilderFunction;
   payloadParameter: number;
   statusParameter?: number;
-  fixedStatus?: ResponseSiteStatus;
+  fixedStatus?: ReplyStatus;
 }
 
 /**
@@ -324,8 +325,15 @@ interface EnvelopeBuilder {
  */
 type EnvelopeUnreadCause = 'prebuilt' | 'not_serialised' | 'builder' | 'top_type';
 
-/** What one returned branch of an envelope handler sends. */
-type EnvelopeBranchRead = PayloadCandidate | 'dropped' | { unread: EnvelopeUnreadCause };
+/**
+ * What one returned branch of an envelope handler sends. An unread branch
+ * whose serialised value was found but holds a top type keeps that value as
+ * `located` (carrick#5133): where it is sent from is known, what it is not.
+ */
+type EnvelopeBranchRead =
+  | PayloadCandidate
+  | 'dropped'
+  | { unread: EnvelopeUnreadCause; located?: PayloadCandidate };
 
 /** The provenance sentence for each reason a branch was not read. */
 const SERIALISED_BODY_UNREAD_DETAIL: Record<EnvelopeUnreadCause, string> = {
@@ -338,6 +346,9 @@ const SERIALISED_BODY_UNREAD_DETAIL: Record<EnvelopeUnreadCause, string> = {
   top_type:
     'A return serialises a value typed any or unknown, so the shape of its body is not known.',
 };
+
+/** Type text with no value to place: bare `any`/`unknown`, a no-value type, or empty. */
+const NO_VALUE_TEXT = /^\s*(any|unknown|void|undefined|never)?\s*$/;
 
 /** `any` or `unknown` as a type in printed type text, not as a member name or a string. */
 const TOP_TYPE_TOKEN = /(?<![\w$'"`])(?:any|unknown)(?![\w$'"`?:])/;
@@ -385,23 +396,6 @@ function distinctByText<T>(items: T[], text: (item: T) => string): T[] {
 }
 
 /**
- * The status codes a TYPE fixes: a numeric literal, or a union made only of
- * them, every one in the HTTP range. `undefined` for anything else, including
- * a plain `number`.
- */
-function statusCodesOfType(type: Type): number[] | undefined {
-  const members = type.isUnion() ? type.getUnionTypes() : [type];
-  const codes: number[] = [];
-  for (const member of members) {
-    if (!member.isNumberLiteral()) return undefined;
-    const code = httpStatus(member.getLiteralValue());
-    if (code === undefined) return undefined;
-    codes.push(code);
-  }
-  return codes.length > 0 ? codes : undefined;
-}
-
-/**
  * The parts of a request that ARE the body, as validator middleware names them
  * (`validate('json', Schema)`). HTTP vocabulary for how a body is carried — the
  * same class of generic route vocabulary as the `schema` / `body` / `response` /
@@ -435,26 +429,26 @@ type SchemaDirection = 'input' | 'output';
  */
 const BODY_MEMBER_NAMES = new Set(['data', 'body', 'json']);
 
-/**
- * The zero-argument reads that take the WHOLE body out of a transport response
- * (the platform `Response` and the clients that copy its shape): parsed as
- * JSON, or as raw text (carrick#1842).
- */
-const WHOLE_BODY_READS = new Set(['json', 'text']);
-
-/**
- * The other zero-argument reads the platform `Response` takes its whole body
- * out with, in a form that is neither JSON nor text. The expression that
- * holds one holds the body the call answered with (carrick#2112).
- */
-const BINARY_BODY_READS = new Set(['arrayBuffer', 'blob', 'bytes', 'formData']);
-
-/** The body format a caller names to read a response as raw text (carrick#1842). */
-const RAW_TEXT_FORMAT = 'text';
-
 interface DeclaredContract {
   text: string;
+  /**
+   * carrick#2148: the type `text` was printed from, where one type was, so
+   * the answer can report where it is declared. Absent for a contract read
+   * off a schema value or joined from several reads.
+   */
+  type?: Type;
   provenance?: TypeProvenance[];
+  /**
+   * carrick#4244: the nodes `text` was read from (a schema value, an
+   * annotation, a typed read, each keyed parameter), stamped on the answer
+   * as `read_spans`.
+   */
+  reads?: Node[];
+  /**
+   * carrick#2148 H3: where the schema value `text` was read off is declared
+   * (`homeOfSchemaValue`), for a contract that has no `type` to home.
+   */
+  home?: TypeHome;
   /**
    * carrick#2674: the route states it takes no request body, and why. The
    * contract is then the decided `no_request_body` abstain, not `text`.
@@ -506,83 +500,23 @@ function typeText(type: Type, enclosingNode?: Node): string {
  * `text` is `string`, alone or beside `null` and `undefined` in either order:
  * the only payload a raw-text read publishes (carrick#1842).
  */
-/**
- * Source text with every plain string literal written in double quotes:
- * `'/a'`, `"/a"` and an interpolation-free `` `/a` `` are one value, so text
- * that differs only in its quotes compares equal (carrick#2056).
- *
- * The text is read left to right, pairing quotes the way the scanner does,
- * so a template's closing backtick never pairs with the next template's
- * opening one. A literal holding a quote, a backslash or an interpolation is
- * copied as it is, and so is an unterminated one with everything after it.
- */
-export function canonicalStringQuotes(text: string): string {
-  const isQuote = (ch: string): boolean => ch === "'" || ch === '"' || ch === '`';
-  // The index just past the literal opening at `start`, or -1.
-  const literalEnd = (start: number): number => {
-    const quote = text[start];
-    let j = start + 1;
-    while (j < text.length) {
-      const ch = text[j];
-      if (ch === '\\') {
-        j += 2;
-      } else if (ch === quote) {
-        return j + 1;
-      } else if (quote === '`' && ch === '$' && text[j + 1] === '{') {
-        const close = codeEnd(j + 2);
-        if (close < 0) return -1;
-        j = close + 1;
-      } else {
-        j++;
-      }
-    }
-    return -1;
-  };
-  // The index of the `}` that closes an interpolation whose code starts at `start`, or -1.
-  const codeEnd = (start: number): number => {
-    let depth = 0;
-    let j = start;
-    while (j < text.length) {
-      const ch = text[j];
-      if (isQuote(ch)) {
-        const end = literalEnd(j);
-        if (end < 0) return -1;
-        j = end;
-        continue;
-      }
-      if (ch === '{') depth++;
-      if (ch === '}') {
-        if (depth === 0) return j;
-        depth--;
-      }
-      j++;
-    }
-    return -1;
-  };
-
-  let out = '';
-  let i = 0;
-  while (i < text.length) {
-    if (!isQuote(text[i])) {
-      out += text[i];
-      i++;
-      continue;
-    }
-    const end = literalEnd(i);
-    if (end < 0) return out + text.slice(i);
-    const body = text.slice(i + 1, end - 1);
-    out += /['"`\\]|\$\{/.test(body) ? text.slice(i, end) : `"${body}"`;
-    i = end;
-  }
-  return out;
-}
-
 function isBareStringText(text: string): boolean {
   const members = text.split('|').map((member) => member.trim());
   return (
     members.includes('string') &&
     members.every((member) => member === 'string' || member === 'null' || member === 'undefined')
   );
+}
+
+/**
+ * carrick#1842: `string` cannot tell a body read as raw text from a JSON body
+ * that is a string, and raw text states no structural contract. The row says
+ * which it is, so the check phase reads the pair unverifiable instead of
+ * comparing `string` with the other side's body. `rawText` is the caller's
+ * decision that this body is a bare string filled by a text read.
+ */
+function markRawTextRead(inferred: InferredType, rawText: boolean): void {
+  if (rawText) inferred.raw_text_read = true;
 }
 
 /**
@@ -611,12 +545,21 @@ interface CallResultUse {
   projections: Node[];
   /**
    * The call starts a chain, a callback in it is handed the body unread, and
-   * nothing in the chain states the body (carrick#3004). The terminal is the
-   * call itself: what the chain ends in is the value a callback built from
-   * the body, never the body, and where the call's own value is untyped the
-   * site states no response contract.
+   * nothing in the chain states the body (carrick#3004), or a callback in it
+   * is handed the request's own typed value and builds a new one from it
+   * (carrick#5604). The terminal is the call itself: what the chain ends in
+   * is the value a callback built from the body, never the body, and where
+   * the call's own value is untyped, or holds response machinery, the site
+   * states no response contract.
    */
   handedUnreadBody?: boolean;
+  /**
+   * The located call is itself a continuation that builds a new value from
+   * its receiver's result, or one sits below it in its receiver chain
+   * (carrick#5604). Which link is the request cannot be told, so the site
+   * states no response contract.
+   */
+  reshapedBelow?: boolean;
 }
 
 /**
@@ -769,6 +712,13 @@ interface WrapperReading {
  *   const inferrer = new TypeInferrer({ project });
  *   const result = inferrer.infer(requests, extractionConfig);
  */
+/**
+ * The kinds a route row's request is asked as, and so the kinds a loop
+ * element is read for (carrick#1029): a response read at the send or as the
+ * handler's return, and a request body.
+ */
+const LOOP_ROW_KINDS: ReadonlySet<string> = new Set(['response_body', 'function_return', 'request_body']);
+
 export class TypeInferrer {
   private readonly project: Project;
   private readonly packageOf: ((filePath: string) => string | undefined) | undefined;
@@ -779,6 +729,17 @@ export class TypeInferrer {
    * unwidened reading re-reads from here (carrick#1516).
    */
   private readonly readNodes = new WeakMap<SourceLocation, Node>();
+  /**
+   * The type each inferred type's text was printed from, where the builder
+   * named one. The open-parameter check (carrick#4201) reads it.
+   */
+  private readonly printedTypes = new WeakMap<InferredType, Type>();
+  /**
+   * The type the source states for a call result whose text is that
+   * statement (a cast, an annotation, a narrowing). The consumer floor
+   * (carrick#4513 P1) reads it beside the printed type.
+   */
+  private readonly statedTypes = new WeakMap<InferredType, Type>();
   private readonly unwidenedLimits: UnwidenedLimits;
   private readonly now: () => number;
   /**
@@ -807,11 +768,7 @@ export class TypeInferrer {
    * classify one declaration two ways.
    */
   private expandOrigin(): ExpandOrigin {
-    return {
-      program: this.project.getProgram().compilerObject,
-      repoRoot: this.repoRoot,
-      imports: externalImportsOf(this.project),
-    };
+    return expandOriginOf(this.project, this.repoRoot, this.originProgram());
   }
 
   /**
@@ -829,10 +786,14 @@ export class TypeInferrer {
     onRequestDone?: InferRequestDone,
     modelSymbols?: ModelSymbol[],
     labels?: LabelledMembers,
-    onUnwidenedStep?: UnwidenedStepDone
+    onUnwidenedStep?: UnwidenedStepDone,
+    frameworkPackages?: readonly string[]
   ): InferResult {
+    this.frameworkPackages = new Set(
+      (frameworkPackages ?? []).map((specifier) => importedNameOf(packageNameOf(specifier)))
+    );
     this.modelSymbols = new Map((modelSymbols ?? []).map((symbol) => [symbol.alias, symbol]));
-    this.statedParams = this.statedParamsFor(labels ?? { sends: new Map(), bodies: new Set() });
+    this.statedParams = this.statedParamsFor(labels ?? { sends: new Map(), sets: new Map(), returns: new Map(), bodies: new Set() });
     const inferredTypes: InferredType[] = [];
     const errors: string[] = [];
     /** Response inferences the unwidened reading re-reads (carrick#1516). */
@@ -841,56 +802,35 @@ export class TypeInferrer {
     const bodies: Array<{ request: InferRequestItem; result: InferredType }> = [];
     /** How long each request took, in the order they were done (carrick#1985). */
     const timings: InferSlotTiming[] = [];
+    /**
+     * Requests for a route registered once per loop element (carrick#1029),
+     * read after everything else, with where each answer goes in the answer
+     * order.
+     */
+    const loopRows: Array<{ asked: InferRequestItem; request: InferRequestItem; at: number }> = [];
 
-    for (const request of requests) {
+    for (const asked of requests) {
       const slotStarted = performance.now();
       const phasesStarted = phaseClock();
-      const firstInFile = !this.filesAsked.has(request.file_path);
-      this.filesAsked.add(request.file_path);
+      const firstInFile = !this.filesAsked.has(asked.file_path);
+      this.filesAsked.add(asked.file_path);
+      let request = asked;
       let printedLength = 0;
       try {
-        // Plain JavaScript has no type annotations to extract, and `checkJs` is
-        // off, so inferring against a `.js` file yields nothing useful — it only
-        // crashes deep in the compiler API on undefined symbols (`escapedName`,
-        // `flags`) and floods the log with the resulting error strings. Skip it.
-        // `allowJs` stays on so `.ts` files can still resolve `.js` imports.
-        if (/\.(js|jsx|mjs|cjs)$/i.test(request.file_path)) {
-          continue;
-        }
-        const loc = this.formatRequestLocation(request);
-        const itemError = validateInferRequestItem(request);
-        if (itemError) {
-          errors.push(
-            `Invalid infer item at ${request.file_path}:${loc} (${request.infer_kind}): ${itemError}`
-          );
-          continue;
-        }
-        // carrick#1836: what the names the published text prints meant, read
-        // while the program the prints were made in is still the project's.
-        // The unwidened re-read below records nothing: it prints the same
-        // node, and its reading has a budget.
-        const prints = new PrintedTypes();
-        const result = prints.during(() => this.inferSingle(request, extractionConfig));
-        if (result) {
+        const read = this.readQuestion(asked, extractionConfig);
+        request = read.request;
+        if (read.kind === 'error') errors.push(read.error);
+        else if (read.kind === 'loop') loopRows.push({ asked, request, at: inferredTypes.length });
+        else if (read.kind === 'result') {
+          const result = read.result;
           printedLength = result.type_string.length;
-          this.recordPrintedNames(result, request, prints);
           inferredTypes.push(result);
           if (request.infer_kind === 'response_body' || request.infer_kind === 'function_return') {
             responses.push({ request, result });
           } else if (request.infer_kind === 'request_body') {
             bodies.push({ request, result });
           }
-        } else {
-          errors.push(
-            `Could not infer type at ${request.file_path}:${loc} (${request.infer_kind})`
-          );
         }
-      } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        const loc = this.formatRequestLocation(request);
-        errors.push(
-          `Error inferring type at ${request.file_path}:${loc}: ${error}`
-        );
       } finally {
         // Before the caller is told: what it does with the news (a progress
         // frame) is not this request's time.
@@ -966,12 +906,95 @@ export class TypeInferrer {
       );
     }
 
+    // The loop rows, each typed for its own element. Not re-read unwidened:
+    // that re-read rewrites the original file, where the element is not
+    // fixed. Placed back in request order, last first so earlier places hold.
+    const loopAnswers: Array<{ at: number; result: InferredType }> = [];
+    // Each was counted done, and timed, where it was deferred.
+    for (const { asked, request, at } of loopRows) {
+      const read = ((): { result: InferredType } | { error: string } => {
+        const loc = this.formatRequestLocation(request);
+        try {
+          const pick = this.loopPickFor(request);
+          const result = pick
+            ? this.inferForLoopElement(request, pick, extractionConfig)
+            : this.inferRecordingNames(request, extractionConfig);
+          return result
+            ? { result }
+            : { error: `Could not infer type at ${request.file_path}:${loc} (${request.infer_kind})` };
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          return { error: `Error inferring type at ${request.file_path}:${loc}: ${error}` };
+        }
+      })();
+      if ('result' in read) loopAnswers.push({ at, result: read.result });
+      else errors.push(read.error);
+    }
+    for (const { at, result } of loopAnswers.reverse()) inferredTypes.splice(at, 0, result);
+
     return {
       success: errors.length === 0 || inferredTypes.length > 0,
       inferred_types: inferredTypes.length > 0 ? inferredTypes : undefined,
       timing: inferTiming(timings),
       errors: errors.length > 0 ? errors : undefined,
     };
+  }
+
+  /**
+   * One question of the request loop, read without touching the batch: what
+   * `infer` keeps of it, and the request as it was anchored.
+   */
+  private readQuestion(
+    asked: InferRequestItem,
+    extractionConfig: ExtractionConfig | undefined
+  ):
+    | { kind: 'skip'; request: InferRequestItem }
+    | { kind: 'error'; request: InferRequestItem; error: string }
+    | { kind: 'loop'; request: InferRequestItem }
+    | { kind: 'result'; request: InferRequestItem; result: InferredType } {
+    let request = asked;
+    try {
+      // Plain JavaScript has no type annotations to extract, and `checkJs` is
+      // off, so inferring against a `.js` file yields nothing useful — it only
+      // crashes deep in the compiler API on undefined symbols (`escapedName`,
+      // `flags`) and floods the log with the resulting error strings. Skip it.
+      // `allowJs` stays on so `.ts` files can still resolve `.js` imports.
+      if (/\.(js|jsx|mjs|cjs)$/i.test(request.file_path)) {
+        return { kind: 'skip', request };
+      }
+      const loc = this.formatRequestLocation(request);
+      const itemError = validateInferRequestItem(request);
+      if (itemError) {
+        return {
+          kind: 'error',
+          request,
+          error: `Invalid infer item at ${request.file_path}:${loc} (${request.infer_kind}): ${itemError}`,
+        };
+      }
+      // carrick#1836: what the names the published text prints meant, read
+      // while the program the prints were made in is still the project's.
+      // The unwidened re-read below records nothing: it prints the same
+      // node, and its reading has a budget.
+      // carrick#1029: a route registered once per loop element is read
+      // last. Its reading rewrites its file, and a rewrite forgets every
+      // node of the file that the readings below still hold.
+      // Stale-position T2: every later reader of this request (the
+      // unwidened re-read included) reads the node the handler bound picked.
+      const anchored = this.anchoredRequest(request);
+      if (typeof anchored !== 'string') request = anchored;
+      if (this.loopPickFor(request)) return { kind: 'loop', request };
+      const result = this.inferRecordingNames(request, extractionConfig);
+      if (result) return { kind: 'result', request, result };
+      return {
+        kind: 'error',
+        request,
+        error: `Could not infer type at ${request.file_path}:${loc} (${request.infer_kind})`,
+      };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      const loc = this.formatRequestLocation(request);
+      return { kind: 'error', request, error: `Error inferring type at ${request.file_path}:${loc}: ${error}` };
+    }
   }
 
   /** The types the model named, by the alias of the row each is for (carrick#2111). */
@@ -981,7 +1004,12 @@ export class TypeInferrer {
    * members the batch's verified server-framework labels name. Empty when
    * the batch carries no labels, and then it reads nothing.
    */
-  private statedParams = this.statedParamsFor({ sends: new Map(), bodies: new Set() });
+  /**
+   * The packages the store labels a server framework for this batch (N8),
+   * by the name a service imports them as.
+   */
+  private frameworkPackages: ReadonlySet<string> = new Set();
+  private statedParams = this.statedParamsFor({ sends: new Map(), sets: new Map(), returns: new Map(), bodies: new Set() });
 
   /**
    * carrick#2111: where the model named a type for the response this request
@@ -1022,6 +1050,46 @@ export class TypeInferrer {
   }
 
   /**
+   * Blueprint row N27 (i) (carrick#3334): a consumer call whose result is
+   * untyped (`client.post(url, event)` on an untyped client) states nothing
+   * the model's symbol could be compared with, and the model sometimes names
+   * the type of what the call SENDS. Where the symbol is the type of one of
+   * the call's arguments, or that argument's element, the answer is
+   * `different`: the symbol names the request, not the result, and the
+   * driver drops it so the inference defines the alias.
+   *
+   * Nothing is recorded where the result (`read`, the type the published
+   * text prints) is typed: a consumer's read can be a later expression of
+   * the caller's, so a typed result is not related here.
+   */
+  private relateModelSymbolToArguments(
+    request: InferRequestItem,
+    inferred: InferredType,
+    callExpr: CallExpression,
+    read: Type | undefined
+  ): void {
+    if (request.infer_kind !== 'call_result' || !read) return;
+    const named = this.modelSymbols.get(inferred.alias);
+    if (!named) return;
+    const result = this.unwrapPromiseType(read);
+    if (!result.isAny() && !result.isUnknown()) return;
+    try {
+      const symbolType = this.modelSymbolType(named);
+      if (!symbolType) return;
+      const checker = this.project.getTypeChecker().compilerObject;
+      const sent = callExpr.getArguments().some((argument) => {
+        const answer = relateSymbolToRead(checker, symbolType.compilerType, [argument.getType().compilerType]);
+        return answer?.relation === 'same' || answer?.relation === 'list';
+      });
+      if (sent) inferred.model_symbol_relation = { relation: 'different' };
+    } catch (err) {
+      this.logError(
+        `Model symbol relation failed for ${inferred.alias}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  /**
    * `func` is the function the row's line names: it opens on that line (a
    * method under its decorators, an exported handler), or it is the handler
    * of the registration that opens there (`app.post<…>(\n '/path',\n async
@@ -1029,7 +1097,7 @@ export class TypeInferrer {
    */
   private isTheRowsOwnFunction(request: InferRequestItem, func: FunctionLike): boolean {
     if (startLineOf(func) === request.line_number) return true;
-    return this.registrationAtLine(func.getSourceFile(), request.line_number)?.handler === func;
+    return this.registrationAtLine(func.getSourceFile(), request.line_number, request.route_path)?.handler === func;
   }
 
   /**
@@ -1057,6 +1125,86 @@ export class TypeInferrer {
    * carrick#1836: list on `result` the declarations behind the names its text
    * prints that the request's file cannot resolve (`PrintedTypes.namesIn`).
    */
+  /** `inferSingle`, with what the names it prints meant (carrick#1836). */
+  private inferRecordingNames(
+    request: InferRequestItem,
+    extractionConfig: ExtractionConfig | undefined
+  ): InferredType | null {
+    const prints = new PrintedTypes();
+    const result = prints.during(() => this.inferSingle(request, extractionConfig));
+    if (result) this.recordPrintedNames(result, request, prints);
+    return result;
+  }
+
+  /**
+   * carrick#1029: the loop element a route row's path names, when its
+   * registration is made once per element of a constant list
+   * (`loop-element.ts`). Only a route row that states its path is read.
+   */
+  private loopPickFor(request: InferRequestItem): LoopPick | undefined {
+    if (!request.route_path) return undefined;
+    if (!LOOP_ROW_KINDS.has(request.infer_kind)) return undefined;
+    const sourceFile = this.getSourceFile(request.file_path);
+    if (!sourceFile) return undefined;
+    // Every call on the line, outermost first: on `LIST.forEach((x) =>
+    // app.get(…))` the loop's own call is the line's first registration-shaped
+    // call, and the registration is inside it.
+    for (const entry of descendantsOnLine(sourceFile, request.line_number)) {
+      if (entry.kind !== SyntaxKind.CallExpression) continue;
+      const pick = loopElementPick(wrap(sourceFile, entry), request.route_path);
+      if (pick) return pick;
+    }
+    return undefined;
+  }
+
+  /**
+   * The request inferred with the loop's list rewritten to the one element
+   * `pick` names, so the compiler types the handler for that element. The
+   * file is restored before returning, and the names the reading prints are
+   * recorded while the rewritten program is still the project's. Lines do not
+   * move (the rewrite is padded); a span after the list moves by the length
+   * the rewrite changed.
+   */
+  private inferForLoopElement(
+    request: InferRequestItem,
+    pick: LoopPick,
+    extractionConfig: ExtractionConfig | undefined
+  ): InferredType | null {
+    const original = pick.file.getFullText();
+    const delta = pick.text.length - (pick.end - pick.start);
+    const moved = (at: number | undefined) => (at !== undefined && at >= pick.end ? at + delta : at);
+    const mapped: InferRequestItem = {
+      ...request,
+      span_start: moved(request.span_start),
+      span_end: moved(request.span_end),
+    };
+    replaceFileText(pick.file, original.slice(0, pick.start) + pick.text + original.slice(pick.end));
+    try {
+      const result = this.inferRecordingNames(mapped, extractionConfig);
+      // carrick#4244: the spans were read in the rewritten file. Past the
+      // list they move back by `delta`; inside the list they name text the
+      // file as written does not hold, so they are dropped.
+      if (result?.read_spans) {
+        const file = pick.file.getFilePath();
+        const listEnd = pick.start + pick.text.length;
+        const kept = result.read_spans.flatMap((span) => {
+          if (span.file_path !== file || span.end <= pick.start) return [span];
+          if (span.start >= listEnd) return [{ ...span, start: span.start - delta, end: span.end - delta }];
+          return [];
+        });
+        if (kept.length > 0) result.read_spans = kept;
+        else delete result.read_spans;
+      }
+      this.log(
+        `Typed ${request.file_path}:${request.line_number} (${request.infer_kind}) for loop element ` +
+          `${pick.index + 1} of ${pick.of}: ${request.route_path}`
+      );
+      return result;
+    } finally {
+      replaceFileText(pick.file, original);
+    }
+  }
+
   private recordPrintedNames(
     result: InferredType,
     request: InferRequestItem,
@@ -1189,11 +1337,14 @@ export class TypeInferrer {
     }
     /** Readings that came back narrower than the published type, and so were published. */
     let narrower = 0;
+    /** Time spent in the before and after type-checks, which is most of a pass on the TypeScript 6 path. */
+    let diagnosticsMs = 0;
     const report = () =>
       this.log(
         `Unwidened reading of ${read === 'response' ? 'responses' : 'request bodies'}: ` +
           `${planned.length} planned, ${plans.length} taken over ${checkedFiles.size} file(s), ` +
-          `${narrower} narrower than published, ${Math.round(this.now() - started)} ms`
+          `${narrower} narrower than published, ${Math.round(this.now() - started)} ms ` +
+          `(diagnostics ${Math.round(diagnosticsMs)} ms)`
       );
     if (plans.length === 0) {
       report();
@@ -1208,10 +1359,18 @@ export class TypeInferrer {
     }
     const insertions = new Map<SourceFile, Insertion[]>();
     for (const [file, list] of insertionsByFile) insertions.set(file, normalise(list));
+    const diagnose = (file: SourceFile) => {
+      const at = this.now();
+      try {
+        return fileDiagnostics(file);
+      } finally {
+        diagnosticsMs += this.now() - at;
+      }
+    };
     const before = new Map<SourceFile, ReturnType<typeof fileDiagnostics>>();
     for (const file of checkedFiles) {
       if (outOfTime('before the rewrite', plans)) return report();
-      before.set(file, fileDiagnostics(file));
+      before.set(file, diagnose(file));
       work.step();
     }
     const originals = new Map<SourceFile, string>();
@@ -1219,7 +1378,7 @@ export class TypeInferrer {
 
     try {
       for (const [file, list] of insertions) {
-        file.replaceWithText(applyInsertions(originals.get(file)!, list));
+        replaceFileText(file, applyInsertions(originals.get(file)!, list));
       }
 
       // A diagnostic the marking added sits in a function on some request's
@@ -1229,7 +1388,7 @@ export class TypeInferrer {
       for (const file of checkedFiles) {
         if (outOfTime('while checking the rewrite', plans)) return report();
         const list = insertions.get(file) ?? [];
-        const after = fileDiagnostics(file);
+        const after = diagnose(file);
         work.step();
         for (const at of addedDiagnostics(before.get(file)!, after, list)) {
           const holders = plans.flatMap((plan) => plan.path).filter(
@@ -1256,7 +1415,7 @@ export class TypeInferrer {
           continue;
         }
         const request = this.mappedRequest(plan.request, plan.locatedByText, insertions);
-        let again: InferredType | null = null;
+        let again: InferredType | null;
         try {
           again = this.inferSingle(request, extractionConfig);
         } catch {
@@ -1287,7 +1446,7 @@ export class TypeInferrer {
       }
       report();
     } finally {
-      for (const [file, text] of originals) file.replaceWithText(text);
+      for (const [file, text] of originals) replaceFileText(file, text);
     }
   }
 
@@ -1323,31 +1482,108 @@ export class TypeInferrer {
   }
 
   /**
+   * Stale-position T2: the request this route row is read with, or why it
+   * has no reading. Only a producer route request that carries its handler's
+   * lines (`handler_lines`) and is located by text is checked, by the
+   * capture's rule (`anchorInHandler`). A node found outside the handler and
+   * what its return reaches, whose text names one answer inside them, is
+   * read there: the request comes back with that node's line, and is used
+   * only if the locator, asked again at that line, finds exactly that node.
+   */
+  private anchoredRequest(request: InferRequestItem): InferRequestItem | string {
+    const lines = request.handler_lines;
+    if (!lines || !request.expression_text || request.span_start !== undefined) return request;
+    if (
+      request.infer_kind !== 'request_body' &&
+      request.infer_kind !== 'response_body' &&
+      request.infer_kind !== 'function_return'
+    ) {
+      return request;
+    }
+    const sourceFile = this.getSourceFile(request.file_path);
+    if (!sourceFile) return request;
+    const node = this.findNodeByText(sourceFile, request.expression_text, request.expression_line);
+    if (!node) return request;
+    const own = anchorInHandler(
+      this.project.getTypeChecker().compilerObject,
+      sourceFile.compilerNode,
+      node.compilerNode,
+      lines,
+      request.infer_kind,
+      request.expression_text
+    );
+    if ('reason' in own) return own.reason;
+    if (own.node === node.compilerNode) return request;
+    const line =
+      sourceFile.compilerNode.getLineAndCharacterOfPosition(own.node.getStart(sourceFile.compilerNode))
+        .line + 1;
+    const moved = { ...request, expression_line: line };
+    const again = this.findNodeByText(sourceFile, request.expression_text, line);
+    if (again?.compilerNode !== own.node) {
+      return (
+        `anchor_outside_handler: the text re-found at line ${line} inside the route's handler ` +
+        'is not the node its locator reads there'
+      );
+    }
+    return moved;
+  }
+
+  /**
    * Infer a single type from a request
    */
   private inferSingle(
     request: InferRequestItem,
     extractionConfig?: ExtractionConfig
   ): InferredType | null {
+    // Model-built index T3: a place is read only in a file of the side's own
+    // program, never one added to it for the read.
+    if (request.place && !this.project.getSourceFile(request.file_path)) {
+      return this.placeRefused(request, "The file of the place found is not part of this service's program.");
+    }
     const sourceFile = this.getSourceFile(request.file_path);
     if (!sourceFile) {
       this.logError(`Source file not found: ${request.file_path}`);
       return null;
     }
 
+    // Stale-position T2: a node found by text outside the row's own handler
+    // and what its return reaches is another node's type. The answer is the
+    // one node its text names inside them, or none, final: it does not fall
+    // to the registration, the line or the containing function below.
+    const anchored = this.anchoredRequest(request);
+    if (typeof anchored === 'string') {
+      this.log(`${anchored} (${request.file_path}:${request.expression_line ?? request.line_number})`);
+      return null;
+    }
+    request = anchored;
+
     switch (request.infer_kind) {
       case 'function_return':
-        return this.inferFunctionReturn(sourceFile, request, extractionConfig);
+        return this.withoutOpenTypeParameter(
+          request,
+          this.inferFunctionReturn(sourceFile, request, extractionConfig)
+        );
       case 'response_body':
+        // Checked before a stated reply is weighed: the decided answer stands
+        // against one (`DECIDED_ABSTAIN_REASONS`).
         return this.withStatedReply(
           sourceFile,
           request,
-          this.inferResponseBody(sourceFile, request, extractionConfig)
+          this.withoutOpenTypeParameter(
+            request,
+            this.inferResponseBody(sourceFile, request, extractionConfig)
+          )
         );
       case 'call_result':
-        return this.inferCallResult(sourceFile, request, extractionConfig);
+        return this.withoutOpenTypeParameter(
+          request,
+          this.inferCallResult(sourceFile, request, extractionConfig)
+        );
       case 'variable':
-        return this.inferVariable(sourceFile, request, extractionConfig);
+        return this.withoutOpenTypeParameter(
+          request,
+          this.inferVariable(sourceFile, request, extractionConfig)
+        );
       case 'expression':
         return this.inferExpression(sourceFile, request, extractionConfig);
       case 'request_body':
@@ -1371,19 +1607,155 @@ export class TypeInferrer {
   }
 
   /**
+   * carrick#4201: a response, call result, return or variable read inside a
+   * generic function whose type still holds that function's (or its class's)
+   * type parameter states no type of its own: only the function's callers set
+   * it. The answer is a decided `unknown` with `bound_by_callers`, never a
+   * type naming the parameter. The kinds that describe the generic function
+   * itself (`function_param`, `signature_return`, `receiver_type`) never come
+   * here: `T` belongs there.
+   *
+   * The read is anchored inside the node the answer was read from, so a
+   * return read at the function finds the function's own parameters
+   * (`enclosingTypeParameterIn` starts from the anchor's parent).
+   */
+  private withoutOpenTypeParameter(
+    request: InferRequestItem,
+    inferred: InferredType | null
+  ): InferredType | null {
+    if (!inferred) return inferred;
+    const printed = this.printedTypes.get(inferred);
+    const node = this.readNodes.get(inferred.source_location);
+    const stated = this.statedTypes.get(inferred);
+    if (request.infer_kind === 'call_result') {
+      // carrick#4513 P1: a consumer's call result, printed or stated by the
+      // source, states no type when the type is a bare type parameter
+      // (whoever declares it) or a generic class an installed package
+      // declares. A parameter nested inside a body shape is not floored
+      // here: the shape is the caller's, and the capture prints that one
+      // position as unknown.
+      for (const type of [printed, stated]) {
+        const floor = type ? this.consumerFloorOf(type) : undefined;
+        if (floor?.kind === 'parameter') return this.boundByCallers(request, inferred.source_location, floor.name);
+        if (floor?.kind === 'library_class') return this.libraryClassAbstain(request, inferred.source_location, floor.name);
+      }
+    }
+    if (!printed || !node) return inferred;
+    const open = this.openTypeParameterAt(printed, node);
+    return open === undefined ? inferred : this.boundByCallers(request, inferred.source_location, open);
+  }
+
+  /**
+   * What a consumer's call result is when it is no body (carrick#4513 P1),
+   * read after `await` (`Promise` and other thenables peeled):
+   *  - a bare type parameter, other than a polymorphic `this`: only the
+   *    callers of whatever declares it set it, a library class's own `T`
+   *    included;
+   *  - a union member, nullish ones aside, that is an instance of a generic
+   *    class an installed package declares (a result, future or page class
+   *    around the body). JSON never builds a class instance, so the class is
+   *    the library's carrier of the body, and its declaration prints its own
+   *    parameters open. A class without type parameters (an SDK's data
+   *    class) and a TypeScript lib type (`ArrayBuffer`, `Date`) are kept.
+   */
+  private consumerFloorOf(
+    type: Type
+  ): { kind: 'parameter'; name: string } | { kind: 'library_class'; name: string } | undefined {
+    const awaited = this.awaitedBeyondPromise(this.unwrapPromiseType(type)) ?? this.unwrapPromiseType(type);
+    const members = awaited.isUnion() ? awaited.getUnionTypes() : [awaited];
+    for (const member of members) {
+      if (isNullishType(member)) continue;
+      if (member.isTypeParameter()) {
+        if ((member.compilerType as ts.TypeParameter & { isThisType?: boolean }).isThisType) continue;
+        return { kind: 'parameter', name: member.getText() };
+      }
+      const library = this.genericLibraryClassOf(member);
+      if (library !== undefined) return { kind: 'library_class', name: library };
+    }
+    return undefined;
+  }
+
+  /** The name of the generic class an installed package declares that `type` is an instance of. */
+  private genericLibraryClassOf(type: Type): string | undefined {
+    const symbol = type.getSymbol();
+    if (!symbol || !(symbol.getFlags() & ts.SymbolFlags.Class)) return undefined;
+    const compiler = type.compilerType as ts.TypeReference;
+    const declared = (compiler.target ?? compiler) as ts.InterfaceType;
+    if (!declared.typeParameters?.length) return undefined;
+    // TypeScript's lib files declare no classes (`ArrayBuffer`, `Date` are
+    // an interface beside a value), so the class flag already leaves them.
+    return this.declaringPackageOf(type) === undefined ? undefined : symbol.getName();
+  }
+
+  /** The decided answer for a call result that is a generic library class instance (carrick#4513 P1). */
+  private libraryClassAbstain(request: InferRequestItem, location: SourceLocation, name: string): InferredType {
+    this.log(
+      `Read at ${request.file_path}:${request.line_number} is an instance of the library class '${name}', ` +
+        'which carries the body rather than being it; leaving it unknown'
+    );
+    return this.decidedAbstain(request, location, {
+      path: '',
+      kind: 'unknown',
+      reason: 'machinery_envelope',
+      detail:
+        `the type read here is an instance of the generic class '${name}' an installed package ` +
+        'declares, which carries the body rather than being it, so this site states no type',
+    });
+  }
+
+  /**
+   * The name of a type parameter `type` holds that a declaration around
+   * `node`, or `node` itself, declares. A function or class read at itself is
+   * anchored inside it: `enclosingTypeParameterIn` starts from the anchor's
+   * parent, so it would miss the declaration's own parameters.
+   */
+  private openTypeParameterAt(type: Type, node: Node): string | undefined {
+    const read = node.compilerNode;
+    const inside =
+      ts.isFunctionLike(read) || ts.isClassLike(read)
+        ? (ts.forEachChild(read, (child) => child) ?? read)
+        : read;
+    const open = openAt(this.project.getTypeChecker().compilerObject, type.compilerType, inside);
+    return open.kind === 'open' ? open.name : undefined;
+  }
+
+  /** The decided answer for a read holding the open type parameter `name` (carrick#4201). */
+  private boundByCallers(request: InferRequestItem, location: SourceLocation, name: string): InferredType {
+    this.log(
+      `Read at ${request.file_path}:${request.line_number} holds the type parameter '${name}', ` +
+        'which only the callers of the function declaring it set; leaving it unknown'
+    );
+    return this.decidedAbstain(request, location, {
+      path: '',
+      kind: 'unknown',
+      reason: 'bound_by_callers',
+      detail:
+        `the type read here is the type parameter '${name}' of the generic function ` +
+        `it sits in, which only that function's callers set, so this site states no type`,
+    });
+  }
+
+  /**
    * The call a `call_result` locator names, located exactly as `infer` locates
    * it (span, else expression text near a line). The retype check
    * (carrick#1491) rewrites this node, so it must be the node the consumer's
    * published type came from, not a guess at the line.
    */
   locateCall(request: InferRequestItem): { sourceFile: SourceFile; call: CallExpression } | undefined {
-    const filePath = path.isAbsolute(request.file_path)
-      ? request.file_path
-      : path.join(this.repoRoot, request.file_path);
-    const sourceFile = this.getSourceFile(filePath);
+    const sourceFile = this.sourceFileOf(request.file_path);
     if (!sourceFile) return undefined;
     const call = this.resolveTargetCallExpression(sourceFile, request);
     return call ? { sourceFile, call } : undefined;
+  }
+
+  /**
+   * The source file a locator's `file_path` names (absolute, or relative to
+   * the repo root), added to the project when it is not loaded yet.
+   */
+  sourceFileOf(filePath: string): SourceFile | undefined {
+    return this.getSourceFile(
+      path.isAbsolute(filePath) ? filePath : path.join(this.repoRoot, filePath)
+    );
   }
 
   /**
@@ -1425,7 +1797,7 @@ export class TypeInferrer {
   ): InferRequestItem {
     const node = this.resolveTargetNode(sourceFile, request);
     if (!node) return request;
-    const atLine = this.registrationAtLine(sourceFile, request.line_number);
+    const atLine = this.registrationAtLine(sourceFile, request.line_number, request.route_path);
     if (!atLine) return request;
     const within = (inner: Node, outer: Node): boolean =>
       inner.getPos() >= outer.getPos() && inner.getEnd() <= outer.getEnd();
@@ -1480,7 +1852,7 @@ export class TypeInferrer {
       // function at its line; the handler follows the options object. Where a
       // registration sits on the line, read the handler it hands in, as the
       // line-only `response_body` path does.
-      const atLine = this.registrationAtLine(sourceFile, request.line_number);
+      const atLine = this.registrationAtLine(sourceFile, request.line_number, request.route_path);
       if (atLine) {
         this.log(
           `Line ${request.line_number} is a route registration; following handler return`
@@ -1516,6 +1888,10 @@ export class TypeInferrer {
     const returnTypeNode = func.getReturnTypeNode();
     const isExplicit = returnTypeNode !== undefined;
     let returnType = func.getReturnType();
+    // carrick#2372: a handler that returns its executor's result answers only
+    // the executor's returns its own arguments leave reachable.
+    const byArguments = this.returnNarrowedByArguments(func, this.unwrapPromiseType(returnType));
+    if (byArguments?.type) returnType = byArguments.type;
     let typeString = typeText(returnType, func);
     /** Reasons for any `any`/`unknown` this inference ends up publishing. */
     let provenance: TypeProvenance[] | undefined;
@@ -1529,9 +1905,16 @@ export class TypeInferrer {
     // resolves to `AsyncGenerator<Order>` (or `Promise<AsyncGenerator<Order>>`),
     // whose contract lives in the yield position. Unwrap it to the yield type so
     // both forms reduce to `Order` before structural expansion / rule matching.
-    const awaitedType = this.unwrapAsyncIterableType(
-      this.unwrapPromiseType(returnType)
+    // A returned library thenable (a query builder's un-awaited result) is
+    // what `await` yields for it, the value the handler sends.
+    const returnedValue = this.unwrapAsyncIterableType(
+      this.awaitedBeyondPromise(returnType) ?? this.unwrapPromiseType(returnType)
     );
+    // carrick#5519: a result wrapper the helper the handler is handed to
+    // unwraps is the helper's bookkeeping; the handler answers its success.
+    const unwrappedByReceiver = this.resultUnwrappedByReceiver(func, returnedValue);
+    const awaitedType = unwrappedByReceiver ?? returnedValue;
+    if (unwrappedByReceiver) typeString = typeText(unwrappedByReceiver, func);
     // carrick#2200: a `{ statusCode, body: string }` return is transport the
     // handler built itself; its contract is the value it serialised into
     // `body`. Decided before the extraction config, whose rule for the
@@ -1600,9 +1983,15 @@ export class TypeInferrer {
       // response. There the recovery is restricted to an argument the SOURCE
       // annotates (`satisfies` / `as` / `<T>`): the developer stated the
       // contract, so it is a claim rather than a guess.
+      // carrick#4269: a send that returns the reply it was called on
+      // (`reply.send(x)`, `res.json(x)`) hands back the framework's own
+      // parameter, which is transport whatever members it declares.
+      const handsBackParameter = this.returnsHandlerParameterType(request, func, awaitedType);
       const machinery =
         unwrapResult.verifiedMachinery === true ||
-        this.typeIsOrContainsResponseMachinery(awaitedType);
+        this.typeIsOrContainsResponseMachinery(awaitedType) ||
+        this.returnsLabelledSend(func) ||
+        handsBackParameter;
       const unresolvable = awaitedType.isAny() || awaitedType.isUnknown();
       if (machinery || unresolvable) {
         const recovered = this.recoverPayloadFromReturnStatements(
@@ -1617,6 +2006,36 @@ export class TypeInferrer {
           );
           return this.inferredFromRecoveredPayload(request, recovered);
         }
+        if (handsBackParameter) {
+          const sentTop = this.sentValuesTopType(func);
+          if (sentTop) {
+            const { kind, unresolved } = sentTop;
+            this.log(
+              `Return at ${request.file_path}:${request.line_number} sends a value its ` +
+                `code ${unresolved ? "reads through an unresolved import as" : "declares"} \`${kind}\`; ` +
+                "that is the body's type"
+            );
+            const inferred = this.createInferredType(request, kind, false, this.getNodeLocation(func));
+            inferred.any_provenance = [
+              unresolved
+                ? {
+                    path: '',
+                    kind,
+                    reason: 'unresolved_import',
+                    detail:
+                      'the handler sends a value read through an import that did not resolve on the ' +
+                      "scanned checkout, so the compiler typed it with a placeholder 'any'",
+                  }
+                : {
+                    path: '',
+                    kind,
+                    reason: 'declared',
+                    detail: `the handler sends a value its code declares \`${kind}\``,
+                  },
+            ];
+            return inferred;
+          }
+        }
         // Nothing recoverable. Reject a wrapper envelope that IS or CONTAINS
         // framework machinery (carrick#371): `withApiWrapper({ handler: () =>
         // ({ response: Response, error })})` resolves the handler's return to
@@ -1629,6 +2048,18 @@ export class TypeInferrer {
               'framework machinery (Response/Request-shaped); abstaining rather than ' +
               'capturing the wrapper envelope as a response contract'
           );
+          // carrick#4148: when every returned branch states an error or
+          // redirect status, the handler has no success body: a decided
+          // answer with its reason, not a blind unknown.
+          if (this.everyReturnStatesDroppedStatus(func)) {
+            return this.decidedAbstain(request, this.getNodeLocation(func), {
+              path: '',
+              kind: 'unknown',
+              reason: 'no_success_payload',
+              detail:
+                'every response this handler returns states an error or redirect status, so it publishes no success body',
+            });
+          }
           return null;
         }
         this.log(
@@ -1647,7 +2078,7 @@ export class TypeInferrer {
             kind: awaitedType.isAny() ? 'any' : 'unknown',
             reason: 'no_payload_evidence',
             detail:
-              "the handler returns a call whose callee has no resolvable declaration, and nothing states what it is: no returned sibling call hands it a body plus a status, and no returned argument carries a 'satisfies'/'as' annotation",
+              "the handler returns a call whose callee has no resolvable declaration, and nothing states what it is: the compiler cannot resolve the callee, no labelled response send names the payload, and no returned argument carries a 'satisfies'/'as' annotation",
           },
         ];
       }
@@ -1690,10 +2121,15 @@ export class TypeInferrer {
       unwrapResult.wasUnwrapped ? unwrapResult.typeString : undefined,
       this.primaryTypeSymbol(anchor.element),
       anchor.depth,
-      this.primaryTypeSymbolSource(anchor.element)
+      undefined,
+      unwrapResult.wasUnwrapped ? unwrapResult.payloadType : awaitedType,
+      anchor.element
     );
     if (provenance && provenance.length > 0) {
       inferred.any_provenance = provenance;
+    }
+    if (byArguments && !byArguments.type && byArguments.tested.length > 0) {
+      this.addArgumentReads(inferred, byArguments.tested);
     }
     // The relation is asked only of the function the row's own line names.
     // A locator that binds inside a callback of the handler (`user` in
@@ -1705,7 +2141,11 @@ export class TypeInferrer {
         unwrapResult.wasUnwrapped ? unwrapResult.payloadType : awaitedType,
       ]);
     }
-    return inferred;
+    // carrick#4244: the annotation is what an annotated function's text was
+    // read from; otherwise its returned expressions. A generator's contract
+    // is what it yields, which no return statement holds: no reads.
+    const generator = 'isGenerator' in func && typeof func.isGenerator === 'function' && func.isGenerator();
+    return this.withReads(inferred, returnTypeNode ? [returnTypeNode] : generator ? [] : returned);
   }
 
   /**
@@ -1735,7 +2175,12 @@ export class TypeInferrer {
       request,
       typeString,
       isExplicit,
-      this.getNodeLocation(func)
+      this.getNodeLocation(func),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      returnType
     );
   }
 
@@ -1791,7 +2236,9 @@ export class TypeInferrer {
       undefined,
       this.primaryTypeSymbol(anchor.element),
       anchor.depth,
-      this.primaryTypeSymbolSource(anchor.element)
+      undefined,
+      paramType,
+      anchor.element
     );
     // carrick#2814: a subscriber that defaults its payload, or reads it only
     // in ways `undefined` survives, still works when none is sent.
@@ -1819,7 +2266,7 @@ export class TypeInferrer {
     inferred: InferredType | null
   ): InferredType | null {
     if (!inferred) return inferred;
-    const atLine = this.registrationAtLine(sourceFile, request.line_number);
+    const atLine = this.registrationAtLine(sourceFile, request.line_number, request.route_path);
     let registration: Node | undefined = atLine?.registration;
     let handler: FunctionLike | undefined = atLine?.handler;
     if (!handler) {
@@ -1872,12 +2319,12 @@ export class TypeInferrer {
     }
 
     // 2. Whole binding pattern, whitespace-normalized.
-    const normalizedTarget = this.normalizeWhitespace(paramName);
+    const normalizedTarget = normalizeLocatorText(paramName);
     for (const param of params) {
       const nameNode = param.getNameNode();
       if (
         (Node.isObjectBindingPattern(nameNode) || Node.isArrayBindingPattern(nameNode)) &&
-        this.normalizeWhitespace(nameNode.getText()) === normalizedTarget
+        normalizeLocatorText(nameNode.getText()) === normalizedTarget
       ) {
         return { param, node: param };
       }
@@ -1911,23 +2358,16 @@ export class TypeInferrer {
       // away from the registration line. Follow the handler at that line before
       // the generic function-return fallback, which can't reach a handler more
       // than a couple of lines from the registration.
-      const atLine = this.registrationAtLine(sourceFile, request.line_number);
+      const atLine = this.registrationAtLine(sourceFile, request.line_number, request.route_path);
       if (atLine) {
-        const declared = this.declaredResponseInferredType(
-          request,
-          atLine.registration
-        );
-        if (declared) {
-          return declared;
-        }
         this.log(
           `Line ${request.line_number} is a route registration; following handler return`
         );
-        return this.buildFunctionReturnInferredType(
+        return this.responseAtRegistration(
           request,
+          atLine.registration,
           atLine.handler,
-          extractionConfig,
-          true
+          extractionConfig
         );
       }
       // carrick#807: the request named an expression and the file holds none
@@ -2003,19 +2443,10 @@ export class TypeInferrer {
     if (!Node.isCallExpression(node)) {
       const registryHandler = this.resolveRegisteredHandler(node);
       if (registryHandler) {
-        const declared = this.declaredResponseInferredType(request, node);
-        if (declared) {
-          return declared;
-        }
         this.log(
           `Span resolves to a route-registry object literal at ${request.file_path}:${request.line_number}; following handler return`
         );
-        return this.buildFunctionReturnInferredType(
-          request,
-          registryHandler,
-          extractionConfig,
-          true
-        );
+        return this.responseAtRegistration(request, node, registryHandler, extractionConfig);
       }
     }
 
@@ -2044,31 +2475,15 @@ export class TypeInferrer {
     // branch whose sibling options object states a >= 400 status, and joins
     // what survives. When it recovers nothing the row stays unresolved below:
     // no contract is published off the wrapper either way.
-    const locatedType = node.getType();
-    const locatedUnwrap = this.unwrapTypeWithConfig(
-      locatedType,
-      node,
-      extractionConfig
-    );
-    const machineryAnchor =
-      locatedUnwrap.verifiedMachinery === true ||
-      (!locatedUnwrap.wasUnwrapped &&
-        this.typeIsOrContainsResponseMachinery(
-          this.unwrapPromiseType(locatedType)
-        ));
-    if (machineryAnchor) {
-      const recovered = this.recoverPayloadFromResponseExpressions(
-        [node],
-        false,
-        this.wireFormatFor(request)
+    const reply = this.bodyOfReply(node, extractionConfig, this.wireFormatFor(request));
+    if (reply) {
+      this.log(
+        `Response payload at ${request.file_path}:${request.line_number} is the ` +
+          "transport wrapper; recovered the body from the response call's argument"
       );
-      if (recovered) {
-        this.log(
-          `Response payload at ${request.file_path}:${request.line_number} is the ` +
-            "transport wrapper; recovered the body from the response call's argument"
-        );
-        return this.inferredFromRecoveredPayload(request, recovered);
-      }
+      return this.inferredFromRecoveredPayload(request, reply);
+    }
+    if (reply === null) {
       this.log(
         `Response payload at ${request.file_path}:${request.line_number} is the ` +
           'transport wrapper and no branch states a body; leaving it unresolved'
@@ -2082,40 +2497,19 @@ export class TypeInferrer {
     let payloadNode: Node = node;
     if (Node.isCallExpression(node)) {
       const args = node.getArguments();
-      // A call that receives a function is a callback registration (e.g. an
-      // endpoint registration like `app.get('/path', handler)`) — its first
-      // argument is the route path, not a payload. The span locator falls
-      // back to exactly this shape when no payload expression was reported,
-      // so drilling here would put the path literal's type in the manifest.
-      // A call handed a function whose result is plain data is not a
-      // registration but the payload: `rows.map((r) => ({ ... }))` sends the
-      // list, not the callback's return (carrick#2055).
-      const registersCallback =
-        args.some((arg) => Node.isArrowFunction(arg) || Node.isFunctionExpression(arg)) &&
-        !this.callResultIsPlainData(node);
-      if (registersCallback) {
-        // A registration that DECLARES its response contract in a schema needs
-        // no indirection: the declaration is the contract the framework
-        // serializes against, so it wins over whatever the handler happens to
-        // return.
-        const declared = this.declaredResponseInferredType(request, node);
-        if (declared) {
-          return declared;
-        }
-        // The locator lands on a route registration whose handler carries the
-        // response contract in its RETURN type — one indirection away. Follow
-        // the handler and infer its return instead of dropping the payload.
+      // A registration is not a payload: its first argument is the route
+      // path, and the span locator falls back to exactly this shape when no
+      // payload expression was reported, so drilling would put the path
+      // literal's type in the manifest. The route's response is what its
+      // handler returns, read through the one registration reader, or
+      // nothing where no handler can be followed.
+      if (this.registersHandlerAt(node, request)) {
         const handler = this.resolveRegisteredHandler(node);
         if (handler) {
           this.log(
             `Span resolves to a callback-registration call at ${request.file_path}:${request.line_number}; following handler return`
           );
-          return this.buildFunctionReturnInferredType(
-            request,
-            handler,
-            extractionConfig,
-            true
-          );
+          return this.responseAtRegistration(request, node, handler, extractionConfig);
         }
         this.log(
           `Span resolves to a callback-registration call at ${request.file_path}:${request.line_number}; no payload to infer`
@@ -2124,7 +2518,22 @@ export class TypeInferrer {
       }
       // A call whose result is a value the repo shapes is not a send: it is
       // the payload (carrick#1732), and drilling would publish its input.
-      if (args.length > 0 && !this.callResultIsPayload(node)) {
+      // carrick#4283: a send that hands back a registration handler's own
+      // reply is drilled whoever declares the reply.
+      // carrick#4300, carrick#4341: a call that hands back the handler's
+      // reply and is handed only a status (`reply.code(204)`) names no body,
+      // whoever declares the reply, so it is decided before the drill guard.
+      if (args.length > 0 && this.locatedStatusHandsBackReply(node, request)) {
+        this.log(
+          `Response payload at ${request.file_path}:${request.line_number} is a call that ` +
+            'hands back the reply and states only a status; it names no body'
+        );
+        return null;
+      }
+      if (
+        args.length > 0 &&
+        (!this.callResultIsPayload(node) || this.locatedSendHandsBackReply(node, request))
+      ) {
         payloadNode = args[0];
       }
     }
@@ -2141,7 +2550,12 @@ export class TypeInferrer {
       return null;
     }
 
-    const payloadType = payloadNode.getType();
+    // carrick#2372: a located call into an executor the route shares answers
+    // only the executor's returns this call's arguments leave reachable.
+    const byArguments = Node.isCallExpression(payloadNode)
+      ? this.callNarrowedByArguments(payloadNode, this.unwrapPromiseType(payloadNode.getType()))
+      : undefined;
+    const payloadType = byArguments?.type ?? payloadNode.getType();
     let typeString = typeText(payloadType, payloadNode);
 
     const unwrapResult = this.unwrapTypeWithConfig(
@@ -2190,12 +2604,31 @@ export class TypeInferrer {
       unwrapResult.wasUnwrapped ? unwrapResult.typeString : undefined,
       this.primaryTypeSymbol(anchor.element),
       anchor.depth,
-      this.primaryTypeSymbolSource(anchor.element)
-    );
-    this.relateModelSymbol(request, inferred, [
+      undefined,
       unwrapResult.wasUnwrapped ? unwrapResult.payloadType : this.unwrapPromiseType(payloadType),
-    ]);
-    return inferred;
+      anchor.element
+    );
+    // carrick#2111: a located expression inside a callback an array or a
+    // promise is handed (`row` in `rows.find((row) => …)`) reads the callback,
+    // not the route, and a read of the wrong function must never displace the
+    // symbol the model named. Such a callback was once read as a registration,
+    // which decided the answer before this point (carrick#4379); it is asked
+    // only where the callback is the function the row's line names.
+    const owner = this.findContainingFunctionForNode(payloadNode);
+    const ownerCall = owner?.getParent();
+    const inIteration =
+      owner !== undefined &&
+      Node.isCallExpression(ownerCall) &&
+      this.calledOnCollectionOrPromise(ownerCall);
+    if (!inIteration || this.isTheRowsOwnFunction(request, owner)) {
+      this.relateModelSymbol(request, inferred, [
+        unwrapResult.wasUnwrapped ? unwrapResult.payloadType : this.unwrapPromiseType(payloadType),
+      ]);
+    }
+    if (byArguments && !byArguments.type && byArguments.tested.length > 0) {
+      this.addArgumentReads(inferred, byArguments.tested);
+    }
+    return this.withReads(inferred, [payloadNode]);
   }
 
   /**
@@ -2263,10 +2696,11 @@ export class TypeInferrer {
    * call nothing resolves (its library is not installed), the return walk
    * reads no argument the source does not annotate, because it cannot tell a
    * response sender from a query. A located payload that is an ARGUMENT of
-   * such a returned call says which it is, so the same walk runs again with
-   * that callee taken as a sender: every success body the handler returns
-   * through it, error branches dropped as before. The located expression's
-   * own type is never what is published here.
+   * such a returned call is the model's word that it is a sender, and that is
+   * a lead, never an enforced type (blueprint row N34): the walk's honest
+   * `any` stands, and its `no_payload_evidence` provenance quotes the
+   * argument's reading. A send the service's labels name is read by the walk
+   * itself (`returnsLabelledSend`), so it never reaches this case.
    *
    * Returns `undefined` when the located expression is something the return
    * walk never looked at, so it is left to the readings below:
@@ -2288,12 +2722,13 @@ export class TypeInferrer {
     if (walked === null) {
       // The walk read everything the handler returns and published nothing.
       // A located expression inside one of those returns was part of that.
-      if (this.returnedSendHolding(returned, located)) {
+      const holding = this.returnedSendHolding(returned, located);
+      if (holding) {
         this.log(
           `Response locator at ${request.file_path}:${request.line_number} names a send ` +
             'its handler returns, which carries no body a contract can describe; abstaining'
         );
-        return null;
+        return this.noSuccessPayloadOf(request, handler, returned, holding) ?? null;
       }
       // Outside the return, it is either a send itself or what one was handed.
       const sends = [
@@ -2301,7 +2736,7 @@ export class TypeInferrer {
         this.receivingCallOf(located, () => true),
       ];
       const statesNoBody = sends.some((send) => {
-        const status = send ? this.responseSiteStatus(send) : 'undecided';
+        const status = send ? replyStatus(this.replyChecker(), send.compilerNode, { readChain: false }) : 'undecided';
         return status === 'error' || status === 'redirect';
       });
       if (statesNoBody) {
@@ -2324,25 +2759,128 @@ export class TypeInferrer {
       return walked;
     }
 
+    // Blueprint row N34: the callee resolves to nothing, so only the model's
+    // locator says the returned call is a response sender. That is a lead,
+    // never a type the check enforces: the row keeps its honest `any`, and the
+    // located argument's reading rides in the provenance for a reader. Where
+    // every reply the handler returns states an error or redirect status or
+    // carries no body, the lead says there is no success body: decided.
     const sender = this.returnedSendHolding(returned, located);
-    const identity = sender ? this.calleeIdentity(sender) : undefined;
-    if (identity) {
-      const recovered = this.recoverPayloadFromResponseExpressions(
-        returned,
-        true,
-        this.wireFormatFor(request),
-        new Set([identity])
+    if (sender) {
+      const noSuccess = this.noSuccessPayloadOf(request, handler, returned, sender);
+      if (noSuccess) return noSuccess;
+      // The printed type names a module the use site does not import by its
+      // declaring file, `import("/abs/path").Name`, and this text reaches a
+      // reader: keep the bare name, before truncation can split the path.
+      const lead = this.payloadCandidateOf(
+        this.peelTransparentExpression(located),
+        this.wireFormatFor(request)
+      ).typeString.replace(/import\("[^"]*"\)\./g, '');
+      const shown = lead.length > LEAD_TEXT_MAX ? `${lead.slice(0, LEAD_TEXT_MAX)}…` : lead;
+      walked.any_provenance = (walked.any_provenance ?? []).map((entry) =>
+        entry.reason === 'no_payload_evidence'
+          ? {
+              ...entry,
+              detail:
+                'the handler returns a call whose callee has no resolvable declaration; the model located ' +
+                `its argument as the body, which reads as \`${shown}\`, a lead the check does not enforce`,
+            }
+          : entry
       );
-      if (recovered) {
-        this.log(
-          `Return type at ${request.file_path}:${request.line_number} resolves to nothing; ` +
-            'the located payload is an argument of a call the handler returns, so that ' +
-            "call is a response sender and its success bodies are the route's"
-        );
-        return this.inferredFromRecoveredPayload(request, recovered);
-      }
     }
     return walked;
+  }
+
+  /**
+   * The decided answer of a declared handler none of whose replies carries a
+   * success body, or `undefined` when one might (reply-status T2a).
+   *
+   * Every branch of what the handler returns (`responseReturnedExpressions`,
+   * conditionals split; a returned call whose callbacks' returns are already
+   * listed, such as `.match(ok, err)`, is a container and not judged itself)
+   * must be a reply that states an error or redirect status
+   * (`replyStatus`, chain read), or a reply stating a success status that
+   * carries no body: no first argument, `null`, `undefined`, or an init
+   * object (`statesResponseInit`). A branch counts as a reply only when it
+   * is the located send, makes the same call as the located send (callee
+   * root and member, so `reply.status(400).send(x)` matches
+   * `reply.status(410).send(y)`), or types as framework machinery: a status
+   * read off an argument of any other call (`clip(rows, 404)`) is no reply's
+   * status. A status no source states (`new Response(null)`, `next()`) or a
+   * computed one keeps the row undecided.
+   */
+  private noSuccessPayloadOf(
+    request: InferRequestItem,
+    handler: FunctionLike,
+    returned: Node[],
+    locatedSend: Node | undefined
+  ): InferredType | undefined {
+    const branches = returned.flatMap((expression) => this.expandResponseBranches(expression, 0));
+    const judged = branches.filter(
+      (branch) =>
+        !branches.some(
+          (inner) =>
+            inner !== branch &&
+            branch.getStart() <= inner.getStart() &&
+            inner.getEnd() <= branch.getEnd()
+        )
+    );
+    const sentWith = locatedSend ? this.sendCalleeKey(locatedSend) : undefined;
+    const isReply = (branch: Node): boolean =>
+      branch === locatedSend ||
+      (sentWith !== undefined && this.sendCalleeKey(branch) === sentWith) ||
+      this.typeIsOrContainsResponseMachinery(this.unwrapPromiseType(branch.getType()));
+    const carriesNoSuccessBody = (branch: Node): boolean => {
+      if (!isReply(branch)) return false;
+      const status = replyStatus(this.replyChecker(), branch.compilerNode, { readChain: true });
+      if (isDroppedReplyStatus(status)) return true;
+      if (status !== 'success') return false;
+      if (!Node.isCallExpression(branch) && !Node.isNewExpression(branch)) return false;
+      const body = branch.getArguments()[0];
+      if (body === undefined) return true;
+      const peeled = this.peelTransparentExpression(body);
+      return (
+        Node.isNullLiteral(peeled) ||
+        (Node.isIdentifier(peeled) && peeled.getText() === 'undefined') ||
+        this.statesResponseInit(peeled)
+      );
+    };
+    if (judged.length === 0 || !judged.every(carriesNoSuccessBody)) {
+      return undefined;
+    }
+    this.log(
+      `Response locator at ${request.file_path}:${request.line_number} names a send of a ` +
+        'handler whose every reply states an error or redirect status or carries no body; ' +
+        'no success payload'
+    );
+    return this.decidedAbstain(request, this.getNodeLocation(handler), {
+      path: '',
+      kind: 'unknown',
+      reason: 'no_success_payload',
+      detail:
+        "every response this route's handler sends states an error or redirect status, " +
+        'or carries no body a JSON contract can describe, so it publishes no success body',
+    });
+  }
+
+  /**
+   * What a send calls, as two sends of one reply API share it: `new` and the
+   * constructor's text, or the root of the callee chain and the member
+   * called (`reply.status(400).send` -> `reply…send`), or the callee's text.
+   */
+  private sendCalleeKey(node: Node): string | undefined {
+    const send = this.peelTransparentExpression(node);
+    if (Node.isNewExpression(send)) {
+      return `new ${send.getExpression().getText()}`;
+    }
+    if (!Node.isCallExpression(send)) return undefined;
+    const callee = send.getExpression();
+    if (!Node.isPropertyAccessExpression(callee)) return callee.getText();
+    let root: Node = callee.getExpression();
+    while (Node.isPropertyAccessExpression(root) || Node.isCallExpression(root)) {
+      root = root.getExpression();
+    }
+    return `${root.getText()}…${callee.getName()}`;
   }
 
   /**
@@ -2387,8 +2925,42 @@ export class TypeInferrer {
     if (owners.length === 0) return false;
     const sourceFile = this.project.getSourceFile(request.file_path);
     if (!sourceFile) return false;
-    const handler = this.registrationAtLine(sourceFile, request.line_number)?.handler;
+    const handler = this.registrationAtLine(sourceFile, request.line_number, request.route_path)?.handler;
     return handler !== undefined && owners.includes(handler.compilerNode);
+  }
+
+  /**
+   * True when a located call hands back the reply of the registration handler
+   * it sits in (`handsBackHandlerParameter`, `isRegisteredHandler`), is
+   * handed a status-shaped value, read as a chain's status call is read
+   * (`valueStatus`, as `chainStatus` reads it), and does not take any
+   * value in that slot (`takesAnyValue`): `reply.code(204)`,
+   * `res.status(204)`. Such a call states a status and names no body
+   * (carrick#4300); a send of a number (`reply.send(count)`) keeps its
+   * reading. No method name is read.
+   */
+  private locatedStatusHandsBackReply(call: CallExpression, request: InferRequestItem): boolean {
+    const handler = this.findContainingFunctionForNode(call);
+    return (
+      handler !== undefined &&
+      this.statesOnlyStatus(call, handler) &&
+      this.isRegisteredHandler(request, handler)
+    );
+  }
+
+  /**
+   * The one status-only shape: a call that hands one of the handler's
+   * parameters back, is handed a status-shaped value (`valueStatus`), and
+   * does not take any value in that slot (`takesAnyValue`). Read by the
+   * located-call check and by `returnsHandlerParameterType` (carrick#4341).
+   */
+  private statesOnlyStatus(call: Node, handler: FunctionLike): boolean {
+    return (
+      Node.isCallExpression(call) &&
+      valueStatus(this.replyChecker(), call.getArguments()[0]?.compilerNode) !== 'undecided' &&
+      !this.takesAnyValue(call) &&
+      this.handsBackHandlerParameter(call, handler)
+    );
   }
 
   /**
@@ -2481,6 +3053,34 @@ export class TypeInferrer {
       : 'declared';
   }
 
+  /**
+   * The body of a reply (carrick#1017, carrick#5551): when `node` evaluates to
+   * the transport wrapper itself (`Response.json(entry)`, `ctx.json(entry)`,
+   * a conditional over two of them), the body is in the ARGUMENT of the
+   * response call, so it is read there, through the same payload rule the
+   * function-return path uses: it splits the conditional, drops the branch
+   * whose options object states a >= 400 status, and joins what survives.
+   *
+   * `undefined` when `node` is not the wrapper (nothing to lift). `null` when
+   * it is and no branch states a body: no contract is published off the
+   * wrapper either way. The one answerer for "the body of a reply", read by
+   * the response locator and by a model-found place.
+   */
+  private bodyOfReply(
+    node: Node,
+    extractionConfig: ExtractionConfig | undefined,
+    wire: WireFormat
+  ): RecoveredPayload | null | undefined {
+    const locatedType = node.getType();
+    const locatedUnwrap = this.unwrapTypeWithConfig(locatedType, node, extractionConfig);
+    const machineryAnchor =
+      locatedUnwrap.verifiedMachinery === true ||
+      (!locatedUnwrap.wasUnwrapped &&
+        this.typeIsOrContainsResponseMachinery(this.unwrapPromiseType(locatedType)));
+    if (!machineryAnchor) return undefined;
+    return this.recoverPayloadFromResponseExpressions([node], false, wire);
+  }
+
   /** An inferred type for a payload read out of response sends. */
   private inferredFromRecoveredPayload(
     request: InferRequestItem,
@@ -2502,12 +3102,6 @@ export class TypeInferrer {
     const stated = recovered.statedTypeNode;
     const writtenAnchor =
       resolvedSymbol === undefined && stated ? this.writtenAnchorOf(stated) : undefined;
-    // carrick#1819: a symbol the resolved type carries has a declaration file
-    // as much as one read off the annotation does.
-    const resolvedSource =
-      resolvedSymbol !== undefined && recoveredAnchor
-        ? this.primaryTypeSymbolSource(recoveredAnchor.element)
-        : undefined;
     const inferred = this.createInferredType(
       request,
       recovered.typeString,
@@ -2516,11 +3110,13 @@ export class TypeInferrer {
       undefined,
       resolvedSymbol ?? writtenAnchor?.symbol,
       writtenAnchor ? writtenAnchor.depth : recoveredAnchor?.depth,
-      writtenAnchor ? writtenAnchor.source : resolvedSource
+      writtenAnchor?.home,
+      recovered.anchorType,
+      resolvedSymbol !== undefined ? recoveredAnchor?.element : undefined
     );
     if (recovered.responseModes) inferred.response_modes = recovered.responseModes;
     this.relateModelSymbol(request, inferred, recovered.readTypes);
-    return inferred;
+    return this.withReads(inferred, recovered.nodes);
   }
 
   /**
@@ -2532,7 +3128,7 @@ export class TypeInferrer {
    * expression selects the HANDLER: the function that contains it, on a row
    * whose line is a route registration. Its returned sends are enumerated
    * (conditional branches split), each is classified by the status it states
-   * (`responseSiteStatus`), the error and redirect branches are dropped, and
+   * (`replyStatus`), the error and redirect branches are dropped, and
    * the success bodies are joined exactly as the payload walk joins return
    * statements.
    *
@@ -2570,16 +3166,21 @@ export class TypeInferrer {
     // is "untied" (carrick#2463): only a located error or redirect send is
     // walked then, and only when a send survives the drop.
     const tied =
-      !!this.registrationAtLine(sourceFile, request.line_number) ||
+      !!this.registrationAtLine(sourceFile, request.line_number, request.route_path) ||
       (func.getStartLineNumber() <= request.line_number &&
         request.line_number <= func.getEndLineNumber());
 
     const returnedBranches = this.responseReturnedExpressions(func).flatMap((expression) =>
       this.expandResponseBranches(expression, 0)
     );
-    const serialisers = this.calleesProvenSerialiser(returnedBranches);
-    const isSend = (candidate: Node): boolean =>
-      this.isResponseSend(candidate, extractionConfig, serialisers);
+    // carrick#2472 C2: the service's labels answer first. A labelled send is
+    // a send, an unlabelled member of a labelled reply object is a setter;
+    // where no label speaks, the structural reading decides.
+    const isSend = (candidate: Node): boolean => {
+      const labelled = this.statedParams.sendAt(this.peelTransparentExpression(candidate));
+      if (labelled !== undefined) return labelled !== 'setter';
+      return this.isResponseSend(candidate, extractionConfig);
+    };
     // carrick#2427: a handler that sends through a parameter returns nothing,
     // its sends are statements, and the located one can be an error send.
     // Statement sends find and drop that branch. A call whose result is
@@ -2600,27 +3201,32 @@ export class TypeInferrer {
     const locatedBranch = locatingBranches.find((branch) => contains(branch, site));
     if (!locatedBranch) return undefined;
 
-    const dropped = (status: ResponseSiteStatus): boolean =>
-      status === 'error' || status === 'redirect';
-    const siteStatus = this.responseSiteStatus(site, true);
+    const dropped = isDroppedReplyStatus;
+    const siteStatus = replyStatus(this.replyChecker(), site.compilerNode, { readChain: true });
     if (!tied && !dropped(siteStatus)) return undefined;
     let branches: Node[];
     if (dropped(siteStatus)) {
       branches = [
         ...returnedBranches,
         ...statementSends
+          // A labelled send is a body wherever it sits (carrick#2472 C2).
           // FROZEN (old path, 2026-10-21): the `statementEndsFunctionPath` test
           // here; see that method.
-          .filter((s) => s.send === locatedBranch || this.statementEndsFunctionPath(s.statement, func))
+          .filter(
+            (s) =>
+              s.send === locatedBranch ||
+              this.isLabelledSend(s.send) ||
+              this.statementEndsFunctionPath(s.statement, func)
+          )
           .map((s) => s.send),
       ];
     } else {
       if (!returnedBranches.includes(locatedBranch)) return undefined;
       branches = returnedBranches;
     }
-    const survivors: Node[] = [];
+    let survivors: Node[] = [];
     for (const branch of branches) {
-      const status = branch === locatedBranch ? siteStatus : this.responseSiteStatus(branch, true);
+      const status = branch === locatedBranch ? siteStatus : replyStatus(this.replyChecker(), branch.compilerNode, { readChain: true });
       if (status === 'variable') {
         this.log(
           `Response status at ${request.file_path}:${this.getNodeLocation(branch).start_line} ` +
@@ -2632,11 +3238,31 @@ export class TypeInferrer {
       survivors.push(branch);
     }
 
+    // carrick#2372: the sends sit in an executor the route's handler calls,
+    // and other routes may call it with other arguments. Keep only the sends
+    // this route's arguments leave reachable.
+    const registered = this.registrationAtLine(sourceFile, request.line_number, request.route_path)?.handler;
+    const routeCall = registered && registered !== func ? callInto(registered, func) : undefined;
+    let argumentReads: string[] = [];
+    let narrowed = false;
+    if (routeCall && survivors.length >= 2) {
+      const narrowing = narrowByArguments(func, routeCall, survivors);
+      argumentReads = narrowing.tested;
+      if (narrowing.kept.length > 0 && narrowing.kept.length < survivors.length) {
+        this.log(
+          `Response sends at ${request.file_path}:${request.line_number} narrowed by the ` +
+            `arguments the route passes its executor: ${narrowing.kept.length} of ${survivors.length} kept`
+        );
+        survivors = narrowing.kept;
+        narrowed = true;
+      }
+    }
+
     // carrick#2463 (D2): an untied row claims "no success payload" only when
     // the function it reads keeps a send after the error sends are dropped.
     if (!tied && survivors.length === 0) return undefined;
     const locatedDropped = dropped(siteStatus);
-    if (!locatedDropped && survivors.length <= 1) return undefined;
+    if (!locatedDropped && survivors.length <= 1 && !narrowed) return undefined;
 
     const recovered =
       survivors.length > 0
@@ -2653,7 +3279,11 @@ export class TypeInferrer {
           `Response locator at ${request.file_path}:${request.line_number} names an error ` +
             'or redirect send; publishing the success sends of its handler instead'
         );
-        return this.inferredFromRecoveredPayload(request, recovered);
+        return this.withArgumentReads(
+          this.inferredFromRecoveredPayload(request, recovered),
+          recovered,
+          argumentReads
+        );
       }
       this.log(
         `Response locator at ${request.file_path}:${request.line_number} names an error ` +
@@ -2669,10 +3299,144 @@ export class TypeInferrer {
       });
     }
 
-    if (recovered && recovered.nodes.some((node) => contains(site, node))) {
-      return this.inferredFromRecoveredPayload(request, recovered);
+    if (recovered && (narrowed || recovered.nodes.some((node) => contains(site, node)))) {
+      return this.withArgumentReads(
+        this.inferredFromRecoveredPayload(request, recovered),
+        recovered,
+        argumentReads
+      );
     }
     return undefined;
+  }
+
+  /**
+   * carrick#2372: what `func` returns when it returns one call into a
+   * function of the program: see `callNarrowedByArguments`.
+   */
+  private returnNarrowedByArguments(
+    func: FunctionLike,
+    awaited: Type
+  ): { type?: Type; tested: string[] } | undefined {
+    const returned = this.returnedExpressions(func);
+    if (returned.length !== 1) return undefined;
+    let expression = this.peelTransparentExpression(returned[0]);
+    if (Node.isAwaitExpression(expression)) expression = this.peelTransparentExpression(expression.getExpression());
+    if (!Node.isCallExpression(expression)) return undefined;
+    return this.callNarrowedByArguments(expression, awaited, func);
+  }
+
+  /**
+   * carrick#2372: the one member of `awaited` (the awaited result type of
+   * `call`) the called function's returns can give for the arguments `call`
+   * passes, and the parameters the callee tests that those arguments state.
+   * `undefined` when `call` runs no function of the program (or runs
+   * `caller` itself), or its result is not a union.
+   *
+   * Each kept return is matched to the union members it is assignable to; a
+   * return that matches none (another union, a call) keeps every member, as
+   * does a narrowing that leaves more than one member.
+   */
+  private callNarrowedByArguments(
+    call: CallExpression,
+    awaited: Type,
+    caller?: FunctionLike
+  ): { type?: Type; tested: string[] } | undefined {
+    if (!awaited.isUnion()) return undefined;
+    const callee = calledFunction(call);
+    if (!callee || callee === caller) return undefined;
+    const bodies = this.returnedExpressions(callee as FunctionLike).flatMap((body) =>
+      this.expandResponseBranches(body, 0)
+    );
+    if (bodies.length === 0) return undefined;
+    const narrowing = narrowByArguments(callee, call, bodies);
+    const unchanged = { tested: narrowing.tested };
+    if (narrowing.kept.length === 0 || narrowing.kept.length === bodies.length) return unchanged;
+    const checker = this.project.getTypeChecker().compilerObject;
+    const members = awaited.getUnionTypes();
+    const kept = new Set<Type>();
+    for (const body of narrowing.kept) {
+      const bodyType = this.unwrapPromiseType(body.getType());
+      const matches = members.filter((member) =>
+        checker.isTypeAssignableTo(bodyType.compilerType, member.compilerType)
+      );
+      if (matches.length === 0) return unchanged;
+      for (const member of matches) kept.add(member);
+    }
+    if (kept.size !== 1) return unchanged;
+    const [type] = kept;
+    this.log(
+      `Call at ${call.getSourceFile().getFilePath()}:${call.getStartLineNumber()} narrowed by the ` +
+        `arguments it passes: ${narrowing.kept.length} of ${bodies.length} returns kept`
+    );
+    return { type, tested: narrowing.tested };
+  }
+
+  /**
+   * carrick#2372: a union read from an executor whose bodies depend on
+   * arguments the route passes, where those arguments could not tell the
+   * bodies apart. Each such parameter is listed as an `argument` read, so a
+   * mismatch against the union is not reported as this route's: no call can
+   * say which body the route sends.
+   */
+  private withArgumentReads(
+    inferred: InferredType,
+    recovered: { readTypes?: unknown[] } | undefined,
+    reads: string[]
+  ): InferredType {
+    if (reads.length === 0 || (recovered?.readTypes?.length ?? 0) < 2) return inferred;
+    return this.addArgumentReads(inferred, reads);
+  }
+
+  private addArgumentReads(inferred: InferredType, reads: string[]): InferredType {
+    const merged = new Map<string, { location: MessageSource; field: string }>();
+    for (const read of inferred.response_modes?.reads ?? []) merged.set(`${read.location}\u0000${read.field}`, read);
+    for (const field of reads) merged.set(`argument\u0000${field}`, { location: 'argument', field });
+    const sorted = [...merged.values()].sort((a, b) =>
+      a.location === b.location ? a.field.localeCompare(b.field) : a.location.localeCompare(b.location)
+    );
+    // Cases read off the incoming message no longer pick one body: an
+    // argument the route passes also decides it.
+    inferred.response_modes = { reads: sorted };
+    return inferred;
+  }
+
+  /** A call the service's labels name a body send; a labelled setter is not one (carrick#2472 C2). */
+  private isLabelledSend(candidate: Node): boolean {
+    const labelled = this.statedParams.sendAt(this.peelTransparentExpression(candidate));
+    return labelled !== undefined && labelled !== 'setter';
+  }
+
+  /**
+   * carrick#4081: a line-only row at a registration whose handler returns
+   * nothing. Its body is what the handler sends: every labelled send it makes
+   * as a statement, error and redirect sends dropped, the success bodies
+   * joined, as `inferFromResponseSites` reads them from a located send. Only
+   * labelled sends count; an unlabelled one leaves the row unread. A reply
+   * parameter that states its payload answers first (`withStatedReply`), so
+   * this yields to it.
+   */
+  private labelledSendBodies(
+    request: InferRequestItem,
+    handler: FunctionLike
+  ): InferredType | null {
+    if (!this.statedParams.readsReplies || this.statedParams.reply(handler)) return null;
+    const survivors = this.responseSendStatements(handler, (candidate) =>
+      this.isLabelledSend(candidate)
+    )
+      .map((s) => s.send)
+      .filter((send) => !isDroppedReplyStatus(replyStatus(this.replyChecker(), send.compilerNode, { readChain: true })));
+    if (survivors.length === 0) return null;
+    const recovered = this.recoverPayloadFromResponseExpressions(
+      survivors,
+      false,
+      this.wireFormatFor(request)
+    );
+    if (!recovered) return null;
+    this.log(
+      `Route at ${request.file_path}:${request.line_number} returns nothing; ` +
+        'publishing the success bodies its handler sends through labelled sends'
+    );
+    return this.inferredFromRecoveredPayload(request, recovered);
   }
 
   /**
@@ -2747,20 +3511,177 @@ export class TypeInferrer {
   // a delete-and-replay on the four repos moves no row wrongly, after
   // carrick-cloud#2379 and carrick#2445 (carrick#2472, C6).
   /**
+   * The handler returns a send the service's labels name (carrick#3053): a
+   * `new` construction or a static call whose declaration a verified label
+   * keys. Its result is transport whatever its type looks like, so the body
+   * is read from the send's argument.
+   */
+  /**
+   * True when the handler's awaited return is the type of one of its own
+   * parameters: the reply a fluent send hands back (`reply.send(x)` returns
+   * `reply`). That value is the object the framework passed in, never the
+   * body.
+   *
+   * A type declared outside the repository is read this way whatever the
+   * function returns it from (carrick#4269). A type the repository declares
+   * is read this way only by its shape (carrick#4283): the function is a
+   * route registration's handler, every return is a call that hands one of
+   * its parameters back (`handsBackHandlerParameter`), and at least one of
+   * them is given a value of any type (`takesAnyValue`) or states only a
+   * status (`statesOnlyStatus`, carrick#4341). A function returning
+   * its own options type, or a callback returning a builder's typed setter,
+   * returns data.
+   */
+  private returnsHandlerParameterType(
+    request: InferRequestItem,
+    func: FunctionLike,
+    awaitedType: Type
+  ): boolean {
+    if (awaitedType.isAny() || awaitedType.isUnknown()) return false;
+    const symbol = awaitedType.getSymbol() ?? awaitedType.getAliasSymbol();
+    if (this.symbolIsLibOrExternalOrigin(symbol)) {
+      return func
+        .getParameters()
+        .some((parameter) => parameter.getType().compilerType === awaitedType.compilerType);
+    }
+    if (!this.isRegisteredHandler(request, func)) return false;
+    const branches = this.responseReturnedExpressions(func).flatMap((expression) =>
+      this.expandResponseBranches(expression, 0)
+    );
+    const calls = branches.map((branch) => this.peelTransparentExpression(branch));
+    return (
+      calls.length > 0 &&
+      calls.every((call) => this.handsBackHandlerParameter(call, func)) &&
+      calls.some(
+        (call) =>
+          Node.isCallExpression(call) &&
+          (this.takesAnyValue(call) || this.statesOnlyStatus(call, func))
+      )
+    );
+  }
+
+  /**
+   * True when `node` is a method call on a handler's own parameter that hands
+   * that parameter back (carrick#4283): given at least one argument, its
+   * result is the type of the object it was called on, and that type is one
+   * of the handler's parameters (`reply.send(x)`, `reply.code(201)`).
+   */
+  private handsBackHandlerParameter(node: Node, handler: FunctionLike): boolean {
+    if (!Node.isCallExpression(node) || node.getArguments().length === 0) return false;
+    const callee = node.getExpression();
+    if (!Node.isPropertyAccessExpression(callee)) return false;
+    const result = node.getType().compilerType;
+    if (callee.getExpression().getType().compilerType !== result) return false;
+    return handler.getParameters().some((parameter) => parameter.getType().compilerType === result);
+  }
+
+  /**
+   * True when the first parameter of the signature `call` resolves to is
+   * declared as taking any value (`typeNodeStatesNothing`): the slot of a
+   * send (`send(payload?: unknown)`), never a typed setter (`set(v: string)`,
+   * `code(status: number)`).
+   */
+  private takesAnyValue(call: CallExpression): boolean {
+    const declaration = this.project.getTypeChecker().getResolvedSignature(call)?.getDeclaration();
+    if (!declaration || !Node.isParametered(declaration)) return false;
+    const typeNode = declaration.getParameters()[0]?.getTypeNode();
+    return typeNode !== undefined && this.typeNodeStatesNothing(typeNode);
+  }
+
+  /**
+   * True when a located call is a send that hands back the reply of the
+   * registration handler it sits in (carrick#4283), read by the same shape
+   * `returnsHandlerParameterType` reads a returned send with.
+   */
+  private locatedSendHandsBackReply(call: CallExpression, request: InferRequestItem): boolean {
+    const handler = this.findContainingFunctionForNode(call);
+    return (
+      handler !== undefined &&
+      this.isRegisteredHandler(request, handler) &&
+      this.handsBackHandlerParameter(call, handler) &&
+      this.takesAnyValue(call)
+    );
+  }
+
+  /**
+   * True when `func` is a route registration's handler: the one the
+   * registration on the request's line hands in (found as
+   * `registrationAtLine` finds it), or an inline function a registration
+   * call is handed, for a request on a line inside it.
+   */
+  private isRegisteredHandler(request: InferRequestItem, func: FunctionLike): boolean {
+    const sourceFile = this.project.getSourceFile(request.file_path);
+    if (sourceFile) {
+      // carrick#4309: a line can register several routes (a chain); any of
+      // their handlers is a registered handler.
+      for (const { handler } of this.registrationsOnLine(sourceFile, request.line_number)) {
+        if (handler === func) return true;
+      }
+    }
+    const parent = func.getParent();
+    return Node.isCallExpression(parent) && this.registrationHandlerAt(parent) === func;
+  }
+
+  /**
+   * `any` or `unknown` when every returned send hands over a value whose code
+   * declares that top type (`reply.send(request.body)` with `body: unknown`),
+   * else `undefined`. The body is read where a send reads it: the slot a
+   * label states, else the first argument. `unresolved` when an `any` sent is
+   * a value read through an import that did not resolve (`valueFromUnresolved`).
+   */
+  private sentValuesTopType(
+    func: FunctionLike
+  ): { kind: 'any' | 'unknown'; unresolved: boolean } | undefined {
+    const kinds = new Set<'any' | 'unknown'>();
+    let unresolved = false;
+    const branches = this.responseReturnedExpressions(func).flatMap((expression) =>
+      this.expandResponseBranches(expression, 0)
+    );
+    if (branches.length === 0) return undefined;
+    for (const branch of branches) {
+      const call = this.peelTransparentExpression(branch);
+      if (!Node.isCallExpression(call)) return undefined;
+      const labelled = this.statedParams.sendAt(call);
+      const slot = labelled !== undefined && labelled !== 'setter' ? labelled.arg : 0;
+      const arg = call.getArguments()[slot];
+      if (!arg || Node.isSpreadElement(arg)) return undefined;
+      const value = this.unwrapJsonStringifyArg(this.peelTransparentExpression(arg));
+      const sent = this.unwrapPromiseType(value.getType());
+      if (sent.isAny()) {
+        kinds.add('any');
+        // carrick#5557: the compiler's placeholder for an import that did
+        // not resolve is `any` too, and the author did not write it.
+        unresolved ||= valueFromUnresolved(
+          value.compilerNode,
+          this.project.getTypeChecker().compilerObject
+        );
+      } else if (sent.isUnknown()) kinds.add('unknown');
+      else return undefined;
+    }
+    return { kind: kinds.size === 1 ? [...kinds][0] : 'any', unresolved };
+  }
+
+  private returnsLabelledSend(func: FunctionLike): boolean {
+    if (!this.statedParams.readsReplies) return false;
+    return this.responseReturnedExpressions(func)
+      .flatMap((expression) => this.expandResponseBranches(expression, 0))
+      .some((branch) => {
+        const labelled = this.statedParams.sendAt(this.peelTransparentExpression(branch));
+        return labelled !== undefined && labelled !== 'setter';
+      });
+  }
+
+  /**
    * True when `candidate` is a response send: a call or `new` whose result is
    * transport machinery (by the extraction config's verified rule or the
-   * structural check), or whose callee this handler's own returns prove is a
-   * serialiser (`calleesProvenSerialiser`, which holds on a bare checkout).
+   * structural check).
    */
   private isResponseSend(
     candidate: Node,
-    extractionConfig: ExtractionConfig | undefined,
-    serialisers: Set<string>
+    extractionConfig: ExtractionConfig | undefined
   ): boolean {
     const call = this.peelTransparentExpression(candidate);
     if (!Node.isCallExpression(call) && !Node.isNewExpression(call)) return false;
-    const identity = this.calleeIdentity(call);
-    if (identity !== undefined && serialisers.has(identity)) return true;
     const result = this.unwrapPromiseType(call.getType());
     if (result.isAny() || result.isUnknown()) return false;
     return (
@@ -2815,10 +3736,11 @@ export class TypeInferrer {
   private labelledCallResult(
     request: InferRequestItem,
     callExpr: CallExpression,
-    label: NonNullable<InferRequestItem['result']>
+    label: NonNullable<InferRequestItem['result']>,
+    instantiated?: Type
   ): InferredType {
     const location = this.getNodeLocation(callExpr);
-    const raw = callExpr.getType();
+    const raw = instantiated ?? callExpr.getType();
     const awaited = this.awaitedBeyondPromise(raw) ?? this.unwrapPromiseType(raw);
     const missing = (what: string): InferredType =>
       this.decidedAbstain(request, location, {
@@ -2885,11 +3807,129 @@ export class TypeInferrer {
       undefined,
       anchor ? this.primaryTypeSymbol(anchor.element) : undefined,
       anchor?.depth,
-      anchor ? this.primaryTypeSymbolSource(anchor.element) : undefined
+      undefined,
+      read.length === 1 ? this.unwrapPromiseType(read[0]) : undefined,
+      anchor?.element
     );
   }
 
+  /**
+   * The type of a call result read inside a maker, as the call `through_call`
+   * names instantiates it (carrick#4375): the same read a built body takes,
+   * `typeAtThroughCall`. Only a request that names a call is read this way; a
+   * result with none keeps the reading it has. `undefined` where the read
+   * holds nothing the call binds.
+   */
+  private callResultAtThroughCall(
+    node: Node,
+    request: InferRequestItem
+  ): { type: Type } | { abstain: InferredType } | undefined {
+    if (!request.through_call) return undefined;
+    const atCaller = this.typeAtThroughCall(node, request);
+    if (atCaller.kind === 'open') return { abstain: atCaller.abstain };
+    if (atCaller.kind === 'as_read') return undefined;
+    // The read is made inside the maker, where the parameter is open again.
+    this.readNodes.delete(this.getNodeLocation(node));
+    return { type: atCaller.type };
+  }
+
+  /**
+   * The type of `call` as the call `through_call` names instantiates the
+   * wrapper it is made in (carrick#4375): `typeAtThroughCall`, with no
+   * answer recorded. A request that names no call, or a call that binds
+   * nothing the type holds, reads the call's own type.
+   */
+  private callTypeAsCallerBinds(call: CallExpression, request: InferRequestItem): Type {
+    if (!request.through_call) return call.getType();
+    const atCaller = this.typeAtThroughCall(call, request);
+    return atCaller.kind === 'instantiated' ? atCaller.type : call.getType();
+  }
+
+  /**
+   * A call's result as the caller reads it. A request made below a wrapper
+   * (`through_call` names the call that reaches the wrapper) is read at the
+   * call it names, where the caller states what it reads, in two cases:
+   *
+   *  - the read below finds only transport (a decided `machinery_envelope`,
+   *    or the response object itself, stated by nothing): the wrapper hands
+   *    the transport on, and the body is read off it by its caller;
+   *  - the caller chooses a raw text body: a text read of the value, or a
+   *    text format passed at the call (carrick#4513). A raw text body has no
+   *    JSON shape, so the mark is read at the deciding call whichever call
+   *    the type came from.
+   *
+   * A read below the wrapper that finds a body keeps it.
+   */
   private inferCallResult(
+    sourceFile: SourceFile,
+    request: InferRequestItem,
+    extractionConfig?: ExtractionConfig
+  ): InferredType | null {
+    const read = this.inferCallResultBelowWrapper(sourceFile, request, extractionConfig);
+    const through = request.through_call;
+    if (!through) return read;
+    const callerFile = this.getSourceFile(through.file_path);
+    const deciding = callerFile
+      ? this.findCallExpressionAtSpan(callerFile, through.span_start, through.span_end)
+      : undefined;
+    if (!callerFile || !deciding || !callNamedBy(deciding.compilerNode)) return read;
+    if (read && !this.readIsOnlyTransport(sourceFile, request, read)) {
+      return this.markedAtDecidingCall(read, deciding);
+    }
+    const decidingRequest: InferRequestItem = {
+      ...request,
+      file_path: through.file_path,
+      line_number: deciding.getStartLineNumber(),
+      span_start: through.span_start,
+      span_end: through.span_end,
+      expression_text: undefined,
+      expression_line: undefined,
+      through_call: undefined,
+      result: undefined,
+    };
+    const atDeciding = this.inferCallResultBelowWrapper(callerFile, decidingRequest, extractionConfig);
+    if (!atDeciding || this.readIsOnlyTransport(callerFile, decidingRequest, atDeciding)) {
+      return read ?? atDeciding;
+    }
+    this.log(
+      `Call result at ${request.file_path}:${request.line_number} is only transport; ` +
+        `reading it at the call that reaches the wrapper, ${through.file_path}:${decidingRequest.line_number}`
+    );
+    return atDeciding;
+  }
+
+  /** The read states nothing but transport: a decided envelope, or the response object unstated. */
+  private readIsOnlyTransport(
+    sourceFile: SourceFile,
+    request: InferRequestItem,
+    read: InferredType
+  ): boolean {
+    if ((read.any_provenance ?? []).some((p) => p.path === '' && p.reason === 'machinery_envelope')) {
+      return true;
+    }
+    if (read.is_explicit || (read.any_provenance ?? []).length > 0 || request.result) return false;
+    const call = this.resolveTargetCallExpression(sourceFile, request);
+    if (!call) return false;
+    const value = this.unwrapPromiseType(call.getType());
+    return (
+      this.typeIsOrContainsResponseMachinery(value) &&
+      read.type_string.replace(/\s+/g, ' ').trim() === typeText(value, call).replace(/\s+/g, ' ').trim()
+    );
+  }
+
+  /** The raw-text mark the deciding call states, added to a read that did not carry it. */
+  private markedAtDecidingCall(read: InferredType, deciding: CallExpression): InferredType {
+    if (read.raw_text_read || !isBareStringText(read.type_string)) return read;
+    const func = this.findContainingFunctionForNode(deciding);
+    const terminal = this.resolveCallResultTerminalNode(deciding, func).terminal;
+    markRawTextRead(
+      read,
+      this.textReadAtTerminal(deciding, terminal) || this.callChoosesTextBody(deciding)
+    );
+    return read;
+  }
+
+  private inferCallResultBelowWrapper(
     sourceFile: SourceFile,
     request: InferRequestItem,
     extractionConfig?: ExtractionConfig
@@ -2898,11 +3938,10 @@ export class TypeInferrer {
 
     // A call's result is read off the call. A locator that finds no call names
     // nothing this can read, and whatever other node its text overlaps is not
-    // the call's result (carrick#2056); the retype abstains on the same miss.
-    if (!callExpr) {
-      this.log(
-        `Call-result locator at ${request.file_path}:${request.line_number} finds no call; leaving unresolved`
-      );
+    // the call's result (carrick#2056); the retype abstains on the same miss,
+    // and the capture on the same rule (`callNamedBy`, carrick#4232).
+    if (!callExpr || !callNamedBy(callExpr.compilerNode)) {
+      this.log(`${callResultNamesNoCall(`${request.file_path}:${request.line_number}`)}; leaving unresolved`);
       return null;
     }
 
@@ -2910,15 +3949,40 @@ export class TypeInferrer {
     // holds the response body. The label is the library's own statement, so it
     // is read before any wrapper rule of the service's extraction config.
     if (request.result) {
-      return this.labelledCallResult(request, callExpr, request.result);
+      // carrick#4375: a result generic in a maker is read as the maker call
+      // named in `through_call` instantiates it, by the path a built body takes.
+      const labelled = this.callResultAtThroughCall(callExpr, request);
+      if (labelled && 'abstain' in labelled) return labelled.abstain;
+      return this.labelledCallResult(request, callExpr, request.result, labelled?.type);
     }
 
     // Walk up from the already-found call expression instead of re-searching
     const func = this.findContainingFunctionForNode(callExpr);
     const use = this.resolveCallResultTerminalNode(callExpr, func);
     const terminalNode = use.terminal;
-    const returnType = terminalNode.getType();
+    // carrick#5604: the located call is the end of a chain a continuation
+    // reshapes; which link is the request cannot be told.
+    if (use.reshapedBelow) {
+      return this.reshapedByCallback(request, callExpr, `${request.file_path}:${request.line_number}`);
+    }
+    const atCaller = this.callResultAtThroughCall(terminalNode, request);
+    if (atCaller && 'abstain' in atCaller) return atCaller.abstain;
+    // A client method whose callback adds members to the body it parsed: the
+    // call result is the parsed body, read only where the terminal holds the
+    // call's own value unchanged, never a member read out of it. The terminal
+    // may hold the value awaited or still pending (a promise kept, handed on or
+    // returned), so both sides are compared awaited.
+    const parsedBody =
+      !atCaller &&
+      !use.handedUnreadBody &&
+      this.awaitedTypeText(terminalNode.getType(), terminalNode) ===
+        this.awaitedTypeText(callExpr.getType(), terminalNode)
+        ? this.parsedBodyBelowAddedMembers(callExpr)
+        : undefined;
+    const returnType = parsedBody ?? atCaller?.type ?? terminalNode.getType();
     let typeString = typeText(returnType, terminalNode);
+    // Blueprint row N8: the type `typeString` prints, while it prints one.
+    let printedType: Type | undefined = this.unwrapPromiseType(returnType);
     let isExplicit = false;
 
     const unwrapResult = this.unwrapTypeWithConfig(
@@ -2930,6 +3994,7 @@ export class TypeInferrer {
     if (unwrapResult.wasUnwrapped) {
       typeString = unwrapResult.typeString;
       isExplicit = unwrapResult.isExplicit;
+      printedType = unwrapResult.payloadType;
     }
 
     // carrick#3004: around a call whose body a chain callback reshapes, an
@@ -2940,6 +4005,7 @@ export class TypeInferrer {
     if (explicitType) {
       typeString = explicitType;
       isExplicit = true;
+      printedType = undefined;
     }
     // carrick#2714: the body read is cast to a placeholder
     // (`(await res.json()) as { data: Item[] } | { error: unknown }`) and the
@@ -2951,6 +4017,7 @@ export class TypeInferrer {
     if (narrowed) {
       typeString = narrowed.text;
       isExplicit = true;
+      printedType = narrowed.typeNode ? this.unwrapPromiseType(narrowed.typeNode.getType()) : undefined;
     }
 
     // carrick#1843: a rule can now match a thenable or a carrier by its alias,
@@ -2965,6 +4032,18 @@ export class TypeInferrer {
     const resultIsCarrier =
       !explicitType &&
       this.resultCarrierArguments(returnType, terminalNode, callArgs) !== undefined;
+
+    // carrick#5604: a continuation builds a new value from the request's
+    // result, and the request's own result is a transport object. The
+    // answer below would publish `Response`; the site states no contract.
+    if (use.handedUnreadBody && !resultIsCarrier) {
+      const requestValue = unwrapResult.wasUnwrapped
+        ? printedType
+        : this.awaitedBeyondPromise(returnType) ?? this.unwrapPromiseType(returnType);
+      if (requestValue && this.typeIsOrContainsResponseMachinery(requestValue)) {
+        return this.reshapedByCallback(request, callExpr, where);
+      }
+    }
 
     // carrick#2714, carrick#1841: the call returns a request library's
     // response object, the body in a member around a status, headers and the
@@ -2989,6 +4068,7 @@ export class TypeInferrer {
       const yielded = this.awaitedBeyondPromise(returnType);
       if (yielded) {
         typeString = typeText(yielded, terminalNode);
+        printedType = yielded;
       }
     }
 
@@ -3092,6 +4172,7 @@ export class TypeInferrer {
     const carrierPayload = carrierText ? carried : undefined;
     if (carrierPayload && carrierText) {
       typeString = carrierText;
+      printedType = carrierPayload;
     } else if (carrierCandidate) {
       this.log(
         `Call result at ${request.file_path}:${request.line_number} carries a payload with no ` +
@@ -3107,6 +4188,10 @@ export class TypeInferrer {
     // machinery. A wrapper rule that DID unwrap the envelope, or a type the
     // source itself states, is a contract and keeps its answer.
     //
+    // carrick#3741: a one-argument result envelope read only for its own
+    // members (`res.success`, `res.error`) is decided the same way. The site
+    // never reads the payload, and the envelope is not the wire body.
+    //
     // A single explicit call generic (`client.get<Order[]>(url)`) is the
     // caller's own payload claim and states the contract as plainly as an
     // `as` does — it is what the anchor below falls back to on a checkout
@@ -3119,7 +4204,8 @@ export class TypeInferrer {
     // row also reads as blind rather than as a sighted answer.
     if (
       use.projectionOnly &&
-      this.projectionReadsGenericPayload(callExpr, use.projections) &&
+      (this.projectionReadsGenericPayload(callExpr, use.projections) ||
+        this.isOneArgumentEnvelope(callExpr)) &&
       !unwrapResult.wasUnwrapped &&
       !explicitType &&
       !carrierPayload &&
@@ -3139,6 +4225,59 @@ export class TypeInferrer {
           'value itself, so what this site states is a part of a payload rather than the ' +
           'payload a caller receives',
       });
+    }
+
+    // carrick#4185: the value is an object that holds transport machinery as
+    // a member (`{ res: Response; json: Reply }`), a function's hand-back of
+    // the response beside its parsed body. Judged against a producer's body,
+    // every member of it reads as one the producer does not send, so it is
+    // never published whole. The body is the member the function the call
+    // makes fills from the response's body read, read off that function's
+    // own returns and through the library-label reader, so one reader answers
+    // which part of a call's value holds the body. A value it cannot decide
+    // states no response contract.
+    if (!unwrapResult.wasUnwrapped && !carrierPayload) {
+      const published = printedType ?? this.unwrapPromiseType(returnType);
+      if (
+        this.typeIsOrContainsResponseMachinery(published) &&
+        !this.typeIsFrameworkMachinery(published)
+      ) {
+        const callValue = this.unwrapPromiseType(callExpr.getType());
+        const member =
+          published.compilerType === callValue.compilerType
+            ? this.handBackBodyMember(callExpr)
+            : undefined;
+        if (member) {
+          this.log(
+            `Call result at ${where} is a hand-back object around the response; ` +
+              `its body is the member '${member.name}' the called function fills from the body read`
+          );
+          const read = this.labelledCallResult(request, callExpr, { member: [member.name] });
+          // carrick#4288: a member filled from a text read is raw text, as a
+          // direct text read of the response is.
+          markRawTextRead(read, member.textRead && isBareStringText(read.type_string));
+          // carrick#4196: the answer names the member it read, so a caller
+          // row whose owner never asked for a body reads this answer and no
+          // other reading of the call.
+          const decided = !(read.any_provenance ?? []).some(
+            (finding) => finding.path === '' && finding.reason === 'result_member_missing'
+          );
+          return decided ? { ...read, body_member: member.name } : read;
+        }
+        this.log(
+          `Call result at ${where} holds transport machinery as a member and no member of ` +
+            'it is decided as the body; this site states no response contract'
+        );
+        return this.decidedAbstain(request, this.getNodeLocation(callExpr), {
+          path: '',
+          kind: 'unknown',
+          reason: 'body_member_undecided',
+          detail:
+            "this call's result is an object that holds the transport response as one of its " +
+            "members, and the called function's code does not decide which member holds the " +
+            'parsed body, so this site states no response contract',
+        });
+      }
     }
 
     typeString = this.unwrapPromise(typeString, returnType);
@@ -3163,19 +4302,7 @@ export class TypeInferrer {
       (unwrapResult.wasUnwrapped && !untypedAnswer ? unwrapResult.payloadType : undefined) ??
       returnType;
     if (use.handedUnreadBody && (untypedAnswer || this.holdsTopTypeArgument(callPayload))) {
-      this.log(
-        `Call result at ${where} is untyped and handed unread to a callback that builds a ` +
-          'new value from it; this site states no response contract'
-      );
-      return this.decidedAbstain(request, this.getNodeLocation(callExpr), {
-        path: '',
-        kind: 'unknown',
-        reason: 'reshaped_by_callback',
-        detail:
-          "this call's result is handed unread to a callback in its chain that builds a new " +
-          'value from it, and nothing in the chain states the body, so the value the chain ' +
-          'ends in is not the response this call receives',
-      });
+      return this.reshapedByCallback(request, callExpr, where);
     }
     if (untypedAnswer && func && !explicitType && !unwrapResult.wasUnwrapped && !carrierPayload) {
       const stated = this.statedInFunction(callExpr, func, {
@@ -3190,6 +4317,7 @@ export class TypeInferrer {
         );
         typeString = stated.text;
         isExplicit = true;
+        printedType = undefined;
       }
     }
 
@@ -3212,7 +4340,12 @@ export class TypeInferrer {
     // type. Where no rule matched that type as the names peel it, the same
     // protocol reading the text takes is read here, so a subclass of
     // `Promise` anchors the row on what it resolves to and never on itself.
-    let callPayloadType = this.unwrapPromiseType(callExpr.getType());
+    //
+    // carrick#4513: a call read below a wrapper is anchored on its payload as
+    // the call `through_call` names instantiates it, as its text is
+    // (`callResultAtThroughCall`): read inside a generic wrapper, the call's
+    // own type holds the wrapper's type parameter, which is never an anchor.
+    let callPayloadType = this.unwrapPromiseType(this.callTypeAsCallerBinds(callExpr, request));
     let callUnwrap = this.unwrapTypeWithConfig(callPayloadType, callExpr, extractionConfig);
     let readByProtocol = false;
     if (!callUnwrap.wasUnwrapped) {
@@ -3275,7 +4408,11 @@ export class TypeInferrer {
     // call is what judges such a call today.
     if (!anchor || !this.primaryTypeSymbol(anchor.element)) {
       const typeArgs = callExpr.getTypeArguments();
-      if (typeArgs.length === 1) {
+      // carrick#4513: a type argument that is the enclosing function's own
+      // type parameter (`http.get<T>(…)` inside `callApi<T>`) names no type
+      // of this site's: only that function's callers set it (the
+      // carrick#4201 rule).
+      if (typeArgs.length === 1 && this.openTypeParameterAt(typeArgs[0].getType(), callExpr) === undefined) {
         const argType = this.unwrapPromiseType(typeArgs[0].getType());
         const argUnwrap = this.unwrapTypeWithConfig(
           argType,
@@ -3304,8 +4441,19 @@ export class TypeInferrer {
       unwrapResult.wasUnwrapped ? unwrapResult.typeString : undefined,
       anchor ? this.primaryTypeSymbol(anchor.element) : undefined,
       anchor?.depth,
-      anchor ? this.primaryTypeSymbolSource(anchor.element) : undefined
+      undefined,
+      printedType,
+      anchor?.element,
+      // carrick#2148: a carrier the call's reading left (carrick#1376) is the
+      // transport's bookkeeping, not the body, so it has no home either.
+      leftCarrier && !anchor ? null : undefined
     );
+    const statedNode = narrowed
+      ? narrowed.typeNode
+      : explicitType
+        ? this.explicitTypeNodeFromAncestor(terminalNode)
+        : undefined;
+    if (statedNode) this.statedTypes.set(inferred, statedNode.getType());
     // carrick#1749: say when the text is the source's own statement of the
     // body, and what that statement is rooted at, so the scanner can tell a
     // model symbol that names the body from one that names a part of it.
@@ -3316,17 +4464,14 @@ export class TypeInferrer {
         : undefined;
     if (statedBody) {
       inferred.stated_body = statedBody;
+    } else {
+      this.relateModelSymbolToArguments(request, inferred, callExpr, printedType);
     }
-    // carrick#1842: `string` cannot tell a body read as raw text from a JSON
-    // body that is a string, and raw text states no structural contract. The
-    // row says which it is, so the check phase can read the pair unverifiable
-    // instead of comparing `string` with the other side's body.
-    if (
+    markRawTextRead(
+      inferred,
       isBareStringText(typeString) &&
-      (this.textReadAtTerminal(callExpr, terminalNode) || this.callChoosesTextBody(callExpr))
-    ) {
-      inferred.raw_text_read = true;
-    }
+        (this.textReadAtTerminal(callExpr, terminalNode) || this.callChoosesTextBody(callExpr))
+    );
     return inferred;
   }
 
@@ -3377,15 +4522,46 @@ export class TypeInferrer {
     );
   }
 
-  /** `call` is `<receiver>.text()` with no arguments, and `accept` takes its receiver. */
+  /**
+   * `call` is the platform's `<receiver>.text()` (blueprint row N33), and
+   * `accept` takes its receiver.
+   */
   private isTextReadOf(call: CallExpression, accept: (receiver: Node) => boolean): boolean {
     const access = call.getExpression();
     return (
       Node.isPropertyAccessExpression(access) &&
-      access.getName() === RAW_TEXT_FORMAT &&
-      call.getArguments().length === 0 &&
+      isPlatformBodyRead(call, TEXT_READ, this.runtimeFile, 'undeclared_reads') &&
       accept(this.unwrapExpressionNode(access.getExpression()))
     );
+  }
+
+  /**
+   * The program to ask where a file comes from (`isExternalOrigin`, a type's home, the package that declares
+   * it). Those answers are facts of which files the project holds and how they resolve, which a reading's
+   * rewrite does not change.
+   */
+  private originProgram(): ts.Program {
+    return this.project.getProgram().compilerObject;
+  }
+
+  /**
+   * Whether a declaring file is the runtime's, as `isExternalOrigin` answers
+   * it: the default library, an installed package, or Carrick's materialised
+   * runtime declarations.
+   */
+  private readonly runtimeFile: RuntimeFile = (file) =>
+    isExternalOrigin(this.originProgram(), file, this.repoRoot, externalImportsOf(this.project));
+
+  /**
+   * `call` is one of the platform's whole-body reads (blueprint row N33).
+   * `undeclared` says whether a read on a receiver nothing declares counts.
+   */
+  isPlatformBodyRead(
+    call: CallExpression,
+    reads: ReadonlySet<string>,
+    undeclared: 'undeclared_reads' | 'platform_only'
+  ): boolean {
+    return isPlatformBodyRead(call, reads, this.runtimeFile, undeclared);
   }
 
   /**
@@ -3480,14 +4656,7 @@ export class TypeInferrer {
    * the read's value as it is: `await`, parentheses, `!`, a cast, `satisfies`.
    */
   private wrapsReadTransparently(node: Node): boolean {
-    return (
-      Node.isParenthesizedExpression(node) ||
-      Node.isAwaitExpression(node) ||
-      Node.isNonNullExpression(node) ||
-      Node.isAsExpression(node) ||
-      Node.isTypeAssertion(node) ||
-      Node.isSatisfiesExpression(node)
-    );
+    return wrapsValueTransparently(node.compilerNode);
   }
 
   /**
@@ -3571,14 +4740,39 @@ export class TypeInferrer {
     if (symbol?.isAlias()) {
       symbol = symbol.getAliasedSymbol() ?? symbol;
     }
-    const source = symbol?.getDeclarations()[0]?.getSourceFile().getFilePath();
+    const machinery = this.isFrameworkMachinery(node.getType());
+    const home = symbol && !machinery ? this.homeOfSymbol(nameNode.getText(), symbol) : undefined;
     const typeArguments = node.getTypeArguments().length;
+    const rootRelation = symbol ? this.statedRootRelation(symbol, typeNode) : undefined;
     return {
       root: nameNode.getText(),
-      ...(source ? { root_source: source } : {}),
+      ...(home ? { root_home: home } : {}),
       ...depthField,
       ...(typeArguments > 0 ? { root_type_arguments: typeArguments } : {}),
+      ...(rootRelation ? { root_relation: rootRelation } : {}),
+      ...(machinery ? { machinery: true as const } : {}),
     };
+  }
+
+  /**
+   * Blueprint row N30 (carrick#3336): how the root's declared type (what
+   * bundling the root alone publishes) relates to the type the source states
+   * (`as readonly User[]` against `User`: a list, 1 deep). The compiler
+   * decides; the printed text is never compared. A generic root's declared
+   * type keeps its parameters, so `Page<User>` relates to `Page` as
+   * `different`. Absent where nothing could be compared.
+   */
+  private statedRootRelation(symbol: TsSymbol, typeNode: Node): ModelSymbolRelation | undefined {
+    try {
+      return relateSymbolToRead(
+        this.project.getTypeChecker().compilerObject,
+        symbol.getDeclaredType().compilerType,
+        [this.unwrapPromiseType(typeNode.getType()).compilerType]
+      );
+    } catch (err) {
+      this.logError(`Stated root relation failed: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
   }
 
   private inferVariable(
@@ -3622,7 +4816,11 @@ export class TypeInferrer {
       typeString,
       isExplicit,
       this.getNodeLocation(varDecl),
-      unwrapResult.wasUnwrapped ? unwrapResult.typeString : undefined
+      unwrapResult.wasUnwrapped ? unwrapResult.typeString : undefined,
+      undefined,
+      undefined,
+      undefined,
+      unwrapResult.wasUnwrapped ? unwrapResult.payloadType : this.unwrapPromiseType(varType)
     );
   }
 
@@ -3631,13 +4829,81 @@ export class TypeInferrer {
     request: InferRequestItem,
     extractionConfig?: ExtractionConfig
   ): InferredType | null {
-    const node = this.resolveTargetNode(sourceFile, request);
+    // Model-built index T3: a place a model found is the node it quotes, and
+    // only that node.
+    const place = request.place;
+    const node =
+      place && request.span_start !== undefined && request.span_end !== undefined
+        ? this.placeNode(sourceFile, request.span_start, request.span_end, place?.kind)
+        : this.resolveTargetNode(sourceFile, request);
 
     if (!node) {
-      return null;
+      return place
+        ? this.placeRefused(request, 'The place found does not line up with one expression or declaration in the code.')
+        : null;
     }
 
-    const type = node.getType();
+    // carrick#5551: a serving side's reply that is the framework's response
+    // object has its body in the reply call's argument. The body is read as
+    // the located reply's is, never the response object.
+    if (place?.kind === 'expression' && place.role === 'producer' && place.part === 'response') {
+      const reply = this.bodyOfReply(node, extractionConfig, 'json');
+      if (reply) return this.inferredFromRecoveredPayload(request, reply);
+      if (reply === null) {
+        return this.placeRefused(
+          request,
+          'the quoted reply sends the framework response object and no branch of it states a body'
+        );
+      }
+    }
+
+    if (place?.kind === 'schema' && place.part === 'request') {
+      const contract = this.requestSchemaPlaceRead(request, node);
+      if (contract) return contract;
+    }
+
+    let readNode = node;
+    if (place?.kind === 'expression' && place.role === 'consumer' && place.part === 'request') {
+      const wrongCall = this.requestCallPlaceFault(sourceFile, place.site_line, node);
+      if (wrongCall) return this.placeRefused(request, wrongCall);
+      const json = this.jsonTextPlaceRead(request, node);
+      if ('done' in json) return json.done;
+      readNode = json.node;
+    }
+
+    const atCaller = this.typeAtThroughCall(readNode, request);
+    if (atCaller.kind === 'open') return atCaller.abstain;
+    // carrick#5519: an entry of a map of argument lists is the one argument
+    // its tuple holds, never the list.
+    const read = this.argumentListEntryItem(node) ?? atCaller.type;
+    // A place is read by what it quotes; a kind whose reader finds nothing at
+    // the node names no type, and the node's own type never stands in.
+    let type = place ? this.typeAtPlace(node, read, place) : read;
+    if (!type) {
+      return this.placeRefused(
+        request,
+        `the quoted node holds no ${place?.kind.replace('_', ' ')} the engine can read`
+      );
+    }
+    // carrick#5737: a serving side's declared type that names the framework's
+    // response type carries its body in a type argument. The body is read
+    // there, never the response object.
+    if (
+      place &&
+      place.role === 'producer' &&
+      place.part === 'response' &&
+      (place.kind === 'annotation' || place.kind === 'type_argument') &&
+      this.isFrameworkMachinery(this.unwrapPromiseType(type))
+    ) {
+      const body = this.bodyTypeOfResponseType(this.unwrapPromiseType(type));
+      if (!body) {
+        return this.placeRefused(
+          request,
+          'the quoted type is the framework response object and states no one body type'
+        );
+      }
+      type = body;
+    }
     let typeString = typeText(type, node);
 
     // Apply extraction config
@@ -3648,6 +4914,16 @@ export class TypeInferrer {
 
     typeString = this.unwrapPromise(typeString, type);
 
+    // carrick#5519: a thenable the names do not peel (a class with
+    // `Promise<T>` in its base chain, or one with a `then` of its own) is
+    // read as what `await` yields for it, as the call-result read does
+    // (carrick#1877). A rule that matched the type as written keeps its
+    // answer.
+    const yielded = unwrapResult.wasUnwrapped ? undefined : this.awaitedBeyondPromise(type);
+    if (yielded) {
+      typeString = typeText(yielded, node);
+    }
+
     // Deterministic anchor for the pub/sub two-anchor arbitration
     // (carrick#413). When an unwrap rule fired (envelope publishers), the
     // anchor follows the extracted PAYLOAD type, so a correct explicit
@@ -3656,18 +4932,276 @@ export class TypeInferrer {
     const anchorSource =
       unwrapResult.wasUnwrapped && unwrapResult.payloadType
         ? unwrapResult.payloadType
-        : type;
+        : (yielded ?? type);
     const anchor = this.unwrapArrayLevels(this.unwrapPromiseType(anchorSource));
-    return this.createInferredType(
+    // Model-built index T3: a serving side's reply read at a model place is
+    // printed in the form it is sent in, as the reply read prints it
+    // (`wireFormatFor`): a `Date` member is the string it serialises to.
+    if (request.place?.role === 'producer' && request.place.part === 'response') {
+      typeString = this.expandResolvedTypeStructural(
+        this.unwrapPromiseType(anchorSource),
+        typeString,
+        'json'
+      );
+    }
+    const placed = this.unwidenedAtCaller(node, atCaller, this.createInferredType(
       request,
       typeString,
       false,
-      this.getNodeLocation(node),
+      this.locationOfRead(node, atCaller),
       unwrapResult.wasUnwrapped ? unwrapResult.typeString : undefined,
       this.primaryTypeSymbol(anchor.element),
       anchor.depth,
-      this.primaryTypeSymbolSource(anchor.element)
+      undefined,
+      this.unwrapPromiseType(anchorSource),
+      anchor.element
+    ));
+    if (place && this.placeReadsResultMember(node, place)) placed.place_member_read = true;
+    return placed;
+  }
+
+  /**
+   * carrick#5738: a consumer response place whose quote is a member of the
+   * value its side's call returned (`r.data as T`, `r.data satisfies T`,
+   * `r.data`), `r` being bound to `await call(...)` on the side's call line,
+   * or the awaited call itself in parentheses. The scanner reads the mark
+   * where a side's own read is `projected_value_only`: that member is the
+   * one the caller reads. The call itself is not a member read, so a place
+   * that quotes it (whose type is the envelope) is never marked.
+   */
+  private placeReadsResultMember(node: Node, place: PlaceRead): boolean {
+    if (place.role !== 'consumer' || place.part !== 'response' || !place.site_line) return false;
+    const access = peelValueWrappers(node);
+    if (!Node.isPropertyAccessExpression(access) && !Node.isElementAccessExpression(access)) {
+      return false;
+    }
+    const holder = peelValueWrappers(access.getExpression());
+    const callOf = (value: Node | undefined): Node | undefined => {
+      let current = value && peelValueWrappers(value);
+      while (current && Node.isAwaitExpression(current)) {
+        current = peelValueWrappers(current.getExpression());
+      }
+      return current && Node.isCallExpression(current) ? current : undefined;
+    };
+    let call: Node | undefined;
+    let statementLine: number | undefined;
+    if (Node.isIdentifier(holder)) {
+      const declaration = holder.getSymbol()?.getValueDeclaration();
+      if (!declaration || !Node.isVariableDeclaration(declaration)) return false;
+      call = callOf(declaration.getInitializer());
+      statementLine = declaration.getStartLineNumber();
+    } else {
+      call = callOf(holder);
+    }
+    if (!call) return false;
+    return call.getStartLineNumber() === place.site_line || statementLine === place.site_line;
+  }
+
+  /**
+   * The one item of a one-item tuple at an entry of a map of argument lists
+   * (carrick#5519), or `undefined` for any other node.
+   *
+   * A typed emitter takes its event map as the argument list of each event:
+   * `{ jobFailed: [ { id: string } ] }` is one argument, the object. `node` is
+   * the entry (a property signature) or its tuple type node. The map is a map
+   * of argument lists only by what the compiler says about it, never by a
+   * name: every member of it is a tuple, and it is handed as a type argument
+   * to a type parameter whose constraint demands array values
+   * (`constraintDemandsArgumentLists`), which is how a library declares it
+   * takes such a map. A tuple a body declares, in a map no such parameter
+   * takes or beside a member that is no tuple, is left as it is, and so is an
+   * entry of more than one argument.
+   */
+  private argumentListEntryItem(node: Node): Type | undefined {
+    const entry = Node.isPropertySignature(node)
+      ? node
+      : Node.isTupleTypeNode(node)
+        ? node.getParentIfKind(SyntaxKind.PropertySignature)
+        : undefined;
+    const tuple = entry?.getTypeNode();
+    if (!entry || !tuple || !Node.isTupleTypeNode(tuple)) return undefined;
+    const elements = tuple.getElements();
+    if (elements.length !== 1) return undefined;
+    const only = elements[0];
+    if (
+      Node.isRestTypeNode(only) ||
+      Node.isOptionalTypeNode(only) ||
+      (Node.isNamedTupleMember(only) && (only.hasQuestionToken() || only.getDotDotDotToken()))
+    ) {
+      return undefined;
+    }
+
+    const holder = entry.getParent();
+    const named = Node.isInterfaceDeclaration(holder)
+      ? holder
+      : Node.isTypeLiteral(holder)
+        ? holder.getParentIfKind(SyntaxKind.TypeAliasDeclaration)
+        : undefined;
+    if (!named || !Node.isTypeElementMembered(holder)) return undefined;
+    const members = holder.getMembers();
+    if (
+      members.length === 0 ||
+      !members.every((member) => Node.isPropertySignature(member) && member.getType().isTuple())
+    ) {
+      return undefined;
+    }
+
+    let references: Node[];
+    try {
+      references = named.getNameNode().findReferencesAsNodes();
+    } catch {
+      return undefined;
+    }
+    const takenAsArgumentList = references.some((reference) => {
+      const written = reference.getParentIfKind(SyntaxKind.TypeReference);
+      const generic = written?.getParent();
+      if (!written || !generic) return false;
+      const typeArguments =
+        Node.isTypeReference(generic) ||
+        Node.isExpressionWithTypeArguments(generic) ||
+        Node.isNewExpression(generic) ||
+        Node.isCallExpression(generic)
+          ? generic.getTypeArguments()
+          : [];
+      const index = typeArguments.indexOf(written);
+      if (index < 0) return false;
+      const target = Node.isTypeReference(generic)
+        ? generic.getTypeName()
+        : Node.isExpressionWithTypeArguments(generic) ||
+            Node.isNewExpression(generic) ||
+            Node.isCallExpression(generic)
+          ? generic.getExpression()
+          : undefined;
+      const symbol = target?.getSymbol();
+      const resolved = symbol?.isAlias() ? symbol.getAliasedSymbol() : symbol;
+      return (resolved?.getDeclarations() ?? []).some((declaration) => {
+        const parameters = Node.isTypeParametered(declaration)
+          ? declaration.getTypeParameters()
+          : [];
+        const constraint = parameters[index]?.getConstraint();
+        return (
+          constraint !== undefined &&
+          constraintDemandsArgumentLists(
+            this.project.getTypeChecker().compilerObject,
+            constraint.compilerNode
+          )
+        );
+      });
+    });
+    if (!takenAsArgumentList) return undefined;
+    const item = entry.getType().getTupleElements()[0];
+    if (item) {
+      this.log(
+        `Entry '${entry.getName()}' of '${named.getName()}' is a one-argument list; ` +
+          'reading the argument'
+      );
+    }
+    return item;
+  }
+
+  /**
+   * The type of `node`, a payload the scanner reads inside the wrapper that
+   * builds it (carrick#4128), as the call it names in `through_call`
+   * instantiates that wrapper: `{ body: item }` in `place<T>(item: T)` reads
+   * `{ body: Book }` at `place(book)`. A type parameter the call leaves open
+   * is never published: the answer is a decided `unknown`. A request with no
+   * `through_call` (the wrapper's own row) names no call to bind one, so a
+   * type parameter its read holds stays open and is never published either
+   * (carrick#4164); a read that holds none is the type at `node` as it stands.
+   */
+  private typeAtThroughCall(
+    node: Node,
+    request: InferRequestItem
+  ):
+    | { kind: 'as_read' | 'instantiated'; type: Type }
+    | { kind: 'open'; abstain: InferredType } {
+    const read = node.getType();
+    const through = request.through_call;
+    const checker = this.project.getTypeChecker();
+    if (!through) {
+      const open = openAt(checker.compilerObject, read.compilerType, node.compilerNode);
+      if (open.kind === 'as_read') return { kind: 'as_read', type: read };
+      this.log(
+        `Payload at ${request.file_path}:${request.line_number} holds the type parameter '${open.name}' ` +
+          'and names no call that binds it; leaving it unknown'
+      );
+      return {
+        kind: 'open',
+        abstain: this.decidedAbstain(request, this.getNodeLocation(node), {
+          path: '',
+          kind: 'unknown',
+          reason: 'bound_by_callers',
+          detail:
+            `the body is built inside a generic function from its type parameter '${open.name}', ` +
+            `which only that function's callers bind, so this site states no body type`,
+        }),
+      };
+    }
+    const callerFile = this.getSourceFile(through.file_path);
+    const call = callerFile
+      ? this.findCallExpressionAtSpan(callerFile, through.span_start, through.span_end)
+      : undefined;
+    // A call the span does not find reaches nothing: whatever the read holds
+    // open stays open.
+    const outcome = call
+      ? instantiatedAtCall(checker.compilerObject, read.compilerType, node.compilerNode, call.compilerNode)
+      : openAt(checker.compilerObject, read.compilerType, node.compilerNode);
+    if (outcome.kind === 'as_read') return { kind: 'as_read', type: read };
+    if (outcome.kind === 'instantiated' && call) {
+      return {
+        kind: 'instantiated',
+        // Read through ts-morph's own checker, so the type is the wrapper the
+        // rest of the inferrer reads.
+        type: checker.getTypeOfSymbolAtLocation(
+          { compilerSymbol: outcome.symbol } as unknown as Parameters<typeof checker.getTypeOfSymbolAtLocation>[0],
+          call
+        ),
+      };
+    }
+    const open = outcome.kind === 'open' ? outcome.name : '';
+    this.log(
+      `Payload at ${request.file_path}:${request.line_number} holds the type parameter '${open}', ` +
+        'which the call that reaches it does not bind; leaving it unknown'
     );
+    return {
+      kind: 'open',
+      abstain: this.decidedAbstain(request, this.getNodeLocation(node), {
+        path: '',
+        kind: 'unknown',
+        reason: 'bound_by_callers',
+        detail:
+          `the body is built inside a generic function, and the call that reaches it leaves ` +
+          `its type parameter '${open}' unset, so the call states no body type`,
+      }),
+    };
+  }
+
+  /**
+   * Where a read's answer points. An instantiated read is not re-read
+   * unwidened: that reading is made at the node, inside the generic
+   * function, where the type parameter is open again (carrick#4128).
+   */
+  private locationOfRead(node: Node, read: { kind: string }): SourceLocation {
+    const location = this.getNodeLocation(node);
+    if (read.kind === 'instantiated') this.readNodes.delete(location);
+    return location;
+  }
+
+  /**
+   * An instantiated read whose function writes a literal on its path is
+   * marked as the unwidened reading not made: that reading is the one that
+   * keeps such a literal (`kind: 'order'`) at its literal type, and without
+   * it the body is judged on the widened type alone, so its pair abstains on
+   * a mismatch rather than report one (carrick#2011).
+   */
+  private unwidenedAtCaller(node: Node, read: { kind: string }, result: InferredType): InferredType {
+    if (
+      read.kind === 'instantiated' &&
+      pathOf(node).some((fn) => literalInsertions(fn, node).length > 0)
+    ) {
+      result.unwidened_out_of_budget = true;
+    }
+    return result;
   }
 
   private inferRequestBody(
@@ -3683,7 +5217,7 @@ export class TypeInferrer {
       // read the route's declared request contract — the handler's parameter
       // annotation, the registration's schema, or the first typed request
       // expression in the body (`c.req.json<T>()`, `req.body as T`).
-      const atLine = this.registrationAtLine(sourceFile, request.line_number);
+      const atLine = this.registrationAtLine(sourceFile, request.line_number, request.route_path);
       if (atLine) {
         const declared = this.declaredRequestContract(
           atLine.registration,
@@ -3716,11 +5250,7 @@ export class TypeInferrer {
       // is kept only where a registration already had it.
       const typedRead = atLine ? this.inferRequestReadFromHandler(atLine.handler) : null;
       return typedRead
-        ? this.declaredRequestInferredType(
-            request,
-            { text: typedRead },
-            this.getNodeLocation(handler)
-          )
+        ? this.declaredRequestInferredType(request, typedRead, this.getNodeLocation(handler))
         : null;
     }
 
@@ -3774,6 +5304,18 @@ export class TypeInferrer {
       return null;
     }
 
+    // A span at a registration whose handler cannot be followed (a wrapper
+    // call, a member reference) names no request expression either: reading
+    // the call's own value would publish the server instance as the body.
+    const locatedCall = this.unwrapExpressionNode(located);
+    if (Node.isCallExpression(locatedCall) && this.registersHandlerAt(locatedCall, request)) {
+      this.log(
+        `Route registration at ${request.file_path}:${request.line_number}: no handler to follow; ` +
+          'leaving the request unresolved'
+      );
+      return null;
+    }
+
     // The locator resolved to an expression that is NOT the registration, but
     // the request's line still is one: this is the live producer shape, where
     // the analyzer reported a payload expression and the scanner sends it as a
@@ -3793,7 +5335,7 @@ export class TypeInferrer {
     // the typed request READ inside the handler body — is deliberately not
     // consulted here: that one is itself an expression, so the locator's own
     // expression stays authoritative when nothing is declared.
-    const declaredAt = this.registrationAtLine(sourceFile, request.line_number);
+    const declaredAt = this.registrationAtLine(sourceFile, request.line_number, request.route_path);
     if (declaredAt) {
       const declared = this.declaredRequestContract(
         declaredAt.registration,
@@ -3874,6 +5416,32 @@ export class TypeInferrer {
       return null;
     }
 
+    // carrick#4690: the locator named a member of the server's reply object
+    // (`res.locals`). That is state the server's own code keeps on the reply,
+    // not what a caller sends, so publishing its type states the whole
+    // locals as the request. The reply object is the one whose type holds a
+    // member the server labels name as a send or a set; a member those labels
+    // name as the body is the body and is read as before. Without labels the
+    // read is unchanged. A decided abstain, never a bare null: capture would
+    // re-read the same text and publish the locals.
+    const replyStateRead = this.unwrapExpressionNode(located);
+    if (
+      Node.isPropertyAccessExpression(replyStateRead) &&
+      this.statedParams.holdsReplyMember(replyStateRead.getExpression().getType()) &&
+      !this.statedParams.isBodyMember(replyStateRead.getNameNode().getSymbol())
+    ) {
+      this.log(
+        `Request locator at ${request.file_path}:${request.line_number} names a member of the ` +
+          "server's reply object; the state the server keeps there is not a request body"
+      );
+      return this.decidedAbstain(request, this.getNodeLocation(located), {
+        path: '',
+        kind: 'unknown',
+        reason: 'reply_state',
+        detail: `\`${replyStateRead.getText()}\` is a member of the reply object`,
+      });
+    }
+
     // Mirror inferCallResult: strip `await`/`as`/parens/`!` so the inner
     // expression's type (not the surrounding `Promise<any>`) is read.
     let unwrapped = this.unwrapExpressionNode(located);
@@ -3914,12 +5482,17 @@ export class TypeInferrer {
         `Request locator at ${request.file_path}:${request.line_number} names ${inCall.from}; ` +
           "reading the body off the config variable's type"
       );
-      return this.createInferredType(
+      return this.withReads(this.createInferredType(
         request,
         this.expandResolvedTypeStructural(inCall.type, typeText(inCall.type, inCall.at)),
         false,
-        this.getNodeLocation(inCall.at)
-      );
+        this.getNodeLocation(inCall.at),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        inCall.type
+      ), [inCall.at]);
     } else if (inCall.kind === 'abstain') {
       this.log(
         `Request locator at ${request.file_path}:${request.line_number}: ${inCall.why}; leaving unresolved`
@@ -3944,6 +5517,11 @@ export class TypeInferrer {
     // is the useless `string`. Drill to the serialized argument so the consumer
     // request shape is the payload's type, not `string`. General: any
     // `JSON.stringify(x)` resolves to the type of `x`.
+    // carrick#5602: a body that is a string literal holds JSON text.
+    // Text that is not JSON keeps the read it had: no question was asked here.
+    const jsonText = this.jsonTextBodyRead(request, unwrapped, 'leave');
+    if (jsonText) return jsonText;
+
     let node = this.unwrapJsonStringifyArg(unwrapped);
 
     // A locator can also land on a serialized IDENTIFIER one value-hop from
@@ -3987,7 +5565,8 @@ export class TypeInferrer {
         return this.declaredRequestInferredType(
           request,
           validatedRead,
-          this.getNodeLocation(node)
+          this.getNodeLocation(node),
+          [node]
         );
       }
 
@@ -4014,7 +5593,11 @@ export class TypeInferrer {
       }
     }
 
-    const payloadType = node.getType();
+    const atCaller = this.typeAtThroughCall(node, request);
+    if (atCaller.kind === 'open') return atCaller.abstain;
+    // carrick#4285: a conditional body (`x ? JSON.stringify(x) : null`) is the
+    // union of its arms read as a direct `JSON.stringify` body is.
+    const payloadType = this.serialisedConditionalPayload(node) ?? atCaller.type;
     let typeString = typeText(payloadType, node);
     let isExplicit = false;
 
@@ -4052,7 +5635,8 @@ export class TypeInferrer {
     // so an ancestor walk from `located` would miss it. `node` is the inner
     // expression whose ancestors include the `as T`, so the cast is recovered;
     // the typed-binding and untyped-control cases are unaffected.
-    const explicitType = this.extractExplicitTypeFromAncestor(node);
+    const explicitTypeNode = this.explicitTypeNodeFromAncestor(node);
+    const explicitType = explicitTypeNode ? this.expandAnnotationTypeNode(explicitTypeNode) : null;
     if (explicitType) {
       typeString = explicitType;
       isExplicit = true;
@@ -4082,7 +5666,8 @@ export class TypeInferrer {
         return this.declaredRequestInferredType(
           request,
           parsedWith,
-          this.getNodeLocation(node)
+          this.getNodeLocation(node),
+          [node]
         );
       }
     }
@@ -4107,13 +5692,23 @@ export class TypeInferrer {
 
     typeString = this.unwrapPromise(typeString, payloadType);
 
-    return this.createInferredType(
+    return this.unwidenedAtCaller(node, atCaller, this.withReads(this.createInferredType(
       request,
       typeString,
       isExplicit,
-      this.getNodeLocation(node),
-      unwrapResult.wasUnwrapped ? unwrapResult.typeString : undefined
-    );
+      this.locationOfRead(node, atCaller),
+      unwrapResult.wasUnwrapped ? unwrapResult.typeString : undefined,
+      undefined,
+      undefined,
+      undefined,
+      explicitType
+        ? undefined
+        : unwrapResult.wasUnwrapped
+          ? unwrapResult.payloadType
+          : this.unwrapPromiseType(payloadType),
+      undefined,
+      explicitType && explicitTypeNode ? this.unwrapPromiseType(explicitTypeNode.getType()) : undefined
+    ), [node]));
   }
 
   // ===========================================================================
@@ -4129,12 +5724,19 @@ export class TypeInferrer {
     // before the return-statement answer below, which for a chain is the
     // value the caller computed from the body, not the body.
     const chain = this.bodyReadInCallbackChain(callExpr);
+    // carrick#5604: the located call is the end of a chain a continuation
+    // reshapes; the request is one of its links and nothing says which.
+    if (chain.reshapedBelow) {
+      return { terminal: callExpr, projectionOnly: false, projections: [], reshapedBelow: true };
+    }
     if (chain.read) {
       return { terminal: chain.read, projectionOnly: false, projections: [] };
     }
     // carrick#3004: a callback is handed the body unread and nothing states
     // it. The return below would answer the value that callback built.
-    if (chain.handedUnread) {
+    // carrick#5604: a continuation handed the request's own typed value
+    // builds a new one from it; the return below would answer that value.
+    if (chain.handedUnread || chain.reshapedAbove) {
       return { terminal: callExpr, projectionOnly: false, projections: [], handedUnreadBody: true };
     }
 
@@ -4524,6 +6126,26 @@ export class TypeInferrer {
   }
 
   /**
+   * True when the call answers a ONE-ARGUMENT result envelope: a union whose
+   * branches say whether the call worked and one of which holds the single
+   * type argument as a member (`{ success: true; data: T } | { success: false;
+   * error: string }`), carrick#3741. carrick#1376 needs two arguments to tell
+   * the success side from the failure side; with one there is nothing to tell
+   * apart, and the envelope is the client's bookkeeping around `T`.
+   *
+   * A site that reads only such an envelope's own members (its status, its
+   * error) reads no payload, so the envelope is not a response contract. A
+   * union with no type argument (`{ ok: true } | { ok: false; reason: string }`)
+   * is not an envelope here and keeps its declared answer (carrick#1375).
+   */
+  private isOneArgumentEnvelope(callExpr: CallExpression): boolean {
+    const shape = this.resultCarrierArguments(callExpr.getType(), callExpr, [], 1);
+    if (!shape || shape.readOffCall) return false;
+    const own = [...shape.carrier.getAliasTypeArguments(), ...shape.carrier.getTypeArguments()];
+    return own.length === 1 && shape.carried.length === 1;
+  }
+
+  /**
    * The payload a RESULT CARRIER carries, or `undefined` when `type` is not
    * one or its success side cannot be told from its failure side
    * (carrick#1376).
@@ -4559,6 +6181,113 @@ export class TypeInferrer {
    * the union is the client's bookkeeping, not a body, so it is not published
    * as written.
    */
+  /**
+   * The success type of a result carrier `func` returns, where the function
+   * `func` is handed to unwraps it (carrick#5519), or `undefined`.
+   *
+   * A route helper (`route((req) => loadTask(id))`) awaits what the handler
+   * returns and sends a member of it. Two facts decide, neither a name:
+   *  - the receiver reads a member out of the handler's result that holds
+   *    one of the carrier's type arguments, so the carrier is not sent whole;
+   *  - that argument is the carrier's one non-error side, by the platform's
+   *    error shape, as the carrier read of carrick#1376 tells them apart.
+   * A carrier whose sides the error shape cannot tell apart, a receiver that
+   * reads no member, and a handler handed to nothing all keep the return as
+   * written.
+   */
+  private resultUnwrappedByReceiver(func: FunctionLike, returned: Type): Type | undefined {
+    const shape = this.resultCarrierArguments(returned, func);
+    if (!shape) return undefined;
+    const { carrier, carried, bodies } = shape;
+
+    let handed: Node = func;
+    while (Node.isParenthesizedExpression(handed.getParent()) || Node.isAsExpression(handed.getParent())) {
+      handed = handed.getParentOrThrow();
+    }
+    const call = handed.getParentIfKind(SyntaxKind.CallExpression);
+    const index = call ? call.getArguments().indexOf(handed) : -1;
+    if (!call || index < 0) return undefined;
+    const receiver = calledFunction(call);
+    if (!receiver || !Node.isParametered(receiver)) return undefined;
+    const parameter = receiver.getParameters()[index];
+    const parameterSymbol = parameter?.getNameNode().getSymbol();
+    if (!parameterSymbol) return undefined;
+
+    // Members the receiver hands on as they are (an argument of a call, or
+    // its own return) off its calls of the handler, awaited. A member built
+    // into a value of the receiver's own (`{ data: result.value }`) is not
+    // handed on as it is, and a result handed on whole is sent whole: the
+    // carrier is then the body, and the return is left as written.
+    const read = new Set<string>();
+    let sentWhole = false;
+    const outermost = (start: Node): Node => {
+      let outer = start;
+      while (Node.isAwaitExpression(outer.getParent()) || Node.isParenthesizedExpression(outer.getParent())) {
+        outer = outer.getParentOrThrow();
+      }
+      return outer;
+    };
+    const handedOn = (value: Node): boolean => {
+      const outer = outermost(value);
+      const parent = outer.getParent();
+      return (
+        (Node.isCallExpression(parent) && parent.getArguments().includes(outer)) ||
+        (Node.isReturnStatement(parent) && parent.getExpression() === outer) ||
+        (Node.isArrowFunction(parent) && parent.getBody() === outer)
+      );
+    };
+    const membersOf = (value: Node): void => {
+      const outer = outermost(value);
+      if (handedOn(outer)) {
+        sentWhole = true;
+        return;
+      }
+      const parent = outer.getParent();
+      if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === outer) {
+        if (handedOn(parent)) read.add(parent.getName());
+        return;
+      }
+      if (!Node.isVariableDeclaration(parent) || !Node.isIdentifier(parent.getNameNode())) return;
+      const binding = parent.getNameNode().getSymbol();
+      if (!binding) return;
+      for (const use of receiver.getDescendantsOfKind(SyntaxKind.Identifier)) {
+        if (use === parent.getNameNode() || use.getSymbol() !== binding) continue;
+        const access = use.getParent();
+        if (Node.isPropertyAccessExpression(access) && access.getExpression() === use) {
+          if (handedOn(access)) read.add(access.getName());
+        } else if (handedOn(use)) {
+          sentWhole = true;
+        }
+      }
+    };
+    for (const inner of receiver.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+      const callee = inner.getExpression();
+      if (Node.isIdentifier(callee) && callee.getSymbol() === parameterSymbol) membersOf(inner);
+    }
+    if (sentWhole || read.size === 0) return undefined;
+
+    const succeeded = carried.filter((arg) => !this.isErrorShaped(arg, func));
+    if (succeeded.length !== 1 || succeeded.length === carried.length) return undefined;
+    const success = succeeded[0];
+    const readsSuccess = carrier.getUnionTypes().some((branch) =>
+      branch.getProperties().some((property) => {
+        if (!read.has(property.getName())) return false;
+        try {
+          const held = property.getTypeAtLocation(func);
+          return held === success || held === bodies.get(success);
+        } catch {
+          return false;
+        }
+      })
+    );
+    if (!readsSuccess) return undefined;
+    this.log(
+      `Return of the handler at ${func.getSourceFile().getFilePath()}:${func.getStartLineNumber()} ` +
+        `is a result carrier the function it is handed to unwraps; answering its success type`
+    );
+    return bodies.get(success) ?? success;
+  }
+
   private resultCarrierPayload(
     type: Type,
     at: Node,
@@ -4795,7 +6524,8 @@ export class TypeInferrer {
   private resultCarrierArguments(
     type: Type,
     at: Node,
-    callArgs: Type[] = []
+    callArgs: Type[] = [],
+    minArguments = 2
   ):
     | { carrier: Type; carried: Type[]; bodies: Map<Type, Type>; readOffCall: boolean }
     | undefined {
@@ -4804,7 +6534,7 @@ export class TypeInferrer {
     const deferredBranches = this.deferredConditionalBranches(type);
     if (deferredBranches) {
       for (const branch of deferredBranches) {
-        const shape = this.resultCarrierArguments(branch, at, callArgs);
+        const shape = this.resultCarrierArguments(branch, at, callArgs, minArguments);
         if (shape) return shape;
       }
       return undefined;
@@ -4822,7 +6552,7 @@ export class TypeInferrer {
     // arguments its call was built from (`callResultArguments`).
     const readOffCall = own.length === 0;
     const args = readOffCall ? callArgs : own;
-    if (args.length < 2) {
+    if (args.length < minArguments) {
       return undefined;
     }
     // carrick#1841: on a carrier read off the call, a member every branch
@@ -4841,7 +6571,7 @@ export class TypeInferrer {
           arg,
           new Set(
             entries.flatMap((entry) =>
-              constituents(checker.getTypeOfSymbolAtLocation(entry.symbol, at.compilerNode))
+              constituentsOf(checker.getTypeOfSymbolAtLocation(entry.symbol, at.compilerNode))
             )
           )
         );
@@ -4858,7 +6588,7 @@ export class TypeInferrer {
             const held = property.getTypeAtLocation(at);
             if (held.getText() === arg.getText()) return true;
             const values = tableValues.get(arg);
-            const heldTypes = constituents(held.compilerType);
+            const heldTypes = constituentsOf(held.compilerType);
             if (
               values &&
               heldTypes.length === values.size &&
@@ -5111,7 +6841,9 @@ export class TypeInferrer {
       undefined,
       anchor ? this.primaryTypeSymbol(anchor.element) : undefined,
       anchor?.depth,
-      anchor ? this.primaryTypeSymbolSource(anchor.element) : undefined
+      undefined,
+      stated.typeNode ? this.unwrapPromiseType(stated.typeNode.getType()) : undefined,
+      anchor?.element
     );
     if (stated.typeNode) {
       inferred.stated_body = this.statedRoot(stated.typeNode);
@@ -5198,6 +6930,73 @@ export class TypeInferrer {
    * re-reading the raw call (`inference_decided_no_contract`,
    * engine/type_compat_v2.rs).
    */
+  /**
+   * carrick#4185: the member of the object a call's function hands back that
+   * holds the response's parsed body, decided from that function's code:
+   * every `return` of it is an object literal, and in each exactly one member
+   * is filled from a platform whole-body read (`json: (await res.json()) as
+   * Reply`), itself or through a `const` it initialises, and every return
+   * names the same member. The member's name never decides it. A function
+   * the service does not declare (a library, a declaration with no body)
+   * decides nothing. `textRead` says every return fills it from a text read
+   * (carrick#4288).
+   */
+  private handBackBodyMember(
+    callExpr: CallExpression
+  ): { name: string; textRead: boolean } | undefined {
+    const callee = calledFunction(callExpr) as FunctionLike | undefined;
+    if (!callee || this.runtimeFile(callee.getSourceFile().compilerNode)) return undefined;
+    const returned = this.returnedExpressions(callee);
+    if (returned.length === 0) return undefined;
+
+    let textRead = true;
+    const readsBody = (value: Node): boolean => {
+      let inner = this.unwrapExpressionNode(value);
+      if (Node.isIdentifier(inner) || Node.isShorthandPropertyAssignment(inner)) {
+        const symbol = Node.isShorthandPropertyAssignment(inner)
+          ? inner.getValueSymbol()
+          : inner.getSymbol();
+        const local = symbol?.getDeclarations()?.[0];
+        if (
+          !local ||
+          !Node.isVariableDeclaration(local) ||
+          local.getVariableStatement()?.getDeclarationKind() !== VariableDeclarationKind.Const
+        ) {
+          return false;
+        }
+        inner = this.unwrapExpressionNode(local.getInitializer());
+      }
+      if (
+        !Node.isCallExpression(inner) ||
+        !this.isPlatformBodyRead(inner, WHOLE_BODY_READS, 'platform_only')
+      ) {
+        return false;
+      }
+      textRead &&= this.isPlatformBodyRead(inner, TEXT_READ, 'platform_only');
+      return true;
+    };
+
+    let decided: string | undefined;
+    for (const expression of returned) {
+      const literal = this.unwrapExpressionNode(expression);
+      if (!Node.isObjectLiteralExpression(literal)) return undefined;
+      const holding = literal.getProperties().flatMap((property) => {
+        if (Node.isPropertyAssignment(property)) {
+          const value = property.getInitializer();
+          return value && readsBody(value) ? [property.getName()] : [];
+        }
+        if (Node.isShorthandPropertyAssignment(property)) {
+          return readsBody(property) ? [property.getName()] : [];
+        }
+        return [];
+      });
+      if (holding.length !== 1) return undefined;
+      if (decided !== undefined && decided !== holding[0]) return undefined;
+      decided = holding[0];
+    }
+    return decided === undefined ? undefined : { name: decided, textRead };
+  }
+
   private transportAbstain(
     request: InferRequestItem,
     callExpr: CallExpression,
@@ -5563,9 +7362,12 @@ export class TypeInferrer {
   private bodyReadInCallbackChain(callExpr: CallExpression): {
     read?: Node;
     handedUnread: boolean;
+    reshapedAbove: boolean;
+    reshapedBelow: boolean;
   } {
     const reads: Node[] = [];
     let handedUnread = false;
+    let reshapedAbove = false;
     let receiver: Node = callExpr;
     for (let link = 0; link < 64; link++) {
       const access = receiver.getParent();
@@ -5586,12 +7388,162 @@ export class TypeInferrer {
           if (statements) {
             handedUnread = true;
             reads.push(...statements);
+          } else if (this.reshapesRequestValue(arg, receiver)) {
+            reshapedAbove = true;
           }
         }
       }
       receiver = call;
     }
-    return reads.length === 1 ? { read: reads[0], handedUnread } : { handedUnread };
+    const reshapedBelow = this.reshapedInReceiverChain(callExpr);
+    return reads.length === 1
+      ? { read: reads[0], handedUnread, reshapedAbove, reshapedBelow }
+      : { handedUnread, reshapedAbove, reshapedBelow };
+  }
+
+  /**
+   * `callExpr`, or a call in its receiver chain, is a link whose continuation
+   * reshapes its receiver's value (carrick#5604). Receivers are walked while
+   * each is a call reached by a property access, and no further: in
+   * `make().get(url).then(cb)` the request is `.get(url)`, never `make()`.
+   */
+  private reshapedInReceiverChain(callExpr: CallExpression): boolean {
+    let call: CallExpression = callExpr;
+    for (let link = 0; link < 64; link++) {
+      const access = call.getExpression();
+      if (!Node.isPropertyAccessExpression(access)) return false;
+      const receiver = access.getExpression();
+      if (call.getArguments().some((arg) => this.reshapesRequestValue(arg, receiver))) return true;
+      const inner = peelValueWrappers(receiver);
+      if (!Node.isCallExpression(inner)) return false;
+      call = inner;
+    }
+    return false;
+  }
+
+  /**
+   * `arg` is an inline continuation of a link whose receiver is `receiver`,
+   * and it builds a new value from the one it is handed (carrick#5604). It
+   * is handed the receiver's value when its first parameter is typed, neither
+   * `any` nor `unknown`, and prints as the value the receiver settles with.
+   * It builds a new value unless every return passes that value on.
+   */
+  private reshapesRequestValue(arg: Node, receiver: Node): boolean {
+    if (!Node.isArrowFunction(arg) && !Node.isFunctionExpression(arg)) return false;
+    const param = arg.getParameters()[0];
+    if (!param) return false;
+    const paramType = param.getType();
+    if (paramType.isAny() || paramType.isUnknown()) return false;
+    if (
+      this.awaitedTypeText(receiver.getType(), arg) !== typeText(paramType, arg)
+    ) {
+      return false;
+    }
+    return !this.passesValueThrough(arg, param);
+  }
+
+  /**
+   * Every return of `callback` hands on the value its first parameter was
+   * given, or a part of it (carrick#5604): the parameter, a platform body
+   * read on it, a member read rooted at it, a name destructured from it, a
+   * call that states one of those, a `const` of the callback's own holding
+   * one of those, or a conditional of those with `null` or `undefined`.
+   * Anything else, and a callback that returns nothing, builds a new value.
+   */
+  private passesValueThrough(
+    callback: ArrowFunction | FunctionExpression,
+    param: ParameterDeclaration
+  ): boolean {
+    const returned = this.returnedExpressions(callback);
+    if (returned.length === 0) return false;
+    const nameNode = param.getNameNode();
+    const paramSymbol = Node.isIdentifier(nameNode) ? nameNode.getSymbol()?.compilerSymbol : undefined;
+    const boundNames = this.extractBindingNames(nameNode);
+
+    const strip = (node: Node): Node => {
+      let current = peelValueWrappers(node);
+      while (Node.isAwaitExpression(current)) current = peelValueWrappers(current.getExpression());
+      return current;
+    };
+    /** A name that holds the value: the parameter, or a name destructured from it. */
+    const holdsValue = (node: Node): boolean => {
+      if (!Node.isIdentifier(node)) return false;
+      const symbol = node.getSymbol();
+      if (paramSymbol) return symbol?.compilerSymbol === paramSymbol;
+      return (
+        boundNames.includes(node.getText()) &&
+        (symbol?.getDeclarations() ?? []).some(
+          (declaration) =>
+            Node.isBindingElement(declaration) &&
+            declaration.getFirstAncestorByKind(SyntaxKind.Parameter) === param
+        )
+      );
+    };
+    /** Each step of a member read is a projection on its receiver, down to a name that holds the value. */
+    const memberRead = (node: Node): boolean => {
+      let current: Node = node;
+      let steps = 0;
+      while (Node.isPropertyAccessExpression(current) || Node.isElementAccessExpression(current)) {
+        const receiver = current.getExpression();
+        if (this.projectionOnReceiver(receiver) !== current) return false;
+        current = strip(receiver);
+        steps++;
+      }
+      return steps > 0 && holdsValue(current);
+    };
+    const bodyRead = (node: Node): boolean => {
+      if (!Node.isCallExpression(node)) return false;
+      const access = node.getExpression();
+      if (!Node.isPropertyAccessExpression(access)) return false;
+      return (
+        holdsValue(strip(access.getExpression())) &&
+        this.bodyReadOnReceiver(access.getExpression()) === node
+      );
+    };
+    const plain = (expression: Node): boolean => {
+      const node = strip(expression);
+      return (
+        (paramSymbol
+          ? this.returnedParameterOrDefault(node, paramSymbol) !== undefined
+          : this.isEmptyDefault(node)) ||
+        holdsValue(node) ||
+        bodyRead(node) ||
+        memberRead(node)
+      );
+    };
+    /**
+     * A `const` the callback declares stands for what it was given: the
+     * common `const body = await res.json(); return body;`.
+     */
+    const constInside = (node: Node): Node | undefined => {
+      if (!Node.isIdentifier(node)) return undefined;
+      const local = node.getSymbol()?.getDeclarations()?.[0];
+      if (
+        !local ||
+        !Node.isVariableDeclaration(local) ||
+        local.getVariableStatement()?.getDeclarationKind() !== VariableDeclarationKind.Const ||
+        !local.getAncestors().includes(callback)
+      ) {
+        return undefined;
+      }
+      return local.getInitializer();
+    };
+    const passes = (expression: Node, hops = 0): boolean => {
+      const node = strip(expression);
+      if (plain(node)) return true;
+      const held = hops < 4 ? constInside(node) : undefined;
+      if (held) return passes(held, hops + 1);
+      if (Node.isCallExpression(node)) {
+        return node
+          .getArguments()
+          .some((argument, index) => plain(argument) && this.callStatesItsArgument(node, index));
+      }
+      if (Node.isConditionalExpression(node)) {
+        return passes(node.getWhenTrue(), hops) && passes(node.getWhenFalse(), hops);
+      }
+      return false;
+    };
+    return returned.every((expression) => passes(expression));
   }
 
   /**
@@ -5679,8 +7631,9 @@ export class TypeInferrer {
   }
 
   /**
-   * The zero-argument whole-body read that takes `receiver` as its receiver,
-   * `res.json()` or `res.text()`, or `undefined`. A text read is a body read
+   * The platform's zero-argument whole-body read that takes `receiver` as its
+   * receiver, `res.json()` or `res.text()`, or `undefined` (blueprint row N33:
+   * the receiver's declaration decides, not the name). A text read is a body read
    * like a json one (carrick#1842): without it, `return res.text()` left the
    * walk on the response binding and published the transport object. `reads`
    * names the reads asked for.
@@ -5703,7 +7656,7 @@ export class TypeInferrer {
       !call ||
       !Node.isCallExpression(call) ||
       call.getExpression() !== access ||
-      call.getArguments().length > 0
+      !isPlatformBodyRead(call, reads, this.runtimeFile, 'undeclared_reads')
     ) {
       return undefined;
     }
@@ -6180,26 +8133,6 @@ export class TypeInferrer {
           payloadType: payloadArg,
         };
       }
-
-      // Try "first useful generic" heuristic. It is a guess about a type's
-      // own arguments and is not extended to an alias's (carrick#1843): the
-      // alias this reaches most often is a result carrier, `Outcome<A, E>`,
-      // whose next argument after an open payload is the error side.
-      for (let i = 0; !reading.viaAlias && i < typeArgs.length; i++) {
-        const argType = typeArgs[i];
-        const text = typeText(argType, node);
-        if (!this.isUselessType(text)) {
-          if (rule.unwrapRecursively) {
-            return recurse(argType);
-          }
-          return {
-            typeString: text,
-            isExplicit: true,
-            wasUnwrapped: true,
-            payloadType: argType,
-          };
-        }
-      }
     }
 
     // 2. Try payloadPropertyPath
@@ -6240,136 +8173,66 @@ export class TypeInferrer {
    * envelope `{ response: Response; error?: undefined } | { ...; error: Error }`
    * was captured as the response contract. Machinery is never a comparable
    * contract, so a response path that resolves here abstains (honest `unknown`)
-   * rather than emit a concrete-but-false type.
-   *
-   * DETECTS, exactly (see `typeIsOrContainsMachinery`):
-   *   1. the type itself is machinery (`typeIsFrameworkMachinery`);
-   *   2. a union/intersection member is machinery (the envelope union);
-   *   3. a DIRECT property's type is machinery, ONE level of descent only
-   *      (`{ response: Response; error }`).
-   *
-   * DELIBERATELY NOT DETECTED — listed so this comment never overstates the
-   * guarantee (an overstated safety comment is what bit sibling PR #442). Each is
-   * a non-regression: it leaves the pre-existing verdict unchanged and never
-   * manufactures a new wrong one, tracked as a follow-up:
-   *   - machinery nested deeper than one property level (a property whose type
-   *     is itself a nested object wrapping the machinery);
-   *   - a property typed `Promise<Response>` (the property type is NOT awaited /
-   *     Promise-unwrapped before the machinery check);
-   *   - an array element type: `Response[]` is not descended to its element;
-   *   - `interface X extends Response` declared in USER source — the origin gate
-   *     is lib/installed-dependency only, so a user-declared subtype reads as a real
-   *     contract, not machinery;
-   *   - a function / call-signature return type: the response paths that call
-   *     this resolve a handler's RETURN (an envelope/object), never a function
-   *     value, so no call-signature descent happens here. The capture-seam
-   *     mirror `capture/machinery.ts` DOES descend call signatures — that is
-   *     where the wrapper-FUNCTION type the Infer fallback resolves is caught.
-   *
-   * The origin gate in `typeIsFrameworkMachinery` keeps a user object whose
-   * fields merely share a member name from tripping.
+   * rather than emit a concrete-but-false type. The capture asks the same
+   * question of the same function (`capture/site-node.ts`, carrick#3500), which
+   * states what it detects and what it does not.
    */
   private typeIsOrContainsResponseMachinery(type: Type): boolean {
-    return this.typeIsOrContainsMachinery(type, 0);
+    return typeIsOrContainsMachinery(this.checker(), type.compilerType, this.declaredOutside);
   }
 
-  private typeIsOrContainsMachinery(type: Type, depth: number): boolean {
+  /**
+   * Blueprint row N8: true when `type` is framework machinery by where it is
+   * declared, never by its name. Either it passes the structural test
+   * (`isFrameworkMachinery` in `capture/site-node.ts`: the transport's
+   * members, declared by a library or an installed package), or an installed
+   * package the store labels a server framework declares it
+   * (`frameworkPackages`), which also covers app and router instances that
+   * carry no reply members. A service's own `Context` or `Router` is neither.
+   */
+  private isFrameworkMachinery(type: Type): boolean {
     if (this.typeIsFrameworkMachinery(type)) {
       return true;
     }
-    // Union/intersection: any envelope member wrapping machinery taints it.
-    if (type.isUnion()) {
-      return type
-        .getUnionTypes()
-        .some((part) => this.typeIsOrContainsMachinery(part, depth));
-    }
-    if (type.isIntersection()) {
-      return type
-        .getIntersectionTypes()
-        .some((part) => this.typeIsOrContainsMachinery(part, depth));
-    }
-    // One level of property descent: `{ response: Response; error?: undefined }`.
-    if (depth < 1) {
-      for (const prop of type.getProperties()) {
-        const decl = prop.getDeclarations()[0];
-        if (!decl) continue;
-        const propType = prop.getTypeAtLocation(decl);
-        if (this.typeIsOrContainsMachinery(propType, depth + 1)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  /**
-   * True when `type` itself is an HTTP-machinery type: it structurally carries
-   * at least `MACHINERY_INDICATOR_THRESHOLD` of the strongly-discriminating
-   * `MACHINERY_MEMBER_INDICATORS`, AND its symbol is declared in a lib
-   * (`lib.dom.d.ts`, ...) or installed-dependency origin. Both gates are required —
-   * the indicator subset alone essentially never matches a JSON payload, and
-   * the origin gate makes certain a user's own local type sharing those member
-   * names is never mistaken for framework machinery (the advisor's guard).
-   */
-  private typeIsFrameworkMachinery(type: Type): boolean {
-    if (!this.hasMachineryIndicatorThreshold(type)) {
+    if (this.frameworkPackages.size === 0) {
       return false;
     }
-    const symbol = type.getSymbol() ?? type.getAliasSymbol();
-    return this.symbolIsLibOrExternalOrigin(symbol);
+    const declaring = this.declaringPackageOf(type);
+    return declaring !== undefined && this.frameworkPackages.has(importedNameOf(declaring));
+  }
+
+  private typeIsFrameworkMachinery(type: Type): boolean {
+    return isFrameworkMachinery(this.checker(), type.compilerType, this.declaredOutside);
+  }
+
+  private checker(): ts.TypeChecker {
+    return this.project.getTypeChecker().compilerObject;
   }
 
   /**
-   * True once the type carries at least `MACHINERY_INDICATOR_THRESHOLD` DISTINCT
-   * `MACHINERY_MEMBER_INDICATORS` (own + apparent). Deduplicates by name (own and
-   * apparent property lists overlap) and early-returns the moment the threshold
-   * is reached — the callers only need the boolean, never the full count.
-   */
-  private hasMachineryIndicatorThreshold(type: Type): boolean {
-    const matched = new Set<string>();
-    const consider = (name: string): boolean => {
-      if (MACHINERY_MEMBER_INDICATORS.has(name)) {
-        matched.add(name);
-      }
-      return matched.size >= MACHINERY_INDICATOR_THRESHOLD;
-    };
-    for (const prop of type.getProperties()) {
-      if (consider(prop.getName())) return true;
-    }
-    for (const prop of type.getApparentProperties()) {
-      if (consider(prop.getName())) return true;
-    }
-    return false;
-  }
-
-  /**
-   * True when the symbol is declared in a runtime/library origin
+   * Whether a declaration's file is a runtime/library origin
    * (`isExternalOrigin`): a TypeScript lib, an installed dependency however
    * the program resolved it, or the runtime declarations Carrick materialises
    * under `.carrick/deno/` — framework/runtime machinery, not user source.
+   * The program is read per call: the project adds source files lazily and
+   * rebuilds it.
+   */
+  private readonly declaredOutside = (sourceFile: ts.SourceFile): boolean =>
+    isExternalOrigin(
+      this.originProgram(),
+      sourceFile,
+      this.repoRoot,
+      externalImportsOf(this.project)
+    );
+
+  /**
+   * True when the symbol is declared in a runtime/library origin
+   * (`declaredOutside`), itself or through the import alias it stands for.
    * Works on a bare checkout: the DOM `Response`/`Request` resolve from the
-   * bundled `lib.dom.d.ts` even with no installed dependencies. The program is
-   * read per call: the project adds source files lazily and rebuilds it.
+   * bundled `lib.dom.d.ts` even with no installed dependencies.
    */
   private symbolIsLibOrExternalOrigin(symbol: TsSymbol | undefined): boolean {
-    if (!symbol) {
-      return false;
-    }
-    const program = this.project.getProgram().compilerObject;
-    for (const decl of symbol.getDeclarations()) {
-      if (isExternalOrigin(program, decl.getSourceFile().compilerNode, this.repoRoot, externalImportsOf(this.project))) {
-        return true;
-      }
-    }
-    try {
-      const aliased = symbol.getAliasedSymbol?.();
-      if (aliased && aliased !== symbol) {
-        return this.symbolIsLibOrExternalOrigin(aliased);
-      }
-    } catch {
-      // Ignore errors when resolving the aliased symbol.
-    }
-    return false;
+    return symbolDeclaredOutside(this.checker(), symbol?.compilerSymbol, this.declaredOutside);
   }
 
   /**
@@ -6541,26 +8404,159 @@ export class TypeInferrer {
    * `JSON.stringify()` with no argument, is left alone.
    */
   private unwrapJsonStringifyArg(node: Node): Node {
-    if (!Node.isCallExpression(node)) {
+    const call = this.jsonStringifyCall(node);
+    if (!call || call.getArguments().length === 0) {
       return node;
+    }
+    return this.unwrapExpressionNode(call.getArguments()[0]);
+  }
+
+  /** `node` as a `JSON.stringify(...)` call, else `undefined`. */
+  private jsonStringifyCall(node: Node): CallExpression | undefined {
+    if (!Node.isCallExpression(node)) {
+      return undefined;
     }
     const callee = node.getExpression();
     if (!Node.isPropertyAccessExpression(callee)) {
-      return node;
+      return undefined;
     }
     const obj = callee.getExpression();
-    if (
-      !Node.isIdentifier(obj) ||
-      obj.getText() !== "JSON" ||
-      callee.getName() !== "stringify"
-    ) {
-      return node;
+    return Node.isIdentifier(obj) && obj.getText() === "JSON" && callee.getName() === "stringify"
+      ? node
+      : undefined;
+  }
+
+  /**
+   * carrick#5602: a request body written as JSON text, read at a place a model
+   * found on a calling side's request. `node` is what the place quotes.
+   *
+   * - A `JSON.stringify(x)` call (through parentheses, `as`, `satisfies`) is
+   *   read as `x`, through `unwrapJsonStringifyArg`, the one answerer of what
+   *   a serialiser call sends. A call with a replacer, or with no argument,
+   *   sends no value the engine can name, so it is refused.
+   * - A string literal (or a template with no substitutions) is read as the
+   *   JSON value it holds (`jsonTextBodyRead`); text that is not JSON states
+   *   no request type.
+   * - Any other node is left to the ordinary read, so a body that is a real
+   *   string keeps `string`.
+   */
+  /**
+   * carrick#5605: why a consumer request place quotes a call instead of the
+   * value the side's call sends, or undefined. The side's call is the
+   * outermost call starting on its own line, with every call it is chained on.
+   * A place that is that call (or the
+   * statement holding it) reads the call's result, and a place that is another
+   * call of the same callee text is a different call site. A call that builds
+   * the body, or a serialiser inside the side's call, is neither.
+   */
+  private requestCallPlaceFault(
+    sourceFile: SourceFile,
+    siteLine: number | undefined,
+    node: Node
+  ): string | undefined {
+    if (!siteLine) return undefined;
+    const onLine = descendantsOnLine(sourceFile, siteLine).filter(
+      (entry) => entry.kind === SyntaxKind.CallExpression
+    );
+    const sideCalls = onLine
+      .filter((entry) => !onLine.some((o) => o !== entry && o.start <= entry.start && entry.end <= o.end))
+      .map((entry) => entry.node as ts.CallExpression);
+    if (sideCalls.length === 0) return undefined;
+    // A chain on the request (`send(...).then(cb)`) starts on the same line:
+    // every call the outermost one is made on is the side's call too.
+    for (const outer of [...sideCalls]) {
+      let receiver: ts.Expression = outer.expression;
+      while (ts.isPropertyAccessExpression(receiver) || ts.isCallExpression(receiver)) {
+        if (ts.isCallExpression(receiver)) sideCalls.push(receiver);
+        receiver = receiver.expression;
+      }
     }
-    const args = node.getArguments();
-    if (args.length === 0) {
-      return node;
+    let held: Node = this.unwrapExpressionNode(node);
+    if (Node.isExpressionStatement(held)) held = this.unwrapExpressionNode(held.getExpression());
+    if (!Node.isCallExpression(held)) return undefined;
+    const call = held.compilerNode;
+    if (sideCalls.includes(call)) {
+      return 'the quoted request place is the request call itself, not a value the call sends';
     }
-    return this.unwrapExpressionNode(args[0]);
+    const file = sourceFile.compilerNode;
+    const callee = call.expression.getText(file);
+    return sideCalls.some((side) => side.expression.getText(file) === callee)
+      ? "the quoted request place lies at another call of the request call's text, outside the side's own call"
+      : undefined;
+  }
+
+  private jsonTextPlaceRead(
+    request: InferRequestItem,
+    node: Node
+  ): { node: Node } | { done: InferredType } {
+    let current = this.unwrapExpressionNode(node);
+    while (Node.isSatisfiesExpression(current)) {
+      current = this.unwrapExpressionNode(current.getExpression());
+    }
+    const call = this.jsonStringifyCall(current);
+    if (call) {
+      const args = call.getArguments();
+      const replacer = args[1]?.getText();
+      if (args.length === 0 || (replacer !== undefined && replacer !== 'null' && replacer !== 'undefined')) {
+        return {
+          done: this.placeRefused(
+            request,
+            args.length === 0
+              ? 'the quoted serialiser call has no argument, so it sends no value'
+              : 'the quoted serialiser call has a replacer, so its text is not the argument'
+          ),
+        };
+      }
+      return { node: this.unwrapJsonStringifyArg(current) };
+    }
+    const literal = this.jsonTextBodyRead(request, current, 'refuse');
+    return literal ? { done: literal } : { node };
+  }
+
+  /**
+   * carrick#5602: a request body that is a string literal (or a template with
+   * no substitutions) is the JSON value its text holds, never the literal
+   * type. Text that does not parse is refused at a place a model found
+   * (`refuse`), and is left to the ordinary read elsewhere (`leave`), where
+   * no place was asked for. `undefined` for any node that is no such literal.
+   */
+  private jsonTextBodyRead(
+    request: InferRequestItem,
+    node: Node,
+    notJson: 'refuse' | 'leave'
+  ): InferredType | undefined {
+    if (!Node.isStringLiteral(node) && !Node.isNoSubstitutionTemplateLiteral(node)) {
+      return undefined;
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(node.getLiteralText());
+    } catch {
+      return notJson === 'refuse'
+        ? this.placeRefused(request, 'the quoted request body is a string literal that is not JSON')
+        : undefined;
+    }
+    return this.createInferredType(request, jsonValueTypeText(value), false, this.getNodeLocation(node));
+  }
+
+  /**
+   * The union of a conditional serialised body's arms (carrick#4285), or
+   * undefined where `node` is no such conditional or the union holds a type
+   * parameter, which only a caller binds.
+   */
+  private serialisedConditionalPayload(node: Node): Type | undefined {
+    const checker = this.project.getTypeChecker().compilerObject;
+    const union = serialisedConditionalType(checker, node.compilerNode);
+    if (!union || openAt(checker, union, node.compilerNode).kind !== 'as_read') {
+      return undefined;
+    }
+    // ts-morph has no public wrapper for a compiler type it did not hand out.
+    const factory = (
+      node.getSourceFile() as unknown as {
+        _context: { compilerFactory: { getType(type: ts.Type): Type } };
+      }
+    )._context.compilerFactory;
+    return factory.getType(union);
   }
 
   private extractExplicitTypeFromAncestor(node: Node): string | null {
@@ -6570,8 +8566,13 @@ export class TypeInferrer {
 
   /** The annotation `extractExplicitTypeFromAncestor` prints, as a node. */
   private explicitTypeNodeFromAncestor(node: Node): Node | undefined {
+    // The walk stops at the first function boundary: past it, the annotation
+    // describes the object or value the function sits in, not this read.
     const varDecl = node.getFirstAncestorByKind(SyntaxKind.VariableDeclaration);
-    if (varDecl) {
+    const boundary = this.findContainingFunctionForNode(node);
+    const crossesBoundary =
+      !!varDecl && !!boundary && boundary.getStart() > varDecl.getStart();
+    if (varDecl && !crossesBoundary) {
       const typeNode = varDecl.getTypeNode();
       if (typeNode) {
         return typeNode;
@@ -6751,28 +8752,15 @@ export class TypeInferrer {
   private recoverPayloadFromResponseExpressions(
     expressions: Node[],
     statedOnly: boolean,
-    wire: WireFormat,
-    alsoSerialisers?: ReadonlySet<string>
+    wire: WireFormat
   ): RecoveredPayload | null {
     const candidates: PayloadCandidate[] = [];
 
     const returned = expressions.flatMap((expression) =>
       this.expandResponseBranches(expression, 0)
     );
-    // `alsoSerialisers` are callees a caller has its own evidence for
-    // (`calleeIdentity` keys), beside the ones these expressions prove.
-    const serialisers = this.calleesProvenSerialiser(returned);
-    for (const identity of alsoSerialisers ?? []) {
-      serialisers.add(identity);
-    }
-
     for (const expression of returned) {
-      const payloadNode = this.responseHelperPayloadNode(
-        expression,
-        0,
-        statedOnly,
-        serialisers
-      );
+      const payloadNode = this.responseHelperPayloadNode(expression, 0, statedOnly);
       if (!payloadNode) continue;
       candidates.push(this.payloadCandidateOf(payloadNode, wire));
     }
@@ -6885,7 +8873,7 @@ export class TypeInferrer {
       if (!body || !(body.isString() || body.isStringLiteral())) return false;
       return STATUS_MEMBER_NAMES.some((name) => {
         const status = this.envelopeMemberType(member, name, at);
-        return status !== undefined && (status.isNumber() || statusCodesOfType(status) !== undefined);
+        return status !== undefined && (status.isNumber() || statusCodesOfType(status.compilerType) !== undefined);
       });
     });
   }
@@ -7016,6 +9004,13 @@ export class TypeInferrer {
    * the answer is `unknown` with the decided reason `serialised_body_unread`
    * and one sentence per cause: the branches that did read are part of the
    * contract, and neither the envelope nor its `string` body is any of it.
+   *
+   * carrick#5133: that abstain still names where the handler sends the values
+   * it found (`read_spans`): each read branch's payload, and each payload whose
+   * type holds `any` or `unknown`, joined as a typed answer joins them. A
+   * branch with no value found (a prebuilt envelope, a helper not followed, a
+   * body not made by `JSON.stringify`) names nothing, and the stated type
+   * stays `unknown`.
    */
   private inferSerialisedBodyEnvelope(
     request: InferRequestItem,
@@ -7025,12 +9020,17 @@ export class TypeInferrer {
     const branches = this.envelopeBranches(func);
 
     const candidates: PayloadCandidate[] = [];
+    const located: PayloadCandidate[] = [];
     const causes = new Set<EnvelopeUnreadCause>();
     for (const branch of branches) {
       const read = this.readEnvelopeBranch(branch, func, wire, 0);
       if (read === 'dropped') continue;
-      if ('unread' in read) causes.add(read.unread);
-      else candidates.push(read);
+      if ('unread' in read) {
+        causes.add(read.unread);
+        if (read.located) located.push(read.located);
+      } else {
+        candidates.push(read);
+      }
     }
 
     const location = this.getNodeLocation(func);
@@ -7039,12 +9039,16 @@ export class TypeInferrer {
         `Return at ${request.file_path}:${request.line_number} is a serialised-body ` +
           `envelope and a returned branch was not read (${[...causes].join(', ')}); abstaining`
       );
-      return this.decidedAbstain(request, location, {
+      const abstain = this.decidedAbstain(request, location, {
         path: '',
         kind: 'unknown',
         reason: 'serialised_body_unread',
         detail: [...causes].map((cause) => SERIALISED_BODY_UNREAD_DETAIL[cause]).join(' '),
       });
+      const placed = [...candidates, ...located].filter(
+        (candidate) => !NO_VALUE_TEXT.test(candidate.typeString)
+      );
+      return this.stampReads(abstain, this.joinPayloadCandidates(placed)?.nodes ?? []);
     }
     const recovered = this.joinPayloadCandidates(candidates);
     if (!recovered) {
@@ -7114,7 +9118,44 @@ export class TypeInferrer {
     });
   }
 
+  /**
+   * carrick#4148: the handler returns at least one expression and every
+   * branch of every return is a send stating an error or redirect status.
+   * A branch that states no status (or a computed one) makes this false.
+   */
+  private everyReturnStatesDroppedStatus(func: FunctionLike): boolean {
+    const branches = this.returnedExpressions(func).flatMap((expression) =>
+      this.expandResponseBranches(expression, 0)
+    );
+    return (
+      branches.length > 0 &&
+      branches.every((branch) => isDroppedReplyStatus(replyStatus(this.replyChecker(), branch.compilerNode, { readChain: true })))
+    );
+  }
+
   /** An `unknown` answer the inferrer decided, carrying its reason at the root. */
+  /** carrick#3004, carrick#5604: a callback in the chain builds a new value; no contract here. */
+  private reshapedByCallback(
+    request: InferRequestItem,
+    callExpr: CallExpression,
+    where: string
+  ): InferredType {
+    this.log(
+      `Call result at ${where} sits in a chain where a callback builds a new value from the ` +
+        "request's result, and the request's own result cannot be read apart from it; this site " +
+        'states no response contract'
+    );
+    return this.decidedAbstain(request, this.getNodeLocation(callExpr), {
+      path: '',
+      kind: 'unknown',
+      reason: 'reshaped_by_callback',
+      detail:
+        "a callback in this call's chain builds a new value from the request's result, and the " +
+        "compiler engine could not read the request's own result apart from it, so the site " +
+        'states no contract',
+    });
+  }
+
   private decidedAbstain(
     request: InferRequestItem,
     location: SourceLocation,
@@ -7176,7 +9217,7 @@ export class TypeInferrer {
     const inner = envelopes[0];
     const innerStatus = inner ? this.envelopeOwnStatus(inner) : 'undecided';
     if (innerStatus === 'undecided' || innerStatus === 'variable') {
-      const outer = this.responseSiteStatus(node);
+      const outer = replyStatus(this.replyChecker(), node.compilerNode, { readChain: false });
       if (outer === 'error' || outer === 'redirect') return 'dropped';
     }
     if (!inner) return { unread: 'builder' };
@@ -7184,9 +9225,9 @@ export class TypeInferrer {
   }
 
   /** The status a builder call sends: its status argument, or the builder's literal. */
-  private builderCallStatus(call: CallExpression, builder: EnvelopeBuilder): ResponseSiteStatus {
+  private builderCallStatus(call: CallExpression, builder: EnvelopeBuilder): ReplyStatus {
     if (builder.statusParameter !== undefined) {
-      return this.statusOfValue(call.getArguments()[builder.statusParameter]);
+      return valueStatus(this.replyChecker(), call.getArguments()[builder.statusParameter]?.compilerNode);
     }
     return builder.fixedStatus ?? 'undecided';
   }
@@ -7196,7 +9237,7 @@ export class TypeInferrer {
    * member, or what a followable builder call sends. `'undecided'` for
    * anything else (a variable holding an envelope states nothing here).
    */
-  private envelopeOwnStatus(expression: Node): ResponseSiteStatus {
+  private envelopeOwnStatus(expression: Node): ReplyStatus {
     const node = this.peelTransparentExpression(expression);
     if (Node.isObjectLiteralExpression(node)) return this.envelopeLiteralStatus(node);
     if (!Node.isCallExpression(node)) return 'undecided';
@@ -7206,22 +9247,12 @@ export class TypeInferrer {
   }
 
   /** The status an envelope literal's `statusCode` or `status` member states. */
-  private envelopeLiteralStatus(literal: ObjectLiteralExpression): ResponseSiteStatus {
+  private envelopeLiteralStatus(literal: ObjectLiteralExpression): ReplyStatus {
     for (const name of STATUS_MEMBER_NAMES) {
       const value = this.envelopeMemberValue(literal, name);
-      if (value) return this.statusOfValue(value);
+      if (value) return valueStatus(this.replyChecker(), value.compilerNode);
     }
     return 'undecided';
-  }
-
-  /** The status a value states, classified as a send's status argument is. */
-  private statusOfValue(value: Node | undefined): ResponseSiteStatus {
-    if (!value) return 'undecided';
-    const read = this.statedStatusCodes(this.peelTransparentExpression(value));
-    if (read === 'variable') return 'variable';
-    if (!read) return 'undecided';
-    const kind = classifyStatusCodes(read);
-    return kind === 'mixed' ? 'variable' : kind;
   }
 
   /**
@@ -7330,9 +9361,9 @@ export class TypeInferrer {
       ).find((value) => value !== undefined);
       if (!statusValue) return undefined;
       const statusParameter = this.parameterIndexOf(statusValue, params);
-      let fixedStatus: ResponseSiteStatus | undefined;
+      let fixedStatus: ReplyStatus | undefined;
       if (statusParameter === undefined) {
-        const codes = this.statedStatusCodes(this.peelTransparentExpression(statusValue));
+        const codes = statedStatusCodes(this.replyChecker(), this.peelTransparentExpression(statusValue).compilerNode);
         if (!Array.isArray(codes)) return undefined;
         const kind = classifyStatusCodes(codes);
         if (kind === 'error') {
@@ -7366,17 +9397,7 @@ export class TypeInferrer {
    * expression.
    */
   private builderFunctionOf(symbol: TsSymbol): BuilderFunction | undefined {
-    const bodies: BuilderFunction[] = [];
-    for (const declaration of symbol.getDeclarations()) {
-      if (Node.isFunctionDeclaration(declaration) && declaration.getBody()) {
-        bodies.push(declaration);
-      } else if (Node.isVariableDeclaration(declaration)) {
-        const initializer = declaration.getInitializer();
-        const fn = initializer ? this.peelTransparentExpression(initializer) : undefined;
-        if (fn && (Node.isArrowFunction(fn) || Node.isFunctionExpression(fn))) bodies.push(fn);
-      }
-    }
-    return bodies.length === 1 ? bodies[0] : undefined;
+    return functionBodyOf(symbol.getDeclarations(), { methods: false });
   }
 
   /**
@@ -7463,7 +9484,9 @@ export class TypeInferrer {
    * envelope.
    */
   private checkedEnvelopeCandidate(candidate: PayloadCandidate): EnvelopeBranchRead {
-    return TOP_TYPE_TOKEN.test(candidate.typeString) ? { unread: 'top_type' } : candidate;
+    return TOP_TYPE_TOKEN.test(candidate.typeString)
+      ? { unread: 'top_type', located: candidate }
+      : candidate;
   }
 
   /**
@@ -7476,7 +9499,10 @@ export class TypeInferrer {
       return readResponseModes(
         bodies,
         (texts) => distinctByText(texts, (text) => text).join(' | '),
-        (symbol) => this.symbolIsLibOrExternalOrigin(symbol)
+        // On main a receiver nothing declares was never read here, so it is not now.
+        (call) =>
+          this.isPlatformBodyRead(call, JSON_READ, 'platform_only') ||
+          this.statedParams.readsLabelledBody(call)
       );
     } catch (error) {
       this.log(`Response modes not read: ${error instanceof Error ? error.message : String(error)}`);
@@ -7542,71 +9568,6 @@ export class TypeInferrer {
     return flattened;
   }
 
-  // FROZEN (old path, 2026-10-21): this method only. Deletions and safety fixes
-  // only. Fixes for wrong or missing types go in labelled sends (carrick#2472
-  // C4). Delete when a delete-and-replay on the four repos moves no row
-  // wrongly, after carrick-cloud#2379 and carrick#2445 (carrick#2472, C6).
-  /**
-   * The callees these returned expressions PROVE are response serialisers.
-   *
-   * A return type of `any` says the callee could not be resolved, not that it
-   * was a serialiser — the reason the unresolvable-callee case is otherwise
-   * restricted to arguments the source annotates. But a handler that writes
-   *
-   *     return f(problem, { status: 401 });
-   *     return f(payload);
-   *
-   * has stated what `f` is in its own source: a call that takes a body and,
-   * beside it, an HTTP status is a response serialiser, and nothing else is
-   * written that way. That is evidence the compiler does not need to resolve
-   * anything to see, so it survives the bare checkout CI scans, and it makes
-   * the second call's unannotated argument a payload rather than a guess.
-   *
-   * Three deliberate limits, each a negative test:
-   *  - only RETURNED expressions count. A handler may well call a logger with
-   *    `{ status: 500 }`; what it returns is what it serialises.
-   *  - the status-stating argument must sit at index >= 1. A status in FIRST
-   *    position is a field of the body (`{ status: 503, note }`), and reading
-   *    it as evidence would promote every callee that takes a status field.
-   *  - the evidence is per HANDLER, never cached across files. It says what
-   *    this handler does, and that is all it is used for.
-   *
-   * Callees are keyed by resolved symbol where one exists — an import alias
-   * resolves locally even when its module does not — and by callee text
-   * otherwise.
-   */
-  private calleesProvenSerialiser(returned: Node[]): Set<string> {
-    const proven = new Set<string>();
-    for (const expression of returned) {
-      const call = this.peelTransparentExpression(expression);
-      if (!Node.isCallExpression(call)) continue;
-      const args = call.getArguments().map((a) => this.peelTransparentExpression(a));
-      if (args.length < 2) continue;
-      const statesStatus = args
-        .slice(1)
-        .some((arg) => Array.isArray(this.statedStatusCodes(arg)));
-      if (!statesStatus) continue;
-      const key = this.calleeIdentity(call);
-      if (key) proven.add(key);
-    }
-    return proven;
-  }
-
-  /**
-   * Stable identity for a call's callee within one file: its resolved symbol
-   * when the compiler has one, else the callee's source text.
-   */
-  private calleeIdentity(call: Node): string | undefined {
-    if (!Node.isCallExpression(call) && !Node.isNewExpression(call)) {
-      return undefined;
-    }
-    const callee = call.getExpression();
-    const symbol = callee.getSymbol();
-    if (symbol) return `symbol:${symbol.getFullyQualifiedName()}`;
-    const text = callee.getText().trim();
-    return text.length > 0 ? `text:${text}` : undefined;
-  }
-
   /**
    * The payload argument of a returned response-helper call, or `undefined`.
    *
@@ -7620,16 +9581,12 @@ export class TypeInferrer {
    * shape it returns when it succeeds.
    *
    * `statedOnly` narrows what counts as a payload to an argument the source
-   * annotates; see `recoverPayloadFromReturnStatements`. It is lifted for a
-   * callee the handler's own returned calls PROVE is a serialiser
-   * (`calleesProvenSerialiser`): there the source has stated what the callee
-   * is, so its argument is the payload even unannotated.
+   * annotates; see `recoverPayloadFromReturnStatements`.
    */
   private responseHelperPayloadNode(
     expression: Node,
     depth: number,
-    statedOnly: boolean,
-    serialisers: Set<string>
+    statedOnly: boolean
   ): Node | undefined {
     if (depth > RESPONSE_HELPER_MAX_DEPTH) return undefined;
 
@@ -7645,12 +9602,19 @@ export class TypeInferrer {
     const args = call.getArguments().map((a) => this.peelTransparentExpression(a));
     if (args.length === 0) return undefined;
     // An error or redirect branch sends no success body (carrick#1161).
-    const status = this.responseSiteStatus(call);
+    const status = replyStatus(this.replyChecker(), call.compilerNode, { readChain: false });
     if (status === 'error' || status === 'redirect') return undefined;
+    if (Node.isCallExpression(call) && this.callsFailureHelper(call, depth)) return undefined;
 
-    const identity = this.calleeIdentity(call);
-    const proven = identity !== undefined && serialisers.has(identity);
-    const effectiveStatedOnly = statedOnly && !proven;
+    // carrick#3053: a send the service's labels name carries its body in the
+    // slot the label states, read as a labelled call send reads it.
+    const labelled = this.statedParams.sendAt(call);
+    if (labelled !== undefined && labelled !== 'setter') {
+      const body = args[labelled.arg];
+      if (!body || Node.isSpreadElement(body)) return undefined;
+      const slotted = this.unwrapJsonStringifyArg(body);
+      return this.nodeCarriesPayloadContract(slotted, false) ? slotted : undefined;
+    }
 
     for (const [index, arg] of args.entries()) {
       // An options object BESIDE the body states how to send it, never what is
@@ -7660,18 +9624,41 @@ export class TypeInferrer {
       // by construction, so the rule applies only past it.
       if (index > 0 && this.statesResponseInit(arg)) continue;
       const candidate = this.unwrapJsonStringifyArg(arg);
-      if (this.nodeCarriesPayloadContract(candidate, effectiveStatedOnly)) {
+      if (this.nodeCarriesPayloadContract(candidate, statedOnly)) {
         return candidate;
       }
-      const nested = this.responseHelperPayloadNode(
-        candidate,
-        depth + 1,
-        statedOnly,
-        serialisers
-      );
+      const nested = this.responseHelperPayloadNode(candidate, depth + 1, statedOnly);
       if (nested) return nested;
     }
     return undefined;
+  }
+
+  /**
+   * True when a call's callee is a function this repository declares whose
+   * every returned branch is a send stating an error or redirect status, or a
+   * call to another such function (carrick#3523). `return failure(result)` is
+   * then an error branch, as `json({ error }, { status: 400 })` written inline
+   * is, and the value handed to it is never the success body. A callee that
+   * returns anything else (a success send, a status the source does not fix,
+   * a non-send) keeps the ordinary argument reading.
+   */
+  private callsFailureHelper(call: CallExpression, depth: number): boolean {
+    if (depth > RESPONSE_HELPER_MAX_DEPTH) return false;
+    let symbol = call.getExpression().getSymbol();
+    if (symbol?.isAlias()) symbol = symbol.getAliasedSymbol() ?? symbol;
+    if (!symbol || this.symbolIsLibOrExternalOrigin(symbol)) return false;
+    const helper = this.builderFunctionOf(symbol);
+    if (!helper) return false;
+    const branches = this.returnedExpressions(helper).flatMap((expression) =>
+      this.expandResponseBranches(expression, 0)
+    );
+    if (branches.length === 0) return false;
+    return branches.every((branch) => {
+      const status = replyStatus(this.replyChecker(), branch.compilerNode, { readChain: false });
+      if (status === 'error' || status === 'redirect') return true;
+      const inner = this.peelTransparentExpression(branch);
+      return Node.isCallExpression(inner) && this.callsFailureHelper(inner, depth + 1);
+    });
   }
 
   /**
@@ -7796,156 +9783,16 @@ export class TypeInferrer {
         statesInit = true;
         continue;
       }
-      if (name === 'status' && this.statedStatusCodes(value) !== undefined) {
+      if (name === 'status' && statedStatusCodes(this.replyChecker(), value.compilerNode) !== undefined) {
         statesInit = true;
       }
     }
     return statesInit;
   }
 
-  /**
-   * What a response send states about its HTTP status (carrick#1161).
-   *
-   * Read in order, and the first that states anything decides:
-   *
-   *  1. an argument past the body that carries a status: a numeric literal
-   *     (`send(body, 404)`), an options object (`{ status: 401 }`), or any
-   *     expression whose TYPE is a status literal or a union of them
-   *     (`let code: 400 | 500`). A numeric argument whose type is a plain
-   *     `number` states a status the source does not fix, which is
-   *     `variable`: the branch fails open into the union and is logged.
-   *  2. the send call's own RESULT type, when a member of it is typed as a
-   *     status literal. A framework that types its sends records the status
-   *     there, and a redirect helper's default `302` is only visible there.
-   *     A result whose status member spans success and error codes (the
-   *     default of a typed `json(body, status?)`) says nothing either way.
-   *
-   * A status in the FIRST argument is a field of the body and is never read.
-   * No method or framework name is consulted anywhere.
-   */
-  private responseSiteStatus(expression: Node, readChain = false): ResponseSiteStatus {
-    const call = this.peelTransparentExpression(expression);
-    if (!Node.isCallExpression(call) && !Node.isNewExpression(call)) {
-      return 'undecided';
-    }
-    const args = call.getArguments().map((a) => this.peelTransparentExpression(a));
-    const stated: number[] = [];
-    let variable = false;
-    for (const arg of args.slice(1)) {
-      const read = this.statedStatusCodes(arg);
-      if (read === 'variable') {
-        variable = true;
-      } else if (read) {
-        stated.push(...read);
-      }
-    }
-    if (stated.length > 0) {
-      const kind = classifyStatusCodes(stated);
-      return kind === 'mixed' ? 'variable' : kind;
-    }
-    if (variable) return 'variable';
-
-    // carrick#2005: a status an earlier call of the same chain states
-    // (`reply.status(401).json(body)`). Read only where the caller asks for
-    // it; the return walk does not read it yet (carrick#1962).
-    if (readChain) {
-      const chained = this.chainStatus(call);
-      if (chained) return chained;
-    }
-
-    const typed = this.sendResultStatusCodes(call);
-    if (typed) {
-      const kind = classifyStatusCodes(typed);
-      if (kind !== 'mixed') return kind;
-    }
-    return 'undecided';
-  }
-
-  /**
-   * The status an earlier call of a send's own chain states: the receiver
-   * calls `call` is invoked on (`a.status(401).json(body)` has `a.status(401)`),
-   * innermost last. Each receiver call's first argument is read by the rule
-   * an argument past a body is, so a numeric literal or a literal-typed value
-   * counts and a plain `number` is `variable`. `undefined` when no receiver
-   * call states a status. No method name is consulted: a receiver call that
-   * is handed no status-shaped value says nothing.
-   */
-  private chainStatus(call: Node): ResponseSiteStatus | undefined {
-    if (!Node.isCallExpression(call)) return undefined;
-    let callee = call.getExpression();
-    while (Node.isPropertyAccessExpression(callee)) {
-      const receiver = this.peelTransparentExpression(callee.getExpression());
-      if (!Node.isCallExpression(receiver)) return undefined;
-      const status = this.statusOfValue(receiver.getArguments()[0]);
-      if (status !== 'undecided') return status;
-      callee = receiver.getExpression();
-    }
-    return undefined;
-  }
-
-  /**
-   * The HTTP status codes an argument states, `'variable'` when it is a
-   * status-shaped value the source does not fix, or `undefined` when it says
-   * nothing about a status.
-   *
-   * Read from the AST first: `{ status: 400 }` in an argument position widens
-   * to `{ status: number }`, so the literal only survives syntactically. The
-   * type read behind it catches `as const`, hoisted option objects and
-   * literal-typed variables. Only values in the HTTP range count: an
-   * arbitrary number named `status` on a domain object (`{ status: 2 }`)
-   * states nothing about transport.
-   */
-  private statedStatusCodes(node: Node): number[] | 'variable' | undefined {
-    if (Node.isNumericLiteral(node)) {
-      const code = httpStatus(node.getLiteralValue());
-      return code === undefined ? undefined : [code];
-    }
-
-    if (Node.isObjectLiteralExpression(node)) {
-      for (const name of STATUS_MEMBER_NAMES) {
-        const property = node.getProperty(name);
-        if (!property || !Node.isPropertyAssignment(property)) continue;
-        const initializer = property.getInitializer();
-        if (!initializer) continue;
-        const read = this.statedStatusCodes(this.peelTransparentExpression(initializer));
-        if (read) return read;
-      }
-      return undefined;
-    }
-
-    const type = node.getType();
-    const fromType = statusCodesOfType(type);
-    if (fromType) return fromType;
-    if (type.isNumber()) return 'variable';
-    for (const name of STATUS_MEMBER_NAMES) {
-      const property = type.getProperty(name);
-      const declaration = property?.getDeclarations()[0];
-      if (!property || !declaration) continue;
-      const propertyType = property.getTypeAtLocation(declaration).getNonNullableType();
-      const codes = statusCodesOfType(propertyType);
-      if (codes) return codes;
-      if (propertyType.isNumber()) return 'variable';
-    }
-    return undefined;
-  }
-
-  /**
-   * Status codes a send call's result type records: the members (of the
-   * result, or of each part of an intersection result) typed as a status
-   * literal or a union of them. `undefined` when none is.
-   */
-  private sendResultStatusCodes(call: Node): number[] | undefined {
-    const result = this.unwrapPromiseType(call.getType());
-    const parts = result.isIntersection() ? result.getIntersectionTypes() : [result];
-    const codes: number[] = [];
-    for (const part of parts) {
-      if (part.isAny() || part.isUnknown() || !part.isObject()) continue;
-      for (const property of part.getProperties()) {
-        const codesHere = statusCodesOfType(property.getTypeAtLocation(call));
-        if (codesHere) codes.push(...codesHere);
-      }
-    }
-    return codes.length > 0 ? codes : undefined;
+  /** The raw checker the shared reply-status reader (`capture/reply-status.ts`) reads with. */
+  private replyChecker(): ts.TypeChecker {
+    return this.project.getTypeChecker().compilerObject;
   }
 
   /**
@@ -8017,7 +9864,13 @@ export class TypeInferrer {
    * `primary_type_symbol` so the manifest anchor no longer depends on the LLM.
    */
   private primaryTypeSymbol(type: Type): string | undefined {
-    const name = this.anchorSymbolOf(type)?.getName();
+    const symbol = this.anchorSymbolOf(type);
+    let name = symbol?.getName();
+    // A default export is named by the name it declares (carrick#4359).
+    if (symbol && name === 'default') {
+      const declaration = symbol.getDeclarations().find(isTypeSpaceDeclaration);
+      name = declaration ? declaredTypeName(name, declaration) : undefined;
+    }
     // Reject the compiler's synthetic names for anonymous shapes (`__type`,
     // `__object`, `__function`, …). They are not user-facing type names, so
     // they would be a meaningless — and non-resolvable — anchor.
@@ -8028,47 +9881,62 @@ export class TypeInferrer {
   }
 
   /**
-   * Declaration file (absolute path) of the anchor symbol
-   * `primaryTypeSymbol` reports for this type, or `undefined` when the type
-   * has no user-facing anchor or no source declaration. Every path that
-   * reports the symbol reports this beside it (carrick#1819): it is where a
-   * reader finds the type an anchor names. The scanner's pub/sub two-anchor
-   * arbitration (carrick#413) also uses it to re-aim a demoted explicit
-   * bundle request: the bundler resolves a `SymbolRequest` only against
-   * declarations IN its `source_file`, so the request must point at the file
-   * that actually declares the tsc-witnessed payload type.
+   * carrick#2148: where `type` is declared, as a reader would open it: the
+   * name, the declaring file (absolute) and the 1-based line of the
+   * declaration's name. Every answer's `type_home` comes from here.
    *
-   * The declarations read are those of the symbol the anchor is named from
-   * (`anchorSymbolOf`: the type's own symbol, or its alias's), so a name
-   * imported through a barrel reports the file that declares it, and a name
-   * two files declare reports the one this type resolves to. A declaration in
-   * an installed package or a TypeScript lib is reported as it is found, as
-   * an absolute path; what a reader is shown for it is the scanner's call.
+   * The type read is the named one: array levels are peeled, and so is a
+   * `| null`/`| undefined` around exactly one other type (`Invoice | null`
+   * is homed at `Invoice`). A type that already has a name is not peeled, so
+   * an alias of a union keeps its own home. A union of several types has no
+   * one home.
    *
-   * Only declaration kinds the bundler's `validateSymbols` can resolve
-   * (interface, type alias, class, enum, function, variable) count. A
-   * symbol's declaration list can also contain re-export machinery — a
-   * barrel's `ExportSpecifier` (`export { Foo } from './foo'`) points at a
-   * file that does not DECLARE the type, and a request re-aimed there would
-   * fail validation, turning a resolvable explicit type into `unknown`.
-   * With no declaring node, no source is reported and the arbitration
-   * fails closed to the explicit anchor.
+   * The symbol is the one `primaryTypeSymbol` names (`anchorSymbolOf`), so a
+   * name imported through a barrel is homed at the file that declares it and
+   * an instantiated generic alias (`Page<Order>`) at `Page`. There is no home
+   * for framework machinery, a `BUILTIN_ANCHOR_SYMBOLS` name, or where
+   * `homeOfDeclaration` gives none.
    */
-  private primaryTypeSymbolSource(type: Type): string | undefined {
-    if (this.primaryTypeSymbol(type) === undefined) {
-      return undefined;
+  private typeHomeOf(type: Type | undefined): TypeHome | undefined {
+    if (!type) return undefined;
+    const MAX_HOME_PEELS = 10;
+    let current = type;
+    for (let peeled = 0; peeled < MAX_HOME_PEELS; peeled++) {
+      if (this.primaryTypeSymbol(current) !== undefined) break;
+      const element = current.getArrayElementType();
+      if (element) {
+        current = element;
+        continue;
+      }
+      if (current.isUnion()) {
+        const members = current.getUnionTypes();
+        const named = members.filter((member) => !member.isNull() && !member.isUndefined());
+        if (named.length === 1 && named.length < members.length) {
+          current = named[0];
+          continue;
+        }
+      }
+      break;
     }
-    const decls = this.anchorSymbolOf(type)?.getDeclarations() ?? [];
-    const declaring = decls.find(
-      (d) =>
-        Node.isInterfaceDeclaration(d) ||
-        Node.isTypeAliasDeclaration(d) ||
-        Node.isClassDeclaration(d) ||
-        Node.isEnumDeclaration(d) ||
-        Node.isFunctionDeclaration(d) ||
-        Node.isVariableDeclaration(d)
-    );
-    return declaring?.getSourceFile().getFilePath();
+    const name = this.primaryTypeSymbol(current);
+    const symbol = this.anchorSymbolOf(current);
+    if (name === undefined || !symbol || this.isFrameworkMachinery(current)) return undefined;
+    return this.homeOfSymbol(name, symbol);
+  }
+
+  /**
+   * The home of `symbol` under the name a reader knows it by: its first
+   * type-space declaration (interface, type alias, class, enum), by
+   * `homeOfDeclaration`'s rule. A symbol declared only as a value has none.
+   */
+  private homeOfSymbol(name: string, symbol: TsSymbol): TypeHome | undefined {
+    const declaration = symbol.getDeclarations().find(isTypeSpaceDeclaration);
+    return declaration ? this.homeOfDeclaration(name, declaration) : undefined;
+  }
+
+  /** `homeOfTypeDeclaration` in this service's program. */
+  private homeOfDeclaration(name: string, declaration: Node): TypeHome | undefined {
+    return homeOfTypeDeclaration(name, declaration, this.originProgram());
   }
 
   /**
@@ -8102,7 +9970,7 @@ export class TypeInferrer {
    */
   private writtenAnchorOf(
     typeNode: Node
-  ): { symbol: string; source: string; depth: number } | undefined {
+  ): { symbol: string; home: TypeHome | undefined; depth: number } | undefined {
     const MAX_ANCHOR_ARRAY_DEPTH = 10;
     let current = typeNode;
     let depth = 0;
@@ -8128,21 +9996,16 @@ export class TypeInferrer {
     const symbol = identifier.getSymbol();
     if (!symbol) return undefined;
     const resolved = symbol.getAliasedSymbol() ?? symbol;
-    const declaration = resolved
-      .getDeclarations()
-      .find(
-        (d) =>
-          Node.isTypeAliasDeclaration(d) ||
-          Node.isInterfaceDeclaration(d) ||
-          Node.isClassDeclaration(d) ||
-          Node.isEnumDeclaration(d)
-      );
+    const declaration = resolved.getDeclarations().find(isTypeSpaceDeclaration);
     if (!declaration) return undefined;
 
     const sourceFile = declaration.getSourceFile();
     if (sourceFile.compilerNode.hasNoDefaultLib) return undefined;
 
-    return { symbol: name, source: sourceFile.getFilePath(), depth };
+    const home = this.isFrameworkMachinery(declaration.getType())
+      ? undefined
+      : this.homeOfDeclaration(name, declaration);
+    return { symbol: name, home, depth };
   }
 
   /**
@@ -8226,7 +10089,12 @@ export class TypeInferrer {
         request,
         typeString,
         false,
-        this.getNodeLocation(receiver)
+        this.getNodeLocation(receiver),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        receiverType
       ),
       declaring_package: this.declaringPackageOf(receiverType),
       member_return_type: this.memberReturnTypeOf(call, receiver),
@@ -8243,7 +10111,7 @@ export class TypeInferrer {
   private declaringPackageOf(type: Type): string | undefined {
     const symbol = type.getSymbol() ?? type.getAliasSymbol();
     const declaration = attributedDeclaration(
-      () => this.project.getProgram().compilerObject,
+      () => this.originProgram(),
       (symbol?.getDeclarations() ?? []).map((node) => node.compilerNode)
     );
     if (!declaration) {
@@ -8424,8 +10292,40 @@ export class TypeInferrer {
    */
   private registrationAtLine(
     sourceFile: SourceFile,
-    line: number
+    line: number,
+    routePath?: string
   ): { registration: Node; handler: FunctionLike } | undefined {
+    let first: { registration: Node; handler: FunctionLike } | undefined;
+    for (const found of this.registrationsOnLine(sourceFile, line)) {
+      first ??= found;
+      if (routePath === undefined) break;
+      // carrick#4381: a line that registers several routes serves the one
+      // whose own path the row's path ends with (the row's path holds the
+      // mounts' prefix), compared by `endsWithPath` as a loop's element is.
+      // A line none of whose registrations states that path as a literal
+      // keeps the first.
+      if (this.registrationStatesPath(found.registration, routePath)) return found;
+    }
+    return first;
+  }
+
+  /** Whether a registration call's first argument is a string literal the route path ends with. */
+  private registrationStatesPath(registration: Node, routePath: string): boolean {
+    if (!Node.isCallExpression(registration)) return false;
+    const arg = registration.getArguments()[0];
+    if (!arg) return false;
+    const literal = peelValueWrappers(arg);
+    return (
+      (Node.isStringLiteral(literal) || Node.isNoSubstitutionTemplateLiteral(literal)) &&
+      endsWithPath(routePath, literal.getLiteralValue())
+    );
+  }
+
+  /** Every registration that starts on `line`, in source order. */
+  private *registrationsOnLine(
+    sourceFile: SourceFile,
+    line: number
+  ): Generator<{ registration: Node; handler: FunctionLike }> {
     for (const entry of descendantsOnLine(sourceFile, line)) {
       if (
         entry.kind === SyntaxKind.CallExpression ||
@@ -8434,11 +10334,56 @@ export class TypeInferrer {
         const node = wrap(sourceFile, entry);
         const handler = this.resolveRegisteredHandler(node);
         if (handler) {
-          return { registration: node, handler };
+          yield { registration: node, handler };
         }
       }
     }
-    return undefined;
+  }
+
+  /**
+   * Whether a call is a route registration, by one test for both sides: it is
+   * handed an inline function and its result is not plain data (`rows.map(fn)`
+   * sends the list), or the ask is located by span alone and the call names a
+   * handler or is handed a callable after its first argument. A model-located
+   * ask keeps today's reading, so `rows.map(toView)` is still a payload. A
+   * call whose own result is a primitive is a value, not a registration
+   * (`JSON.stringify(body, this.replacer)`).
+   */
+  private registersHandlerAt(call: CallExpression, request: InferRequestItem): boolean {
+    if (this.callResultIsPlainData(call)) return false;
+    const args = call.getArguments();
+    if (args.some((arg) => Node.isArrowFunction(arg) || Node.isFunctionExpression(arg))) {
+      return true;
+    }
+    if (request.span_start === undefined || request.expression_text) return false;
+    const own = call.getType();
+    if (own.isString() || own.isNumber() || own.isBoolean() || own.isStringLiteral() ||
+        own.isNumberLiteral() || own.isBooleanLiteral()) {
+      return false;
+    }
+    return (
+      this.handlerFromRegistrationCall(call) !== undefined ||
+      args.slice(1).some((arg) => this.isCallableType(arg.getType()))
+    );
+  }
+
+  /**
+   * A registration's response, read only from its handler: the contract the
+   * registration declares, else what the handler returns, else the bodies it
+   * sends through labelled sends. Shared by a line ask, a registry object and
+   * a registration call.
+   */
+  private responseAtRegistration(
+    request: InferRequestItem,
+    registration: Node,
+    handler: FunctionLike,
+    extractionConfig?: ExtractionConfig
+  ): InferredType | null {
+    return (
+      this.declaredResponseInferredType(request, registration) ??
+      this.buildFunctionReturnInferredType(request, handler, extractionConfig, true) ??
+      this.labelledSendBodies(request, handler)
+    );
   }
 
   /**
@@ -8527,11 +10472,29 @@ export class TypeInferrer {
    * reading the first function read a middleware as the route. The path
    * literal is not function-valued, so it is skipped naturally. No callee-name
    * check: a call whose argument resolves to a function is structurally a
-   * registration regardless of the framework.
+   * registration regardless of the framework, unless it is called on an array
+   * or a promise (carrick#4379).
    */
+  /**
+   * carrick#4379: whether a call is made on an array or a promise (`rows.map(cb)`,
+   * `rows.filter(cb)`, `pending.then(cb)`). Such a call hands its function to
+   * an iteration or a continuation, never to a server or router, so the
+   * function is no route handler and the call's result is the value to read.
+   * Decided by the receiver's compiler type, so it names no method.
+   */
+  private calledOnCollectionOrPromise(call: CallExpression): boolean {
+    const callee = call.getExpression();
+    if (!Node.isPropertyAccessExpression(callee)) return false;
+    const receiver = callee.getExpression().getType().getNonNullableType();
+    if (receiver.isArray() || receiver.isTuple() || receiver.getArrayElementType()) return true;
+    const then = receiver.getProperty('then');
+    return !!then && this.isCallableType(then.getTypeAtLocation(call));
+  }
+
   private handlerFromRegistrationCall(
     call: CallExpression
   ): FunctionLike | undefined {
+    if (this.calledOnCollectionOrPromise(call)) return undefined;
     for (const arg of [...call.getArguments()].reverse()) {
       const handler = this.asHandlerFunction(arg);
       if (handler) {
@@ -8581,9 +10544,8 @@ export class TypeInferrer {
   private asHandlerFunction(node: Node, followWrapperCalls = true): FunctionLike | undefined {
     const expr = this.unwrapExpressionNode(node);
 
-    if (Node.isArrowFunction(expr) || Node.isFunctionExpression(expr)) {
-      return expr;
-    }
+    const inline = functionBodyOf([peelValueWrappers(expr)], { methods: false });
+    if (inline) return inline;
 
     if (Node.isIdentifier(expr)) {
       for (const def of expr.getDefinitionNodes()) {
@@ -8612,7 +10574,9 @@ export class TypeInferrer {
     followWrapperCalls = true
   ): FunctionLike | undefined {
     if (Node.isFunctionDeclaration(decl)) {
-      return decl;
+      // A declaration with no body anywhere (`declare function`) is still the
+      // handler's function; its body is out of reach, which callers read.
+      return functionBodyOf(decl.getSymbol()?.getDeclarations() ?? [decl], { methods: false }) ?? decl;
     }
 
     if (Node.isArrowFunction(decl) || Node.isFunctionExpression(decl)) {
@@ -8633,10 +10597,9 @@ export class TypeInferrer {
     if (varDecl) {
       const initializer = varDecl.getInitializer();
       if (initializer) {
+        const direct = functionBodyOf([varDecl], { methods: false });
+        if (direct) return direct;
         const inner = this.unwrapExpressionNode(initializer);
-        if (Node.isArrowFunction(inner) || Node.isFunctionExpression(inner)) {
-          return inner;
-        }
         if (followWrapperCalls && Node.isCallExpression(inner)) {
           return this.functionWrappedBy(inner, 0);
         }
@@ -8809,13 +10772,23 @@ export class TypeInferrer {
    * at the first body read" without assuming which framework produced it.
    * Returns null (not a spurious type) for a genuinely payload-less handler.
    */
-  private inferRequestReadFromHandler(func: FunctionLike): string | null {
+  /** The property access that reads a member straight off `cast`, parentheses aside. */
+  private memberReadOffCast(cast: Node): Node | undefined {
+    let outer: Node = cast;
+    while (Node.isParenthesizedExpression(outer.getParent())) outer = outer.getParentOrThrow();
+    const parent = outer.getParent();
+    return parent && Node.isPropertyAccessExpression(parent) && parent.getExpression() === outer
+      ? parent
+      : undefined;
+  }
+
+  private inferRequestReadFromHandler(func: FunctionLike): DeclaredContract | null {
     const body = func.getBody();
     if (!body) {
       return null;
     }
 
-    let found: string | null = null;
+    let found: DeclaredContract | null = null;
     body.forEachDescendant((descendant, traversal) => {
       if (found !== null) {
         traversal.stop();
@@ -8828,7 +10801,7 @@ export class TypeInferrer {
         if (typeArgs.length > 0) {
           const resolved = this.structuralTextFromTypeNode(typeArgs[0]);
           if (resolved) {
-            found = resolved;
+            found = { text: resolved, type: typeArgs[0].getType(), reads: [descendant] };
             traversal.stop();
             return;
           }
@@ -8838,12 +10811,25 @@ export class TypeInferrer {
       // B. an `as T` cast (`req.body as TrackRequest`) or a typed binding
       // (`const b: TrackRequest = …`). Read the annotation/cast target.
       if (Node.isAsExpression(descendant)) {
+        // carrick#4709: a cast is a request read only where it casts what the
+        // handler was handed. A cast of any other value (a tuple built and
+        // asserted `as const` in a `.map` callback, a result) types that
+        // value, not the body.
+        if (!this.rootedAtParameterOf(func, descendant.getExpression(), true)) {
+          return;
+        }
         const typeNode = descendant.getTypeNode();
-        const resolved = typeNode
-          ? this.structuralTextFromTypeNode(typeNode)
-          : null;
+        // A member read off the cast (`(req as unknown as { body: T }).body`)
+        // reads that member: the cast's whole object is one level too many
+        // (carrick#4212). The checker types the member access itself.
+        const member = this.memberReadOffCast(descendant);
+        const resolved = member
+          ? this.structuralTextFromType(member.getType(), member)
+          : typeNode
+            ? this.structuralTextFromTypeNode(typeNode)
+            : null;
         if (resolved) {
-          found = resolved;
+          found = { text: resolved, type: (member ?? typeNode)?.getType(), reads: [member ?? descendant] };
           traversal.stop();
           return;
         }
@@ -8851,6 +10837,70 @@ export class TypeInferrer {
     });
 
     return found;
+  }
+
+  /**
+   * Whether `expression` is a value read off one of `handler`'s own
+   * parameters, named or destructured: the parameter itself, or a member of
+   * it, through parentheses and `!`.
+   *
+   * With `throughReads` (carrick#4709), also a value the handler reads on from
+   * one: through `await`, element access and a cast; a call made on such a
+   * value or handed one (`c.req.json()`, `JSON.parse(raw)`,
+   * `Schema.parse(request.body)`); and one hop through a local the handler
+   * binds from such a read (`const raw = await request.json()`). A literal
+   * the handler builds, or a value made from a local twice removed, is not
+   * one.
+   */
+  private rootedAtParameterOf(handler: FunctionLike, expression: Node, throughReads = false): boolean {
+    const parameters = new Set<Node>(handler.getParameters());
+    const rooted = (start: Node, hops: number): boolean => {
+      let root = start;
+      for (;;) {
+        if (
+          Node.isPropertyAccessExpression(root) ||
+          Node.isNonNullExpression(root) ||
+          Node.isParenthesizedExpression(root)
+        ) {
+          root = root.getExpression();
+        } else if (
+          throughReads &&
+          (Node.isAwaitExpression(root) || Node.isAsExpression(root) || Node.isElementAccessExpression(root))
+        ) {
+          root = root.getExpression();
+        } else if (throughReads && Node.isCallExpression(root)) {
+          const callee = root.getExpression();
+          return (
+            (Node.isPropertyAccessExpression(callee) && rooted(callee.getExpression(), hops)) ||
+            root.getArguments().some((argument) => rooted(argument, hops))
+          );
+        } else {
+          break;
+        }
+      }
+      if (!Node.isIdentifier(root)) return false;
+      return (root.getSymbol()?.getDeclarations() ?? []).some((declaration) => {
+        const parameter = Node.isParameterDeclaration(declaration)
+          ? declaration
+          : Node.isBindingElement(declaration)
+            ? declaration.getFirstAncestorByKind(SyntaxKind.Parameter)
+            : undefined;
+        if (parameter !== undefined) return parameters.has(parameter);
+        if (!throughReads || hops === 0) return false;
+        // `const raw = …` or `const { body } = …`: the binding's initialiser.
+        const binding = Node.isBindingElement(declaration)
+          ? declaration.getFirstAncestorByKind(SyntaxKind.VariableDeclaration)
+          : declaration;
+        if (!binding || !Node.isVariableDeclaration(binding)) return false;
+        const initializer = binding.getInitializer();
+        return (
+          initializer !== undefined &&
+          handler.containsRange(binding.getPos(), binding.getEnd()) &&
+          rooted(initializer, hops - 1)
+        );
+      });
+    };
+    return rooted(expression, 1);
   }
 
   /**
@@ -8874,33 +10924,12 @@ export class TypeInferrer {
    * The first such call in source order: a body is read once.
    */
   private platformBodyReadIn(handler: FunctionLike): CallExpression | undefined {
-    const parameters = new Set<Node>(handler.getParameters());
-    const rootedAtParameter = (expression: Node): boolean => {
-      let root = expression;
-      while (
-        Node.isPropertyAccessExpression(root) ||
-        Node.isNonNullExpression(root) ||
-        Node.isParenthesizedExpression(root)
-      ) {
-        root = root.getExpression();
-      }
-      if (!Node.isIdentifier(root)) return false;
-      return (root.getSymbol()?.getDeclarations() ?? []).some((declaration) => {
-        const parameter = Node.isParameterDeclaration(declaration)
-          ? declaration
-          : Node.isBindingElement(declaration)
-            ? declaration.getFirstAncestorByKind(SyntaxKind.Parameter)
-            : undefined;
-        return parameter !== undefined && parameters.has(parameter);
-      });
-    };
-
     for (const call of handler.getDescendantsOfKind(SyntaxKind.CallExpression)) {
       if (call.getArguments().length > 0) continue;
       const callee = call.getExpression();
       if (!Node.isPropertyAccessExpression(callee)) continue;
       const receiver = callee.getExpression();
-      if (!rootedAtParameter(receiver)) continue;
+      if (!this.rootedAtParameterOf(handler, receiver)) continue;
       const yielded = this.unwrapPromiseType(call.getType());
       if (!yielded.isAny() && !yielded.isUnknown()) continue;
       if (!this.typeIsFrameworkMachinery(receiver.getType())) continue;
@@ -8991,7 +11020,22 @@ export class TypeInferrer {
         `Request at ${request.file_path}:${request.line_number} is the body its handler ` +
           'reads off the platform request, as the source types that read'
       );
-      return this.createInferredType(request, statedText, true, this.getNodeLocation(read));
+      return this.withReads(
+        this.createInferredType(
+          request,
+          statedText,
+          true,
+          this.getNodeLocation(read),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          statedNode?.getType()
+        ),
+        [read]
+      );
     }
 
     const func = this.findContainingFunctionForNode(read);
@@ -9003,7 +11047,7 @@ export class TypeInferrer {
         `Request at ${request.file_path}:${request.line_number} is the body its handler ` +
           `reads off the platform request and states a type for (${validated.how}); publishing that type`
       );
-      return this.declaredRequestInferredType(request, validated, this.getNodeLocation(read));
+      return this.declaredRequestInferredType(request, validated, this.getNodeLocation(read), [read]);
     }
     return null;
   }
@@ -9097,7 +11141,7 @@ export class TypeInferrer {
       const node = this.unwrapExpressionNode(located);
       return this.registrationHandlerAt(node) ? node : undefined;
     }
-    return this.registrationAtLine(sourceFile, request.line_number)?.registration;
+    return this.registrationAtLine(sourceFile, request.line_number, request.route_path)?.registration;
   }
 
   /**
@@ -9118,14 +11162,21 @@ export class TypeInferrer {
       `Route registration at ${request.file_path}:${request.line_number} declares its ` +
         'response schema; using the declared contract'
     );
-    return this.createInferredType(
+    const inferred = this.createInferredType(
       request,
       declared.text,
       true,
       this.getNodeLocation(registration),
       undefined,
-      undefined
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      declared.type
     );
+    if (declared.home) inferred.type_home = declared.home;
+    return this.withReads(inferred, declared.reads ?? []);
   }
 
   /**
@@ -9143,8 +11194,7 @@ export class TypeInferrer {
     if (declared) {
       return declared;
     }
-    const read = this.inferRequestReadFromHandler(handler);
-    return read ? { text: read } : null;
+    return this.inferRequestReadFromHandler(handler);
   }
 
   /**
@@ -9173,6 +11223,7 @@ export class TypeInferrer {
     const siblings = (func as FunctionLike).getParameters();
 
     const members: string[] = [];
+    const keyedParams: Node[] = [];
     const seen = new Set<string>();
     let wholeBody: ParameterDeclaration | undefined;
     for (const sibling of siblings) {
@@ -9185,6 +11236,7 @@ export class TypeInferrer {
       }
       if (seen.has(keyed.key)) continue;
       seen.add(keyed.key);
+      keyedParams.push(sibling);
       const optional = sibling.hasQuestionToken() || sibling.hasInitializer();
       let type = sibling.getType();
       if (optional) type = type.getNonNullableType();
@@ -9196,11 +11248,11 @@ export class TypeInferrer {
     }
     if (members.length === 0) return null;
     const keyedText = `{ ${members.join(' ')} }`;
-    if (!wholeBody) return { text: keyedText };
+    if (!wholeBody) return { text: keyedText, reads: keyedParams };
     const wholeType = wholeBody.getType();
     const wholeText = this.expandResolvedTypeStructural(wholeType, typeText(wholeType, wholeBody));
     const operand = /^\{[\s\S]*\}$/.test(wholeText) ? wholeText : `(${wholeText})`;
-    return { text: `${operand} & ${keyedText}` };
+    return { text: `${operand} & ${keyedText}`, reads: [wholeBody, ...keyedParams] };
   }
 
   /**
@@ -9352,6 +11404,107 @@ export class TypeInferrer {
     return read.kind === 'passes' ? { kind: 'none' } : read;
   }
 
+  /** `type` printed at `at` as the value it settles with, past any promise. */
+  private awaitedTypeText(type: Type, at: Node): string {
+    return typeText(this.awaitedBeyondPromise(type) ?? this.unwrapPromiseType(type), at);
+  }
+
+  /**
+   * The value a client method's callback spreads into the result it adds
+   * members to, one level only. The method is a function the program holds
+   * and returns one call it makes; that call is handed one callback, a chained
+   * `.then(cb)` or a function member of an options argument; every return of
+   * the callback is an object literal that spreads one value (the callback's
+   * first parameter or a member destructured from it) and adds members. The
+   * members it adds are the client's own, so the body the call parsed is the
+   * spread value's type. Anything else reads as it did: undefined.
+   */
+  private parsedBodyBelowAddedMembers(call: CallExpression): Type | undefined {
+    const callee = this.project.getTypeChecker().getResolvedSignature(call)?.getDeclaration();
+    if (!callee || !(Node.isMethodDeclaration(callee) || Node.isFunctionDeclaration(callee))) return undefined;
+    if (!callee.getBody()) return undefined;
+    if (
+      isExternalOrigin(
+        this.originProgram(),
+        callee.getSourceFile().compilerNode,
+        this.repoRoot,
+        externalImportsOf(this.project)
+      )
+    ) {
+      return undefined;
+    }
+    const returned = this.returnedExpressions(callee);
+    if (returned.length !== 1) return undefined;
+    let made: Node = peelValueWrappers(returned[0]);
+    if (Node.isAwaitExpression(made)) made = peelValueWrappers(made.getExpression());
+    if (!Node.isCallExpression(made)) return undefined;
+
+    const callee2 = made.getExpression();
+    const callbacks: Node[] = [];
+    if (Node.isPropertyAccessExpression(callee2) && callee2.getName() === 'then') {
+      if (made.getArguments().length >= 1) callbacks.push(peelValueWrappers(made.getArguments()[0]));
+    } else {
+      for (const arg of made.getArguments()) {
+        const options = peelValueWrappers(arg);
+        if (!Node.isObjectLiteralExpression(options)) continue;
+        for (const member of options.getProperties()) {
+          if (Node.isMethodDeclaration(member)) callbacks.push(member);
+          else if (Node.isPropertyAssignment(member) && member.getInitializer()) {
+            const value = peelValueWrappers(member.getInitializer()!);
+            if (Node.isArrowFunction(value) || Node.isFunctionExpression(value)) callbacks.push(value);
+          }
+        }
+      }
+    }
+    const functions = callbacks.filter(
+      (c): c is ArrowFunction | FunctionExpression | MethodDeclaration =>
+        Node.isArrowFunction(c) || Node.isFunctionExpression(c) || Node.isMethodDeclaration(c)
+    );
+    if (functions.length !== 1) return undefined;
+    const callback = functions[0];
+    const first = callback.getParameters()[0];
+    if (!first) return undefined;
+
+    // The callback is the result only when what it hands back is what the
+    // method hands back: a side hook (a retry or progress callback) is not.
+    if (
+      this.awaitedTypeText(callback.getReturnType(), call) !==
+      this.awaitedTypeText(callee.getReturnType(), call)
+    ) {
+      return undefined;
+    }
+
+    const returns = this.returnedExpressions(callback);
+    if (returns.length === 0) return undefined;
+    let spreadType: Type | undefined;
+    let spreadText: string | undefined;
+    for (const expression of returns) {
+      const literal = peelValueWrappers(expression);
+      if (!Node.isObjectLiteralExpression(literal)) return undefined;
+      const properties = literal.getProperties();
+      const spreads = properties.filter((p) => Node.isSpreadAssignment(p));
+      if (spreads.length !== 1 || properties.length < 2) return undefined;
+      const spread = spreads[0];
+      if (!Node.isSpreadAssignment(spread)) return undefined;
+      const value = peelValueWrappers(spread.getExpression());
+      if (!Node.isIdentifier(value)) return undefined;
+      const fromFirst = (value.getSymbol()?.getDeclarations() ?? []).some((declaration) => {
+        if (declaration === first) return true;
+        if (!Node.isBindingElement(declaration)) return false;
+        const pattern = declaration.getParent();
+        return Node.isObjectBindingPattern(pattern) && pattern.getParent() === first;
+      });
+      if (!fromFirst) return undefined;
+      const type = value.getType();
+      if (type.isAny() || type.isUnknown() || !type.isObject()) return undefined;
+      const text = typeText(type, call);
+      if (spreadText !== undefined && spreadText !== text) return undefined;
+      spreadType = type;
+      spreadText = text;
+    }
+    return spreadType;
+  }
+
   /**
    * `bodyBuiltByCallee`, telling apart a callee that sends the argument
    * unchanged (`passes`) from one that states nothing about it (`none`).
@@ -9389,7 +11542,7 @@ export class TypeInferrer {
     }
     const body = callee.getBody();
     if (!body) return { kind: 'none' };
-    const program = this.project.getProgram().compilerObject;
+    const program = this.originProgram();
     if (
       isExternalOrigin(
         program,
@@ -9733,7 +11886,7 @@ export class TypeInferrer {
     if (bare.isAny() || bare.isUnknown() || bare.isTypeParameter()) {
       return { kind: 'abstain', why: `the request object's '${member}' member is not typed` };
     }
-    const program = this.project.getProgram().compilerObject;
+    const program = this.originProgram();
     const declarations = property.getDeclarations();
     if (
       declarations.length > 0 &&
@@ -9990,7 +12143,8 @@ export class TypeInferrer {
   private declaredRequestInferredType(
     request: InferRequestItem,
     contract: DeclaredContract,
-    location: SourceLocation
+    location: SourceLocation,
+    reads: Node[] = contract.reads ?? []
   ): InferredType {
     if (contract.noRequestBody !== undefined) {
       this.log(
@@ -10009,12 +12163,18 @@ export class TypeInferrer {
       true,
       location,
       undefined,
-      undefined
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      contract.type
     );
+    if (contract.home) inferred.type_home = contract.home;
     if (contract.provenance && contract.provenance.length > 0) {
       inferred.any_provenance = contract.provenance;
     }
-    return inferred;
+    return this.withReads(inferred, reads);
   }
 
   /**
@@ -10039,12 +12199,12 @@ export class TypeInferrer {
     if (stated?.kind === 'body') {
       const text = this.structuralTextFromType(stated.type, stated.at);
       if (text) {
-        return { text };
+        return { text, type: stated.type, reads: [stated.at] };
       }
     }
     const annotated = this.requestBodyFromHandlerParams(handler);
     if (annotated) {
-      return { text: annotated };
+      return annotated;
     }
     const schema =
       this.routeSchemaContract(registration, 'body') ??
@@ -10063,13 +12223,15 @@ export class TypeInferrer {
         const sourceFile = file.getSourceFile();
         if (sourceFile.isDeclarationFile()) return false;
         return !isExternalOrigin(
-          this.project.getProgram().compilerObject,
+          this.originProgram(),
           sourceFile.compilerNode,
           this.repoRoot,
           externalImportsOf(this.project)
         );
       },
-      (call) => this.chainStatus(call)
+      (call) => chainStatus(this.replyChecker(), call.compilerNode),
+      (value) => valueStatus(this.replyChecker(), value.compilerNode),
+      (value) => this.unwrapJsonStringifyArg(this.unwrapExpressionNode(value))
     );
   }
 
@@ -10078,22 +12240,48 @@ export class TypeInferrer {
    * (nothing, `void`, or an `unknown` the inferrer did not decide), the reply
    * its handler's parameter states, cut to its success variants. A typed
    * reading, or a decided abstain, stands as it is.
+   *
+   * carrick#3054: a route whose receive op carries a `returns` label replies
+   * with what its handler returns. A labelled send the handler's parameters
+   * state wins over the return. The returned reply replaces a typed reading
+   * only where it prints differently (the label names a part of the return,
+   * or a nothing part is dropped); where it prints the same, today's reading
+   * stands with everything it carries.
    */
   private withStatedReply(
     sourceFile: SourceFile,
     request: InferRequestItem,
     today: InferredType | null
   ): InferredType | null {
-    if (!this.statedParams.readsReplies) return today;
-    if (today && !this.isEmptyResponseReading(today)) return today;
-    const handler =
-      this.registrationAtLine(sourceFile, request.line_number)?.handler ??
-      this.exportedFunctionOpeningOn(sourceFile, request.line_number);
+    const reads = this.statedParams.readsReplies;
+    if (!reads && !this.statedParams.readsReturns) return today;
+    const empty = !today || this.isEmptyResponseReading(today);
+    if (reads && !empty && !this.statedParams.readsReturns) return today;
+    const at = this.registrationAtLine(sourceFile, request.line_number, request.route_path);
+    const handler = at?.handler ?? this.exportedFunctionOpeningOn(sourceFile, request.line_number);
     if (!handler) return today;
-    const stated = this.statedParams.reply(handler);
-    if (!stated) return today;
+    const sent = reads ? this.statedParams.reply(handler) : undefined;
+    if (sent) {
+      return empty ? this.publishStatedReply(request, handler, sent, today, "its handler's reply parameter states the body") : today;
+    }
+    const returned = at ? this.statedParams.returned(at.registration, handler) : undefined;
+    if (!returned) return today;
+    return this.publishStatedReply(request, handler, returned, today, 'its handler returns the reply');
+  }
+
+  private publishStatedReply(
+    request: InferRequestItem,
+    handler: FunctionLike,
+    stated: { variants: Type[]; at: Node },
+    today: InferredType | null,
+    why: string
+  ): InferredType | null {
     const texts: string[] = [];
     for (const variant of stated.variants) {
+      // A generic handler's reply parameter that holds its own type
+      // parameter states no reply: only its callers set it (carrick#4201).
+      const open = this.openTypeParameterAt(variant, handler);
+      if (open !== undefined) return this.boundByCallers(request, this.getNodeLocation(handler), open);
       const text = this.structuralTextFromType(variant, stated.at);
       // A variant holding `any` or `unknown` is one the check refuses as an
       // anchor (`usable_inferred_text`): publishing it would fall back to the
@@ -10101,14 +12289,24 @@ export class TypeInferrer {
       if (!text || printedTypeHoldsTopType(text)) return today;
       texts.push(text);
     }
-    this.log(
-      `Route at ${request.file_path}:${request.line_number}: its handler's reply parameter states the body`
-    );
-    return this.createInferredType(
-      request,
-      texts.length === 1 ? texts[0] : texts.map((text) => `(${text})`).join(' | '),
-      true,
-      this.getNodeLocation(handler)
+    const printed = texts.length === 1 ? texts[0] : texts.map((text) => `(${text})`).join(' | ');
+    if (today && today.type_string === printed) return today;
+    this.log(`Route at ${request.file_path}:${request.line_number}: ${why}`);
+    return this.withReads(
+      this.createInferredType(
+        request,
+        printed,
+        true,
+        this.getNodeLocation(handler),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        stated.variants.length === 1 ? stated.variants[0] : undefined
+      ),
+      [stated.at]
     );
   }
 
@@ -10141,7 +12339,7 @@ export class TypeInferrer {
    * ahead of the body read inside it. A `body` a library declares with one
    * fixed type says nothing about this route and is skipped.
    */
-  private requestBodyFromHandlerParams(func: FunctionLike): string | null {
+  private requestBodyFromHandlerParams(func: FunctionLike): DeclaredContract | null {
     for (const param of func.getParameters()) {
       let paramType: Type;
       try {
@@ -10161,7 +12359,7 @@ export class TypeInferrer {
       }
       const text = this.structuralTextFromType(bodyType, param);
       if (text) {
-        return text;
+        return { text, type: bodyType, reads: [param.getTypeNode() ?? param] };
       }
     }
     return null;
@@ -10184,7 +12382,7 @@ export class TypeInferrer {
   private memberIsFixedByItsLibrary(member: TsSymbol): boolean {
     const declarations = member.getDeclarations();
     if (declarations.length === 0) return false;
-    const program = this.project.getProgram().compilerObject;
+    const program = this.originProgram();
     const imports = externalImportsOf(this.project);
     return declarations.every((declaration) => {
       const declaredByLibrary = isExternalOrigin(
@@ -10234,7 +12432,7 @@ export class TypeInferrer {
     for (const candidate of this.middlewareBodySchemaValues(registration)) {
       const declared = this.schemaContract(candidate, 'input');
       if (declared) {
-        return declared;
+        return { ...declared, reads: [this.unwrapExpressionNode(candidate)] };
       }
     }
     return null;
@@ -10345,6 +12543,7 @@ export class TypeInferrer {
       rank: number;
       text: string;
       provenance?: TypeProvenance[];
+      home?: TypeHome;
       at: Node;
       how: string;
       typeNode?: Node;
@@ -10459,7 +12658,17 @@ export class TypeInferrer {
       return null;
     }
     const [first] = decided;
-    return { text: first.text, provenance: first.provenance, at: first.at, how: first.how, typeNode: first.typeNode };
+    // carrick#2148 H3: a home only where every deciding schema is the same one.
+    const homes = new Set(decided.map(({ home }) => (home ? `${home.file_path}:${home.line}` : '')));
+    return {
+      text: first.text,
+      type: first.typeNode?.getType(),
+      provenance: first.provenance,
+      ...(first.home && homes.size === 1 ? { home: first.home } : {}),
+      at: first.at,
+      how: first.how,
+      typeNode: first.typeNode,
+    };
   }
 
   /**
@@ -10472,12 +12681,19 @@ export class TypeInferrer {
     call: CallExpression,
     index: number,
     reads: { parameters: boolean },
-    found: Array<{ rank: number; text: string; provenance?: TypeProvenance[]; at: Node; how: string }>,
+    found: Array<{ rank: number; text: string; provenance?: TypeProvenance[]; home?: TypeHome; at: Node; how: string }>,
     stateNode: (rank: number, typeNode: Node | undefined, at: Node, how: string) => void
   ): void {
     const contract = this.schemaHandedArgument(call, index);
     if (contract) {
-      found.push({ rank: 1, text: contract.text, provenance: contract.provenance, at: call, how: 'a schema it is handed to' });
+      found.push({
+        rank: 1,
+        text: contract.text,
+        provenance: contract.provenance,
+        home: contract.home,
+        at: call,
+        how: 'a schema it is handed to',
+      });
       return;
     }
 
@@ -10557,51 +12773,37 @@ export class TypeInferrer {
   private passThroughFunction(call: CallExpression, index: number): FunctionLike | undefined {
     let symbol = call.getExpression().getSymbol();
     if (symbol?.isAlias()) symbol = symbol.getAliasedSymbol() ?? symbol;
-    for (const declaration of symbol?.getDeclarations() ?? []) {
-      const fn =
-        Node.isFunctionDeclaration(declaration) || Node.isMethodDeclaration(declaration)
-          ? declaration
-          : Node.isVariableDeclaration(declaration)
-            ? this.unwrapExpressionNode(declaration.getInitializer())
-            : undefined;
-      if (
-        !fn ||
-        !(Node.isFunctionDeclaration(fn) ||
-          Node.isMethodDeclaration(fn) ||
-          Node.isArrowFunction(fn) ||
-          Node.isFunctionExpression(fn)) ||
-        !fn.getBody() ||
-        fn.getSourceFile().isDeclarationFile() ||
-        fn.getSourceFile().isInNodeModules()
-      ) {
-        continue;
-      }
-      const parameter = fn.getParameters()[index];
-      const parameterSymbol = parameter?.getNameNode().getSymbol()?.compilerSymbol;
-      if (!parameter || parameter.isRestParameter() || !parameterSymbol) continue;
-
-      const returned = this.returnedExpressions(fn);
-      let returnsArgument = false;
-      const everyReturnPasses = returned.every((expression) => {
-        let node: Node = expression;
-        while (
-          Node.isParenthesizedExpression(node) ||
-          Node.isAsExpression(node) ||
-          Node.isTypeAssertion(node) ||
-          Node.isSatisfiesExpression(node) ||
-          Node.isNonNullExpression(node)
-        ) {
-          node = node.getExpression();
-        }
-        if (Node.isIdentifier(node) && node.getSymbol()?.compilerSymbol === parameterSymbol) {
-          returnsArgument = true;
-          return true;
-        }
-        return this.isEmptyDefault(node);
-      });
-      if (everyReturnPasses && returnsArgument) return fn;
+    const fn = functionBodyOf(symbol?.getDeclarations() ?? []);
+    if (!fn || fn.getSourceFile().isDeclarationFile() || fn.getSourceFile().isInNodeModules()) {
+      return undefined;
     }
-    return undefined;
+    const parameter = fn.getParameters()[index];
+    const parameterSymbol = parameter?.getNameNode().getSymbol()?.compilerSymbol;
+    if (!parameter || parameter.isRestParameter() || !parameterSymbol) return undefined;
+
+    let returnsArgument = false;
+    const everyReturnPasses = this.returnedExpressions(fn).every((expression) => {
+      const returned = this.returnedParameterOrDefault(peelValueWrappers(expression), parameterSymbol);
+      if (returned === 'argument') returnsArgument = true;
+      return returned !== undefined;
+    });
+    return everyReturnPasses && returnsArgument ? fn : undefined;
+  }
+
+  /**
+   * What a returned expression (already peeled of its wrappers) hands back
+   * for a function's parameter: the parameter itself, an empty default, or
+   * neither. The one return test of `passThroughFunction` and of a chain
+   * continuation (carrick#5604).
+   */
+  private returnedParameterOrDefault(
+    node: Node,
+    parameterSymbol: ts.Symbol
+  ): 'argument' | 'default' | undefined {
+    if (Node.isIdentifier(node) && node.getSymbol()?.compilerSymbol === parameterSymbol) {
+      return 'argument';
+    }
+    return this.isEmptyDefault(node) ? 'default' : undefined;
   }
 
   /** `{}`, `[]`, `null` or `undefined`: a default that states no member. */
@@ -10719,7 +12921,8 @@ export class TypeInferrer {
     if (!value) {
       return null;
     }
-    return this.schemaContract(value, part === 'body' ? 'input' : 'output');
+    const declared = this.schemaContract(value, part === 'body' ? 'input' : 'output');
+    return declared ? { ...declared, reads: [this.unwrapExpressionNode(value)] } : null;
   }
 
   /**
@@ -10842,6 +13045,19 @@ export class TypeInferrer {
    *    `unknown`.
    */
   private schemaContract(
+    value: Node,
+    direction: SchemaDirection
+  ): DeclaredContract | null {
+    const contract = this.schemaContractText(value, direction);
+    if (!contract) return null;
+    const home = homeOfSchemaValue(this.unwrapExpressionNode(value));
+    return home ? { ...contract, home } : contract;
+  }
+
+  /**
+   * `schemaContract`'s text and provenance, read off the schema's types.
+   */
+  private schemaContractText(
     value: Node,
     direction: SchemaDirection
   ): DeclaredContract | null {
@@ -11186,6 +13402,259 @@ export class TypeInferrer {
    * unavailable (an uninstalled dependency resolves the schema to `any`), which
    * must abstain rather than publish `any` as a contract.
    */
+  /**
+   * The type a place a model found states (model-built index T3), by what it
+   * quotes. `read` is the type at the node as an expression read finds it.
+   *
+   * - `annotation`: the type node the declaration states (a parameter, a
+   *   variable, a property), else the node's own type.
+   * - `type_argument`: the type node's type; at a call or `new` with exactly
+   *   one type argument, that argument's type.
+   * - `schema`: the schema value's output type (`schemaOutputType`), for a
+   *   response; a request reads the input (`requestSchemaPlaceRead`).
+   * - `expression`: `read` as it is.
+   */
+  private typeAtPlace(node: Node, read: Type, place: PlaceRead): Type | undefined {
+    switch (place.kind) {
+      case 'annotation': {
+        if (Node.isTypeNode(node)) return node.getType();
+        const typeNode = (node as { getTypeNode?: () => Node | undefined }).getTypeNode?.();
+        return typeNode?.getType();
+      }
+      case 'type_argument': {
+        if (Node.isTypeNode(node)) return node.getType();
+        if (Node.isCallExpression(node) || Node.isNewExpression(node)) {
+          const args = node.getTypeArguments();
+          return args.length === 1 ? args[0].getType() : undefined;
+        }
+        return undefined;
+      }
+      case 'schema': {
+        const schema = this.placeSchemaValue(node);
+        return this.schemaOutputType(schema.getType(), schema);
+      }
+      case 'expression':
+        return read;
+    }
+  }
+
+  /**
+   * The schema value a `schema` place quotes: the node itself, or the object
+   * of a quoted parse member (`Body.parse`) or parse call (`Body.parse(raw)`).
+   * Any other quoted call that builds a schema (`z.object({...})`, a chained
+   * `.extend(...)`) is itself the schema, never the object of its callee.
+   */
+  private placeSchemaValue(node: Node): Node {
+    const callee = Node.isCallExpression(node) ? node.getExpression() : node;
+    return Node.isPropertyAccessExpression(callee) && PARSE_MEMBERS.has(callee.getName())
+      ? callee.getExpression()
+      : node;
+  }
+
+  /**
+   * A `schema` place on a request side, read through the engine's own schema
+   * read in the direction that read uses for a request: `input`, what a
+   * caller sends (`routeSchemaContract` 'body', `validatedBodyContract`,
+   * `schemaHandedArgument`), member by member with the coerced-member rule.
+   * A response side reads `output` (`routeSchemaContract` 'response'), which
+   * is `typeAtPlace`. Null when the schema declares no type either way.
+   */
+  private requestSchemaPlaceRead(
+    request: InferRequestItem,
+    node: Node,
+  ): InferredType | null {
+    const schema = this.placeSchemaValue(node);
+    // A schema that declares no input has only its output to state, and the
+    // output read prints it as the compiler names it.
+    if (!this.schemaInputType(schema.getType(), schema)) return null;
+    const contract = this.schemaContractText(schema, 'input');
+    if (!contract) return null;
+    const inferred = this.createInferredType(
+      request,
+      contract.text,
+      false,
+      this.getNodeLocation(node)
+    );
+    if (contract.provenance && contract.provenance.length > 0) {
+      inferred.any_provenance = contract.provenance;
+    }
+    return inferred;
+  }
+
+  /**
+   * The node a model-found place quotes (model-built index T3): the node
+   * whose text is exactly the quoted span, or the node the span is the first
+   * line of (it starts at the span, runs onto a later line, and nothing but
+   * whitespace follows the span on its line). Of several such nodes, the
+   * innermost, and for a type kind the type node over the name inside it. No
+   * containing node stands in: a quote that is not one node names no place.
+   *
+   * Only when no node matches, or the match is a statement (which is neither
+   * a value nor a type), the quote is read as the one node it means, and only
+   * when exactly one candidate remains (carrick#5550): `placeNodeMeant`.
+   */
+  private placeNode(
+    sourceFile: SourceFile,
+    start: number,
+    end: number,
+    kind?: PlaceRead['kind']
+  ): Node | undefined {
+    const found = this.placeNodeAt(sourceFile, start, end, kind);
+    if (found) return this.placeNodeMeant(found, kind);
+    // A trailing `,` or `;` and the whitespace around it is not part of a
+    // node's text (`body: Input,`).
+    const text = sourceFile.getFullText();
+    let trimmed = end;
+    while (trimmed > start && /[\s,;]/.test(text[trimmed - 1])) trimmed -= 1;
+    if (trimmed < end && trimmed > start) {
+      const bare = this.placeNodeAt(sourceFile, start, trimmed, kind);
+      if (bare) return this.placeNodeMeant(bare, kind);
+    }
+    if (kind === 'annotation') return this.typeNodeInside(sourceFile, start, end);
+    if (kind === 'type_argument') return this.typeArgumentNamed(sourceFile, start, end);
+    return undefined;
+  }
+
+  /**
+   * The node a place of `kind` reads, given the node its quote landed on
+   * (carrick#5550). A statement stands for what it holds: a `return` for its
+   * expression, a variable statement or declaration list of one declaration
+   * for that declaration (its initializer under `expression` and `schema`).
+   * A quote that landed on a property assignment, with or without its comma,
+   * reads as its initializer under `schema`, and names no place under
+   * `expression`: `id: user.id` is a member of a value, never the value.
+   * Two declarations name no place.
+   */
+  private placeNodeMeant(found: Node, kind: PlaceRead['kind'] | undefined): Node | undefined {
+    if (Node.isReturnStatement(found)) return found.getExpression();
+    // A declaration quoted by itself keeps the read it has always had: its
+    // initializer under `schema`, the declaration otherwise.
+    if (Node.isVariableDeclaration(found)) {
+      return kind === 'schema' ? found.getInitializer() : found;
+    }
+    const declarations = Node.isVariableStatement(found)
+      ? found.getDeclarationList().getDeclarations()
+      : Node.isVariableDeclarationList(found)
+        ? found.getDeclarations()
+        : undefined;
+    if (declarations) {
+      if (declarations.length !== 1) return undefined;
+      // Quoted for its annotation, the declaration holds the type node; the
+      // other kinds read its value.
+      return kind === 'annotation' ? declarations[0] : declarations[0].getInitializer();
+    }
+    // With or without its comma, a property assignment is a member of a value.
+    if (Node.isPropertyAssignment(found)) {
+      if (kind === 'schema') return found.getInitializer();
+      if (kind === 'expression') return undefined;
+    }
+    return found;
+  }
+
+  private placeNodeAt(
+    sourceFile: SourceFile,
+    start: number,
+    end: number,
+    kind?: PlaceRead['kind']
+  ): Node | undefined {
+    const starting = descendantsOf(sourceFile).filter(
+      (entry) => entry.kind !== SYNTAX_LIST && entry.start === start
+    );
+    const exact = starting.filter((entry) => entry.end === end);
+    if (exact.length > 0) {
+      // A bare type name is the type reference holding the name, and the name
+      // inside it ends where the reference does: read the type node.
+      const typeKind = kind === 'annotation' || kind === 'type_argument';
+      const typeNodes = typeKind ? exact.filter((entry) => ts.isTypeNode(entry.node)) : [];
+      const chosen = typeNodes.length > 0 ? typeNodes : exact;
+      return wrap(sourceFile, chosen[chosen.length - 1]);
+    }
+    const text = sourceFile.getFullText();
+    const lineEnd = text.indexOf('\n', end);
+    if (lineEnd < 0 || text.slice(end, lineEnd).trim() !== '') return undefined;
+    const firstLineOf = starting.filter((entry) => entry.end > lineEnd);
+    return firstLineOf.length > 0 ? wrap(sourceFile, firstLineOf[firstLineOf.length - 1]) : undefined;
+  }
+
+  /**
+   * An `annotation` quote that is a signature's tail (`): Promise<Reply> {`):
+   * the one return or declaration type node wholly inside it. Two such nodes
+   * (a parameter's and a return type's) name no place. A type node nested in
+   * another candidate (a member's type inside `{ id: string }`) is part of that
+   * candidate, not a second one.
+   */
+  private typeNodeInside(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+    const stated = descendantsOf(sourceFile).filter((entry) => {
+      if (entry.start < start || entry.end > end || !ts.isTypeNode(entry.node)) return false;
+      const parent = entry.node.parent as { type?: ts.Node } | undefined;
+      return parent !== undefined && parent.type === entry.node;
+    });
+    const outermost = stated.filter(
+      (entry) => !stated.some((other) => other !== entry && other.start <= entry.start && entry.end <= other.end),
+    );
+    return outermost.length === 1 ? wrap(sourceFile, outermost[0]) : undefined;
+  }
+
+  /**
+   * A `type_argument` quote that is a callee and its one type argument with
+   * no call (`send<Reply>`): that type argument.
+   */
+  private typeArgumentNamed(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+    const text = sourceFile.getFullText();
+    const named = descendantsOf(sourceFile).filter((entry) => {
+      if (entry.start !== start || entry.end <= end) return false;
+      const node = entry.node;
+      if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+      const args = node.typeArguments;
+      return (
+        args !== undefined &&
+        args.length === 1 &&
+        text.slice(args[0].getEnd(), end).trim() === '>'
+      );
+    });
+    if (named.length !== 1) return undefined;
+    const node = named[0].node as ts.CallExpression | ts.NewExpression;
+    return wrapCompilerNode(sourceFile, node.typeArguments![0]);
+  }
+
+  /**
+   * The body a response type carries (carrick#5737), by structure: the one
+   * type argument of the type that a zero-argument member of it yields as a
+   * promise (`json(): Promise<T>`). No member or type name is consulted. A
+   * type with no such argument, or with two distinct ones, states no one body
+   * type and reads as `undefined`.
+   */
+  private bodyTypeOfResponseType(type: Type): Type | undefined {
+    const args = [...type.getTypeArguments(), ...type.getAliasTypeArguments()];
+    if (args.length === 0) return undefined;
+    const found = new Set<ts.Type>();
+    for (const property of type.getProperties()) {
+      const declaration = property.getValueDeclaration() ?? property.getDeclarations()[0];
+      if (!declaration) continue;
+      for (const signature of property.getTypeAtLocation(declaration).getCallSignatures()) {
+        if (signature.getParameters().length !== 0) continue;
+        const yielded = this.unwrapPromiseType(signature.getReturnType());
+        if (yielded === signature.getReturnType()) continue;
+        if (args.some((arg) => arg.compilerType === yielded.compilerType)) found.add(yielded.compilerType);
+      }
+    }
+    if (found.size !== 1) return undefined;
+    const [only] = [...found];
+    return args.find((arg) => arg.compilerType === only);
+  }
+
+  /**
+   * The answer to a model-found place the engine will not read: unknown, with
+   * the reason `question_failed_check` and why.
+   */
+  private placeRefused(request: InferRequestItem, detail: string): InferredType {
+    return this.decidedAbstain(
+      request,
+      { file_path: request.file_path, start_line: request.line_number, end_line: request.line_number },
+      { path: '', kind: 'unknown', reason: 'question_failed_check', detail }
+    );
+  }
+
   private schemaOutputType(schemaType: Type, at: Node): Type | undefined {
     const usable = (type: Type | undefined): Type | undefined => {
       if (!type) {
@@ -11273,14 +13742,9 @@ export class TypeInferrer {
   }
 
   /**
-   * Find a node by matching expression text near a target line.
-   *
-   * Strategy:
-   * 1. Get all descendant nodes within [lineNumber - searchRadius, lineNumber + searchRadius]
-   * 2. Normalize whitespace for comparison
-   * 3. Try exact match first (after normalization), prefer closest to target line
-   * 4. Fall back to substring match (LLM text in node text, or vice versa)
-   * 5. Return smallest matching node closest to target line
+   * Find a node by matching expression text near a target line: the shared
+   * locator (`nodeByLocatorText`, carrick#3500) over every node that starts
+   * within `searchRadius` lines of it, the one the capture runs too.
    */
   private findNodeByText(
     sourceFile: SourceFile,
@@ -11288,14 +13752,17 @@ export class TypeInferrer {
     lineNumber?: number,
     searchRadius: number = 5
   ): Node | undefined {
-    // Only the window's nodes are wrapped: `matchByText` keeps no other.
     const inWindow = lineNumber
       ? descendantsOnLines(sourceFile, lineNumber - searchRadius, lineNumber + searchRadius)
       : descendantsOf(sourceFile);
-    const nodes = inWindow
-      .filter((entry) => entry.kind !== SyntaxKind.SyntaxList)
-      .map((entry) => wrap(sourceFile, entry));
-    return this.matchByText(nodes, expressionText, lineNumber, searchRadius);
+    const found = nodeByLocatorText(
+      sourceFile.compilerNode,
+      inWindow.filter((entry) => entry.kind !== SYNTAX_LIST).map((entry) => entry.node),
+      expressionText,
+      lineNumber,
+      searchRadius
+    );
+    return found === undefined ? undefined : wrapCompilerNode(sourceFile, found);
   }
 
   /**
@@ -11313,286 +13780,14 @@ export class TypeInferrer {
             entry.line >= lineNumber - searchRadius && entry.line <= lineNumber + searchRadius
         )
       : callsOf(sourceFile);
-    const callExpressions = inWindow.map((entry) => wrap<CallExpression>(sourceFile, entry));
-    return this.matchByText(callExpressions, expressionText, lineNumber, searchRadius) as
-      | CallExpression
-      | undefined;
-  }
-
-  /**
-   * Shared text-matching logic for node resolution.
-   * Normalizes whitespace once per candidate, then tries exact match,
-   * then substring match (preferring containing matches).
-   */
-  private matchByText<T extends Node>(
-    nodes: T[],
-    expressionText: string,
-    lineNumber?: number,
-    searchRadius: number = 5
-  ): T | undefined {
-    const normalizedTarget = this.normalizeWhitespace(expressionText);
-    if (!normalizedTarget) return undefined;
-
-    // Filter to nodes within the search window and pre-compute normalized text
-    const candidates = (
-      lineNumber
-        ? nodes.filter((node) => {
-            const nodeLine = startLineOf(node);
-            return nodeLine >= lineNumber - searchRadius && nodeLine <= lineNumber + searchRadius;
-          })
-        : nodes
-    ).map((node) => ({ node, text: this.normalizeWhitespace(node.getText()) }));
-
-    if (candidates.length === 0) return undefined;
-
-    // Try exact match (normalized whitespace)
-    const exactMatches = candidates.filter((c) => c.text === normalizedTarget);
-    if (exactMatches.length > 0) {
-      return this.pickBestMatch(exactMatches.map((c) => c.node), lineNumber) as T;
-    }
-
-    // A bare identifier target must match a node exactly: substring matching
-    // would bind `users` to `usersCsv` (or to any enclosing node that merely
-    // contains the identifier somewhere) and report a confidently wrong type.
-    // Failing here is correct — the caller records an error and the alias
-    // pads to `unknown` downstream.
-    if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(normalizedTarget)) {
-      return undefined;
-    }
-
-    // A locator that elides members (`body: { a: x, ... }`) stands for the
-    // whole node it opens: the text before the elision is where the source
-    // opens. Never a node the text merely contains, which is one member of the
-    // payload it names.
-    // An opening shorter than this (`{`) names no node in particular.
-    const MIN_ELIDED_OPENING_LEN = 8;
-    const elidedOpening = this.elidedLocatorOpening(normalizedTarget);
-    if (elidedOpening !== undefined) {
-      if (elidedOpening.length < MIN_ELIDED_OPENING_LEN) return undefined;
-      const opened = candidates.filter((c) => c.text.startsWith(elidedOpening));
-      if (opened.length === 0) return undefined;
-      if (lineNumber !== undefined) {
-        const distance = (c: { node: T }) => Math.abs(startLineOf(c.node) - lineNumber);
-        const nearest = Math.min(...opened.map(distance));
-        return this.pickBestMatch(
-          opened.filter((c) => distance(c) === nearest).map((c) => c.node),
-          lineNumber
-        ) as T;
-      }
-      return this.pickBestMatch(opened.map((c) => c.node), lineNumber) as T;
-    }
-
-    // Fall back to substring match
-    // For the reverse direction (target contains node text), require a minimum node text
-    // length to avoid matching tiny identifiers like "res" or "body" too broadly.
-    // Also require the node to cover at least half of the target: the reverse
-    // branch exists for a locator with minor syntactic drift around the true
-    // node, not for binding to a fragment. Without the floor, a 100+ char
-    // locator whose exact match failed would bind to the smallest embedded
-    // sub-expression (pickBestMatch prefers small nodes), e.g. the 8-char
-    // literal "active" inside a res.json object payload (#335).
-    //
-    // A node the text itself places strictly inside what it names is a
-    // fragment, however much of the text it covers (carrick#2056): the
-    // `new URLSearchParams(…)` inside a call's URL argument, or the object a
-    // callback nested in the named object returns. Only the node the text
-    // names, or a wrapper the text adds around it, may be bound this way. A
-    // fragment still points at what the text names where the source agrees
-    // with the text up to it: the enclosing node of the named kind whose text
-    // opens with the text's own opening up to the fragment (`new Response(`
-    // before a payload, when the text dropped the call's second argument).
-    const MIN_REVERSE_MATCH_LEN = 8;
-    const MIN_REVERSE_MATCH_COVERAGE = 0.5;
-    const containingMatches = candidates.filter((c) => c.text.includes(normalizedTarget));
-    if (containingMatches.length > 0) {
-      // A text that is only a wrapped call's first line (`load({`) is held by
-      // every sibling that opens alike, and the smallest of them is not the
-      // one the locator names (carrick#2114). The nodes whose own text OPENS
-      // with the text are the ones a first line names: among those the stated
-      // line decides, then size. A fragment from the middle of a node opens
-      // nothing, and stays on the smallest node holding it.
-      const opening =
-        lineNumber === undefined
-          ? []
-          : containingMatches.filter((c) => c.text.startsWith(normalizedTarget));
-      if (lineNumber !== undefined && opening.length > 0) {
-        const distance = (c: { node: T }) => Math.abs(startLineOf(c.node) - lineNumber);
-        const nearest = Math.min(...opening.map(distance));
-        return this.pickBestMatch(
-          opening.filter((c) => distance(c) === nearest).map((c) => c.node),
-          lineNumber
-        ) as T;
-      }
-      return this.pickBestMatch(containingMatches.map((c) => c.node), lineNumber) as T;
-    }
-    const reverseMatches = candidates.filter(
-      (c) =>
-        c.text.length >= MIN_REVERSE_MATCH_LEN &&
-        c.text.length >= normalizedTarget.length * MIN_REVERSE_MATCH_COVERAGE &&
-        normalizedTarget.includes(c.text)
+    const found = nodeByLocatorText(
+      sourceFile.compilerNode,
+      inWindow.map((entry) => entry.node),
+      expressionText,
+      lineNumber,
+      searchRadius
     );
-    if (reverseMatches.length === 0) return undefined;
-
-    const named = this.locatorNames(normalizedTarget);
-    if (!named) {
-      return this.pickBestMatch(reverseMatches.map((c) => c.node), lineNumber) as T;
-    }
-    const textOf = new Map<Node, string>(candidates.map((c) => [c.node, c.text]));
-    const bound = new Set<Node>();
-    for (const c of reverseMatches) {
-      if (named.texts.has(c.text)) {
-        bound.add(c.node);
-        continue;
-      }
-      const at = normalizedTarget.indexOf(c.text, named.rootStart + 1);
-      if (at < 0) continue;
-      const opening = normalizedTarget.slice(named.rootStart, at);
-      const enclosing = c.node.getFirstAncestor(
-        (ancestor) =>
-          ancestor.getKind() === named.rootKind &&
-          textOf.get(ancestor)?.startsWith(opening) === true
-      );
-      if (enclosing) bound.add(enclosing);
-    }
-    return bound.size > 0 ? (this.pickBestMatch([...bound], lineNumber) as T) : undefined;
-  }
-
-  /**
-   * The text a locator opens with before an elision, or `undefined` when the
-   * locator has none. An elision is `...` followed only by closing brackets
-   * (`{ a: x, ... }`); `...rest` is a spread and source text. An opening too
-   * short to tell nodes apart is judged by the caller.
-   */
-  private elidedLocatorOpening(normalizedTarget: string): string | undefined {
-    const match = /^(.*?)[\s,]*\.\.\.[\s,)}\]]*$/s.exec(normalizedTarget);
-    if (!match) return undefined;
-    return match[1];
-  }
-
-  /**
-   * What a locator's text names, read off its own parse (carrick#2056):
-   *
-   *  - `texts`: the normalized text of the expression it names and of each
-   *    wrapper it carries around it (`return`, a `const x =` binding, a label,
-   *    `await`, parentheses, a cast, `satisfies`, `!`). A node strictly inside
-   *    that expression is not among them;
-   *  - `rootKind` and `rootStart`: the innermost of those, its kind, and where
-   *    its text starts in the locator.
-   *
-   * `null` when the text does not parse as one expression or one statement:
-   * there is no structure to read, and the caller keeps its text rule.
-   */
-  private locatorNames(
-    normalizedTarget: string
-  ): { texts: Set<string>; rootKind: SyntaxKind; rootStart: number } | null {
-    const parsed = (source: string): ts.SourceFile | null => {
-      const file = ts.createSourceFile('locator.ts', source, ts.ScriptTarget.Latest, true);
-      const diagnostics = (file as unknown as { parseDiagnostics?: readonly unknown[] })
-        .parseDiagnostics;
-      return diagnostics && diagnostics.length === 0 && file.statements.length === 1 ? file : null;
-    };
-
-    // An object literal is a block as a statement, so try the text as an
-    // expression first.
-    const EXPRESSION_OPENING = '(\n';
-    const asExpression = parsed(`${EXPRESSION_OPENING}${normalizedTarget}\n);`);
-    let node: ts.Node | undefined;
-    let file: ts.SourceFile | null = asExpression;
-    let offset = 0;
-    if (asExpression) {
-      const statement = asExpression.statements[0];
-      if (ts.isExpressionStatement(statement) && ts.isParenthesizedExpression(statement.expression)) {
-        node = statement.expression.expression;
-        offset = EXPRESSION_OPENING.length;
-      }
-    } else {
-      file = parsed(normalizedTarget);
-      node = file?.statements[0];
-    }
-    if (!file || !node) return null;
-
-    const texts = new Set<string>();
-    let root: ts.Node | undefined;
-    while (node) {
-      if (ts.isLabeledStatement(node)) {
-        node = node.statement;
-      } else if (ts.isExpressionStatement(node) || ts.isReturnStatement(node)) {
-        node = node.expression;
-      } else if (ts.isVariableStatement(node)) {
-        const declarations = node.declarationList.declarations;
-        node = declarations.length === 1 ? declarations[0].initializer : undefined;
-      } else {
-        texts.add(this.normalizeWhitespace(node.getText(file)));
-        root = node;
-        node =
-          ts.isParenthesizedExpression(node) ||
-          ts.isAwaitExpression(node) ||
-          ts.isAsExpression(node) ||
-          ts.isSatisfiesExpression(node) ||
-          ts.isNonNullExpression(node) ||
-          ts.isTypeAssertionExpression(node)
-            ? node.expression
-            : undefined;
-      }
-    }
-    if (!root) return null;
-    return { texts, rootKind: root.kind, rootStart: root.getStart(file) - offset };
-  }
-
-  /**
-   * Pick the best match from a set of candidate nodes:
-   * smallest range, then closest to target line.
-   */
-  private pickBestMatch(nodes: Node[], targetLine?: number): Node {
-    return nodes.reduce((best, current) => {
-      const bestRange = best.getEnd() - best.getStart();
-      const currentRange = current.getEnd() - current.getStart();
-
-      // Prefer smaller nodes
-      if (currentRange !== bestRange) {
-        return currentRange < bestRange ? current : best;
-      }
-
-      // Tie-break by proximity to target line
-      if (targetLine !== undefined) {
-        const bestDist = Math.abs(startLineOf(best) - targetLine);
-        const currentDist = Math.abs(startLineOf(current) - targetLine);
-        return currentDist < bestDist ? current : best;
-      }
-
-      return best;
-    });
-  }
-
-  /**
-   * Normalize whitespace for text comparison:
-   * collapse runs of whitespace into single spaces, trim.
-   *
-   * Also strips trailing commas before `}` `)` `]`: multi-line source
-   * literals carry them but the LLM's single-line locator print does not,
-   * and that one comma used to defeat exact AND containment matching for
-   * the payload and every enclosing node (#335). Applied symmetrically to
-   * node text and target, so both sides compare equal.
-   *
-   * Also strips the space left AFTER `(` `[` `{` by the collapse: a
-   * multi-line call whose arguments start on the next line normalizes to
-   * `f( x)` while the LLM's compact print is `f(x)`, and that one space
-   * defeated exact matching for the call and every enclosing node — the
-   * opening-delimiter mirror of the #335 trailing comma (#336). Symmetric
-   * for the same reason.
-   */
-  private normalizeWhitespace(text: string): string {
-    const collapsed = text
-      .replace(/\s+/g, ' ')
-      // A member chain broken before its dot (`client\n  .list(…)`) reads the
-      // same as `client.list(…)`; a space around `.` / `?.` means nothing
-      // (carrick#1162).
-      .replace(/\s*(\?\.|\.)\s*/g, '$1')
-      .replace(/\s*,?\s*([}\)\]])/g, '$1')
-      .replace(/([\(\[{])\s+/g, '$1')
-      .trim();
-    // A string literal reads the same in any quotes (carrick#2056).
-    return canonicalStringQuotes(collapsed);
+    return found === undefined ? undefined : wrapCompilerNode<CallExpression>(sourceFile, found);
   }
 
   /**
@@ -11647,7 +13842,7 @@ export class TypeInferrer {
     const containing = descendantsOf(sourceFile).filter(
       // Skip SyntaxList nodes as they have unreliable types
       (entry) =>
-        entry.kind !== SyntaxKind.SyntaxList && entry.start <= spanStart && spanEnd <= entry.end
+        entry.kind !== SYNTAX_LIST && entry.start <= spanStart && spanEnd <= entry.end
     );
 
     if (containing.length === 0) {
@@ -11799,6 +13994,43 @@ export class TypeInferrer {
   // Result Building
   // ===========================================================================
 
+  /**
+   * carrick#4244: stamp the nodes `inferred`'s text was built from on it, as
+   * `read_spans`. Called at each builder's return with exactly those nodes.
+   * Offsets are taken now, as numbers, so a later rewrite of the file (the
+   * unwidened reading) cannot move them, and a spread of the answer keeps
+   * them. An answer whose text is bare `any`/`unknown`, a no-value type
+   * (`void`, `undefined`, `never`) or empty has no value to place and gets
+   * none, annotated or not; a decided abstain is built by
+   * `decidedAbstain` and never passes through here (the one abstain that
+   * names its sends calls `stampReads` itself, carrick#5133).
+   */
+  private withReads(inferred: InferredType, nodes: ReadonlyArray<Node | undefined>): InferredType {
+    if (NO_VALUE_TEXT.test(inferred.type_string)) return inferred;
+    return this.stampReads(inferred, nodes);
+  }
+
+  /**
+   * Stamp `nodes` on `inferred` as `read_spans`, deduped, whatever its text.
+   * Outer parentheses are peeled: `({ ... })` is the literal.
+   */
+  private stampReads(inferred: InferredType, nodes: ReadonlyArray<Node | undefined>): InferredType {
+    const seen = new Set<string>();
+    const spans: ReadSpan[] = [];
+    for (const read of nodes) {
+      if (!read) continue;
+      let node: Node = read;
+      while (Node.isParenthesizedExpression(node)) node = node.getExpression();
+      const span = { file_path: node.getSourceFile().getFilePath(), start: node.getStart(), end: node.getEnd() };
+      const key = `${span.file_path}\u0000${span.start}\u0000${span.end}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      spans.push(span);
+    }
+    if (spans.length > 0) inferred.read_spans = spans;
+    return inferred;
+  }
+
   private getNodeLocation(node: Node): SourceLocation {
     const startLinePos = startLineOf(node);
     const endLinePos = endLineOf(node);
@@ -11822,13 +14054,16 @@ export class TypeInferrer {
     payloadTypeString?: string,
     primaryTypeSymbol?: string,
     arrayDepth?: number,
-    primaryTypeSymbolSource?: string
+    writtenHome?: TypeHome,
+    printedType?: Type,
+    anchorType?: Type,
+    homeType?: Type | null
   ): InferredType {
     const alias =
       request.alias ||
       this.generateAlias(request.file_path, request.line_number, request.infer_kind);
 
-    return {
+    const inferred: InferredType = {
       alias,
       type_string: typeString,
       is_explicit: isExplicit,
@@ -11841,10 +14076,38 @@ export class TypeInferrer {
       // depth join copies it onto the model's symbol when the symbols agree,
       // or, at a handler's send, when the element has no symbol to disagree.
       array_depth: arrayDepth !== undefined && arrayDepth > 0 ? arrayDepth : undefined,
-      // Same gate: a declaration source without an anchor symbol is useless.
-      primary_type_symbol_source:
-        primaryTypeSymbol !== undefined ? primaryTypeSymbolSource : undefined,
+      ...this.homeField(primaryTypeSymbol, writtenHome, anchorType, homeType === undefined ? printedType : homeType),
+      ...(printedType && this.isFrameworkMachinery(printedType) ? { machinery: true as const } : {}),
+      ...(primaryTypeSymbol !== undefined && anchorType && this.isFrameworkMachinery(anchorType)
+        ? { anchor_machinery: true as const }
+        : {}),
     };
+    if (printedType) this.printedTypes.set(inferred, printedType);
+    return inferred;
+  }
+
+  /**
+   * carrick#2148: the `type_home` of an answer. Where the builder reports
+   * `primary_type_symbol`, the home is that symbol's: read off the anchor
+   * type the symbol was named from, or the annotation it was read off as
+   * written (`writtenHome`), so it is that symbol's declaration and never
+   * another type's. Where no symbol is reported, the home is the printed
+   * type's (`typeHomeOf`), unless the builder passes `null`: the printed type
+   * is one it deliberately anchors nothing on.
+   */
+  private homeField(
+    primaryTypeSymbol: string | undefined,
+    writtenHome: TypeHome | undefined,
+    anchorType: Type | undefined,
+    printedType: Type | null | undefined
+  ): { type_home?: TypeHome } {
+    const home =
+      primaryTypeSymbol === undefined
+        ? this.typeHomeOf(printedType ?? undefined)
+        : anchorType
+          ? this.typeHomeOf(anchorType)
+          : writtenHome;
+    return home ? { type_home: home } : {};
   }
 
   private generateAlias(
@@ -11941,4 +14204,14 @@ function nodeAtSpan(span: SavedSpan): Node | undefined {
 /** `undefined`, `null` and `void`: what a labelled read removes (carrick#2818). */
 function isNullishType(type: Type): boolean {
   return type.isUndefined() || type.isNull() || type.getText() === 'void';
+}
+
+/** {@link instantiatedAtCall} with no call to read: a parameter `type` holds open stays open. */
+function openAt(
+  checker: ts.TypeChecker,
+  type: ts.Type,
+  at: ts.Node
+): { kind: 'as_read' } | { kind: 'open'; name: string } {
+  const name = enclosingTypeParameterIn(checker, type, at);
+  return name === undefined ? { kind: 'as_read' } : { kind: 'open', name };
 }

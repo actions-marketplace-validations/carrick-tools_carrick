@@ -116,7 +116,7 @@ model stated nothing at these:
 | `commands.ts:121` | `POST /api/v1/audit` |
 
 The second scan empties the answers for `commands.ts` and `hooks.ts` and
-walks the compiler's rows (`CARRICK_POSITION_ROWS=1`); `packages/cli` has a
+walks the compiler's rows, as every scan does; `packages/cli` has a
 `tsconfig.json`, as a TypeScript package does, so the compiler resolves its
 own modules' imports. Every call into the
 client class then states its row from the source alone (`commands.ts` lines
@@ -133,7 +133,7 @@ it, and `apps/web/src/page.tsx` with `badge.tsx`:
 
 | Site | Rows |
 |---|---|
-| `nested.ts:7`, `:8` | the model states `GET /api/v1/status` at `Promise.all(` (line 7); the call into the client inside it (line 8) is that row's call and states none |
+| `nested.ts:7`, `:8` | none at `Promise.all(` (line 7): the model's row there has the leaf's operation exactly, and the call into the client inside it (line 8) states the request (carrick#3640; #2698's key held the row at line 7) |
 | `nested.ts:16` | one `GET /api/v1/status` row: two functions called on one line reach the one operation |
 | `nested.ts:21` | none: `loadPair` reaches two operations |
 | `nested.ts:27` | none: `localPing` reaches a request the CLI writes itself (`local-fetch.ts:5`) |
@@ -175,8 +175,8 @@ lines 145, 151, 157 and 171; `commands.ts` lines 76, 82 and 94 stay empty, for
 the reasons in the table above.
 
 A method called on a call's value (carrick#2822, #2823) is followed only
-through the compiler's `call` rows, so these rows are asserted on a scan with
-`CARRICK_POSITION_ROWS=1`:
+through the compiler's `call` rows, so these rows are asserted on a scan that
+walks them:
 
 - `packages/cli/src/inline-commands.ts:9` (`getClient().getRun(id)`) and `:13`
   (`createClient().getStatus()`): the model's path is made from names; each

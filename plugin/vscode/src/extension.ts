@@ -35,18 +35,84 @@ import {
   type LanguageClientOptions,
   type ServerOptions,
 } from "vscode-languageclient/node";
+import { forget, noticeFor, remember, routeRows, suffixOf, type FileNotice } from "./notice";
+import { messageFor, similarRows, WORDS, type SimilarAnswer } from "./similar";
 
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
 
-/** What the server was last told about, so a boundary can be re-rendered. */
-type BoundaryNotice = {
+/** One service's boundary: what `carrick/boundary` carries after a check. */
+type BoundaryEntry = {
   service: string | null;
   indexCommit: string | null;
   lines: string[];
+  /**
+   * What the compiler engine checked at the last save of a file of this
+   * service (carrick#878): the server's own sentence. Absent from an older
+   * server and from a check's notification, which keeps the last one.
+   */
+  breakOnSave?: FileNotice;
 };
 
-let lastBoundary: BoundaryNotice | undefined;
+/** The workspace's services at start-up (`carrick/workspace`): no lines yet. */
+type WorkspaceNotice = { services: Array<{ service: string | null; indexCommit: string | null }> };
+
+/** Most services named in the tooltip; the rest are counted. */
+const TOOLTIP_SERVICES = 20;
+
+/** The workspace's services by name, and the one a check last spoke about. */
+const known = new Map<string, BoundaryEntry>();
+let lastChecked: string | undefined;
+
+function nameOf(entry: BoundaryEntry): string {
+  return entry.service ?? "this workspace";
+}
+
+function short(commit: string | null): string {
+  return commit ? commit.slice(0, 7) : "";
+}
+
+/** A check spoke about one service: its entry is replaced, and it is the last checked. */
+function takeCheck(entry: BoundaryEntry): void {
+  const name = nameOf(entry);
+  known.set(name, { ...entry, lines: entry.lines ?? [] });
+  if (entry.breakOnSave) takeNotice(entry.breakOnSave);
+  lastChecked = name;
+}
+
+/**
+ * What the compiler engine checked at the last save or open of each file
+ * (carrick#878, #5247), from a service's boundary notice or, for a file the
+ * check names no service for, from `carrick/breakOnSave`: never a service
+ * entry. The status bar shows the active editor's.
+ */
+const notices = new Map<string, FileNotice>();
+/** The newest notice, shown while no text editor is active. */
+let latest: FileNotice | undefined;
+
+function takeNotice(notice: FileNotice): void {
+  remember(notices, notice);
+  latest = notice;
+}
+
+/** The notice of the file in the active editor. */
+function activeNotice(): FileNotice | undefined {
+  const document = vscode.window.activeTextEditor?.document;
+  if (!document) return latest;
+  return noticeFor(notices, vscode.workspace.asRelativePath(document.uri, false));
+}
+
+/**
+ * The start-up list. It can land after a first check's notification, so a
+ * service already held keeps its lines. An older server never sends it, and
+ * the map then fills one check at a time.
+ */
+function takeWorkspace(notice: WorkspaceNotice): void {
+  for (const one of notice.services ?? []) {
+    const name = nameOf({ ...one, lines: [] });
+    known.set(name, { ...one, lines: known.get(name)?.lines ?? [] });
+  }
+}
 
 /**
  * The switches, read from settings, in the shape the server reads.
@@ -61,6 +127,8 @@ function surfaces(): Record<string, boolean> {
     definition: settings.get<boolean>("definition") ?? true,
     boundary: settings.get<boolean>("boundary") ?? true,
     codeLens: settings.get<boolean>("codeLens") ?? true,
+    breakOnSave: settings.get<boolean>("breakOnSave") ?? true,
+    callersLens: settings.get<boolean>("callersLens") ?? true,
     boundarySurface: true,
   };
 }
@@ -76,6 +144,8 @@ type CounterpartSite = {
 
 type CounterpartList = {
   operation: string;
+  /** The clicked lens's title; absent from an older server. */
+  title?: string;
   sites: CounterpartSite[];
   boundary: string[];
 };
@@ -85,19 +155,20 @@ type CounterpartList = {
  *
  * A site the server could not point at on this disk is shown and not opened:
  * saying "order-service, not on this machine" is the true answer, and a guessed
- * path would be a worse one. The boundary rides along as the placeholder,
- * because `vscode-languageclient` drops a command tooltip and this is the only
- * place a lens can carry it.
+ * path would be a worse one. The placeholder is the lens's own title; the
+ * boundary stays in the status bar tooltip.
  */
 async function showCounterparts(list: CounterpartList): Promise<void> {
   const items = list.sites.map((site) => ({
     label: site.service ? `${site.role} in ${site.service}` : site.role,
-    description: site.path ? `${site.path}${site.line ? `:${site.line}` : ""}` : "not on this machine",
+    description: site.path
+      ? `${vscode.workspace.asRelativePath(site.path, false)}${site.line ? `:${site.line}` : ""}`
+      : "not on this machine",
     site,
   }));
   const picked = await vscode.window.showQuickPick(items, {
     title: list.operation,
-    placeHolder: list.boundary[0] ?? "The other side of this operation",
+    placeHolder: list.title ?? "The other side of this operation",
   });
   const site = picked?.site;
   if (!site?.path) return;
@@ -108,22 +179,106 @@ async function showCounterparts(list: CounterpartList): Promise<void> {
   });
 }
 
+/**
+ * `carrick.findSimilar` (carrick#5273): ask the server which existing
+ * functions the new function under the cursor may already be, and list them.
+ * It does nothing until run. A server that does not know the request answers
+ * "method not handled", which reads as the older-server message.
+ */
+async function findSimilar(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || !client) return;
+  let answer: SimilarAnswer;
+  try {
+    answer = await client.sendRequest<SimilarAnswer>("carrick/similar", {
+      textDocument: { uri: editor.document.uri.toString() },
+      position: { line: editor.selection.active.line, character: editor.selection.active.character },
+    });
+  } catch {
+    // The server does not know the request: an older carrick package.
+    await vscode.window.showInformationMessage(WORDS.olderServer);
+    return;
+  }
+  const message = messageFor(answer);
+  if (message !== null) {
+    await vscode.window.showInformationMessage(message);
+    return;
+  }
+  const items = similarRows(answer.similar, (absolute) => {
+    const within = vscode.workspace.asRelativePath(absolute, false);
+    return within === absolute ? null : within;
+  });
+  const picked = await vscode.window.showQuickPick(items, {
+    title: answer.function?.name,
+    placeHolder: WORDS.pickerPlaceholder,
+    matchOnDescription: true,
+    matchOnDetail: true,
+  });
+  // A candidate with no path on this disk is listed and not opened.
+  if (!picked?.row.path) return;
+  const document = await vscode.workspace.openTextDocument(picked.row.path);
+  const line = Math.max(0, picked.row.line - 1);
+  await vscode.window.showTextDocument(document, { selection: new vscode.Range(line, 0, line, 0) });
+}
+
+function boundaryWanted(): boolean {
+  return vscode.workspace.getConfiguration("carrick").get<boolean>("boundary") ?? true;
+}
+
 function renderStatus(): void {
   if (!status) return;
-  const wanted = vscode.workspace.getConfiguration("carrick").get<boolean>("boundary") ?? true;
-  if (!wanted || !lastBoundary) {
+  // The active file's break check, one line, as the server worded it (carrick#878).
+  const notice = activeNotice();
+  const saved = notice?.line;
+  // The break line follows its own switch: with the boundary off it still shows, alone.
+  const entries = boundaryWanted() ? [...known.values()] : [];
+  if (entries.length === 0 && !saved) {
     status.hide();
     return;
   }
-  const service = lastBoundary.service ?? "this workspace";
-  const commit = lastBoundary.indexCommit ? ` ${lastBoundary.indexCommit.slice(0, 7)}` : "";
-  status.text = `$(link) ${service}${commit}`;
-  // The CLI's own sentences, as they arrived. Nothing is reworded here.
-  status.tooltip = lastBoundary.lines.join("\n");
+  let base: string;
+  if (entries.length === 0) {
+    base = "$(link) Carrick";
+    status.tooltip = saved ?? "";
+  } else if (entries.length === 1) {
+    const only = entries[0]!;
+    const commit = short(only.indexCommit);
+    base = `$(link) ${nameOf(only)}${commit ? ` ${commit}` : ""}`;
+    // The CLI's own sentences, as they arrived. Nothing is reworded here.
+    status.tooltip = [...only.lines, ...(saved ? [saved] : [])].join("\n");
+  } else {
+    const commits = new Set(entries.map((entry) => entry.indexCommit));
+    const shared = commits.size === 1 ? short(entries[0]!.indexCommit) : "";
+    base = `$(link) ${entries.length} services${shared ? ` ${shared}` : ""}`;
+    const own = [...(lastChecked ? (known.get(lastChecked)?.lines ?? []) : []), ...(saved ? [saved] : [])];
+    const rows = entries.slice(0, TOOLTIP_SERVICES).map((entry) => {
+      const commit = short(entry.indexCommit);
+      return commit ? `${nameOf(entry)} ${commit}` : nameOf(entry);
+    });
+    if (entries.length > TOOLTIP_SERVICES) rows.push(`and ${entries.length - TOOLTIP_SERVICES} more`);
+    status.tooltip = [...own, ...(own.length ? [""] : []), ...rows].join("\n");
+  }
+  // Icons and numbers only (carrick#5247); a break turns the item red.
+  status.text = `${base}${suffixOf(notice)}`;
+  status.backgroundColor = (notice?.breaks ?? 0) > 0 ? new vscode.ThemeColor("statusBarItem.errorBackground") : undefined;
+  status.command = "carrick.showLastCheck";
   status.show();
 }
 
-export function activate(context: vscode.ExtensionContext): void {
+/** A click on the status item: the active file's routes, each checked or not and why. */
+async function showLastCheck(): Promise<void> {
+  const notice = activeNotice();
+  await vscode.window.showQuickPick(routeRows(notice, String(status?.tooltip ?? notice?.line ?? "")), {
+    title: notice?.file ?? "Carrick",
+  });
+}
+
+/** What the extension shows, for a test to read: null while the item is hidden. */
+export type ExtensionApi = {
+  status(): { text: string; tooltip: string; command: string; error: boolean } | null;
+};
+
+export function activate(context: vscode.ExtensionContext): ExtensionApi {
   const output = vscode.window.createOutputChannel("Carrick");
   context.subscriptions.push(output);
 
@@ -133,6 +288,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand("carrick.showCounterparts", showCounterparts),
+    vscode.commands.registerCommand("carrick.showLastCheck", showLastCheck),
+    vscode.commands.registerCommand("carrick.findSimilar", findSimilar),
+    // The file in the active editor changed: its own notice shows.
+    vscode.window.onDidChangeActiveTextEditor(() => renderStatus()),
   );
 
   const settings = vscode.workspace.getConfiguration("carrick");
@@ -159,11 +318,29 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push({ dispose: () => void client?.stop() });
 
   void client.start().then(() => {
-    const listener = client?.onNotification("carrick/boundary", (notice: BoundaryNotice) => {
-      lastBoundary = notice;
+    const listener = client?.onNotification("carrick/boundary", (entry: BoundaryEntry) => {
+      takeCheck(entry);
       renderStatus();
     });
     if (listener) context.subscriptions.push(listener);
+    const workspace = client?.onNotification("carrick/workspace", (notice: WorkspaceNotice) => {
+      takeWorkspace(notice);
+      renderStatus();
+    });
+    if (workspace) context.subscriptions.push(workspace);
+    // A notice with no line clears: one file's when it names the file (its break is fixed and nothing is left to
+    // say), every file's when it names none (the server sends that when `carrick.breakOnSave` is turned off).
+    const saved = client?.onNotification("carrick/breakOnSave", (notice: FileNotice | { file?: string; line: null }) => {
+      if (notice.line === null && typeof notice.file === "string") {
+        forget(notices, notice.file);
+        if (latest?.file === notice.file) latest = undefined;
+      } else if (notice.line === null) {
+        notices.clear();
+        latest = undefined;
+      } else takeNotice(notice as FileNotice);
+      renderStatus();
+    });
+    if (saved) context.subscriptions.push(saved);
   });
 
   // A setting changed is forwarded straight through, so a surface turned off
@@ -177,6 +354,18 @@ export function activate(context: vscode.ExtensionContext): void {
       });
     }),
   );
+
+  return {
+    status: () =>
+      status && ((known.size > 0 && boundaryWanted()) || activeNotice() !== undefined)
+        ? {
+            text: status.text,
+            tooltip: String(status.tooltip ?? ""),
+            command: typeof status.command === "string" ? status.command : String(status.command?.command ?? ""),
+            error: status.backgroundColor !== undefined,
+          }
+        : null,
+  };
 }
 
 export function deactivate(): Thenable<void> | undefined {

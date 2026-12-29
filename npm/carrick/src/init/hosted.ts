@@ -33,6 +33,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { RunningScan, StatusRepo, StatusResult } from "../contract.ts";
 import { parseStatusResult } from "../contract.ts";
+import { alive } from "../hook/lock.ts";
+import { snapshotProjects } from "../hosted-snapshot.ts";
 import { nativeEnv, resolveNativeBinary } from "../native.ts";
 import { elapsed, parseMarker } from "../scan.ts";
 import type { StepProgress, StepReport } from "./output.ts";
@@ -91,7 +93,7 @@ export type LocalIndexState =
   /** Another scan owns this index right now; a second pass would contend with it. */
   | { kind: "scanning" }
   /** The pass has to run, and this is what makes it worth the minutes. */
-  | { kind: "reread"; reason: string };
+  | { kind: "reread"; reason: string | null };
 
 /**
  * The hosted states a re-read can still change, so an index carrying one is
@@ -120,8 +122,8 @@ const ANSWERED_BY_A_REREAD = new Set([
  * file: `changed_since_index` per service and `outside_every_service` per repo
  * are the scanner's own count of source that has moved since the index was
  * built, and both are filtered to files a scan reads — which matters here,
- * because `carrick init` writes `carrick.json`, the hooks and the skills, and
- * none of those is a reason to spend minutes (carrick#1007 item 5).
+ * because `carrick init` writes the hooks and the skills, and neither is a
+ * reason to spend minutes (carrick#1007 item 5).
  *
  * `repos` is the workspace's repo list as `carrick derive` gave it, so a repo
  * this folder holds and the index does not is a re-read and not a silent gap.
@@ -129,7 +131,11 @@ const ANSWERED_BY_A_REREAD = new Set([
  * the same `--workspace` argument, and a pair that still fails to line up
  * falls to the slow side, which is the safe one.
  */
-export function localIndexState(status: StatusResult | null, repos: string[]): LocalIndexState {
+export function localIndexState(
+  status: StatusResult | null,
+  repos: string[],
+  target: { workspace: string; project: string | null } | null = null,
+): LocalIndexState {
   if (status === null) return { kind: "reread", reason: "there is no index here yet" };
   // Before the index is read at all: a detached `carrick index` writes this
   // one, and a second pass over the same tree would be two scans contending
@@ -152,6 +158,16 @@ export function localIndexState(status: StatusResult | null, repos: string[]): L
     (service) => service.hosted_state !== undefined && ANSWERED_BY_A_REREAD.has(service.hosted_state),
   );
   if (unasked) return { kind: "reread", reason: "it holds no hosted rows yet" };
+  // Two reads that only the hosted side can answer, each of which init now
+  // says nothing about beyond the result line a read already prints
+  // (carrick#5094): an index read for another project than the one this run
+  // sets up, and a local copy `status` lists as unable to move to the hosted
+  // one (`kept_back`, the field and not its sentence).
+  if (target?.project != null) {
+    const read = (snapshotProjects(target.workspace) ?? []).map((entry) => entry.slug);
+    if (read.length > 0 && !read.includes(target.project)) return { kind: "reread", reason: null };
+  }
+  if ((status.kept_back ?? []).length > 0) return { kind: "reread", reason: null };
   return { kind: "current" };
 }
 
@@ -172,14 +188,7 @@ export function localIndexState(status: StatusResult | null, repos: string[]): L
  */
 function stillScanning(scan: RunningScan): boolean {
   if (scan.status !== "running" || typeof scan.pid !== "number") return false;
-  try {
-    // Signal 0 performs no action; it only reports whether the pid can be
-    // signalled. EPERM is a live process this user does not own.
-    process.kill(scan.pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
+  return alive(scan.pid);
 }
 
 /** A path as the filesystem resolves it, for comparing two sides' spelling of one repo. */
@@ -393,7 +402,7 @@ export function nativeRunner(quiet: boolean, progress: StepProgress | null = nul
  * Put the hosted index on this machine, and say what is there afterwards.
  *
  * `workspace` is the derived workspace root — the directory `carrick init`
- * wrote the proposal into — so the index this reads is the one every later
+ * set up — so the index this reads is the one every later
  * read of that workspace finds. `repos` is that workspace's repo list, which
  * [`localIndexState`] needs to tell "indexed" from "indexes some of this".
  *
@@ -408,12 +417,13 @@ export async function downloadHostedIndex(
   run: NativeRun = nativeRunner(false),
   repos: string[] = [],
   say: StepProgress | null = null,
+  project: string | null = null,
 ): Promise<HostedDownload> {
   const before = await readStatus(workspace, run);
-  const local = localIndexState(before, repos);
+  const local = localIndexState(before, repos, { workspace, project });
   if (local.kind === "scanning") return { kind: "scanning" };
   if (local.kind === "current") return classify(before, null, false);
-  say?.(`${STEP_LABEL}: ${local.reason}, ${REREADING}`);
+  if (local.reason !== null) say?.(`${STEP_LABEL}: ${local.reason}, ${REREADING}`);
   const refreshed = await run(["refresh", "--workspace", workspace], true);
   if (refreshed.status !== 0) {
     return { kind: "failed", problem: firstLine(refreshed.stderr, "the scanner gave no reason") };
@@ -575,15 +585,11 @@ function commitCause(missing: MissingCommit[]): { failure: string; action: strin
  * who cannot tell them apart cannot tell whether their next `carrick init` is
  * a wait (carrick#1373).
  *
- * `lane` is who builds this workspace's index. Where Carrick builds it, no
- * command on a laptop clears a version mismatch, so the line says what still
- * answers instead (carrick#2219).
+ * Carrick builds every index, so no command on this machine clears a version
+ * mismatch, and that line says what still answers instead (carrick#2219,
+ * carrick#3361).
  */
-export function hostedReport(
-  outcome: HostedDownload,
-  seconds: number | null = null,
-  lane: "cloud" | "laptop" = "laptop",
-): StepReport {
+export function hostedReport(outcome: HostedDownload, seconds: number | null = null): StepReport {
   const plural = (count: number): string => `${count} service${count === 1 ? "" : "s"}`;
   // The total and the time, on the line that stays once the ticking one is
   // gone: a wait of minutes that ends on a line with no duration leaves the
@@ -600,10 +606,7 @@ export function hostedReport(
     case "version_mismatch":
       return {
         kind: "warn",
-        text:
-          lane === "cloud"
-            ? "Hosted index was built by a different Carrick release than this CLI, so it was not read into .carrick/. Your agent still reads it through Carrick's MCP server."
-            : "Hosted index is older than this CLI: run `carrick index --detach` once from main",
+        text: "Hosted index was built by a different Carrick release than this CLI, so it isn't downloaded here. Your agent still reads it through Carrick's MCP server.",
       };
     // The failure first, then what moves it, then what `.carrick/` holds in
     // the meantime: the line used to open on the holdings and end on the

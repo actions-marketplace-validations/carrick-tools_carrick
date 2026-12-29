@@ -12,6 +12,7 @@ import type {
   InferAnchorRequest,
   PrintedName,
   SymbolAnchorRequest,
+  TypeProvenanceReason,
 } from './api.js';
 import {
   printTypeForDestination,
@@ -19,11 +20,20 @@ import {
   undeclaredNamesIn,
 } from './node-builder.js';
 import { typeIsOrContainsMachinery } from './machinery.js';
+import {
+  anchorInHandler,
+  callNamedBy,
+  callResultNamesNoCall,
+  firstExactLocatorMatch,
+  isMemberName,
+  isPreferredTarget,
+} from './site-node.js';
 import { readResultLabel } from './result-label.js';
 import { installedPackageSpecifier } from './installed-package.js';
 import { realPath } from './service-config.js';
 import { statesNoShape, statusTableBody } from './status-table.js';
 import type { UnresolvedAtAnchor } from './deep-walk.js';
+import { serialisedConditionalType } from './serialised-arms.js';
 import {
   unresolvedAtAnchor,
   unresolvedSpecifiersReachableFrom,
@@ -77,6 +87,17 @@ export interface ResolvedAnchor {
    * record states for a literal anchor, whose text is what the index serves.
    */
   namesUnemittedModule?: true;
+  /**
+   * carrick#3995: why the alias is untyped, decided here: `machinery_envelope`
+   * for a demotion off framework machinery, `site_unreadable` for every other
+   * demotion, `not_located` for an abstain because the anchor named no
+   * payload, `no_success_payload` for a response table with no success row.
+   * Absent on a typed alias and on an abstain decided from the code whose
+   * reason is stated elsewhere. A located bare `any`/`unknown` with no cause
+   * here is stamped `declared` by the self-check (carrick#4046). Recorded as the record's `unread_cause`,
+   * which only the index reads: never a verdict input, never in `surface_hash`.
+   */
+  unreadCause?: TypeProvenanceReason;
 }
 
 /**
@@ -93,13 +114,23 @@ export interface ResolvedAnchor {
  * module setting maps back to the source and, in the stub, to its
  * declaration.
  */
+/**
+ * The absolute path of an anchor's `source_file`. The scanner sends a file
+ * outside the service root as an absolute path; `path.join` would nest it
+ * under the root, so a source file resolves with `path.resolve`: absolute
+ * stays absolute, relative is taken from the root.
+ */
+export function resolveSourceFile(repoRoot: string, sourceFile: string): string {
+  return path.resolve(repoRoot, sourceFile);
+}
+
 export function entryRelativeSpecifier(
   entryDir: string,
   repoRoot: string,
   sourceFile: string,
   resolveFromEntry?: (specifier: string) => string | undefined
 ): string {
-  const target = path.join(repoRoot, sourceFile);
+  const target = resolveSourceFile(repoRoot, sourceFile);
   const from = (file: string): string => {
     const rel = path.relative(entryDir, file).split(path.sep).join('/');
     return rel.startsWith('.') ? rel : `./${rel}`;
@@ -151,17 +182,18 @@ export function resolveAnchor(
   }
 ): ResolvedAnchor {
   const checker = program.getTypeChecker();
-  const demote = (reason: string): ResolvedAnchor => ({
+  const demote = (reason: string, cause: TypeProvenanceReason): ResolvedAnchor => ({
     request,
     aliasText: 'unknown',
     serialization: 'structural_fallback',
     failureReason: reason,
+    unreadCause: cause,
   });
 
   if (request.kind === 'literal') {
     const text = request.type_text.trim();
     if (!text) {
-      return demote('empty literal type text');
+      return demote('empty literal type text', 'site_unreadable');
     }
     const bareIdentifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(text);
     const siblingSpec = bareIdentifier
@@ -214,10 +246,10 @@ export function resolveAnchor(
     };
   }
 
-  const sourceAbs = path.join(args.repoRoot, request.source_file);
+  const sourceAbs = resolveSourceFile(args.repoRoot, request.source_file);
   const sourceFile = program.getSourceFile(sourceAbs);
   if (!sourceFile) {
-    return demote(`source file not in program: ${request.source_file}`);
+    return demote(`source file not in program: ${request.source_file}`, 'site_unreadable');
   }
   const spec = entryRelativeSpecifier(
     args.entryDir,
@@ -230,7 +262,8 @@ export function resolveAnchor(
     const exported = moduleExport(checker, sourceFile, request.symbol_name);
     if (!exported) {
       return demote(
-        `'${request.symbol_name}' is not an export of ${request.source_file}`
+        `'${request.symbol_name}' is not an export of ${request.source_file}`,
+        'site_unreadable'
       );
     }
     // The anchor is the ELEMENT symbol; array_depth restores the use-site's
@@ -262,7 +295,8 @@ export function resolveAnchor(
       return demote(
         `'${request.symbol_name}' is a value export with no type-space meaning, ` +
           `and no sibling type alias derives from it (e.g. \`typeof ${request.symbol_name}\`); ` +
-          'demoted so the surface line stays valid'
+          'demoted so the surface line stays valid',
+        'site_unreadable'
       );
     }
 
@@ -289,6 +323,8 @@ export function resolveAnchor(
           abstainReason:
             `'${request.symbol_name}' is a response table keyed by status code with no ` +
             'success row that states a body, so this consumer states no response contract',
+          // carrick#4046: no success body is the reason, not a declared `unknown`.
+          unreadCause: 'no_success_payload',
         };
       }
       if (table?.kind === 'body') {
@@ -336,7 +372,8 @@ export function resolveAnchor(
     const exported = moduleExport(checker, sourceFile, request.symbol_name);
     if (!exported) {
       return demote(
-        `handler '${request.symbol_name}' is not an export of ${request.source_file}`
+        `handler '${request.symbol_name}' is not an export of ${request.source_file}`,
+        'site_unreadable'
       );
     }
     const declaration = exported.valueDeclaration ?? exported.declarations?.[0];
@@ -346,17 +383,18 @@ export function resolveAnchor(
     );
     const callSignatures = handlerType.getCallSignatures();
     if (callSignatures.length === 0) {
-      return demote(`handler '${request.symbol_name}' has no call signatures`);
+      return demote(`handler '${request.symbol_name}' has no call signatures`, 'site_unreadable');
     }
     if (callSignatures.length > 1) {
       // ReturnType<> silently resolves the LAST overload only.
       return demote(
-        `handler '${request.symbol_name}' is an overload set (${callSignatures.length} signatures)`
+        `handler '${request.symbol_name}' is an overload set (${callSignatures.length} signatures)`,
+        'site_unreadable'
       );
     }
     if ((callSignatures[0].getTypeParameters() ?? []).length > 0) {
       // Type parameters erase to their constraint/unknown under ReturnType<>.
-      return demote(`handler '${request.symbol_name}' is generic`);
+      return demote(`handler '${request.symbol_name}' is generic`, 'site_unreadable');
     }
     const returned = callSignatures[0].getReturnType();
     const unresolved = unresolvedAtAnchor(
@@ -385,7 +423,8 @@ export function resolveAnchor(
     if (!param) {
       return demote(
         `no handler parameter '${request.param_name}' resolved in ` +
-          `${request.source_file} (${paramLocatorHints(request)})`
+          `${request.source_file} (${paramLocatorHints(request)})`,
+        'site_unreadable'
       );
     }
     return finishInferAnchor(
@@ -398,9 +437,36 @@ export function resolveAnchor(
       args.repoRoot
     );
   }
-  const found = locate(sourceFile, request);
-  if (!found) {
-    return demote(locatorFailureReason(request));
+  const located0 = locate(sourceFile, request);
+  if (!located0) {
+    return demote(locatorFailureReason(request), 'site_unreadable');
+  }
+  // Stale-position T2: a node the text or line locator found must be the
+  // row's own: inside the handler or a function its return reaches. One found
+  // elsewhere is replaced by the one node inside them its text names, or the
+  // anchor abstains (final: it does not fall through to a later locator).
+  let found = located0;
+  if (found.by !== 'span' && request.handler_lines) {
+    const own = anchorInHandler(
+      checker,
+      sourceFile,
+      found.node,
+      request.handler_lines,
+      request.infer_kind,
+      request.expression_text
+    );
+    if ('reason' in own) {
+      return {
+        request,
+        aliasText: 'unknown',
+        serialization: 'structural_fallback',
+        abstainReason: own.reason,
+        unreadCause: 'not_located',
+      };
+    }
+    // A node re-found by the locator's text is a text match, whichever
+    // locator found the first one.
+    if (own.node !== found.node) found = { node: own.node, by: 'text' };
   }
   // carrick#1785: the line fallback takes the first expression on the line,
   // and a declaration's NAME is an expression to `ts.isExpression`. On a line
@@ -422,13 +488,47 @@ export function resolveAnchor(
           `${describeNode(sourceFile, request.source_file, declaration)}; a ` +
           `declaration's name is not a payload, so the anchor abstains rather ` +
           `than publish the declared entity's own type`,
+        unreadCause: 'not_located',
       };
     }
+  }
+  // carrick#4709: a request body asked by line alone names no payload (the
+  // scanner gives it no anchor: `derive_capture_anchors`, `not_located`). A
+  // text that missed leaves this capture with exactly that ask, and the first
+  // expression on the hint line is whatever sits there: the registration call,
+  // a tuple the handler builds, a neighbouring route's read.
+  if (found.by === 'line' && request.infer_kind === 'request_body') {
+    return {
+      request,
+      aliasText: 'unknown',
+      serialization: 'structural_fallback',
+      abstainReason:
+        `the request body's locator found nothing at its span or text and fell back to ` +
+        `${describeNode(sourceFile, request.source_file, found.node)}, the first expression ` +
+        `on its line; a line names no request body, so the anchor abstains`,
+      unreadCause: 'not_located',
+    };
+  }
+  // carrick#4232: a call-result anchor reads a call's result. A locator that
+  // lands on no call (a JSX element on the call's line, the line's first
+  // expression) names nothing to read, the same rule the inferrer applies.
+  if (request.infer_kind === 'call_result' && !callNamedBy(found.node)) {
+    return {
+      request,
+      aliasText: 'unknown',
+      serialization: 'structural_fallback',
+      abstainReason: `${callResultNamesNoCall(
+        describeNode(sourceFile, request.source_file, found.node)
+      )} rather than publish that node's type`,
+      unreadCause: 'not_located',
+    };
   }
   let located = found.node;
   // carrick#1162: a serialised body is the JSON of its argument. The call's own
   // `string` result is never the payload's contract, and publishing it reads
   // incompatible against every object-typed counterparty.
+  // carrick#4285: a conditional body reads each arm the same way.
+  const armsType = serialisedConditionalType(checker, located);
   located = serialisedArgument(located);
   // #439 part 1: a producer anchor whose locator landed inside a fluent
   // builder chain's config-descriptor argument (an all-literal metadata
@@ -439,7 +539,7 @@ export function resolveAnchor(
   let reaimNote: string | undefined;
   const builderReaim = reaimBuilderChainPayload(checker, located);
   if (builderReaim.kind === 'demote') {
-    return demote(builderReaim.reason);
+    return demote(builderReaim.reason, 'site_unreadable');
   }
   if (builderReaim.kind === 'reaim') {
     located = builderReaim.node;
@@ -452,7 +552,8 @@ export function resolveAnchor(
     located,
     args.placeholder,
     reaimNote,
-    args.repoRoot
+    args.repoRoot,
+    armsType
   );
 }
 
@@ -469,16 +570,18 @@ function finishInferAnchor(
   located: ts.Node,
   placeholder: ts.TypeAliasDeclaration | undefined,
   reaimNote: string | undefined,
-  repoRoot: string
+  repoRoot: string,
+  typeOverride?: ts.Type
 ): ResolvedAnchor {
   const checker = program.getTypeChecker();
-  const demote = (reason: string): ResolvedAnchor => ({
+  const demote = (reason: string, cause: TypeProvenanceReason): ResolvedAnchor => ({
     request,
     aliasText: 'unknown',
     serialization: 'structural_fallback',
     failureReason: reason,
+    unreadCause: cause,
   });
-  const rawType = checker.getTypeAtLocation(located);
+  const rawType = typeOverride ?? checker.getTypeAtLocation(located);
   let type = rawType;
   if ((request.unwrap ?? 'awaited') === 'awaited') {
     type = checker.getAwaitedType(type) ?? type;
@@ -556,6 +659,7 @@ function finishInferAnchor(
         `bare top type ('${checker.typeToString(type)}'); the anchor names no ` +
         `payload span, expression or parameter, so it abstains rather than ` +
         `publish a top type as a contract`,
+      unreadCause: 'not_located',
     };
   }
   // carrick#371 fail-closed guard: a producer anchor whose resolved type IS or
@@ -569,18 +673,19 @@ function finishInferAnchor(
   // type. No source locator points at a distinct clean payload here (the payload
   // lives inside the wrapper's response builder), so degrade to `unknown` —
   // abstain, never a concrete verdict off the machinery.
-  if (typeIsOrContainsMachinery(program, type, located, repoRoot)) {
+  if (typeIsOrContainsMachinery(program, type, repoRoot)) {
     return demote(
       'resolved type is or contains framework machinery (Response/Request-shaped); ' +
-        'degraded to unknown rather than emit a wrapper envelope as a response contract'
+        'degraded to unknown rather than emit a wrapper envelope as a response contract',
+      'machinery_envelope'
     );
   }
   if (!placeholder) {
-    return demote('internal: no placeholder destination for infer anchor');
+    return demote('internal: no placeholder destination for infer anchor', 'site_unreadable');
   }
   const printed = printTypeForDestination(program, type, placeholder);
   if (!printed.text) {
-    return demote(printed.failure ?? 'node builder print failed');
+    return demote(printed.failure ?? 'node builder print failed', 'site_unreadable');
   }
   const atAnchor = unresolvedAtAnchor(program, sourceFile, type, located);
   // carrick#1377: a member the print named undeclared and this rewrote to
@@ -612,9 +717,12 @@ function mergeUnresolved(
 ): UnresolvedAtAnchor | undefined {
   if (!substitutedPaths || substitutedPaths.length === 0) return atAnchor;
   const paths = new Set([...(atAnchor?.paths ?? []), ...substitutedPaths]);
+  const cut = (atAnchor?.cut ?? []).filter((path) => !paths.has(path));
   return {
     paths: [...paths],
-    specifiers: atAnchor?.specifiers ?? specifiers(),
+    // An anchor whose only finding was a cut trace walked no specifiers.
+    specifiers: atAnchor && atAnchor.paths.length > 0 ? atAnchor.specifiers : specifiers(),
+    ...(cut.length > 0 ? { cut } : {}),
   };
 }
 
@@ -629,7 +737,7 @@ function unresolvedSpecifiersForLiteral(
   repoRoot: string
 ): string[] {
   if (!sourceFileRel) return [];
-  const sourceFile = program.getSourceFile(path.join(repoRoot, sourceFileRel));
+  const sourceFile = program.getSourceFile(resolveSourceFile(repoRoot, sourceFileRel));
   return sourceFile ? unresolvedSpecifiersReachableFrom(program, sourceFile) : [];
 }
 
@@ -704,7 +812,7 @@ function qualifyNamesFromSource(
   }
 ): string | undefined {
   if (!sourceFileRel) return undefined;
-  const source = program.getSourceFile(path.join(args.repoRoot, sourceFileRel));
+  const source = program.getSourceFile(resolveSourceFile(args.repoRoot, sourceFileRel));
   const parsed = parseLiteralAnchor(text);
   if (!source || !parsed) return undefined;
   const checker = program.getTypeChecker();
@@ -749,7 +857,7 @@ function qualifyNamesFromSource(
       if (chosen) found = { spec, exportPath: [chosen.getName()] };
     }
     if (!found && atSource) found = packageImportOf(program, atSource, args.resolveFromEntry);
-    if (!found && !atSource) found = printedImportOf(program, name, printed, specOf);
+    if (!found && !atSource) found = printedImportOf(program, name, printed, specOf, args.resolveFromEntry);
     imports.set(name, found);
     return found;
   };
@@ -864,9 +972,7 @@ function packageImportOf(
   const moduleSymbol = checker.getSymbolAtLocation(statement.moduleSpecifier);
   const moduleFile = moduleSymbol?.declarations?.find(ts.isSourceFile);
   if (!moduleSymbol || !moduleFile) return undefined;
-  const installed = installedPackageSpecifier(moduleFile.fileName, exportName);
-  const fromEntry = installed && resolveFromEntry(installed.specifier);
-  if (!fromEntry || realPath(fromEntry) !== realPath(moduleFile.fileName)) return undefined;
+  if (!reachesFromEntry(moduleFile.fileName, exportName, resolveFromEntry)) return undefined;
 
   const spec = moduleFile.fileName;
   const exported = new Set(checker.getExportsOfModule(moduleSymbol).map((symbol) => symbol.getName()));
@@ -875,27 +981,52 @@ function packageImportOf(
 }
 
 /**
+ * True when `file` lies in an installed package whose bare specifier resolves
+ * from the entry to the same real file: the one gate for importing a name
+ * from a package instead of by path (carrick#1855).
+ */
+function reachesFromEntry(
+  file: string,
+  exportName: string | undefined,
+  resolveFromEntry: (specifier: string) => string | undefined
+): boolean {
+  const installed = installedPackageSpecifier(file, exportName);
+  const fromEntry = installed && resolveFromEntry(installed.specifier);
+  return !!fromEntry && realPath(fromEntry) === realPath(file);
+}
+
+/**
  * carrick#1836: the import for `name` from the one declaration the inference
  * recorded printing it for, or undefined.
  *
  * Undefined when the name was recorded for no declaration or for several,
  * when the recorded module is not in this program or not inside the repo
- * (`specOf`), and when its export path does not lead to a type there: a record
+ * (`specOf`) unless a package gives it a bare specifier the entry resolves
+ * to the same file, and when its export path does not lead to a type there: a record
  * that does not check out names nothing, and the text stays as written.
  */
 function printedImportOf(
   program: ts.Program,
   name: string,
   printed: readonly PrintedName[] | undefined,
-  specOf: (file: ts.SourceFile) => string | undefined
+  specOf: (file: ts.SourceFile) => string | undefined,
+  resolveFromEntry: ((specifier: string) => string | undefined) | undefined
 ): ImportedName | undefined {
   const recorded = (printed ?? []).filter((entry) => entry.name === name);
   const identities = new Set(recorded.map((entry) => `${entry.file}\0${entry.export_path.join('.')}`));
   if (identities.size !== 1) return undefined;
   const entry = recorded[0];
   const declaring = program.getSourceFile(entry.file);
-  const spec = declaring && specOf(declaring);
-  if (!declaring || !spec) return undefined;
+  if (!declaring) return undefined;
+  // A file the repo does not own (a package, installed in or outside the
+  // checkout) is imported from its package specifier when that resolves from
+  // the entry to this same file; the stub rewrite turns the path into it.
+  const spec =
+    specOf(declaring) ??
+    (resolveFromEntry && reachesFromEntry(declaring.fileName, entry.export_path[0], resolveFromEntry)
+      ? declaring.fileName
+      : undefined);
+  if (!spec) return undefined;
   const checker = program.getTypeChecker();
   let current = checker.getSymbolAtLocation(declaring);
   for (const part of entry.export_path) {
@@ -1546,14 +1677,7 @@ function declarationNamedBy(node: ts.Node): ts.Declaration | undefined {
   return named && parent.name === node ? parent : undefined;
 }
 
-function isPreferredTarget(node: ts.Node): boolean {
-  return (
-    ts.isExpression(node) ||
-    ts.isVariableDeclaration(node) ||
-    ts.isParameter(node) ||
-    ts.isPropertyAssignment(node)
-  );
-}
+export { isPreferredTarget };
 
 /**
  * The deepest node a span names: a value-space target covering it, or a TYPE
@@ -1587,42 +1711,23 @@ function tightestCoveringNode(
 }
 
 /**
- * Locator text with insignificant whitespace removed: runs collapse to one
- * space, and a member chain broken before its dot (`client\n  .list(…)`) reads
- * as `client.list(…)` (carrick#1162), the same rule the v1 inferrer applies.
+ * The node a locator's text names: the first exact match on or after the line
+ * among the nodes a value type can be read at (`firstExactLocatorMatch`,
+ * carrick#3500). A member or key name is not one: in `body:
+ * JSON.stringify(body)` the text `body` names the argument, and the key
+ * before it reads as the property's `string`, not the object serialised.
  */
-function normalizeLocatorText(text: string): string {
-  return text
-    .replace(/\s+/g, ' ')
-    .replace(/\s*(\?\.|\.)\s*/g, '$1')
-    .trim();
-}
-
-function nodeByExpressionText(
+export function nodeByExpressionText(
   sourceFile: ts.SourceFile,
   text: string,
   fromLine?: number
 ): ts.Node | undefined {
-  const wanted = normalizeLocatorText(text);
-  let best: ts.Node | undefined;
-  const visit = (node: ts.Node) => {
-    if (best) return;
-    if (isPreferredTarget(node)) {
-      const nodeText = normalizeLocatorText(node.getText(sourceFile));
-      if (nodeText === wanted) {
-        // On or after the line, or COVERING it: a chain broken before its dot
-        // starts a line above the line the analyzer reports for the call.
-        const endLine = sourceFile.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
-        if (fromLine === undefined || endLine >= fromLine) {
-          best = node;
-          return;
-        }
-      }
-    }
-    node.forEachChild(visit);
-  };
-  visit(sourceFile);
-  return best;
+  return firstExactLocatorMatch(
+    sourceFile,
+    text,
+    fromLine,
+    (node) => isPreferredTarget(node) && !isMemberName(node)
+  );
 }
 
 function firstExpressionOnLine(

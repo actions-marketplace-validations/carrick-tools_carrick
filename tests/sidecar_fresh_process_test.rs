@@ -93,6 +93,22 @@ readline.createInterface({{ input: process.stdin, terminal: false }}).on('line',
     fs.writeSync(1, JSON.stringify(answer).slice(0, 40));
     process.exit(134);
   }}
+  if (what === 'staged') {{
+    const report = (phase, message) =>
+      fs.writeSync(1, JSON.stringify({{ request_id, status: 'progress', phase, message }}) + '\n');
+    const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    report('program', 'building the program the anchors are read in');
+    pause(120);
+    report('anchors', '0 of 9');
+    report('anchors', '9 of 9');
+    pause(80);
+    report('emit', 'emitting declarations');
+    pause(60);
+    report('emit', 'emitting the backfilled surface');
+    pause(40);
+    report('self-check', 'checking the stub');
+    pause(30);
+  }}
   if (what === 'killed-resolving') {{
     const report = (phase, message) =>
       fs.writeSync(1, JSON.stringify({{ request_id, status: 'progress', phase, message }}) + '\n');
@@ -162,6 +178,12 @@ fn infer(
                 infer_kind: InferKind::Expression,
                 alias: Some(alias.to_string()),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             }],
             None,
         )
@@ -185,8 +207,10 @@ fn capture(sidecar: TypeSidecar, alias: &'static str) -> (TypeSidecar, SidecarEr
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             }],
             "/out",
+            None,
             None,
         )
     });
@@ -294,6 +318,38 @@ fn a_restart_gives_a_fresh_process_scoped_as_the_old_one_was() {
     assert_eq!(scope["scan_root"], dir.path().to_string_lossy().as_ref());
 }
 
+/// carrick#3084: a service's sidecar starts with the heap cap its recipe was
+/// given, not the run's, and keeps it across a restart and in a process
+/// started like it (a pool's).
+#[test]
+fn a_restart_keeps_the_heap_cap_its_recipe_gave() {
+    if !node_available() {
+        eprintln!("Skipping: node is not on PATH");
+        return;
+    }
+    let (dir, _script, base) = ready_stand_in(
+        "fs.appendFileSync(path.join(here, 'argv'), process.execArgv.join(' ') + '\\n');",
+    );
+    let capped = base
+        .recipe()
+        .with_heap_cap_mb(Some(2048))
+        .spawn_scoped(dir.path(), None)
+        .expect("a capped process starts");
+    let (capped, restarted, _) = restart(capped);
+    restarted.expect("the restart");
+    let like = capped
+        .spawn_scoped_like(dir.path(), None)
+        .expect("a process like it starts");
+    drop((base, capped, like));
+    let argv = notes(dir.path(), "argv");
+    assert_eq!(argv.len(), 4, "{argv:?}");
+    assert_eq!(
+        argv[1..],
+        ["--max-old-space-size=2048"; 3],
+        "the run's cap, not the recipe's: {argv:?}"
+    );
+}
+
 /// A process that died with a request in hand leaves two things to say about
 /// it (carrick#1916): the last stage the request reported, and how the
 /// process ended. With them a capture's failure says whether the heap ran
@@ -389,7 +445,18 @@ fn a_restart_that_cannot_start_a_process_says_so() {
     );
 
     let (_sidecar, result, took) = off_thread(sidecar, |sidecar| {
-        sidecar.resolve_definitions("/stub", &["A".to_string()])
+        sidecar.resolve_definitions(
+            "/stub",
+            &[carrick::services::type_sidecar::DefinitionAlias {
+                graphql_root: None,
+                alias: "A".to_string(),
+                protocol: carrick::services::type_sidecar::ProbeProtocol::Http,
+                type_kind: carrick::cloud_storage::ManifestTypeKind::Request,
+                side: carrick::cloud_storage::ManifestRole::Producer,
+                procedure: false,
+            }],
+            None,
+        )
     });
     assert!(
         matches!(result, Err(SidecarError::NotReady(_))),
@@ -399,4 +466,32 @@ fn a_restart_that_cannot_start_a_process_says_so() {
         took < Duration::from_millis(500),
         "the refusal waited on a process that is gone: {took:?}"
     );
+}
+
+/// A capture's frames are timed as they arrive (TC-0): each stage's wall
+/// time is the gap to the next stage's first frame, the backfill is told
+/// apart from the declaration emit by its message, and the last stage ends
+/// at the answer.
+#[test]
+fn a_capture_times_each_stage_from_the_frames_it_reports() {
+    if !node_available() {
+        eprintln!("Skipping: node is not on PATH");
+        return;
+    }
+    let (_dir, _script, sidecar) = ready_stand_in("");
+    let (sidecar, error) = capture(sidecar, "staged");
+    assert!(matches!(error, SidecarError::CaptureFailed(_)), "{error:?}");
+    let stages = sidecar.capture_stage_ms();
+    let at_least = |got: Option<u64>, floor: u64, what: &str| {
+        let got = got.unwrap_or_else(|| panic!("{what} has no time: {stages:?}"));
+        assert!(
+            (floor..floor + 2_000).contains(&got),
+            "{what} {got} ms, wanted at least {floor}: {stages:?}"
+        );
+    };
+    at_least(stages.program, 100, "program");
+    at_least(stages.anchors, 60, "anchors");
+    at_least(stages.emit, 40, "emit");
+    at_least(stages.backfill, 20, "backfill");
+    at_least(stages.self_check, 10, "self-check");
 }

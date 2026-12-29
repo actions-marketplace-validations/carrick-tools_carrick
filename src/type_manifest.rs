@@ -1,6 +1,5 @@
 use crate::cloud_storage::{ManifestRole, ManifestTypeKind};
 use crate::operation::OperationKey;
-use swc_common::errors::Handler;
 use swc_common::{SourceMap, sync::Lrc};
 use swc_ecma_ast::{Decl, ModuleDecl, ModuleItem, Stmt};
 
@@ -31,7 +30,35 @@ pub fn is_producer_method(method: &str) -> bool {
             .eq_ignore_ascii_case(carrick_match::ANY_METHOD)
 }
 
-pub fn build_display_name(key: &OperationKey, type_kind: &str) -> String {
+/// Whether a producer registered under `method` (already normalised by
+/// [`normalize_manifest_method`]) is asked for the request body it reads.
+pub fn producer_reads_request_body(method: &str) -> bool {
+    matches!(
+        method,
+        "POST" | "PUT" | "PATCH" | "DELETE" | "ALL" | "UNKNOWN"
+    )
+}
+
+/// The name a compiler diagnostic quotes for one manifest type. Display only:
+/// the manifest's `type_alias` is the key, and this string is swapped in for
+/// it in user-facing text (carrick#4774).
+///
+/// A socket or pub/sub pair is a sent payload and an expected payload, not a
+/// request and a response, so the two sides carry two different names: the
+/// emitter or publisher (the consumer entry) is `sent payload`, the listener
+/// or subscriber (the producer entry) is `expected payload`. Every other
+/// protocol keeps `Request` / `Response`.
+pub fn build_display_name(key: &OperationKey, role: ManifestRole, type_kind: &str) -> String {
+    if matches!(
+        key,
+        OperationKey::Socket { .. } | OperationKey::Pubsub { .. }
+    ) {
+        let side = match role {
+            ManifestRole::Consumer => "sent payload",
+            ManifestRole::Producer => "expected payload",
+        };
+        return format!("{} → {}", key, side);
+    }
     let kind = if type_kind.is_empty() {
         type_kind.to_string()
     } else {
@@ -65,8 +92,11 @@ pub fn build_manifest_type_alias(
     let hash_input = format!("{}|{}|{}", key.canonical(), role_label, type_label);
     let hash = fnv1a_hash(&hash_input);
 
-    format!("Endpoint_{:016x}_{}", hash, type_label)
+    format!("{ENDPOINT_ALIAS_PREFIX}{:016x}_{}", hash, type_label)
 }
+
+/// What every synthetic manifest alias name starts with.
+pub const ENDPOINT_ALIAS_PREFIX: &str = "Endpoint_";
 
 /// Hash a consumer call site into the 16-hex id embedded in
 /// site-suffixed aliases. The id is a join key across the manifest,
@@ -169,39 +199,6 @@ pub(crate) fn fnv1a_hash(input: &str) -> u64 {
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash
-}
-
-/// The 1-based line at which `file` DECLARES `symbol`, or `None` when it
-/// declares no such type (carrick#649).
-///
-/// Type-space declarations only — an interface, a type alias, a class, or an
-/// enum, exported or not — because that is what a manifest anchor names. A
-/// re-export (`export { Foo } from "./foo"`) is deliberately not a declaration
-/// here: the file states where the symbol comes from, not what it is, and
-/// following the chain would need the module resolution the sidecar does. The
-/// answer is then `None`, which is the honest one.
-pub fn type_declaration_line(
-    file: &std::path::Path,
-    symbol: &str,
-    cm: &Lrc<SourceMap>,
-    handler: &Handler,
-) -> Option<u32> {
-    let module = crate::parser::parse_file(file, cm, handler)?;
-    module.body.iter().find_map(|item| {
-        let decl = match item {
-            ModuleItem::Stmt(Stmt::Decl(decl)) => decl,
-            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
-            _ => return None,
-        };
-        let span = match decl {
-            Decl::TsInterface(d) if d.id.sym == *symbol => d.span,
-            Decl::TsTypeAlias(d) if d.id.sym == *symbol => d.span,
-            Decl::Class(d) if d.ident.sym == *symbol => d.class.span,
-            Decl::TsEnum(d) if d.id.sym == *symbol => d.span,
-            _ => return None,
-        };
-        u32::try_from(cm.lookup_char_pos(span.lo).line).ok()
-    })
 }
 
 // ============================================================================
@@ -335,6 +332,109 @@ pub fn dts_servable_types(content: &str) -> usize {
         .count()
 }
 
+/// Remove from a `.d.ts` every top-level `type` or `interface` declaration
+/// of a synthetic `Endpoint_` name that `held` does not hold, with the rest
+/// of its line. `held` reads the declared name as written (derived aliases
+/// included), so the caller decides how a derived name maps to its base. Every
+/// other declaration, and every byte of a kept one, stays as it was. Returns
+/// the text and how many declarations went. Text that does not parse is an
+/// `Err` naming where and why, never a silent no-op: the caller keeps the text
+/// and says so ([`DeclarationsUnparsed`]).
+pub fn drop_alias_declarations(
+    dts: &str,
+    held: &dyn Fn(&str) -> bool,
+) -> Result<(String, usize), DeclarationsUnparsed> {
+    let cm: Lrc<SourceMap> = Default::default();
+    let module = crate::parser::try_parse_source(
+        std::path::Path::new("surface.d.ts"),
+        swc_common::FileName::Custom("surface.d.ts".to_string()),
+        dts.to_string(),
+        &cm,
+        None,
+    )
+    .map_err(|error| {
+        let span = swc_common::Spanned::span(&error);
+        let at = cm.lookup_char_pos(span.lo);
+        DeclarationsUnparsed {
+            line: at.line,
+            column: at.col_display + 1,
+            offset: cm.lookup_byte_offset(span.lo).pos.0 as usize,
+            message: error.kind().msg().to_string(),
+        }
+    })?;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for item in &module.body {
+        let (decl, span) = match item {
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => (&export.decl, export.span),
+            ModuleItem::Stmt(Stmt::Decl(decl)) => (
+                decl,
+                match decl {
+                    Decl::TsInterface(d) => d.span,
+                    Decl::TsTypeAlias(d) => d.span,
+                    _ => continue,
+                },
+            ),
+            _ => continue,
+        };
+        let name = match decl {
+            Decl::TsInterface(d) => &d.id.sym,
+            Decl::TsTypeAlias(d) => &d.id.sym,
+            _ => continue,
+        };
+        if !name.starts_with(ENDPOINT_ALIAS_PREFIX) || held(name) {
+            continue;
+        }
+        let lo = cm.lookup_byte_offset(span.lo).pos.0 as usize;
+        let hi = cm.lookup_byte_offset(span.hi).pos.0 as usize;
+        if lo >= hi || hi > dts.len() {
+            continue;
+        }
+        // The whole line goes when nothing else is on it.
+        let line_start = dts[..lo].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = dts[hi..].find('\n').map_or(dts.len(), |at| hi + at + 1);
+        let before = &dts[line_start..lo];
+        let after = dts[hi..line_end].trim();
+        if before.trim().is_empty() && (after.is_empty() || after.starts_with("//")) {
+            ranges.push((line_start, line_end));
+        } else {
+            ranges.push((lo, hi));
+        }
+    }
+    ranges.sort_unstable();
+    let mut out = String::with_capacity(dts.len());
+    let mut at = 0;
+    for (lo, hi) in &ranges {
+        if *lo < at {
+            continue;
+        }
+        out.push_str(&dts[at..*lo]);
+        at = *hi;
+    }
+    out.push_str(&dts[at..]);
+    Ok((out, ranges.len()))
+}
+
+/// Why a declaration text could not be swept: where the parser stopped and
+/// what it said. The text's own bytes are never quoted, so the line carries
+/// no source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarationsUnparsed {
+    pub line: usize,
+    pub column: usize,
+    pub offset: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for DeclarationsUnparsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} at line {}, column {} (byte {})",
+            self.message, self.line, self.column, self.offset
+        )
+    }
+}
+
 /// Append `export type <alias> = <type_string>;` to a bundled `.d.ts`.
 ///
 /// A bare `unknown` type string is not a shape — it is the writer saying it has
@@ -417,64 +517,6 @@ pub fn append_missing_aliases(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swc_common::errors::ColorConfig;
-
-    /// Write a source file and ask where it declares `symbol`.
-    fn declaration_line(source: &str, symbol: &str) -> Option<u32> {
-        let tmp_dir = tempfile::tempdir().expect("tempdir");
-        let file = tmp_dir.path().join("input.ts");
-        std::fs::write(&file, source).expect("write file");
-
-        let cm: Lrc<SourceMap> = Default::default();
-        let handler = Handler::with_tty_emitter(ColorConfig::Never, false, false, Some(cm.clone()));
-        type_declaration_line(&file, symbol, &cm, &handler)
-    }
-
-    #[test]
-    fn every_type_space_declaration_shape_reports_its_line() {
-        let source = "export interface LedgerEntry {\n  id: string;\n}\n\
-                      type LedgerId = string;\n\
-                      export class LedgerClient {}\n\
-                      export enum LedgerState { Open }\n";
-        assert_eq!(declaration_line(source, "LedgerEntry"), Some(1));
-        assert_eq!(
-            declaration_line(source, "LedgerId"),
-            Some(4),
-            "a declaration the file does not export is still where the type lives"
-        );
-        assert_eq!(declaration_line(source, "LedgerClient"), Some(5));
-        assert_eq!(declaration_line(source, "LedgerState"), Some(6));
-    }
-
-    #[test]
-    fn a_re_export_is_not_a_declaration() {
-        assert_eq!(
-            declaration_line(r#"export { LedgerEntry } from "./ledger";"#, "LedgerEntry"),
-            None,
-            "the file says where the symbol comes from, not what it is"
-        );
-        assert_eq!(
-            declaration_line(r#"export * from "./ledger";"#, "LedgerEntry"),
-            None
-        );
-    }
-
-    #[test]
-    fn a_value_binding_is_not_a_type_declaration() {
-        assert_eq!(
-            declaration_line(r#"export const LedgerEntry = { id: "" };"#, "LedgerEntry"),
-            None,
-            "a manifest anchor names a type, and a const is not one"
-        );
-    }
-
-    #[test]
-    fn a_symbol_the_file_does_not_declare_reports_nothing() {
-        assert_eq!(
-            declaration_line("export interface Other { id: string }", "LedgerEntry"),
-            None
-        );
-    }
 
     #[test]
     fn test_build_manifest_type_alias_with_site_id() {
@@ -533,17 +575,73 @@ mod tests {
     #[test]
     fn test_build_display_name() {
         assert_eq!(
-            build_display_name(&OperationKey::http("GET", "/users/:param"), "response"),
+            build_display_name(
+                &OperationKey::http("GET", "/users/:param"),
+                ManifestRole::Producer,
+                "response"
+            ),
             "GET /users/:param → Response"
         );
         assert_eq!(
-            build_display_name(&OperationKey::http("POST", "/api/orders"), "request"),
+            build_display_name(
+                &OperationKey::http("POST", "/api/orders"),
+                ManifestRole::Consumer,
+                "request"
+            ),
             "POST /api/orders → Request"
         );
         assert_eq!(
-            build_display_name(&OperationKey::http("DELETE", "/items/:id"), "Response"),
+            build_display_name(
+                &OperationKey::http("DELETE", "/items/:id"),
+                ManifestRole::Producer,
+                "Response"
+            ),
             "DELETE /items/:id → Response"
         );
+    }
+
+    /// carrick#4774: a message pair's two sides read differently in a
+    /// diagnostic that quotes both; an HTTP pair keeps Request / Response.
+    #[test]
+    fn a_socket_pair_names_the_sent_and_the_expected_payload() {
+        let key = OperationKey::Socket {
+            event: "orders:subscribe".to_string(),
+            direction: crate::operation::SocketDirection::ClientToServer,
+        };
+        assert_eq!(
+            build_display_name(&key, ManifestRole::Consumer, "response"),
+            "orders:subscribe (client→server) → sent payload"
+        );
+        assert_eq!(
+            build_display_name(&key, ManifestRole::Producer, "response"),
+            "orders:subscribe (client→server) → expected payload"
+        );
+    }
+
+    #[test]
+    fn a_pubsub_pair_names_the_sent_and_the_expected_payload() {
+        let key = OperationKey::Pubsub {
+            topic: "orders.shipped".to_string(),
+        };
+        assert_eq!(
+            build_display_name(&key, ManifestRole::Consumer, "response"),
+            "orders.shipped (pub/sub) → sent payload"
+        );
+        assert_eq!(
+            build_display_name(&key, ManifestRole::Producer, "response"),
+            "orders.shipped (pub/sub) → expected payload"
+        );
+    }
+
+    #[test]
+    fn an_http_pair_keeps_request_and_response_names_on_both_roles() {
+        let key = OperationKey::http("GET", "/api/orders");
+        for role in [ManifestRole::Producer, ManifestRole::Consumer] {
+            assert_eq!(
+                build_display_name(&key, role, "response"),
+                "GET /api/orders → Response"
+            );
+        }
     }
 
     // ---- carrick#780: the placeholder says which it is ---------------------
@@ -733,6 +831,48 @@ mod tests {
         assert!(!dts_alias_is_trivially_unknown(&out, "Payment"));
     }
 
+    #[test]
+    fn drop_alias_declarations_keeps_held_bytes_and_drops_the_rest() {
+        let held_text =
+            "export type Endpoint_a_Response = {\n  id: string;\n  tags: string[];\n};\n";
+        let dts = format!(
+            "{held_text}\
+             export interface Endpoint_b_Response {{\n  n: number;\n}}\n\
+             type Endpoint_c_Request = {{\n  q: string;\n}};\n\
+             export type Endpoint_a_Response_Unwidened = {{ id: string }};\n\
+             export type Support = string; // kept\n"
+        );
+        let held =
+            |name: &str| name == "Endpoint_a_Response" || name == "Endpoint_a_Response_Unwidened";
+        let (out, dropped) = drop_alias_declarations(&dts, &held).expect("parses");
+        assert_eq!(dropped, 2);
+        assert_eq!(
+            out,
+            format!(
+                "{held_text}export type Endpoint_a_Response_Unwidened = {{ id: string }};\n\
+                 export type Support = string; // kept\n"
+            )
+        );
+    }
+
+    #[test]
+    fn drop_alias_declarations_leaves_unparseable_text_alone() {
+        let dts = "export type Endpoint_a_Response = {{{\n";
+        assert!(drop_alias_declarations(dts, &|_| false).is_err());
+    }
+
+    /// An unquoted hyphenated key is not TypeScript: the failure names the
+    /// line and column and quotes none of the text.
+    #[test]
+    fn drop_alias_declarations_names_where_a_hyphenated_key_stops_the_parse() {
+        let dts =
+            "export type Support = string;\nexport type Endpoint_a_Response = { a-b: number };\n";
+        let failure = drop_alias_declarations(dts, &|_| false).expect_err("does not parse");
+        assert_eq!(failure.line, 2);
+        assert!(failure.offset > dts.find('\n').unwrap());
+        assert!(!failure.to_string().contains("a-b"), "{failure}");
+    }
+
     fn entry(type_alias: &str) -> crate::cloud_storage::TypeManifestEntry {
         use crate::cloud_storage::{
             ManifestRole, ManifestTypeKind, ManifestTypeState, TypeEvidence, TypeManifestEntry,
@@ -747,6 +887,7 @@ mod tests {
             infer_kind: crate::services::type_sidecar::InferKind::CallResult,
             is_explicit: false,
             type_state: ManifestTypeState::Unknown,
+            value_spans: Vec::new(),
         };
         TypeManifestEntry {
             key: OperationKey::http("GET", "/orders/:id"),
@@ -767,7 +908,9 @@ mod tests {
             unwidened_out_of_budget: false,
             response_modes: None,
             stated_values: Default::default(),
-            v1_state_before_demotion: None,
+            graphql_root: None,
+            v1_before_demotion: None,
+            anchor_origin: None,
         }
     }
 }

@@ -14,14 +14,14 @@
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import * as assert from 'node:assert';
-import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import * as readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import type { InferRequestItem } from '../src/types.js';
-import { INFER_CACHE_ENV } from '../src/infer-cache.js';
-import { SIDECAR_PATH } from './helpers.js';
+import { INFER_CACHE_ENV, identityOf, sidecarIdentity } from '../src/infer-cache.js';
+import { nativeCompiler } from '../src/native-compiler.js';
+import { ENGINE_WAIT_MS, SidecarClient } from './helpers.js';
 
 interface Frame {
   request_id: string;
@@ -53,30 +53,15 @@ interface Run {
 
 /** Send `requests` to a fresh sidecar with `env`, one at a time. */
 async function run(requests: Array<Record<string, unknown>>, env: NodeJS.ProcessEnv): Promise<Run> {
-  const child = spawn('node', [SIDECAR_PATH], { stdio: ['pipe', 'pipe', 'pipe'], env });
-  let stderr = '';
-  child.stderr.on('data', (chunk: Buffer) => {
-    stderr += chunk.toString();
-  });
-  const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const client = new SidecarClient();
+  await client.start(env);
   const frames: Frame[] = [];
   try {
-    for (const request of requests) {
-      child.stdin.write(JSON.stringify(request) + '\n');
-      for (;;) {
-        const next = await lines.next();
-        assert.ok(!next.done, `the sidecar closed before answering ${String(request.request_id)}`);
-        if (!next.value.trim()) continue;
-        const frame = JSON.parse(next.value) as Frame;
-        if (frame.request_id !== request.request_id || frame.status === 'progress') continue;
-        frames.push(frame);
-        break;
-      }
-    }
+    for (const request of requests) frames.push(await client.send<Frame>(request, ENGINE_WAIT_MS));
   } finally {
-    child.kill();
+    await client.stop();
   }
-  return { frames, served: stderr.includes('from the kept answer') };
+  return { frames, served: client.stderr().includes('from the kept answer') };
 }
 
 describe('a kept infer answer (carrick#2843)', () => {
@@ -178,5 +163,27 @@ describe('a kept infer answer (carrick#2843)', () => {
     await scan({}, off);
     await scan({}, off);
     assert.strictEqual(fs.existsSync(cache), false);
+  });
+});
+
+describe("the kept answers' engine identity names the native compiler (L9-10)", () => {
+  const seven = (version: string) => ({ name: 'typescript', version });
+
+  it('changes with the native compiler alone, for a bundled engine', () => {
+    // A bundle: one file holding the layer, no `infer-cache.js` and no TypeScript 6 beside it.
+    const bundled = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-infer-identity-'));
+    try {
+      fs.writeFileSync(path.join(bundled, 'index.js'), 'export {};\n');
+      assert.strictEqual(identityOf(bundled, seven('7.1.2')), identityOf(bundled, seven('7.1.2')));
+      assert.notStrictEqual(identityOf(bundled, seven('7.1.2')), identityOf(bundled, seven('7.1.3')));
+      assert.notStrictEqual(identityOf(bundled, seven('7.1.0')), identityOf(bundled, { name: 'tsrs', version: '7.1.0' }));
+    } finally {
+      fs.rmSync(bundled, { recursive: true, force: true });
+    }
+  });
+
+  it('is the identity of the compiler this engine runs', () => {
+    const here = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
+    assert.strictEqual(sidecarIdentity(), identityOf(here, nativeCompiler()));
   });
 });

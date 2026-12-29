@@ -27,10 +27,23 @@ pub(crate) use aws_storage::{
     INLINE_PAYLOAD_LIMIT_BYTES, handler_may_still_run, indexed_service_slug,
 };
 mod local_dir_storage;
-mod tee_storage;
 pub(crate) use local_dir_storage::blob_stem;
 pub use local_dir_storage::{CACHE_DIR_ENV, ISOLATE_ENV, LocalDirStorage, PEERS_ENV};
-pub use tee_storage::{LAPTOP_SCAN_ENV, TeeStorage, laptop_scan_requested};
+mod pair_outcomes;
+pub use pair_outcomes::{
+    PAIR_OUTCOMES_CAP_BYTES, PAIR_OUTCOMES_VERSION, StoredPairOutcome, StoredPairOutcomes,
+    attach_pair_outcomes,
+};
+mod position_rows_record;
+pub use position_rows_record::{
+    NotSent as PositionRowsNotSent, POSITION_ROWS_CAP_BYTES, PositionRowsObject, PositionRowsRef,
+    position_rows_match,
+};
+mod type_reach;
+pub use type_reach::{
+    TYPE_REACH_CAP_BYTES, TYPE_REACH_RECORD_VERSION, TypeReachObject, TypeReachRecord,
+    TypeReachRef, decode_type_reach, service_id as type_reach_service_id,
+};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +93,24 @@ pub struct TypeEvidence {
     pub is_explicit: bool,
     /// Current state of the type extraction
     pub type_state: ManifestTypeState,
+    /// The values a producer's published type was read from: each success
+    /// send or returned value, or the one body read, as the compiler engine
+    /// reported them (carrick#4244). `span_start`/`span_end` name the ask on
+    /// a producer (the registration), so the values sit here. Written by
+    /// `read_place::store_read_places` only; empty on every other entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_spans: Vec<ValueSpan>,
+}
+
+/// One value a producer's type was read from: a node in a repo file, as
+/// TypeScript positions (UTF-16 code units from 0, `[start, end)`), the unit
+/// of `TypeEvidence::span_start`. The file is repo-relative and may differ
+/// from the entry's own (an imported handler's values sit in its file).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ValueSpan {
+    pub file_path: String,
+    pub span_start: u32,
+    pub span_end: u32,
 }
 
 /// Entry in the type manifest mapping endpoints to their type information
@@ -120,19 +151,23 @@ pub struct TypeManifestEntry {
     /// model emitted no anchor for this op.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_type_symbol: Option<String>,
-    /// Where the entry's anchor symbol is DECLARED (carrick#649).
+    /// Where the type the entry's published text was printed from is DECLARED
+    /// (carrick#649, carrick#2148).
     ///
     /// `file_path`/`line_number` above are the site the operation was extracted
-    /// at — a route file's `satisfies GetLookupResponseBody`, or the import line
-    /// that brought the symbol in. That is where the type is USED, and a reader
-    /// answering "where is this type defined" from it answers wrongly. This
-    /// states the declaration itself, resolved from the import the file wrote
-    /// and confirmed against the declaring file's own AST.
+    /// at: where the type is USED, which answers "where is this type defined"
+    /// wrongly. This states the declaration itself. The compiler engine reports
+    /// it with each answer (past any barrel, at the declaration's name), and
+    /// one scanner pass, `type_home::store_type_homes`, is its only writer. An
+    /// entry with a symbol states a home only when the home names that symbol;
+    /// an entry with no symbol states the engine's, and only this field then
+    /// carries the name. A request or response validated by a schema `const`
+    /// is homed at that const, marked [`TypeHomeKind::Schema`] (H3).
     ///
-    /// `None` whenever the scanner cannot see a declaration: an anchor with no
-    /// symbol, an import that resolves to no file on disk (a package, a
-    /// tsconfig path the scanner does not follow), a barrel re-export, or a
-    /// symbol the resolved file does not itself declare. Never a guess.
+    /// `None` for a shape nobody named, a TypeScript lib type, framework
+    /// machinery, a type declared in a package's own typings, a decided
+    /// abstain, a declaration outside the repo, and a home that names another
+    /// type than the entry's symbol. Never a guess.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_in: Option<TypeHome>,
     /// Why this entry's type carries `any`/`unknown`, and where (carrick#376).
@@ -184,13 +219,74 @@ pub struct TypeManifestEntry {
     /// request summaries. Empty on every call they did not state.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub stated_values: StatedValues,
-    /// The state v1 gave this entry before a top type inside its printed
-    /// shape demoted it to `Unknown` (carrick#1752). v1's text cannot say who
-    /// put the top type there; the capture's record can, later in the same
-    /// scan, and when it shows the source declared it, this is the state the
-    /// entry returns to. Scan-local: never written to the blob.
+    /// The root field a GraphQL producer response is read from
+    /// (carrick#4403): `{"type":"Query","field":"invoice"}`, where `type` is
+    /// a key of the service's [`CloudRepoData::graphql_types`]. Stamped on
+    /// the SDL producer's Response entry only; `None` on every other entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_root: Option<crate::graphql::GraphqlRoot>,
+    /// Where the entry's type was read, when that is not the scan's own
+    /// locator (model-built index T3): `model_place` for a type read at a
+    /// place a model found. Such a type is stated: a finding on a pair that
+    /// reads it folds to `candidate` ([`Self::read_at_model_place`]). Absent
+    /// on every other entry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "ManifestAnchorOrigin::read_leniently"
+    )]
+    pub anchor_origin: Option<ManifestAnchorOrigin>,
+    /// What v1 printed for this entry before a top type inside its printed
+    /// shape demoted it to `Unknown` (carrick#1752). `None` on every entry
+    /// v1 did not answer with a shape. Scan-local: never written to the blob.
     #[serde(skip)]
-    pub v1_state_before_demotion: Option<ManifestTypeState>,
+    pub v1_before_demotion: Option<V1Demotion>,
+}
+
+/// Where a manifest entry's type was read ([`TypeManifestEntry::anchor_origin`]).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestAnchorOrigin {
+    /// At a place a model found for the side (model-built index T3).
+    ModelPlace,
+}
+
+impl ManifestAnchorOrigin {
+    /// A value this build does not know (a later release's) reads as none,
+    /// never as an unreadable manifest.
+    fn read_leniently<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+    }
+}
+
+impl TypeManifestEntry {
+    /// True when the entry's type was read at a place a model found: the one
+    /// test every fold of a finding's source reads (R7).
+    pub fn read_at_model_place(&self) -> bool {
+        self.anchor_origin == Some(ManifestAnchorOrigin::ModelPlace)
+    }
+}
+
+/// What a demoted v1 shape said, kept for the rest of the scan
+/// ([`TypeManifestEntry::v1_before_demotion`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V1Demotion {
+    /// The state v1 gave the entry. v1's text cannot say who put the top type
+    /// there; the capture's record can, later in the same scan, and when it
+    /// shows the source declared it, this is the state the entry returns to.
+    pub state: ManifestTypeState,
+    /// v1's text holds `any` as a type (carrick#3995). When nothing places
+    /// the top type, the entry's root finding says `any` rather than
+    /// `unknown`, because that is what a reader of the printed shape sees.
+    pub holds_any: bool,
+    /// v1 printed a bare top type with no shape (carrick#4046), so there is no
+    /// shape to place a top type in: `state` is `Implicit`, the state an entry
+    /// with no demotion record settles to, and `holds_any` is the bare word.
+    pub bare: bool,
 }
 
 /// A producer response's modes (carrick#2054): see
@@ -239,6 +335,22 @@ pub struct TypeHome {
     pub line_number: u32,
     /// The declared symbol, named as the declaring file names it.
     pub symbol: String,
+    /// What the declaration is, where it is not a type (carrick#2148 H3).
+    /// Absent for a type declaration: an interface, a type alias, a class or
+    /// an enum. A reader that prints the home names it by this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TypeHomeKind>,
+}
+
+/// What a [`TypeHome`] declares, where it is not a type.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeHomeKind {
+    /// The `const` of a schema value a request or response is validated by
+    /// (`guard('json', NewTicket)`, `NewTicket.safeParse(body)`). The contract
+    /// is the schema's input or output type; the const is a value, never a type
+    /// a reader can import as one.
+    Schema,
 }
 
 /// One DIRECTION of a pairing's type check: the request types compared against
@@ -314,6 +426,18 @@ pub struct DirectionVerdict {
     /// every other row is byte-identical to what the pre-#1516 scanner wrote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub producer_wider: bool,
+    /// What a model reading both ends said of this direction, and what it
+    /// did to the verdict (contract F-V,
+    /// [`crate::engine::type_compat_v2::pair_judge`]). A `decided` verdict is
+    /// the model's, unsure: `resolved` is false. Absent on every direction no
+    /// answer reached, so those rows are byte-identical to before; an object
+    /// this build cannot read is no model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::pair_judge::read_model_leniently"
+    )]
+    pub model: Option<crate::engine::type_compat_v2::pair_judge::ModelVerdict>,
 }
 
 impl Ord for DirectionVerdict {
@@ -340,6 +464,7 @@ impl Ord for DirectionVerdict {
             &self.unresolved_reason,
             &self.notes,
             self.producer_wider,
+            &self.model,
         )
             .cmp(&(
                 rank(other.verdict),
@@ -348,6 +473,7 @@ impl Ord for DirectionVerdict {
                 &other.unresolved_reason,
                 &other.notes,
                 other.producer_wider,
+                &other.model,
             ))
     }
 }
@@ -457,6 +583,22 @@ pub struct CompatVerdictSite {
     /// This site's RESPONSE direction. See [`CompatVerdict::response`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<DirectionVerdict>,
+    /// Which layer the rows behind this site's pairing come from (plan B1,
+    /// cloud#1421): `fact` when the producer rows and this call are all
+    /// stated by the source, `candidate` when any is the model's or the scan
+    /// holds no row for the call. The same fold the site's `type_mismatch`
+    /// finding carries as `edge_source`, so a reader of the blob never
+    /// re-derives it from the routes' and calls' `resolution_source`.
+    ///
+    /// Absent when unstated (a row recorded no source), and on a blob written
+    /// before the field: readers take absence as "not stated", never
+    /// "candidate", as they do on the finding. Per site, not per pair: two
+    /// sites on one pair can rest on different rows.
+    ///
+    /// Whether the type side was reached is already per direction
+    /// (`resolved`), so no `verdict_state` is stored beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_source: Option<crate::findings::EdgeSource>,
 }
 
 /// A consumer call that reaches a producer endpoint through a published npm
@@ -582,22 +724,6 @@ pub struct RunStart {
     pub indexed_services: Option<Vec<String>>,
 }
 
-/// What the cloud said when it took a dispatched analysis job (carrick#1229).
-#[derive(Debug, Clone)]
-pub struct JobSubmission {
-    /// The name the job answers to afterwards, for `carrick status` and
-    /// `carrick resume`.
-    pub job_id: String,
-    /// How many prompts the job carries, so the command that dispatched it can
-    /// say what is being worked on.
-    ///
-    /// No estimate of how long it will take: the cloud states none, and a
-    /// figure this side invented would be a promise nobody made. What a
-    /// dispatched run can honestly say is that the machine does not have to
-    /// stay on, and that `carrick status` answers how far it has got.
-    pub analyze_rows: usize,
-}
-
 impl RunStart {
     /// Whether this run is a laptop scan.
     ///
@@ -687,6 +813,7 @@ pub struct CloudRepoData {
     pub mounts: Vec<Mount>,
     #[serde(serialize_with = "sorted_keys::map")]
     pub apps: HashMap<String, AppContext>,
+    #[serde(default)]
     pub imported_handlers: Vec<(String, String, String, String)>,
     #[serde(serialize_with = "sorted_keys::map")]
     pub function_definitions: HashMap<String, FunctionDefinition>,
@@ -762,6 +889,57 @@ pub struct CloudRepoData {
     /// cross-repo type checking by `attach_compat_verdicts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat_verdicts: Option<Vec<CompatVerdict>>,
+    /// The operation sides a matched pair waits on whose type the scan could
+    /// not place (model-built index T2,
+    /// [`crate::engine::type_compat_v2::type_queue`]): each a question the
+    /// runner may ask. Ranked by waiting calls, at most
+    /// [`crate::engine::type_compat_v2::type_queue::MAX_PER_SERVICE`].
+    /// Never an input to a verdict, a row or a finding. Additive and
+    /// optional: absent on a service with none and on older blobs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::type_queue::read_leniently"
+    )]
+    pub type_queue: Option<Vec<crate::engine::type_compat_v2::type_queue::TypeQueueEntry>>,
+    /// How many queued sides the cap left out of `type_queue`. Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_queue_not_listed: Option<u32>,
+    /// The answers to this service's type-place questions the scan read
+    /// (model-built index T3, [`crate::engine::type_compat_v2::type_places`]):
+    /// each queued side's status, and for an answered side the place a model
+    /// found, never the type read there. Carried from scan to scan, and read
+    /// back from the base blob by a pull request run. At most
+    /// [`crate::engine::type_compat_v2::type_places::MAX_PER_SERVICE`].
+    /// Additive and optional: absent on a service with none and on older
+    /// blobs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::type_places::read_leniently"
+    )]
+    pub type_places: Option<Vec<crate::engine::type_compat_v2::type_places::StoredTypePlace>>,
+    /// How many answers the cap left out of `type_places`. Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_places_not_listed: Option<u32>,
+    /// The kept pair-judge answers about this consumer's pairs (contract
+    /// F-A, [`crate::engine::type_compat_v2::pair_judge`]): each answer with
+    /// the packet hash it was given for, and whether it was about this scan's
+    /// code. Carried from scan to scan and read back by a pull request run.
+    /// At most [`crate::engine::type_compat_v2::pair_judge::MAX_PER_SERVICE`].
+    /// Additive and optional: absent on a service with none and on older
+    /// blobs; a record this build cannot read is dropped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::pair_judge::read_leniently"
+    )]
+    pub pair_judgements:
+        Option<Vec<crate::engine::type_compat_v2::pair_judge::StoredPairJudgement>>,
+    /// How many answers the cap left out of `pair_judgements`. Absent when
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_judgements_not_listed: Option<u32>,
     /// v2 capture stub package for this service ("tsc as the serializer"):
     /// the compiler-emitted declaration tree + pinned deps, captured at scan
     /// time and re-assembled into the synthetic check workspace at cross-repo
@@ -862,20 +1040,89 @@ pub struct CloudRepoData {
     /// does not state dispatch tables", never as "this service has none".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_tables: Option<Vec<crate::dispatch::DispatchTable>>,
+    /// The service's GraphQL type table (carrick#4403): every object,
+    /// interface and union its schemas declare, by name, each field's type
+    /// with its wrappers. A producer Response entry's `graphql_root` names
+    /// the root type and field it is read from. One table per service, built
+    /// by [`crate::graphql::graphql_types`] on every scan from all its schema
+    /// files, so it grows with the schema and not with its paths.
+    ///
+    /// Additive and optional: `None` on a service whose schemas declare no
+    /// output type, and on blobs written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_types: Option<crate::graphql::GraphqlTypes>,
     /// Calls the scan saw but could not name (carrick#2438): a library call
     /// whose path, event name or method the code does not state. Labelled
     /// leads for the agent, never rows; nothing in matching, the type check,
     /// the findings or the PR result reads them. At most
-    /// [`crate::possible_calls::MAX_PER_SERVICE`] per service.
+    /// [`crate::possible_calls::MAX_PER_SERVICE`] per service. The projection
+    /// of [`Self::unread_sites`]'s listed rows (carrick#3688 U3) until that
+    /// field's readers are deployed.
     ///
-    /// Written only when `CARRICK_SITE_QUESTIONS=1`. Additive and optional:
-    /// `None` is "this scan did not write the field" (the switch was off, or
-    /// the blob predates it), never "no possible calls".
+    /// Written wherever the site pass reads the service, on both scan
+    /// branches. Additive and optional: `None` is "this scan did not write
+    /// the field" (the site pass did not read the service, or the blob
+    /// predates it), never "no possible calls".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub possible_calls: Option<Vec<crate::possible_calls::PossibleCall>>,
     /// How many possible calls were left out past the cap. Absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub possible_calls_omitted: Option<u32>,
+    /// Every call site the fact layer considered and did not state as a row,
+    /// each with the one reason it stopped (carrick#3688 U3,
+    /// [`crate::unread_sites`]): the possible calls, and the calls whose walk
+    /// stopped with no labelled library call. At most
+    /// [`crate::unread_sites::MAX_PER_SERVICE`] per service, labelled rows
+    /// first, then whole files in a fixed sample order. Never a row, never an input to matching, findings or the PR
+    /// result. Written wherever the site pass reads the service. Additive
+    /// and optional: `None` is "this scanner did not state it", never "none".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_sites: Option<Vec<crate::unread_sites::UnreadSite>>,
+    /// The exact count of unread sites, past the cap too. Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_sites_total: Option<u32>,
+    /// The exact count of unread sites per reason, past the cap too. Absent
+    /// when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_sites_by_reason:
+        Option<std::collections::BTreeMap<crate::request_summary::Stop, u32>>,
+    /// Per file, how many unread sites the cap left out of `unread_sites`
+    /// (carrick#3688 U7). Keys are spelled exactly as `UnreadSite.file`.
+    /// Present only when the cap cut rows, never empty, never a zero entry;
+    /// then `unread_sites_total` is the listed rows plus the sum of these.
+    /// Absent with `unread_sites_total` above the listed rows is a blob
+    /// from before this key: which files were cut is unknown. Top level,
+    /// never inside `boundary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_sites_not_listed: Option<std::collections::BTreeMap<String, u32>>,
+    /// The service's own definitions that waiting call sites stop on, busiest
+    /// first, at most [`crate::claim_queue::MAX_PER_SERVICE`]
+    /// ([`crate::claim_queue`]). Never a row, never an input to matching,
+    /// findings or the PR result. Additive and optional: absent when no
+    /// definition waits, and on blobs written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_queue: Option<Vec<crate::claim_queue::ClaimQueueEntry>>,
+    /// How many definitions the cap left out of `claim_queue`. Absent when
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_queue_not_listed: Option<u32>,
+    /// How many waiting call sites have no definition to ask about (the
+    /// rows do not resolve the call, or it is written at module level).
+    /// Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_queue_unresolved: Option<u32>,
+    /// The same sites by why, one word each ([`crate::claim_queue::cause`]):
+    /// the counts sum to `claim_queue_unresolved`. Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_queue_unresolved_by_cause: Option<std::collections::BTreeMap<String, u32>>,
+    /// The kept answers about the service's own wrappers this scan read,
+    /// with every queue entry's status, at most
+    /// [`crate::house_claims::MAX_PER_SERVICE`] ([`crate::house_claims`]):
+    /// what its rows with an `inference.claim` mark were stated from. Never
+    /// an input to matching. Additive and optional: absent when the scan
+    /// read none, and on blobs written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub house_claims: Option<crate::house_claims::ClaimsFile>,
     /// What the call-through pass reads of this service from another one
     /// (carrick#2378): its model rows at calls through its own code, its
     /// definitions that hand back a request's parsed body, and its calls
@@ -903,6 +1150,180 @@ pub struct CloudRepoData {
     /// as a service with none: what a carried service recorded before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_boundaries: Option<crate::request_summary::decided_sites::RouteBoundaries>,
+    /// What this service's sidecars held at their peak when it was analysed
+    /// (carrick#3083). Written for every analysed service; a carried service
+    /// keeps its stored blob, peaks included. Nothing reads it yet: the next
+    /// scan will size its width by it (carrick#3084).
+    ///
+    /// Scanner-only: the cloud stores it and hands it back unread. Absent on
+    /// blobs written before the field existed, which read as "no peak
+    /// known". Not part of `CACHE_VERSION`. Peaks differ from run to run, so
+    /// a compare of two blobs drops it as it drops `last_updated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_peaks: Option<MemoryPeaks>,
+    /// Member calls the scan saw and could not tie to a definition of the
+    /// service ([`crate::unfollowed_calls`], carrick#813): `store.read()` on
+    /// an interface-typed receiver, a call on a value typed `any`. Labelled
+    /// leads for `get_callers`, never edges and never an input to matching,
+    /// the type check or findings. Sorted by file then line, at most
+    /// [`crate::unfollowed_calls::MAX_PER_SERVICE`]; the exact count is
+    /// `unfollowed_member_calls_total`.
+    ///
+    /// Written only when the run walks the compiler's position rows. Absent
+    /// otherwise, and on blobs written before the field existed, so a blob
+    /// with none is byte for byte what it was. Wire contract:
+    /// `tests/fixtures/unfollowed-calls/contract.json`, pinned by hash on
+    /// both sides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfollowed_member_calls: Vec<crate::unfollowed_calls::UnfollowedMemberCall>,
+    /// How many unfollowed member calls the scan saw: exact, beside the
+    /// capped list. Absent when there are none.
+    #[serde(default, skip_serializing_if = "crate::unfollowed_calls::is_zero")]
+    pub unfollowed_member_calls_total: u32,
+    /// The service's type-reach record, stored as its own object beside this
+    /// blob (carrick#3101): the gzipped object's digest and length.
+    ///
+    /// Set by the store, never by the scan: the cloud stamps it after it has
+    /// checked the object it holds (carrick-cloud#2785), and the local
+    /// stores after they wrote it. So a blob never names a record its store
+    /// does not hold. A struct, not an enum, because [`read_peer_blob`]
+    /// refuses an enum value it does not know. Not part of `CACHE_VERSION`;
+    /// a blob without it makes a PR scan re-type the service whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_reach: Option<TypeReachRef>,
+    /// The service's position-rows record, stored as its own object beside
+    /// this blob (carrick#3086): the gzipped walk file's digest and length,
+    /// and the two strings that say what walked it. Set by the store like
+    /// [`Self::type_reach`], never by the scan, and never carried forward by
+    /// the cloud. A blob without it makes a scan walk the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_rows: Option<PositionRowsRef>,
+    /// The service's final pair outcomes as a consumer, written by a main
+    /// scan (carrick#3104): a pull request scan takes main's outcome for a
+    /// pair its change cannot reach. Set from the run on every payload a
+    /// main scan writes, carried ones included; never on a PR run's.
+    ///
+    /// Read leniently: a record this build cannot read is no record, and
+    /// settles nothing. Not part of `CACHE_VERSION`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "pair_outcomes::lenient_pair_outcomes"
+    )]
+    pub pair_outcomes: Option<StoredPairOutcomes>,
+    /// The implementations answers of the service's calls through an
+    /// interface member, saved by a writing scan with the build and commit
+    /// that asked them: a pull request run takes the ones its change cannot
+    /// move instead of asking again
+    /// ([`crate::request_summary::saved_implementations`]). `None` on a
+    /// blob written before the field, or with nothing to save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_answers:
+        Option<crate::request_summary::saved_implementations::SavedImplementations>,
+    /// The service's library verification answer (the request and one
+    /// verdict per check), saved by a writing scan with the build and commit
+    /// that asked it: a pull request run whose request is the same takes it
+    /// instead of asking again
+    /// ([`crate::request_summary::saved_library_verdicts`]). `None` on a
+    /// blob written before the field, or with nothing to save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_verdicts:
+        Option<crate::request_summary::saved_library_verdicts::SavedLibraryVerdicts>,
+    /// What a writing scan already tried on this service's unchanged inputs
+    /// and lost the same way (carrick#5784, carrick#3245 L10 S3b): at most
+    /// one mark per [`TriedOutcome`], each naming the build that tried. A
+    /// later run of that build carries the copy instead of trying again; a
+    /// new build, or a change to the service, tries once more. Written by
+    /// the scanner and carried forward with the blob by its own carry; the
+    /// cloud stores it as sent. Read leniently: a mark this build cannot
+    /// read is no mark, and a blob written before the field has none, so
+    /// it is tried as before. Not part of `CACHE_VERSION`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_tried"
+    )]
+    pub tried: Vec<TriedMark>,
+}
+
+/// One "already tried at this build" mark on a blob ([`CloudRepoData::tried`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TriedMark {
+    /// What was tried and lost.
+    pub outcome: TriedOutcome,
+    /// The build that tried: [`crate::change_scope::ThisRun::tried_key`] for
+    /// an analysis, the walk stamp ([`crate::position_rows::walk_stamp`])
+    /// for a rows walk.
+    pub at: String,
+}
+
+/// What a [`TriedMark`] says was tried and lost.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TriedOutcome {
+    /// An analysis run for a stored passing loss ([`crate::passing_loss`])
+    /// that held a passing loss again.
+    PassingLoss,
+    /// A walk of a carried service whose rows could not be sent (the walk
+    /// failed, its rows were over the record cap, or it left no record).
+    RowsNotSent,
+}
+
+impl CloudRepoData {
+    /// Whether this blob says the build `at` already tried it for `outcome`.
+    pub fn tried_at(&self, outcome: TriedOutcome, at: &str) -> bool {
+        self.tried
+            .iter()
+            .any(|mark| mark.outcome == outcome && mark.at == at)
+    }
+
+    /// Record that the build `at` tried this blob's service for `outcome`,
+    /// replacing any earlier mark for that outcome.
+    pub fn mark_tried(&mut self, outcome: TriedOutcome, at: &str) {
+        self.clear_tried(outcome);
+        self.tried.push(TriedMark {
+            outcome,
+            at: at.to_string(),
+        });
+    }
+
+    /// Drop the mark for `outcome`, if any.
+    pub fn clear_tried(&mut self, outcome: TriedOutcome) {
+        self.tried.retain(|mark| mark.outcome != outcome);
+    }
+}
+
+/// [`CloudRepoData::tried`] read leniently: a value that is not a list of
+/// marks this build reads is no mark, and so is any single mark it cannot
+/// read (an outcome word a later build added).
+fn lenient_tried<'de, D>(deserializer: D) -> Result<Vec<TriedMark>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer).unwrap_or(None);
+    Ok(match value {
+        Some(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// The measured memory peaks of one service's analysis (carrick#3083), in MB.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryPeaks {
+    /// The service's analysis sidecar at its peak, restarts folded in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_mb: Option<u64>,
+    /// Its compiler walk at its peak. `None` when the service was not walked
+    /// or the walk's kept rows were reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_mb: Option<u64>,
+    /// The V8 old-space cap the analysis sidecar ran under: a peak at the cap
+    /// may have been clipped by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heap_cap_mb: Option<u64>,
 }
 
 /// Version of the v2 capture stub artifact schema. Bumped on incompatible
@@ -1081,6 +1502,12 @@ impl CloudRepoData {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -1096,10 +1523,29 @@ impl CloudRepoData {
             // see `crate::boundary::ServiceBoundary::collect`.
             boundary: None,
             dispatch_tables: None,
+            graphql_types: None,
             possible_calls: None,
             possible_calls_omitted: None,
+            unread_sites: None,
+            unread_sites_total: None,
+            unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
+            unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
+            memory_peaks: None,
+            unfollowed_member_calls: Vec::new(),
+            unfollowed_member_calls_total: 0,
+            type_reach: None,
+            position_rows: None,
+            pair_outcomes: None,
+            implementation_answers: None,
+            library_verdicts: None,
+            tried: Vec::new(),
         }
     }
 }
@@ -1118,6 +1564,12 @@ impl CloudRepoData {
 /// new value, which the cloud's vocabulary check refuses. Mixed versions are
 /// not supported, so the reader stops, and the error names the sibling, the
 /// release that wrote it and, when that release is newer, the upgrade.
+///
+/// The one exception is a reason word ([`crate::request_summary::Stop`]) on
+/// `unread_sites`, `unread_sites_by_reason`, `possible_calls` or
+/// `unfollowed_member_calls` (carrick#3989 S0): never an input, so a word a
+/// later release added reads as `Stop::Unknown` with the raw word, and is
+/// written back as it was read.
 pub(crate) fn read_peer_blob(text: &str) -> Result<CloudRepoData, UnreadablePeerBlob> {
     serde_json::from_str(text).map_err(|error| {
         let writer = serde_json::from_str(text).unwrap_or_default();
@@ -1304,15 +1756,8 @@ pub fn endpoint_details(endpoint: &crate::mount_graph::ResolvedEndpoint) -> ApiE
     ApiEndpointDetails {
         owner: Some(OwnerType::App(endpoint.owner.clone())),
         key: OperationKey::http(&endpoint.method, endpoint.full_path.clone()),
-        params: vec![],
-        request_body: None,
-        response_body: None,
         handler_name: endpoint.handler.clone(),
-        request_type: None,
-        response_type: None,
         file_path: PathBuf::from(&endpoint.file_location),
-        repo_name: None,
-        service_name: None,
         provenance: endpoint.provenance,
         resolution_source: endpoint.resolution_source,
         view_module: endpoint.view_module,
@@ -1320,11 +1765,11 @@ pub fn endpoint_details(endpoint: &crate::mount_graph::ResolvedEndpoint) -> ApiE
         // operation's identity, so it travels onto the index row: without
         // it, nine operations behind one route are one row on the wire.
         dispatch: endpoint.dispatch.clone(),
-        schema_binding: None,
+        procedure: endpoint.procedure.clone(),
         handler_span: endpoint.handler_span,
-        name_scope: None,
-        library_semantics: Vec::new(),
-        inference: None,
+        handler_file: endpoint.handler_file.clone(),
+        declared_at: endpoint.declared_at.clone(),
+        ..Default::default()
     }
 }
 
@@ -1332,17 +1777,9 @@ pub fn endpoint_details(endpoint: &crate::mount_graph::ResolvedEndpoint) -> ApiE
 /// pre-computed `canonical_path` ([`mount_graph_to_api_details`]).
 pub fn call_details(call: &crate::mount_graph::DataFetchingCall) -> ApiEndpointDetails {
     ApiEndpointDetails {
-        owner: None,
         key: OperationKey::http(&call.method, call.canonical_path.clone()),
-        params: vec![],
-        request_body: None,
-        response_body: None,
         handler_name: Some(call.client.clone()),
-        request_type: None,
-        response_type: None,
         file_path: PathBuf::from(&call.file_location),
-        repo_name: None,
-        service_name: None,
         // Provenance is producer-side metadata; calls keep the default.
         provenance: Default::default(),
         resolution_source: call.resolution_source,
@@ -1351,12 +1788,10 @@ pub fn call_details(call: &crate::mount_graph::DataFetchingCall) -> ApiEndpointD
         // The value this call sends for the field its target dispatches
         // on (carrick#831): the consumer half of the same identity.
         dispatch: call.dispatch.clone(),
-        schema_binding: None,
+        procedure: call.procedure.clone(),
         // A call has no handler.
         handler_span: None,
-        name_scope: None,
-        library_semantics: Vec::new(),
-        inference: None,
+        ..Default::default()
     }
 }
 
@@ -1395,9 +1830,7 @@ pub enum StorageError {
     /// error" says the network failed and that the sentence is noise.
     Refused(String),
     SerializationError(String),
-    #[allow(dead_code)]
     NotFound(String),
-    #[allow(dead_code)]
     DatabaseError(String),
     /// A write whose outcome is unknown rather than failed. The engine answers
     /// it by asking the cloud what it holds, never by ending the run.
@@ -1444,10 +1877,6 @@ pub struct UploadOutcome {
     /// nothing this run computed was stored. Only ever true for `AwsStorage`;
     /// the mock and local-dir backends always write, so they report `false`.
     pub already_current: bool,
-    /// What this scan cost, on the last write action of a laptop run and
-    /// nowhere else (carrick#995). `None` on every CI upload, on every write
-    /// before the last one, and on a cloud that does not send it.
-    pub scan_spend: Option<crate::scan_spend::ScanSpend>,
 }
 
 // `async_trait` marks each generated future `#[must_use]`, and clippy then
@@ -1469,6 +1898,60 @@ pub trait CloudStorage {
         data: &CloudRepoData,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError>;
+
+    /// Upload one service's payload with its records beside it, in the same
+    /// write: the type-reach record (carrick#3101) and the position-rows
+    /// record (carrick#3086). The cloud stamps the blob's `type_reach` and
+    /// `position_rows` only on the write that names the object it checked.
+    ///
+    /// Records are best-effort. A store that cannot keep one, or a cloud
+    /// that offers no place for it, stores the blob without it: a PR scan
+    /// then re-types that service whole, or walks it. The engine calls this
+    /// for every write; the default stores the blob alone, which is what a
+    /// test store that does not model records wants. A store that keeps
+    /// records overrides it, and one that wraps another forwards it.
+    async fn upload_repo_data_with_records(
+        &self,
+        data: &CloudRepoData,
+        _type_reach: Option<&TypeReachObject>,
+        _position_rows: Option<&PositionRowsObject>,
+        final_in_run: bool,
+    ) -> Result<UploadOutcome, StorageError> {
+        self.upload_repo_data(data, final_in_run).await
+    }
+
+    /// The type-reach record of each of `stored` that names one, keyed by
+    /// its service id ([`type_reach::service_id`]), for a PR scan to read
+    /// main's (carrick#3101, read by carrick#3102).
+    ///
+    /// `stored` is ONE repo's blobs (the run's own main copy): the answer is
+    /// keyed by service alone, and the cloud read names one repo. A blob of
+    /// another repo than the first is not asked about.
+    ///
+    /// Best-effort and never an error: a service whose record cannot be
+    /// fetched, does not match the length and digest its blob names, or
+    /// does not parse, is absent from the answer, and a PR scan re-types it
+    /// whole. A blob without `type_reach` is never asked about, so when no
+    /// blob names a record nothing is read. The default holds none.
+    async fn type_reach_records(
+        &self,
+        _stored: &[CloudRepoData],
+    ) -> HashMap<String, TypeReachRecord> {
+        HashMap::new()
+    }
+
+    /// The stored position-rows bytes of each of `stored` that names a
+    /// record, keyed by service id ([`type_reach::service_id`]), each
+    /// checked against its blob's digest and length (carrick#3086). The
+    /// general fetch: the caller decides where the bytes go.
+    ///
+    /// `stored` is ONE repo's blobs, as for [`Self::type_reach_records`].
+    /// Best-effort and never an error: a service whose record cannot be
+    /// fetched or does not match is absent from the answer. A blob without
+    /// `position_rows` is never asked about. The default holds none.
+    async fn position_rows_records(&self, _stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        HashMap::new()
+    }
 
     /// Whether THIS run's write of this payload reached the stored index — the
     /// question a [`StorageError::UncertainWrite`] leaves open (carrick#1067).
@@ -1510,40 +1993,6 @@ pub trait CloudStorage {
     async fn begin_run(&self, _run: &RunContext) -> Result<RunStart, StorageError> {
         self.health_check().await.map(|()| RunStart::default())
     }
-
-    /// Whether this cloud takes a whole scan's prompts as one job.
-    ///
-    /// Asked after the run is open, because it is `start-scan` that answers
-    /// it. Not async, so the default puts no `Sync` bound on generic callers
-    /// (carrick#956).
-    fn accepts_analysis_job(&self) -> bool {
-        false
-    }
-
-    /// Hand the cloud every prompt this run built, instead of asking them one
-    /// at a time and waiting (carrick#1229).
-    ///
-    /// `None` means this backend, or this cloud, does not take analysis jobs —
-    /// in which case the run scans synchronously, which is what it did before
-    /// this existed. So a scanner that can dispatch in front of a cloud that
-    /// cannot is not a broken install, it is an ordinary scan.
-    async fn submit_analysis_job(
-        &self,
-        _bundle: &crate::analysis_job::JobBundle,
-    ) -> Result<Option<JobSubmission>, StorageError> {
-        Ok(None)
-    }
-
-    /// Keep `data`, the generation the index already serves for a service this
-    /// run held back, wherever this backend builds a read model from the
-    /// run's own writes.
-    ///
-    /// Only the laptop's storage has such a place: `carrick index` builds the
-    /// `.carrick` index from the blobs the scan wrote, and a held-back service
-    /// writes none. Everywhere else the index itself is the read model and
-    /// already holds it, so the default does nothing. Not async, so the
-    /// default body puts no `Sync` bound on generic callers (carrick#956).
-    fn keep_served_generation(&self, _data: &CloudRepoData) {}
 
     /// Tell this backend that the run sent at least one file to the analyzer,
     /// so its write actions must replace the stored generation rather than be
@@ -1623,7 +2072,6 @@ pub trait CloudStorage {
     async fn download_all_repo_data(
         &self,
     ) -> Result<(Vec<CloudRepoData>, HashMap<String, String>), StorageError>;
-    #[allow(dead_code)]
     async fn upload_type_file(
         &self,
         repo_name: &str,
@@ -1711,6 +2159,7 @@ pub(crate) fn direction_verdict(
         unresolved_reason: outcome.unresolved_reason.clone(),
         notes: outcome.notes.clone(),
         producer_wider: outcome.producer_wider,
+        model: outcome.model.clone(),
     }
 }
 
@@ -1787,6 +2236,8 @@ fn merge_site(sites: &mut Vec<CompatVerdictSite>, incoming: CompatVerdictSite) {
     {
         merge_direction(&mut existing.request, &incoming.request);
         merge_direction(&mut existing.response, &incoming.response);
+        existing.edge_source =
+            crate::findings::EdgeSource::combine(existing.edge_source, incoming.edge_source);
         return;
     }
     sites.push(incoming);
@@ -1872,6 +2323,7 @@ pub fn attach_compat_verdicts(
                 consumer_location: format!("{file}:{line}"),
                 request: dirs.request.as_ref().map(direction_verdict),
                 response: dirs.response.as_ref().map(direction_verdict),
+                edge_source: dirs.edge_source,
             };
             let row = CompatVerdict {
                 producer_repo: m.producer_repo.clone(),
@@ -1942,8 +2394,148 @@ pub fn get_current_commit_hash(repo_path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// carrick#3086: a blob written before the record reads, and one that
+    /// names none writes no key.
+    #[test]
+    fn a_blob_without_position_rows_reads_and_one_with_none_writes_no_key() {
+        let json = serde_json::json!({
+            "repo_name": "orders",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "last_updated": "2026-10-31T00:00:00Z",
+            "commit_hash": "4f2a1c9"
+        });
+        let mut blob: CloudRepoData = serde_json::from_value(json).unwrap();
+        assert_eq!(blob.position_rows, None);
+        assert!(
+            serde_json::to_value(&blob)
+                .unwrap()
+                .get("position_rows")
+                .is_none()
+        );
+        blob.position_rows = Some(PositionRowsRef {
+            sha256: "ab".repeat(32),
+            bytes: 7,
+            walked_by: "0.3.198 abc".to_string(),
+            walked_at: "b".repeat(40),
+        });
+        let round: CloudRepoData =
+            serde_json::from_value(serde_json::to_value(&blob).unwrap()).unwrap();
+        assert_eq!(round.position_rows, blob.position_rows);
+    }
+
+    /// A blob written before the saved implementations answers reads, one
+    /// with none writes no key, and one with a record reads back as written.
+    #[test]
+    fn a_blob_without_implementation_answers_reads_and_none_writes_no_key() {
+        let json = serde_json::json!({
+            "repo_name": "orders",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "last_updated": "2026-10-31T00:00:00Z",
+            "commit_hash": "4f2a1c9"
+        });
+        let mut blob: CloudRepoData = serde_json::from_value(json).unwrap();
+        assert_eq!(blob.implementation_answers, None);
+        let written = serde_json::to_value(&blob).unwrap();
+        assert!(written.get("implementation_answers").is_none());
+        let record = serde_json::json!({
+            "made_by": "0.3.200 abc",
+            "made_at": "a".repeat(40),
+            "answers": [{
+                "declaration": {"symbol": "notify", "decl_file": "src/ports.ts", "decl_line": 3},
+                "implementations": [{"symbol": "notify", "decl_file": "src/http.ts", "decl_line": 7}]
+            }],
+            "calls": {"src/caller.ts": [[40, 52, 0]]}
+        });
+        blob.implementation_answers = Some(serde_json::from_value(record.clone()).unwrap());
+        let written = serde_json::to_value(&blob).unwrap();
+        assert_eq!(written["implementation_answers"], record);
+    }
+
+    /// A blob written before the saved library verdicts reads, one with
+    /// none writes no key, and one with a record reads back as written.
+    #[test]
+    fn a_blob_without_library_verdicts_reads_and_none_writes_no_key() {
+        let json = serde_json::json!({
+            "repo_name": "orders",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "last_updated": "2026-10-31T00:00:00Z",
+            "commit_hash": "4f2a1c9"
+        });
+        let mut blob: CloudRepoData = serde_json::from_value(json).unwrap();
+        assert_eq!(blob.library_verdicts, None);
+        let written = serde_json::to_value(&blob).unwrap();
+        assert!(written.get("library_verdicts").is_none());
+        let record = serde_json::json!({
+            "made_by": "0.3.200 abc",
+            "made_at": "a".repeat(40),
+            "checks": [{
+                "claim_id": "@fixture/bus:bus:send:0",
+                "package": "@fixture/bus",
+                "export": "bus",
+                "role": "broker",
+                "receiver": "export",
+                "claim": {"kind": "make", "form": "call", "member": "createBus"}
+            }],
+            "verdicts": [{
+                "claim_id": "@fixture/bus:bus:send:0",
+                "receiver": "export",
+                "verdict": "verified"
+            }]
+        });
+        blob.library_verdicts = Some(serde_json::from_value(record.clone()).unwrap());
+        let written = serde_json::to_value(&blob).unwrap();
+        assert_eq!(written["library_verdicts"], record);
+    }
     use super::*;
     use crate::services::type_sidecar::InferKind;
+
+    /// carrick#3083: peaks ride the wire as `memory_peaks`, an older blob
+    /// without the field reads `None`, and an unset field is absent, not null.
+    #[test]
+    fn memory_peaks_ride_the_wire_and_an_older_blob_reads_none() {
+        let mut repo = empty_repo("orders-service", None);
+        let bare = serde_json::to_value(&repo).unwrap();
+        assert!(bare.get("memory_peaks").is_none(), "unset is absent");
+        let older: CloudRepoData = serde_json::from_value(bare).unwrap();
+        assert_eq!(older.memory_peaks, None);
+
+        repo.memory_peaks = Some(MemoryPeaks {
+            analysis_mb: Some(412),
+            walk_mb: None,
+            heap_cap_mb: Some(12288),
+        });
+        let json = serde_json::to_value(&repo).unwrap();
+        assert_eq!(
+            json["memory_peaks"],
+            serde_json::json!({ "analysis_mb": 412, "heap_cap_mb": 12288 })
+        );
+        let back: CloudRepoData = serde_json::from_value(json).unwrap();
+        assert_eq!(back.memory_peaks, repo.memory_peaks);
+    }
+
+    /// A blob serialises identically whatever order its maps were filled in.
+    #[test]
+    fn a_blob_with_peaks_serialises_the_same_whatever_order_its_maps_fill() {
+        let build = |keys: [&str; 3]| {
+            let mut repo = empty_repo("orders-service", None);
+            repo.memory_peaks = Some(MemoryPeaks::default());
+            repo.last_updated = DateTime::UNIX_EPOCH;
+            for key in keys {
+                repo.apps.insert(
+                    key.to_string(),
+                    AppContext {
+                        name: key.to_string(),
+                    },
+                );
+            }
+            serde_json::to_string(&repo).unwrap()
+        };
+        assert_eq!(build(["a", "b", "c"]), build(["c", "a", "b"]));
+    }
 
     /// The cloud compares the stored row's scanner version against this field,
     /// so it has to survive the wire under exactly that name — and stay absent
@@ -1992,6 +2584,9 @@ mod tests {
             mount_graph: MountGraph::new(),
             file_results: HashMap::new(),
             raw_model_results: HashMap::new(),
+            builds_graphql_schema_in_code: false,
+            unread_route_sites: Vec::new(),
+            held_at_module_calls: Vec::new(),
             stats: Default::default(),
         };
 
@@ -2072,26 +2667,11 @@ mod tests {
                 )
             };
             data.endpoints = vec![ApiEndpointDetails {
-                owner: None,
                 key: OperationKey::http("POST", "/orders".to_string()),
-                params: vec![],
                 request_body: Some(fields()),
                 response_body: Some(fields()),
-                handler_name: None,
-                request_type: None,
-                response_type: None,
                 file_path: PathBuf::from("src/orders.ts:1"),
-                repo_name: None,
-                service_name: None,
-                provenance: Default::default(),
-                resolution_source: None,
-                view_module: false,
-                dispatch: None,
-                schema_binding: None,
-                handler_span: None,
-                name_scope: None,
-                library_semantics: Vec::new(),
-                inference: None,
+                ..Default::default()
             }];
             data.mount_graph = Some(graph);
             data
@@ -2237,6 +2817,7 @@ mod tests {
                 infer_kind: InferKind::ResponseBody,
                 is_explicit: false,
                 type_state: ManifestTypeState::Unknown,
+                value_spans: Vec::new(),
             },
             resolved_definition: None,
             expanded_definition: None,
@@ -2247,7 +2828,9 @@ mod tests {
             unwidened_out_of_budget: false,
             response_modes: None,
             stated_values: Default::default(),
-            v1_state_before_demotion: None,
+            graphql_root: None,
+            v1_before_demotion: None,
+            anchor_origin: None,
         };
 
         let json: serde_json::Value = serde_json::to_value(&entry).unwrap();
@@ -2318,21 +2901,15 @@ mod tests {
 
         let mut graph = MountGraph::new();
         graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "GET".to_string(),
             path: "/api/widgets".to_string(),
             full_path: "/api/widgets".to_string(),
             handler: Some("handler".to_string()),
             owner: "http".to_string(),
             file_location: "src/mocks/handlers.ts:5".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
             provenance: EndpointProvenance::Mock,
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         let (endpoints, _calls) = mount_graph_to_api_details(&graph);
@@ -2360,15 +2937,9 @@ mod tests {
             handler: Some("loader".to_string()),
             owner: "http".to_string(),
             file_location: "app/routes/api.widgets.ts:4".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
             resolution_source: Some(ResolutionSource::FileBasedRoute),
-            view_module: false,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         // A route whose module also renders a view (carrick#704).
         graph.endpoints.push(ResolvedEndpoint {
@@ -2378,17 +2949,13 @@ mod tests {
             handler: Some("loader".to_string()),
             owner: "http".to_string(),
             file_location: "app/routes/admin._index.tsx:7".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
             resolution_source: Some(ResolutionSource::FileBasedRoute),
             view_module: true,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "${process.env.GATEWAY_URL}/v1/quote".to_string(),
             canonical_path: "/v1/quote".to_string(),
@@ -2407,6 +2974,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);
@@ -2451,19 +3020,14 @@ mod tests {
             handler: Some("handler".to_string()),
             owner: "http".to_string(),
             file_location: "lambdas/check-or-upload/index.ts:0".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            view_module: false,
             dispatch,
-            handler_span: None,
+            ..Default::default()
         };
         graph.endpoints.push(route(Some(case("search-by-intent"))));
         graph.endpoints.push(route(None));
         graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "POST".to_string(),
             target_url: "${API}/types/check-or-upload".to_string(),
             canonical_path: "/types/check-or-upload".to_string(),
@@ -2482,6 +3046,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);
@@ -2576,15 +3142,10 @@ mod tests {
             handler: Some("loader".to_string()),
             owner: "http".to_string(),
             file_location: file.to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
             resolution_source: Some(ResolutionSource::FileBasedRoute),
             view_module,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         };
         graph
             .endpoints
@@ -2595,6 +3156,7 @@ mod tests {
             false,
         ));
         graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "GET".to_string(),
             target_url: "/internal/audit".to_string(),
             canonical_path: "/internal/audit".to_string(),
@@ -2613,6 +3175,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);
@@ -2644,6 +3208,9 @@ mod tests {
 
     fn empty_repo(repo_name: &str, service_name: Option<&str>) -> CloudRepoData {
         CloudRepoData {
+            implementation_answers: None,
+            library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo_name.to_string(),
             service_name: service_name.map(String::from),
             endpoints: vec![],
@@ -2670,6 +3237,12 @@ mod tests {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -2679,10 +3252,26 @@ mod tests {
             scanner_build: None,
             boundary: None,
             dispatch_tables: None,
+            graphql_types: None,
             possible_calls: None,
             possible_calls_omitted: None,
+            unread_sites: None,
+            unread_sites_total: None,
+            unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
+            unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
+            memory_peaks: None,
+            unfollowed_member_calls: Vec::new(),
+            unfollowed_member_calls_total: 0,
+            type_reach: None,
+            position_rows: None,
+            pair_outcomes: None,
         }
     }
 
@@ -2786,6 +3375,13 @@ mod tests {
             // thing under test; every other fixture states none.
             notes: Vec::new(),
             consumer_reads: Vec::new(),
+            spec_hash: String::new(),
+            judged: true,
+            producer_surface_hash: None,
+            consumer_surface_hash: None,
+            left_to_consumer: false,
+            decided_by_pr_diff: false,
+            judgement: None,
         }
     }
 
@@ -3191,26 +3787,10 @@ mod tests {
         use crate::graphql::SchemaBinding;
         use crate::operation::{GraphqlOperationKind, OperationKey};
         let row = |key: OperationKey, binding: Option<SchemaBinding>| ApiEndpointDetails {
-            owner: None,
             key,
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: std::path::PathBuf::from("src/doc.graphql:2"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            view_module: false,
-            dispatch: None,
             schema_binding: binding,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         };
         let mut data = empty_repo("org/web", Some("web"));
         data.calls = vec![
@@ -3705,6 +4285,7 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             producer_wider,
+            model: None,
         }
     }
 
@@ -3751,6 +4332,7 @@ mod tests {
                 consumer_location: "src/a.ts:1".to_string(),
                 request: None,
                 response: Some(compatible_direction(false)),
+                edge_source: None,
             }],
             scanner_version: "0.3.93".to_string(),
         }]);
@@ -3814,6 +4396,57 @@ mod tests {
         assert!(from_text.to_string().contains(" at line 1 column "));
     }
 
+    /// carrick#3989 S0: a reason word a later release added does not stop
+    /// the read. Every place a reason word sits on the blob keeps the raw
+    /// word, and writes it back as it read it; a known word reads as today.
+    #[test]
+    fn a_sibling_blob_with_a_reason_word_from_a_later_release_reads_and_keeps_the_word() {
+        const LATER: &str = "a_word_from_a_later_release";
+        let mut blob = serde_json::to_value(empty_repo("org/ledger", Some("ledger"))).unwrap();
+        let known = serde_json::json!({
+            "file": "src/known.ts", "line": 3, "span_start": 10, "span_end": 20,
+            "reason": "value_callee", "slot": "callee", "depth": 0,
+        });
+        let later = serde_json::json!({
+            "file": "src/later.ts", "line": 7, "span_start": 30, "span_end": 40,
+            "reason": LATER, "also": ["recursion", "another_word_from_a_later_release"],
+            "slot": "path", "depth": 1,
+        });
+        blob["unread_sites"] = serde_json::json!([known, later]);
+        blob["unread_sites_total"] = serde_json::json!(2);
+        blob["unread_sites_by_reason"] = serde_json::json!({ "value_callee": 1, LATER: 1 });
+        blob["possible_calls"] = serde_json::json!([{
+            "file_path": "src/later.ts", "line_number": 7, "span_start": 30, "span_end": 40,
+            "kind": null, "role": null, "labelled_end": null,
+            "unread": { "slot": "path", "reason": LATER }, "trace_depth": 1,
+        }]);
+        blob["unfollowed_member_calls"] = serde_json::json!([{
+            "file": "src/later.ts", "line": 9, "caller": "src/later.ts::send",
+            "member": "send", "receiver": "bus", "reason": LATER,
+        }]);
+
+        let from_text = read_peer_blob(&blob.to_string()).expect("an unknown reason word reads");
+        let from_value = read_peer_blob_value(blob.clone()).expect("an unknown reason word reads");
+        for back in [from_text, from_value] {
+            let written = serde_json::to_value(&back).unwrap();
+            for key in [
+                "unread_sites",
+                "unread_sites_total",
+                "unread_sites_by_reason",
+                "possible_calls",
+                "unfollowed_member_calls",
+            ] {
+                assert_eq!(written[key], blob[key], "`{key}` is written back as read");
+            }
+            assert_eq!(back.unread_sites.as_ref().unwrap().len(), 2);
+            assert_eq!(
+                back.unread_sites.unwrap()[0].reason,
+                crate::request_summary::Stop::ValueCallee,
+                "a known word reads as today"
+            );
+        }
+    }
+
     /// carrick#1740: a blob from this release or an earlier one that does not
     /// read is a defect, not a version skew, so it is named with its release
     /// and the error, and says nothing about upgrading.
@@ -3859,6 +4492,7 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         };
         for (first, second, wider) in [
             (
@@ -3992,6 +4626,58 @@ mod tests {
              the worst site's"
         );
         assert!(fine.reason.is_none());
+    }
+
+    /// Plan B1 (cloud#1421): each stored site carries the scanner's
+    /// `edge_source` fold, it survives the blob round trip, a site whose
+    /// source is unstated writes no key, and a site from a blob written
+    /// before the field reads as unstated.
+    #[test]
+    fn a_stored_site_carries_its_edge_source() {
+        use crate::findings::EdgeSource;
+        let mut payloads = vec![empty_repo("org/consumer", Some("consumer"))];
+        let stated = edge_at(
+            "producer",
+            "http|POST|/x",
+            "consumer",
+            "http|POST|/x",
+            "src/a.ts:3",
+        );
+        let unstated = edge_at(
+            "producer",
+            "http|POST|/x",
+            "consumer",
+            "http|POST|/x",
+            "src/b.ts:9",
+        );
+        let dirs = directions(&[
+            incompatible_outcome(&stated, ManifestTypeKind::Request, "request mismatch"),
+            compatible_outcome(&unstated, ManifestTypeKind::Request),
+        ])
+        .with_edge_source(&stated, Some(EdgeSource::Fact))
+        .with_edge_source(&unstated, None);
+        attach_compat_verdicts(&mut payloads, &[stated, unstated], &dirs);
+
+        let raw = serde_json::to_value(&payloads[0]).unwrap();
+        let sites = raw["compat_verdicts"][0]["sites"].as_array().unwrap();
+        assert_eq!(sites[0]["consumer_location"], "src/a.ts:3");
+        assert_eq!(sites[0]["edge_source"], "fact");
+        assert!(
+            !sites[1].as_object().unwrap().contains_key("edge_source"),
+            "an unstated source writes no key: {}",
+            sites[1]
+        );
+
+        let back: CloudRepoData = serde_json::from_value(raw).unwrap();
+        let row = &back.compat_verdicts.unwrap()[0];
+        assert_eq!(row.sites[0].edge_source, Some(EdgeSource::Fact));
+        assert_eq!(row.sites[1].edge_source, None);
+
+        let old: CompatVerdictSite = serde_json::from_str(
+            r#"{"consumer_location":"src/a.ts:3","request":{"verdict":"compatible","resolved":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.edge_source, None);
     }
 
     /// THE PIN: the pair-level directions are the worst-wins fold of the sites
@@ -4191,5 +4877,42 @@ mod tests {
             older.response.as_ref().unwrap().verdict,
             crate::operation::TypeVerdict::Compatible
         );
+    }
+
+    /// carrick-cloud#3422 S4: the index row keeps the declaring line.
+    #[test]
+    fn mount_graph_projection_carries_declared_at() {
+        use crate::mount_graph::ResolvedEndpoint;
+
+        let mut graph = MountGraph::new();
+        graph.endpoints.push(ResolvedEndpoint {
+            declared_at: Some("carrick.json:12".to_string()),
+            method: "POST".to_string(),
+            path: "/rpc".to_string(),
+            full_path: "/rpc".to_string(),
+            owner: "rpc".to_string(),
+            file_location: "src/a.ts:3".to_string(),
+            evidence: carrick_match::MatchEvidence::RouteDefinition,
+            ..Default::default()
+        });
+        let (endpoints, _calls) = mount_graph_to_api_details(&graph);
+        assert_eq!(endpoints[0].declared_at.as_deref(), Some("carrick.json:12"));
+        let json = serde_json::to_value(&endpoints[0]).unwrap();
+        assert_eq!(json["declared_at"], "carrick.json:12");
+    }
+
+    /// carrick#4253 step 1: a blob without `imported_handlers` reads, so a later
+    /// release can stop writing the field once the reader floor passes this one.
+    #[test]
+    fn a_blob_without_imported_handlers_reads() {
+        let mut blob = serde_json::to_value(empty_repo("orders-service", None)).unwrap();
+        assert!(
+            blob.as_object_mut()
+                .unwrap()
+                .remove("imported_handlers")
+                .is_some()
+        );
+        let read: CloudRepoData = serde_json::from_value(blob).unwrap();
+        assert!(read.imported_handlers.is_empty());
     }
 }

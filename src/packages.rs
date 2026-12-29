@@ -67,6 +67,11 @@ pub struct ManifestFacts {
     /// Deno member would report no dependents, which is a claim rather than
     /// an absence (carrick#994).
     pub local_imports: Vec<String>,
+    /// Import-map entries (`imports` and `scopes`, the config's own first)
+    /// whose target is an `npm:` package: key to target, in the order
+    /// written. A bare import the map sends to npm is that package, whether
+    /// or not Deno wrote a `node_modules` (carrick#4070).
+    pub npm_imports: Vec<(String, String)>,
 }
 
 pub(crate) fn read_json_config(path: &Path) -> Result<serde_json::Value, io::Error> {
@@ -127,11 +132,13 @@ pub fn read_manifest(path: &Path) -> Result<ManifestFacts, io::Error> {
             bin: json.get("bin").is_some(),
             workspace: Vec::new(),
             local_imports: Vec::new(),
+            npm_imports: Vec::new(),
         });
     }
 
     let mut dependencies = BTreeMap::new();
     let mut local_imports = Vec::new();
+    let mut npm_imports = Vec::new();
     let external_map = crate::deno_support::import_map_path(path, &json)?
         .map(|path| read_json_config(&path))
         .transpose()?;
@@ -143,8 +150,14 @@ pub fn read_manifest(path: &Path) -> Result<ManifestFacts, io::Error> {
                 .into_iter()
                 .flat_map(|scopes| scopes.values().filter_map(serde_json::Value::as_object)),
         ) {
-            for target in entries.values().filter_map(serde_json::Value::as_str) {
+            for (key, target) in entries
+                .iter()
+                .filter_map(|(key, target)| Some((key, target.as_str()?)))
+            {
                 if let Some((name, spec)) = deno_registry_identity(target) {
+                    if target.starts_with("npm:") {
+                        npm_imports.push((key.clone(), target.to_string()));
+                    }
                     dependencies.entry(name).or_insert(spec);
                 } else if target.starts_with("./") || target.starts_with("../") {
                     local_imports.push(target.to_string());
@@ -206,33 +219,15 @@ pub fn read_manifest(path: &Path) -> Result<ManifestFacts, io::Error> {
         bin: json.get("bin").is_some(),
         workspace,
         local_imports,
+        npm_imports,
     })
 }
 
 fn deno_registry_identity(target: &str) -> Option<(String, String)> {
-    let specifier = target
-        .strip_prefix("npm:")
-        .or_else(|| target.strip_prefix("jsr:"))?;
-    let package_end = if specifier.starts_with('@') {
-        specifier
-            .find('/')
-            .and_then(|slash| {
-                specifier[slash + 1..]
-                    .find('/')
-                    .map(|tail| slash + 1 + tail)
-            })
-            .unwrap_or(specifier.len())
-    } else {
-        specifier.find('/').unwrap_or(specifier.len())
-    };
-    let package_and_version = &specifier[..package_end];
-    let version_at = package_and_version
-        .char_indices()
-        .filter_map(|(index, ch)| (index > 0 && ch == '@').then_some(index))
-        .next_back();
-    let (name, spec) = version_at.map_or((package_and_version, "*"), |at| {
-        (&package_and_version[..at], &package_and_version[at + 1..])
-    });
+    let crate::request_summary::RegistrySpecifier { name, range, .. } =
+        crate::request_summary::registry_specifier(target, "npm:")
+            .or_else(|| crate::request_summary::registry_specifier(target, "jsr:"))?;
+    let spec = range.unwrap_or("*");
     let valid_name = !name.is_empty()
         && name.is_ascii()
         && name.bytes().all(|byte| {
@@ -380,6 +375,14 @@ pub struct Packages {
     /// payloads persisted before the field existed.
     #[serde(default)]
     pub internal_names: BTreeSet<String>,
+    /// Package names the service's enclosing workspace root declares (see
+    /// [`workspace_root_dependency_names`]). Kept apart from `package_jsons`
+    /// and `merged_dependencies`: the root's manifest is not the service's,
+    /// so version selection and the manifest hash must not see it. Only
+    /// [`Packages::declared_dependency_names`] reads it. Not serialized: it is
+    /// scan-time input, and the index blob shape is a seam.
+    #[serde(skip)]
+    pub workspace_root_dependencies: BTreeSet<String>,
 }
 
 /// The pnpm catalogs one `pnpm-workspace.yaml` declares (carrick#1156).
@@ -479,16 +482,54 @@ impl PnpmCatalogLookup {
     }
 }
 
+/// The dependency names declared by the workspace root(s) above a service.
+///
+/// A monorepo declares a framework once at its root and hoists it; the member
+/// manifest then names nothing, yet the member runs that framework. A
+/// directory strictly above `service_root` and inside `repo_root` counts when
+/// its `package.json` declares `workspaces` or it holds a
+/// `pnpm-workspace.yaml`. A plain ancestor `package.json` that is neither is
+/// some other project and is not read.
+pub fn workspace_root_dependency_names(repo_root: &Path, service_root: &Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for dir in service_root.ancestors().skip(1) {
+        if !dir.starts_with(repo_root) {
+            break;
+        }
+        let manifest = dir.join("package.json");
+        let Ok(json) = read_json_config(&manifest) else {
+            continue;
+        };
+        if json.get("workspaces").is_none() && !dir.join("pnpm-workspace.yaml").is_file() {
+            continue;
+        }
+        for key in [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ] {
+            if let Some(map) = json.get(key).and_then(serde_json::Value::as_object) {
+                names.extend(map.keys().cloned());
+            }
+        }
+    }
+    names
+}
+
 /// Directories excluded when walking a repo tree for manifests: dependency
-/// installs and build output are not the project's own manifests. The walk
+/// installs and build output are not the project's own manifests, and nor is
+/// Yarn's own folder (`.yarn/`: its release, plugins, cache and SDK shims,
+/// carrick#3683). The walk
 /// root itself is always traversed, even when its basename matches (a repo
 /// legitimately named `build` is still a repo).
-pub const MANIFEST_SKIP_DIRS: [&str; 6] = [
+pub const MANIFEST_SKIP_DIRS: [&str; 7] = [
     "node_modules",
     "dist",
     "build",
     ".next",
     ".vite",
+    ".yarn",
     ".carrick",
 ];
 
@@ -594,7 +635,9 @@ pub fn collect_internal_package_names(repo_root: &std::path::Path) -> BTreeSet<S
 
 impl Packages {
     /// Every package name this service's own `package.json` files declare, in
-    /// any of the three dependency maps, deduplicated and sorted.
+    /// any of the three dependency maps, plus those its enclosing workspace
+    /// root declares (a hoisted `next` is the service's dependency),
+    /// deduplicated and sorted.
     ///
     /// Read straight off `package_jsons` rather than from
     /// `merged_dependencies`: that map is built through version parsing, and a
@@ -612,6 +655,7 @@ impl Packages {
                     .chain(pkg.peer_dependencies.keys())
             })
             .cloned()
+            .chain(self.workspace_root_dependencies.iter().cloned())
             .collect();
         names.sort();
         names.dedup();
@@ -926,8 +970,16 @@ mod tests {
         )
         .unwrap();
 
+        std::fs::create_dir_all(repo.path().join(".yarn/sdks/typescript")).unwrap();
+        std::fs::write(
+            repo.path().join(".yarn/sdks/typescript/package.json"),
+            r#"{"name":"yarn-sdk-shim"}"#,
+        )
+        .unwrap();
+
         let names = collect_internal_package_names(repo.path());
         assert!(!names.contains("cached-vendor"));
+        assert!(!names.contains("yarn-sdk-shim"));
         assert!(names.contains("platform-monorepo"));
         assert!(names.contains("@meridian/contracts"));
         assert!(
@@ -1122,6 +1174,7 @@ mod tests {
                 .iter()
                 .map(|name| format!("@internal/{name}"))
                 .collect(),
+            ..Default::default()
         }
     }
 

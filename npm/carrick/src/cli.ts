@@ -6,9 +6,11 @@
 
 import { execFile } from "node:child_process";
 import {
+  parseChangedResult,
   parseCheckResult,
   parseCheckResults,
   parseStatusResult,
+  type ChangedResult,
   type CheckResult,
   type StatusResult,
 } from "./contract.ts";
@@ -37,12 +39,38 @@ export type RunOptions = {
   env?: NodeJS.ProcessEnv;
   /** Injectable for tests; defaults to the real `carrick` binary. */
   bin?: string;
+  /**
+   * The limit for this call in ms, used when `CARRICK_TIMEOUT_MS` is not set
+   * (the environment's own value always wins). Absent: five seconds.
+   */
+  limitMs?: number;
+  /**
+   * The signal that ends a call past its limit. Absent: SIGTERM, which lets the
+   * binary clean up. The hook's probe states SIGKILL, so a binary that ignores
+   * SIGTERM is not left running behind the edit.
+   */
+  killSignal?: NodeJS.Signals;
+  /**
+   * The folder whose `.carrick/` answers, passed to `check` and `check --each`
+   * as `--workspace`. The caller's root is the one answerer of which folder is
+   * read: left out, the binary walks up from the file and a nested
+   * `.carrick/` can win over the root's own (carrick#1534).
+   */
+  workspace?: string | null;
 };
+
+/**
+ * What a `--recheck` call must state: its own limit. There is no default,
+ * because the right one depends on who is asking (a hook's probe, or the
+ * background runner), and a wrong one kills the call before it answers.
+ * `noRescan` is the probe: it answers at once, or says `recheck.deferred`.
+ */
+export type RecheckOptions = RunOptions & { recheck: true; limitMs: number; noRescan?: boolean };
 
 async function run<T>(
   args: string[],
   options: RunOptions,
-  parse: (stdout: string) => T | null,
+  parse: (stdout: string, exit: number) => T | null,
 ): Promise<RunOutcome<T>> {
   const env = options.env ?? process.env;
   const bin = options.bin ?? binary(env);
@@ -54,13 +82,17 @@ async function run<T>(
       {
         cwd: options.cwd,
         env,
-        timeout: timeoutMs(env),
+        timeout: env["CARRICK_TIMEOUT_MS"] ? timeoutMs(env) : (options.limitMs ?? timeoutMs(env)),
+        killSignal: options.killSignal ?? "SIGTERM",
         maxBuffer: 32 * 1024 * 1024,
         encoding: "utf8",
       },
       (error, stdout) => {
         const ms = Date.now() - started;
-        const parsed = parse(stdout ?? "");
+        // A non-zero exit sets `error.code` to the number; a kill leaves it unset.
+        const code = (error as { code?: unknown } | null)?.code;
+        const exit = error ? (typeof code === "number" ? code : -1) : 0;
+        const parsed = parse(stdout ?? "", exit);
         if (parsed) {
           resolve({ result: parsed, failure: null, ms });
           return;
@@ -79,37 +111,23 @@ async function run<T>(
  *
  * `recheck` asks the binary to re-extract the file and re-judge it against the
  * index before answering, which costs a scan of that file's repo. It is passed
- * by the post-edit hook and by nothing else: the language server runs this on
- * every save, and a file being edited is always newer than the index
- * (carrick#1036). The binary's own budget is ten seconds, so the call is given
- * more than that before it is killed — a re-check cut off by this timeout would
- * print nothing at all, where one cut off by its own budget still answers.
+ * by the post-edit hook, by the background runner and by nothing else: the
+ * language server runs this on every save, and a file being edited is always
+ * newer than the index (carrick#1036). A re-check states its own `limitMs`:
+ * one cut off by this timeout prints nothing at all, where one cut off by the
+ * binary's own budget still answers, so the caller sizes the limit above it.
  */
 export async function check(
   file: string,
-  options: RunOptions & { recheck?: boolean },
+  options: RunOptions | RecheckOptions,
 ): Promise<RunOutcome<CheckResult>> {
-  const args = options.recheck ? ["check", file, "--json", "--recheck"] : ["check", file, "--json"];
-  const env = options.recheck
-    ? { ...(options.env ?? process.env), CARRICK_TIMEOUT_MS: recheckTimeoutMs(options.env) }
-    : options.env;
-  return await run(args, { ...options, env }, parseCheckResult);
-}
-
-/**
- * The limit for a `--recheck` call: the caller's own if it set one, and
- * otherwise long enough to outlast the binary's budget and still return inside
- * the hook's fifteen seconds.
- *
- * A call about several files (`files` > 1, only ever a Codex patch) gets ten
- * more seconds per further file, inside the 60 s Codex gives the hook. The
- * binary stops re-checking a repo after its first miss, so a patch on a repo
- * where the re-check does not fit waits out one budget, not one per file.
- */
-export function recheckTimeoutMs(env: NodeJS.ProcessEnv = process.env, files = 1): string {
-  const own = env["CARRICK_TIMEOUT_MS"];
-  if (own) return own;
-  return String(Math.min(12000 + 10000 * Math.max(files - 1, 0), 55000));
+  const args = ["check", file, "--json"];
+  if ("recheck" in options && options.recheck) {
+    args.push("--recheck");
+    if (options.noRescan) args.push("--no-rescan");
+  }
+  if (options.workspace) args.push("--workspace", options.workspace);
+  return await run(args, options, parseCheckResult);
 }
 
 /**
@@ -120,17 +138,12 @@ export function recheckTimeoutMs(env: NodeJS.ProcessEnv = process.env, files = 1
  */
 export async function checkEach(
   files: string[],
-  options: RunOptions,
+  options: Omit<RecheckOptions, "recheck">,
 ): Promise<RunOutcome<Array<CheckResult | null>>> {
-  const env = {
-    ...(options.env ?? process.env),
-    CARRICK_TIMEOUT_MS: recheckTimeoutMs(options.env, files.length),
-  };
-  return await run(
-    ["check", "--each", ...files, "--json", "--recheck"],
-    { ...options, env },
-    parseCheckResults,
-  );
+  const args = ["check", "--each", ...files, "--json", "--recheck"];
+  if (options.noRescan) args.push("--no-rescan");
+  if (options.workspace) args.push("--workspace", options.workspace);
+  return await run(args, options, parseCheckResults);
 }
 
 /**
@@ -147,4 +160,37 @@ export async function status(
     ? ["status", "--workspace", options.workspace, "--json"]
     : ["status", "--json"];
   return await run(args, options, parseStatusResult);
+}
+
+/**
+ * `carrick check --changed --json`, run from the workspace root: the whole
+ * change against the main branch. Only the background runner calls it, for a
+ * Stop that could not state the session's check from the per-file re-checks
+ * (carrick#3466). The binary leaves its marker (`hook/checked.ts`) itself.
+ */
+export async function checkChanged(options: RunOptions): Promise<RunOutcome<ChangedResult>> {
+  return await run(["check", "--changed", "--json"], options, parseChangedResult);
+}
+
+/**
+ * `carrick refresh`, run from the workspace root: put the hosted index on this
+ * machine, scanning nothing. It moves this machine's copy forward, or reads the
+ * hosted index in whole when there is no copy or a repo is missing from it
+ * (carrick#5321). It prints on stderr, so the result is whether it exited 0.
+ * Only the background runner calls it.
+ *
+ * `rows` is the two halves of the cloud's position rows download (carrick#3245),
+ * both hidden flags: `later` leaves the rows to a second call, which the runner
+ * makes after it has released its lock so a waiting check never waits on rows;
+ * `only` is that second call, which does the rows and nothing else.
+ */
+export async function refresh(
+  options: RunOptions & { workspace: string; rows?: "later" | "only" },
+): Promise<RunOutcome<true>> {
+  const rows = options.rows === "later" ? ["--rows-later"] : options.rows === "only" ? ["--rows-only"] : [];
+  return await run(
+    ["refresh", "--workspace", options.workspace, ...rows],
+    options,
+    (_stdout, exit) => (exit === 0 ? true : null),
+  );
 }

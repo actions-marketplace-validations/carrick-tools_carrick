@@ -169,6 +169,15 @@ an HTTP row.
   export(…)` and `new export.member(…)` build an instance, with whatever
   they are handed. Constructing the export does not contest it. An HTTP
   reading still reads only `export.member({ … })` with one object literal.
+- **A command object is a send.** A claim in the `new` form (`form: new`,
+  member `None`) reads the construction of the export itself. `new
+  SendMessageCommand({ QueueUrl, MessageBody })` is a publisher row named by
+  the key the claim's `name` slot reads (a literal, as in the next bullet),
+  and a plain call of the same export is not. A name held in a parameter or
+  read from the environment states no row and stays a possible call, like
+  any site whose name is not a literal. A name inside an array
+  (`Entries[].DetailType`, in the PutEvents and batch classes) is not read
+  yet (carrick#3439; T1 covers SQS and SNS sends, pub/sub).
 - **A literal is read by scope.** A name is a string or a template written
   at the call, or an identifier whose binding (by the resolver's scope, never
   by name) is a `const`, or a function's own binding that nothing assigns
@@ -313,7 +322,18 @@ an HTTP row.
     with a name and a handler) a subscriber row.
   - `socket`: the export's `side` and the op give the direction, and a
     `receive` is the listener. An export that serves both sides, or says
-    nothing, states nothing.
+    nothing, states nothing. An export the store marks `by_origin` has no
+    side of its own: it states no library row, and a decided site's label
+    carries no side. A decided site's side is the origin of its instance
+    instead (the origin rule, carrick#1670), read from the instance ends the
+    receiver trace records: the parameter of a function that a call of a
+    `socket` export of the same package runs (`hub.on("connection", (peer) =>
+    …)`) is handed in on the side that call's op states in `yields`, or else
+    on its export's side; an instance a maker of the same package made is the
+    client's. Every end must give the same side; a hole, an end of another
+    package, or two sides leaves the direction `UNKNOWN`, as does a scan
+    without the receiver trace. A call of the Socket.IO server class names no
+    `yields`, so its export's side is the one read.
   - Every other role, HTTP included, states nothing here.
 
   Each row is a `library_claim` fact with `library_semantics` (its claim

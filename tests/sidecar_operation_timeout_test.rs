@@ -181,6 +181,12 @@ fn infer(
                 infer_kind: InferKind::Expression,
                 alias: Some(alias.to_string()),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             }],
             None,
         )
@@ -203,8 +209,10 @@ fn capture(sidecar: TypeSidecar, alias: &'static str) -> (TypeSidecar, SidecarEr
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             }],
             "/out",
+            None,
             None,
         )
     });

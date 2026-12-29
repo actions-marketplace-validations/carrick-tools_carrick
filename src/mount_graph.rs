@@ -28,7 +28,7 @@ pub struct MountEdge {
 }
 
 /// Represents an HTTP endpoint with its full computed path
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResolvedEndpoint {
     pub method: String,
     pub path: String,
@@ -107,6 +107,36 @@ pub struct ResolvedEndpoint {
     /// could not be placed, and on graphs serialized before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler_span: Option<HandlerSpan>,
+    /// The repo-relative file `handler_span` is in, when that is not this
+    /// row's own file: a handler handed in by name that an import of the
+    /// route's file declares elsewhere (carrick#4244). `None` means the span,
+    /// if any, is in the row's own file. The cloud reads it beside
+    /// `HandlerSpan` (mcp-server `types.ts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_file: Option<String>,
+    /// The parts this route's address is composed of, outermost first, each
+    /// with the `file:line` that states it (`docs/reference/address-chain.md`).
+    /// `None` means this scanner recorded none for the row (a graph
+    /// serialized before the field existed, or a row kind no slice records
+    /// yet), never that the route has no chain. Retention only: nothing in
+    /// matching reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<crate::address::Address>,
+    /// The procedure this row is, when it is a procedure of an RPC router
+    /// (tRPC and similar): its key path and the router that declares it
+    /// (the router is named by
+    /// [`crate::request_summary::decided_sites::router_holder`]). It is the
+    /// row's IDENTITY where present: the base, the mount and the method are
+    /// transport. `None` on every row that is not a procedure, which is
+    /// nearly every row. Same pattern as `dispatch`: `default`, skipped when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure: Option<carrick_match::ProcedureKey>,
+    /// Where `carrick.json` declares this operation, `carrick.json:<line>`;
+    /// set only on a row a written (not generated) `operations` block produced
+    /// from a tracked `carrick.json`. Retention only: matching never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_at: Option<String>,
 }
 
 /// A 1-based, inclusive line range in an endpoint row's own file: the span of
@@ -197,7 +227,16 @@ impl ConsumerRole {
             | S::ClassController
             | S::DecoratorRoute
             | S::DeclaredOperation
-            | S::LibraryClaim => None,
+            | S::LibraryClaim
+            // The GraphQL, socket and bus passes (carrick#3091) state
+            // non-HTTP rows, which no HTTP call role describes.
+            | S::GraphqlSchema
+            | S::GraphqlDocument
+            | S::SocketCall
+            | S::EventBus
+            // A built request (carrick#3470) is sent by whoever takes it,
+            // which the site does not show: no call role describes it.
+            | S::RequestDescriptor => None,
         }
     }
 }
@@ -326,6 +365,16 @@ pub struct DataFetchingCall {
     /// cannot say which.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<crate::dispatch::Dispatch>,
+    /// The procedure this row is, when it is a procedure of an RPC router
+    /// (tRPC and similar): its key path and the router that declares it
+    /// (the router is named by
+    /// [`crate::request_summary::decided_sites::router_holder`]). It is the
+    /// row's IDENTITY where present: the base, the mount and the method are
+    /// transport. `None` on every row that is not a procedure, which is
+    /// nearly every row. Same pattern as `dispatch`: `default`, skipped when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure: Option<carrick_match::ProcedureKey>,
     /// The library-semantics claim ids the row was read through
     /// (carrick#1564), carried from the per-file row. Empty on every row not
     /// read through a library client. Retention only: nothing in matching
@@ -350,6 +399,18 @@ pub struct DataFetchingCall {
     /// and `host`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_route: bool,
+    /// The repo-relative file this call requests when the service serves it
+    /// from a static folder its routing convention names (carrick#1989),
+    /// carried from the per-file row so it reaches
+    /// `mount_graph.data_calls[]`. Absent on every other row, so a blob with
+    /// no static call is byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_asset: Option<String>,
+    /// On a row a kept house claim stated ([`crate::house_claims`]): the
+    /// wrapper it was read from and how its base was read. Such a row is
+    /// `model` and never the per-file reader's. Absent on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<crate::house_claims::ClaimMark>,
 }
 
 /// The complete mount and endpoint graph
@@ -361,6 +422,20 @@ pub struct MountGraph {
     pub mounts: Vec<MountEdge>,
     pub endpoints: Vec<ResolvedEndpoint>,
     pub data_calls: Vec<DataFetchingCall>,
+}
+
+/// The procedure a call names, as a key suffix (carrick#3186): two
+/// procedure calls share their HTTP key (its wire method and an empty path), so every
+/// map keyed on a call's key alone keys on this too. Empty for a call with no
+/// procedure, so no other key moves.
+pub fn procedure_suffix(procedure: Option<&carrick_match::ProcedureKey>) -> String {
+    match procedure {
+        Some(procedure) => format!(
+            "@{}:{}#{}:{}",
+            procedure.router.repo, procedure.router.file, procedure.router.binding, procedure.path
+        ),
+        None => String::new(),
+    }
 }
 
 impl MountGraph {
@@ -379,7 +454,6 @@ impl MountGraph {
     /// this graph-walking implementation is retained for its mount-chain regression
     /// tests (nested / broken / disconnected router chains) and their coverage of
     /// `find_mount_for_child`'s alias handling.
-    #[allow(dead_code)]
     pub fn compute_full_path(&self, owner: &str, path: &str) -> String {
         let mut full_path = path.to_string();
         let mut current_node = owner;
@@ -522,55 +596,30 @@ impl MountGraph {
             .collect()
     }
 
-    /// Find all endpoints that match a given URL pattern with URL normalization
-    ///
-    /// This method handles real-world URL patterns:
-    /// - Full URLs: `https://user-service.internal/users/123` → matches `/users/:id`
-    /// - Env var patterns: `ENV_VAR:SERVICE_URL:/users/123` → matches `/users/:id`
-    /// - Template literals: `${API_URL}/users/${id}` → matches `/users/:id`
-    /// - Query strings are stripped: `/users?page=1` → matches `/users`
-    ///
-    /// Returns `None` if the URL is identified as external (should be skipped).
-    /// Returns `Some(vec)` with matching endpoints (may be empty if no match found).
-    ///
-    /// A call pairs with the MOST SPECIFIC producers available (#381): among
-    /// all routing matches, only the candidates with maximal literal
-    /// agreement are returned. A catch-all mount (`/api/**`, agreement 1)
-    /// therefore never shadows a concrete route (`/api/v1/chat/new`,
-    /// agreement 4) declared elsewhere in the org; it is returned only when
-    /// nothing more specific matches. The relative selection is
-    /// data-derived — no absolute specificity threshold.
-    pub fn find_matching_endpoints_with_normalizer(
-        &self,
-        url: &str,
-        method: &str,
-        normalizer: &UrlNormalizer,
-    ) -> Option<Vec<&ResolvedEndpoint>> {
-        let normalized = normalizer.normalize(url);
-
-        // Skip external calls and calls whose URL was a single opaque variable
-        // we couldn't resolve (e.g. `${url}`) — there's no path to match, and
-        // reporting them produces bogus "missing endpoint" noise.
-        if normalized.is_external || normalized.is_unresolved {
-            return None;
-        }
-
-        let scored: Vec<(&ResolvedEndpoint, u32)> = self
-            .endpoints
-            .iter()
-            .filter(|endpoint| carrick_match::method_matches(&endpoint.method, method))
-            .filter_map(|endpoint| {
-                carrick_match::match_agreement(&endpoint.full_path, &normalized.path)
-                    .map(|agreement| (endpoint, agreement))
-            })
-            .collect();
-        let best = scored.iter().map(|(_, a)| *a).max().unwrap_or(0);
-
-        Some(
-            scored
-                .into_iter()
-                .filter(|(_, agreement)| *agreement == best)
-                .map(|(endpoint, _)| endpoint)
+    /// The HTTP pairing pool over this graph's endpoints, in endpoint order:
+    /// a [`carrick_match::Winner::producer`] index is an index into
+    /// [`Self::get_resolved_endpoints`]. Which producer a call reaches is
+    /// decided by [`carrick_match::PairingPool::pair`], the one pairing rule
+    /// (carrick#3496); the caller normalizes the call's URL first and skips
+    /// external and unresolved targets before asking the pool.
+    pub fn http_pairing_pool(&self) -> carrick_match::PairingPool {
+        carrick_match::PairingPool::new(
+            self.endpoints
+                .iter()
+                .map(|endpoint| carrick_match::Producer {
+                    service: endpoint
+                        .service_name
+                        .clone()
+                        .or_else(|| endpoint.repo_name.clone())
+                        .unwrap_or_default(),
+                    protocol: "http".to_string(),
+                    method: Some(endpoint.method.clone()),
+                    path: Some(endpoint.full_path.clone()),
+                    dispatch: crate::dispatch::Dispatch::key_of(endpoint.dispatch.as_ref()),
+                    evidence: endpoint.evidence,
+                    procedure: endpoint.procedure.clone(),
+                    ..Default::default()
+                })
                 .collect(),
         )
     }
@@ -581,7 +630,7 @@ impl MountGraph {
     /// exactly this path under a different verb" (method mismatch — a
     /// contract risk, not a connectivity gap).
     ///
-    /// Unlike [`find_matching_endpoints_with_normalizer`] this does NOT
+    /// Unlike the pairing pool ([`Self::http_pairing_pool`]) this does NOT
     /// wildcard params against concrete segments: `POST /users/:id` must not
     /// turn a missing `GET /users/list` into a "wrong verb" risk. Segments
     /// match literally or param-to-param only (param names are not identity).
@@ -591,7 +640,10 @@ impl MountGraph {
         normalizer: &UrlNormalizer,
     ) -> Option<Vec<&ResolvedEndpoint>> {
         let normalized = normalizer.normalize(url);
-        if normalized.is_external || normalized.is_unresolved {
+        if normalized.is_external
+            || normalized.is_unresolved
+            || normalizer.outside_origin(url).is_some()
+        {
             return None;
         }
         Some(
@@ -606,16 +658,20 @@ impl MountGraph {
 
     /// Whether two paths name the same declared route once param NAMES are
     /// ignored: same segment count, and each segment pair is literally equal
-    /// or a param on BOTH sides (`:id` vs `:param`). Trailing `?` optional
+    /// or a param on BOTH sides in any spelling (`:id`, `{id}`, `<id>`, `[id]`, `${id}`; `carrick_match::route_identity`). Trailing `?` optional
     /// markers are ignored for the comparison.
     pub(crate) fn paths_equal_modulo_param_names(a: &str, b: &str) -> bool {
+        let (a, b) = (
+            carrick_match::route_identity(a),
+            carrick_match::route_identity(b),
+        );
         let a_segments: Vec<&str> = a.split('/').collect();
         let b_segments: Vec<&str> = b.split('/').collect();
         a_segments.len() == b_segments.len()
-            && a_segments.iter().zip(&b_segments).all(|(a_seg, b_seg)| {
-                let (a_seg, b_seg) = (a_seg.trim_end_matches('?'), b_seg.trim_end_matches('?'));
-                a_seg == b_seg || (Self::is_param_segment(a_seg) && Self::is_param_segment(b_seg))
-            })
+            && a_segments
+                .iter()
+                .zip(&b_segments)
+                .all(|(a_seg, b_seg)| a_seg.trim_end_matches('?') == b_seg.trim_end_matches('?'))
     }
 
     // Path-matching semantics live in the `carrick-match` crate (the single
@@ -690,12 +746,15 @@ impl MountGraph {
                     // The dispatch value is on the key too (carrick#831): two
                     // calls at one site sending different values are two
                     // consumers, and `file_location` alone folds them.
+                    // So is the procedure (carrick#3186): every
+                    // query call on one line shares `GET::<line>`.
                     let key = format!(
-                        "{}:{}:{}{}",
+                        "{}:{}:{}{}{}",
                         call.method,
                         call.target_url,
                         call.file_location,
-                        crate::dispatch::Dispatch::key_suffix(call.dispatch.as_ref())
+                        crate::dispatch::Dispatch::key_suffix(call.dispatch.as_ref()),
+                        procedure_suffix(call.procedure.as_ref())
                     );
                     if seen_data_calls.insert(key) {
                         let mut tagged_call = call.clone();
@@ -731,6 +790,77 @@ mod tests {
 
     use crate::config::Config;
 
+    /// carrick#3496 slice 2b: the wrong-verb lookup reads param identity
+    /// through `route_identity`, so `<id>` and `${id}` routes are found
+    /// beside `:id`, and a literal still is not a param.
+    #[test]
+    fn wrong_verb_lookup_reads_every_param_spelling() {
+        let mut graph = MountGraph::new();
+        for (path, owner) in [
+            ("/orders/<id>", "a"),
+            ("/items/${id}", "b"),
+            ("/orders/list", "c"),
+        ] {
+            graph.endpoints.push(ResolvedEndpoint {
+                method: "POST".to_string(),
+                path: path.to_string(),
+                full_path: path.to_string(),
+                owner: owner.to_string(),
+                file_location: "server.ts:1".to_string(),
+                evidence: carrick_match::MatchEvidence::RouteDefinition,
+                ..Default::default()
+            });
+        }
+        let normalizer = UrlNormalizer::new(&Config::default());
+        let found = |url: &str| {
+            graph
+                .find_exact_path_matches_any_method(url, &normalizer)
+                .map(|rows| rows.iter().map(|r| r.owner.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(found("/orders/:id"), Some(vec!["a".to_string()]));
+        assert_eq!(found("/items/:id"), Some(vec!["b".to_string()]));
+    }
+
+    /// Address chain S1: a row with no recorded address writes no `address`
+    /// key, so a blob row with none is byte-identical to one written before
+    /// the field existed, and a row from such a blob reads as `None` ("not
+    /// recorded"); a recorded address reads back as written.
+    #[test]
+    fn a_row_written_before_addresses_reads_as_not_recorded() {
+        let row = ResolvedEndpoint {
+            method: "GET".to_string(),
+            path: "/orders".to_string(),
+            full_path: "/api/orders".to_string(),
+            owner: "app".to_string(),
+            file_location: "src/server.ts:8".to_string(),
+            evidence: carrick_match::MatchEvidence::RouteDefinition,
+            ..Default::default()
+        };
+        let old = serde_json::to_value(&row).unwrap();
+        assert!(old.get("address").is_none(), "{old}");
+        let read: ResolvedEndpoint = serde_json::from_value(old.clone()).unwrap();
+        assert!(read.address.is_none());
+
+        let mut recorded = old;
+        recorded["address"] = serde_json::json!({
+            "parts": [{
+                "kind": "own",
+                "dimension": "path",
+                "at": "src/server.ts:8",
+                "member": "get",
+                "value": { "value": "text", "values": [[{ "piece": "lit", "text": "/orders" }]] },
+                "via": "label",
+            }],
+            "reading": "whole",
+        });
+        let read: ResolvedEndpoint = serde_json::from_value(recorded.clone()).unwrap();
+        assert_eq!(
+            read.address.as_ref().map(|address| address.reading),
+            Some(crate::address::Reading::Whole)
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), recorded);
+    }
+
     /// The retained fields are additive on the wire: a call with nothing to
     /// retain serialises to exactly the keys it always had, so a payload
     /// written by this scanner is byte-identical to one written before the
@@ -738,6 +868,7 @@ mod tests {
     #[test]
     fn retained_fields_are_absent_when_empty() {
         let call = DataFetchingCall {
+            procedure: None,
             method: "GET".to_string(),
             target_url: "/api/orders".to_string(),
             canonical_path: "/api/orders".to_string(),
@@ -756,6 +887,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: false,
+            static_asset: None,
+            claim: None,
         };
         assert_eq!(
             serde_json::to_value(&call).unwrap(),
@@ -837,6 +970,7 @@ mod tests {
     #[test]
     fn own_route_is_written_only_when_true_and_reads_false_when_absent() {
         let call = |path: &str, line: u32, own_route: bool| DataFetchingCall {
+            procedure: None,
             method: "GET".to_string(),
             target_url: path.to_string(),
             canonical_path: path.to_string(),
@@ -855,6 +989,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route,
+            static_asset: None,
+            claim: None,
         };
         let mut graph = MountGraph::new();
         graph.data_calls = vec![
@@ -961,21 +1097,14 @@ mod tests {
 
         // Add an endpoint
         graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "GET".to_string(),
             path: "/users/:id".to_string(),
             full_path: "/users/:id".to_string(),
             handler: Some("getUser".to_string()),
             owner: "userRouter".to_string(),
             file_location: "routes/users.js:10:1".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         // Create config with internal domain
@@ -987,7 +1116,8 @@ mod tests {
 
         // Test: Full internal URL should match
         let normalizer = UrlNormalizer::new(&config);
-        let _result = graph.find_matching_endpoints_with_normalizer(
+        let _result = routed(
+            &graph,
             "https://user-service.internal/users/123",
             "GET",
             &normalizer,
@@ -1241,21 +1371,14 @@ mod tests {
         let mut graph = MountGraph::new();
 
         graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "POST".to_string(),
             path: "/orders".to_string(),
             full_path: "/orders".to_string(),
             handler: Some("createOrder".to_string()),
             owner: "orderRouter".to_string(),
             file_location: "routes/orders.js:15:1".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         let config = Config {
@@ -1266,7 +1389,8 @@ mod tests {
 
         // Test: Internal env var pattern should match
         let normalizer = UrlNormalizer::new(&config);
-        let result = graph.find_matching_endpoints_with_normalizer(
+        let result = routed(
+            &graph,
             "ENV_VAR:ORDER_SERVICE_URL:/orders",
             "POST",
             &normalizer,
@@ -1275,7 +1399,8 @@ mod tests {
         assert_eq!(result.unwrap().len(), 1);
 
         // Test: External env var pattern should return None
-        let result = graph.find_matching_endpoints_with_normalizer(
+        let result = routed(
+            &graph,
             "ENV_VAR:STRIPE_API:/v1/charges",
             "POST",
             &normalizer,
@@ -1289,33 +1414,22 @@ mod tests {
         // method a client sends.
         let mut graph = MountGraph::new();
         graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "ALL".to_string(),
             path: "/rpc".to_string(),
             full_path: "/rpc".to_string(),
             handler: Some("handleRpc".to_string()),
             owner: "app".to_string(),
             file_location: "src/index.ts:12".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         let normalizer = UrlNormalizer::new(&Config::default());
         for method in ["GET", "POST"] {
-            let matched = graph
-                .find_matching_endpoints_with_normalizer("/rpc", method, &normalizer)
-                .expect("an internal path");
+            let matched = routed(&graph, "/rpc", method, &normalizer).expect("an internal path");
             assert_eq!(matched.len(), 1, "{method} /rpc must reach the ALL route");
             assert_eq!(graph.find_matching_endpoints("/rpc", method).len(), 1);
         }
-        let other_path = graph
-            .find_matching_endpoints_with_normalizer("/other", "POST", &normalizer)
-            .expect("an internal path");
+        let other_path = routed(&graph, "/other", "POST", &normalizer).expect("an internal path");
         assert!(other_path.is_empty());
     }
 
@@ -1328,33 +1442,26 @@ mod tests {
         // endpoint; keeping `${this.apiUrl}` on the key made the join impossible.
         let mut graph = MountGraph::new();
         graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "GET".to_string(),
             path: "/api/v1/widgets/:id".to_string(),
             full_path: "/api/v1/widgets/:id".to_string(),
             handler: Some("getWidget".to_string()),
             owner: "widgetRouter".to_string(),
             file_location: "services/widget-plane/src/routes.ts:12:1".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         // No env vars declared: the injected base cannot be classified through
         // `internalEnvVars`, which is exactly the point.
         let normalizer = UrlNormalizer::new(&Config::default());
-        let canonical = normalizer.consumer_call_path("${this.someBase}/api/v1/widgets/${id}");
+        let canonical = normalizer.consumer_call_path_read("${this.someBase}/api/v1/widgets/${id}");
         assert_eq!(canonical, "/api/v1/widgets/:id");
         assert!(UrlNormalizer::canonical_path_has_literal_segment(
             &canonical
         ));
 
-        let result = graph.find_matching_endpoints_with_normalizer(&canonical, "GET", &normalizer);
+        let result = routed(&graph, &canonical, "GET", &normalizer);
         let matched = result.expect("injected-base consumer key must reach the matcher");
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].full_path, "/api/v1/widgets/:id");
@@ -1365,21 +1472,14 @@ mod tests {
         let mut graph = MountGraph::new();
 
         graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "GET".to_string(),
             path: "/users/:userId/orders/:orderId".to_string(),
             full_path: "/users/:userId/orders/:orderId".to_string(),
             handler: Some("getUserOrder".to_string()),
             owner: "orderRouter".to_string(),
             file_location: "routes/orders.js:20:1".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         let config = Config {
@@ -1389,7 +1489,8 @@ mod tests {
 
         // Test: Template literal should be normalized and matched
         let normalizer = UrlNormalizer::new(&config);
-        let result = graph.find_matching_endpoints_with_normalizer(
+        let result = routed(
+            &graph,
             "${API_URL}/users/${userId}/orders/${orderId}",
             "GET",
             &normalizer,
@@ -1403,32 +1504,21 @@ mod tests {
         let mut graph = MountGraph::new();
 
         graph.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "GET".to_string(),
             path: "/users".to_string(),
             full_path: "/users".to_string(),
             handler: Some("listUsers".to_string()),
             owner: "userRouter".to_string(),
             file_location: "routes/users.js:5:1".to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
 
         let config = Config::default();
 
         // Test: Query string should be stripped before matching
         let normalizer = UrlNormalizer::new(&config);
-        let result = graph.find_matching_endpoints_with_normalizer(
-            "/users?page=1&limit=10",
-            "GET",
-            &normalizer,
-        );
+        let result = routed(&graph, "/users?page=1&limit=10", "GET", &normalizer);
         assert!(result.is_some());
         assert_eq!(result.unwrap().len(), 1);
     }
@@ -1441,29 +1531,19 @@ mod tests {
         let mut graph = MountGraph::new();
         for full_path in ["/api/**", "/api/v1/chat/new"] {
             graph.endpoints.push(ResolvedEndpoint {
-                view_module: false,
                 method: "GET".to_string(),
                 path: full_path.to_string(),
                 full_path: full_path.to_string(),
-                handler: None,
                 owner: "app".to_string(),
                 file_location: "server.ts:1".to_string(),
-                middleware_chain: vec![],
-                repo_name: None,
-                service_name: None,
-                provenance: Default::default(),
                 evidence: carrick_match::MatchEvidence::RouteDefinition,
-                resolution_source: None,
-                dispatch: None,
-                handler_span: None,
+                ..Default::default()
             });
         }
         let normalizer = UrlNormalizer::default_permissive();
 
         // The concrete route out-ranks the catch-all for its own path.
-        let result = graph
-            .find_matching_endpoints_with_normalizer("/api/v1/chat/new", "GET", &normalizer)
-            .expect("internal path");
+        let result = routed(&graph, "/api/v1/chat/new", "GET", &normalizer).expect("internal path");
         assert_eq!(
             result
                 .iter()
@@ -1474,9 +1554,7 @@ mod tests {
         );
 
         // With no better candidate, the catch-all is still the router truth.
-        let result = graph
-            .find_matching_endpoints_with_normalizer("/api/v2/other", "GET", &normalizer)
-            .expect("internal path");
+        let result = routed(&graph, "/api/v2/other", "GET", &normalizer).expect("internal path");
         assert_eq!(
             result
                 .iter()
@@ -1484,6 +1562,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["/api/**"]
         );
+    }
+
+    /// The routes the pairing pool ranks `url` onto (its maximal-agreement
+    /// `routed` set), after the normalization the analyzer runs first; `None`
+    /// for a target the normalizer marks external or unresolved. What these
+    /// tests asked of the matcher before it moved into `carrick_match`
+    /// (carrick#3496 slice 2).
+    fn routed<'g>(
+        graph: &'g MountGraph,
+        url: &str,
+        method: &str,
+        normalizer: &UrlNormalizer,
+    ) -> Option<Vec<&'g ResolvedEndpoint>> {
+        let normalized = normalizer.normalize(url);
+        if normalized.is_external
+            || normalized.is_unresolved
+            || normalizer.outside_origin(url).is_some()
+        {
+            return None;
+        }
+        let pairing = graph.http_pairing_pool().pair(&carrick_match::Call {
+            protocol: "http".to_string(),
+            method: Some(method.to_string()),
+            path: Some(normalized.path),
+            ..Default::default()
+        });
+        Some(
+            pairing
+                .routed
+                .iter()
+                .map(|routed| &graph.get_resolved_endpoints()[routed.producer])
+                .collect(),
+        )
     }
 
     // The path-matching unit tests (optional segments, symmetric params, param
@@ -1496,23 +1607,18 @@ mod tests {
     ) -> crate::cloud_storage::CloudRepoData {
         let mut mg = MountGraph::new();
         mg.endpoints.push(ResolvedEndpoint {
-            view_module: false,
             method: "GET".to_string(),
             path: "/health".to_string(),
             full_path: "/health".to_string(),
-            handler: None,
             owner: repo.to_string(),
             file_location: format!("{}/health.ts:1", repo),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
-            resolution_source: None,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         });
         crate::cloud_storage::CloudRepoData {
+            implementation_answers: None,
+            library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo.to_string(),
             service_name: service.map(|s| s.to_string()),
             endpoints: vec![],
@@ -1539,6 +1645,12 @@ mod tests {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -1548,10 +1660,26 @@ mod tests {
             scanner_build: None,
             boundary: None,
             dispatch_tables: None,
+            graphql_types: None,
             possible_calls: None,
             possible_calls_omitted: None,
+            unread_sites: None,
+            unread_sites_total: None,
+            unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
+            unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
+            memory_peaks: None,
+            unfollowed_member_calls: Vec::new(),
+            unfollowed_member_calls_total: 0,
+            type_reach: None,
+            position_rows: None,
+            pair_outcomes: None,
         }
     }
 
@@ -1608,6 +1736,7 @@ mod tests {
             .unwrap()
             .data_calls
             .push(DataFetchingCall {
+                procedure: None,
                 method: "GET".to_string(),
                 target_url: "/api/orders".to_string(),
                 canonical_path: "/api/orders".to_string(),
@@ -1626,10 +1755,84 @@ mod tests {
                 reaches_request: None,
                 library_semantics: Vec::new(),
                 own_route: false,
+                static_asset: None,
+                claim: None,
             });
         let merged = MountGraph::merge_from_repos(&[repo]);
         assert_eq!(merged.data_calls.len(), 1);
         assert_eq!(merged.data_calls[0].repo_name.as_deref(), Some("platform"));
         assert_eq!(merged.data_calls[0].service_name.as_deref(), Some("web"));
+    }
+
+    /// Two procedure calls on one line share their method, empty target and
+    /// location (carrick#3186): the merge keeps both, told apart by their
+    /// procedures, and still folds a call stated twice.
+    #[test]
+    fn the_merge_keeps_two_procedure_calls_on_one_line() {
+        let mut repo = cloud_repo_with_health("platform", Some("web"));
+        let call = |path: &str| DataFetchingCall {
+            procedure: Some(carrick_match::ProcedureKey {
+                path: path.to_string(),
+                router: carrick_match::RouterId {
+                    repo: "platform".to_string(),
+                    file: "src/router.ts".to_string(),
+                    binding: "appRouter".to_string(),
+                },
+            }),
+            method: "GET".to_string(),
+            target_url: String::new(),
+            canonical_path: String::new(),
+            client: String::new(),
+            file_location: "src/web/shelf.ts:4".to_string(),
+            call_kind: None,
+            repo_name: None,
+            service_name: None,
+            host: None,
+            line: Some(4),
+            base: None,
+            consumers_not_resolved: None,
+            resolution_source: None,
+            dispatch: None,
+            role: None,
+            reaches_request: None,
+            library_semantics: Vec::new(),
+            own_route: false,
+            static_asset: None,
+            claim: None,
+        };
+        repo.mount_graph.as_mut().unwrap().data_calls.extend([
+            call("shelf.list"),
+            call("count"),
+            call("count"),
+        ]);
+        let merged = MountGraph::merge_from_repos(&[repo]);
+        let mut paths: Vec<&str> = merged
+            .data_calls
+            .iter()
+            .filter_map(|call| call.procedure.as_ref().map(|key| key.path.as_str()))
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, vec!["count", "shelf.list"]);
+    }
+
+    /// A blob row written before `procedure` existed reads as no procedure,
+    /// and a row with none writes no field; one with it round-trips as
+    /// written.
+    #[test]
+    fn a_row_without_a_procedure_reads_as_none_and_one_with_it_round_trips() {
+        let old = r#"{"method":"GET","path":"/a","full_path":"/a","handler":null,"owner":"app","file_location":"src/a.ts:1","middleware_chain":[]}"#;
+        let row: ResolvedEndpoint = serde_json::from_str(old).unwrap();
+        assert_eq!(row.procedure, None);
+        assert!(!serde_json::to_string(&row).unwrap().contains("procedure"));
+        let stated = r#"{"method":"GET","path":"/a","full_path":"/rpc/shelf.list","handler":null,"owner":"app","file_location":"src/a.ts:1","middleware_chain":[],"procedure":{"path":"shelf.list","router":{"repo":"api","file":"src/router.ts","binding":"appRouter"}}}"#;
+        let row: ResolvedEndpoint = serde_json::from_str(stated).unwrap();
+        let procedure = row.procedure.clone().unwrap();
+        assert_eq!(procedure.path, "shelf.list");
+        assert_eq!(procedure.router.binding, "appRouter");
+        let again: serde_json::Value = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            again["procedure"],
+            serde_json::from_str::<serde_json::Value>(stated).unwrap()["procedure"]
+        );
     }
 }

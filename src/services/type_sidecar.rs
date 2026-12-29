@@ -1,8 +1,5 @@
 //! TypeSidecar - Rust interface to the Node.js type extraction sidecar.
 //!
-//! Note: Some public APIs are not yet used but will be integrated in Phase 3.
-#![allow(dead_code)]
-//!
 //! This module provides a non-blocking interface to spawn and communicate with
 //! the type-sidecar process. The sidecar runs ts-morph and dts-bundle-generator
 //! to extract TypeScript types from source code.
@@ -13,7 +10,7 @@
 //! - **JSON message protocol**: All communication is via stdin/stdout JSON messages
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -234,6 +231,152 @@ pub struct InferRequestItem {
     /// so those serialise as they did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ResultShape>,
+    /// carrick#1029: the route row's own full path, set on a producer's
+    /// `ResponseBody`, `FunctionReturn` or `RequestBody` request only where
+    /// the row's line serves more than one operation
+    /// (`FileOrchestrator::mark_shared_route_lines`). The sidecar types a
+    /// handler registered once per element of a constant list for the element
+    /// this path names (`src/sidecar/src/loop-element.ts`). Absent from every
+    /// other request, so those serialise as they did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_path: Option<String>,
+    /// carrick#4154: the call's result is labelled and its `result` check was
+    /// asked, but the compiler engine died before it answered, so `result`
+    /// is empty where it would have named the body. Read without it, the
+    /// call's type would be the library's envelope, not the body: such a
+    /// request is never inferred, and its alias is published `unknown` with
+    /// `site_unreadable`. Never sent to the sidecar.
+    #[serde(skip)]
+    pub result_unanswered: bool,
+    /// carrick#4204: a route's request body asked at its registration call
+    /// itself, so its span is the call and names no payload. The sidecar
+    /// follows the handler from there; where it gives no answer, the capture
+    /// must not re-read the span (it would publish the call's own type), and
+    /// the alias takes the placeholder ([`derive_capture_anchors`]). Never
+    /// sent to the sidecar.
+    ///
+    /// [`derive_capture_anchors`]: crate::engine::type_compat_v2::derive_capture_anchors
+    #[serde(skip)]
+    pub at_registration: bool,
+    /// carrick#4128: the call that reaches the function this request's
+    /// expression sits in, set where a site's payload is read in the wrapper
+    /// that builds it. The sidecar reads a type parameter of that function as
+    /// this call instantiates it, and publishes none it leaves open. Absent
+    /// from every other request, so those serialise as they did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_call: Option<ThroughCall>,
+    /// Stale-position T2: the lines of the handler this route request is for,
+    /// in the route's own file, set on a producer's text-located request
+    /// where the registration hands in a function literal
+    /// ([`crate::handler_span::literal_handler_lines`]). The sidecar uses a
+    /// node found by text or line only if it sits inside these lines, and
+    /// answers `unknown` otherwise. Absent where the handler is named, in
+    /// another file, or not placed, and the locator is then unchecked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_lines: Option<crate::mount_graph::HandlerSpan>,
+    /// Model-built index T3: this `expression` request reads a type at a
+    /// place a model found for one operation side, so the sidecar reads the
+    /// place by its kind and prints a serving side's reply in its JSON wire
+    /// form, as the reply read does. Absent from every other request, so
+    /// those serialise as they did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<PlaceRead>,
+}
+
+/// How a model-found place is read (model-built index T3): what the quoted
+/// node is, and which side of which part of the operation it types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceRead {
+    pub kind: PlaceKind,
+    pub role: crate::cloud_storage::ManifestRole,
+    pub part: crate::cloud_storage::ManifestTypeKind,
+    /// The line the side's own call site starts on (carrick#5605): a consumer
+    /// request place is checked against the call there.
+    pub site_line: u32,
+    /// Which own reads of the side leave the gap the place fills. Scanner
+    /// only: never sent to the compiler engine.
+    #[serde(skip)]
+    pub gap: PlaceGap,
+}
+
+/// Which of a side's own reads leave the gap a model place fills
+/// (model-built index T3): the queue's own rule for why the side was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaceGap {
+    /// Queued for a root reason: an own read with a root reason is a gap only
+    /// when the queue asks for that reason.
+    #[default]
+    RootReason,
+    /// Queued for a consumer retype class: the judge found the call's own
+    /// declared result states no body, so a root reason of `declared` is the
+    /// gap too.
+    RetypeClass,
+}
+
+/// What a model-found place quotes (TYPES-FLOW's `place.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceKind {
+    /// An expression: its type, `Promise` read through.
+    Expression,
+    /// A type annotation: the type it states.
+    Annotation,
+    /// A type argument: the type it names.
+    TypeArgument,
+    /// A schema value or its parse call: the schema's output type.
+    Schema,
+}
+
+impl InferRequestItem {
+    /// carrick#4165: a `RequestConfig` request naming no option key is a
+    /// call no call up from the labelled one writes a body argument for
+    /// (`site_payloads::SitePayloads::requests`, `PayloadAt::Absent`). The
+    /// scanner answers it ([`Self::no_body_answer`]), so it is never sent
+    /// to the sidecar; the capture takes `RequestConfig`'s placeholder for
+    /// it, so the call's own value is never read as the body.
+    pub fn answered_no_body(&self) -> bool {
+        self.infer_kind == InferKind::RequestConfig && self.member.is_none()
+    }
+
+    /// The scanner's answer to a request [`Self::answered_no_body`] holds
+    /// for: `unknown`, decided at its root as `no_request_body`, the reason
+    /// the compiler engine gives an options literal that states the body
+    /// absent. `None` for any other request.
+    pub fn no_body_answer(&self) -> Option<InferredType> {
+        if !self.answered_no_body() {
+            return None;
+        }
+        Some(InferredType {
+            alias: self.alias.clone()?,
+            type_string: "unknown".to_string(),
+            is_explicit: false,
+            source_location: SourceLocation {
+                file_path: self.file_path.clone(),
+                start_line: self.line_number,
+                end_line: self.line_number,
+                start_column: None,
+                end_column: None,
+            },
+            infer_kind: InferKind::RequestConfig,
+            any_provenance: vec![TypeProvenance {
+                path: String::new(),
+                kind: "unknown".to_string(),
+                reason: "no_request_body".to_string(),
+                detail: None,
+            }],
+            ..Default::default()
+        })
+    }
+}
+
+/// A call's place in its file, in the sidecar's numbering
+/// ([`InferRequestItem::through_call`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThroughCall {
+    /// The file the call is in, as `file_path` is given.
+    pub file_path: String,
+    pub span_start: u32,
+    pub span_end: u32,
 }
 
 // ============================================================================
@@ -255,6 +398,15 @@ pub enum AnchorOrigin {
     /// (cloud#1184).
     #[serde(rename = "manifest-placeholder")]
     ManifestPlaceholder,
+    /// A literal the scanner printed from a GraphQL schema and the
+    /// operation's document, for a call whose generated module is not on the
+    /// scanned tree (carrick#5500).
+    #[serde(rename = "graphql-schema")]
+    GraphqlSchema,
+    /// The type read at a place a model found for the side (model-built
+    /// index T3): a stated type, never the ground for a failed check.
+    #[serde(rename = "model-place")]
+    ModelPlace,
 }
 
 /// One anchor for the `capture_v2` action. Mirrors the sidecar's
@@ -312,6 +464,16 @@ pub enum CaptureAnchor {
         /// locates; the capture reads the labelled part of the call's result.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<ResultShape>,
+        /// carrick#4232: the kind of the request this anchor carries. A
+        /// `call_result` anchor whose locator lands on no call abstains in the
+        /// capture, the rule the inferrer applies to the same request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        infer_kind: Option<InferKind>,
+        /// Stale-position T2: the handler's lines
+        /// ([`InferRequestItem::handler_lines`]); a node the text or line
+        /// locator finds outside them abstains.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handler_lines: Option<crate::mount_graph::HandlerSpan>,
     },
     /// Inline literal type text (the v1 inline-alias path).
     Literal {
@@ -340,6 +502,13 @@ pub enum CaptureAnchor {
         /// record, which the check phase reads from every stored stub.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         absent_body_tolerated: bool,
+        /// carrick#3995: why the alias's text is a placeholder, when the
+        /// driver knows: `not_located` when no request located a value for
+        /// it. The capture copies it onto the alias's record, and the scan
+        /// stamps it on an entry that stays untyped with no other reason. No
+        /// verdict reads it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unread_cause: Option<&'static str>,
     },
 }
 
@@ -390,6 +559,10 @@ pub struct CheckStubInput {
     pub service_name: String,
     /// Absolute path to the capture stub dir (package.json + types/ tree).
     pub stub_dir: String,
+    /// The service's GraphQL type table (carrick#4403), when its scan
+    /// recorded one: the sidecar reads a producer response's leaves from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphql_types: Option<crate::graphql::GraphqlTypes>,
 }
 
 /// One side of a matched pair: a service + the surface alias to probe.
@@ -414,6 +587,17 @@ pub struct CheckPairSpec {
     /// for a member typed as this literal. Set on pub/sub only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
+    /// The producer is a procedure of an RPC router (tRPC and similar), whose
+    /// transformer decides the wire form (carrick#4402). Sent only when true,
+    /// so every other pair's request is unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub procedure: bool,
+    /// The root field a GraphQL producer response is read from
+    /// (carrick#4403), copied from its manifest entry. With the producer
+    /// stub's `graphql_types`, the sidecar's `wireFormFor` compares each
+    /// built-in scalar leaf in the type that scalar sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphql_root: Option<crate::graphql::GraphqlRoot>,
 }
 
 /// Per-alias capture record (serialization tier + self-check outcome).
@@ -470,6 +654,18 @@ pub struct CaptureAliasRecord {
     /// joins the manifest entry beside the entry's other provenance.
     #[serde(default)]
     pub unresolved_in_tree: Vec<TypeProvenance>,
+    /// Hash of everything the judge reads for this alias from its stub
+    /// (carrick#3135), as the capture's self-check writes it. Absent on a
+    /// demoted alias and on a stub an earlier build captured.
+    #[serde(default)]
+    pub surface_hash: Option<String>,
+    /// carrick#3995: why the alias is untyped. The literal anchor's
+    /// [`CaptureAnchor::Literal`] `unread_cause` when the driver sent one,
+    /// otherwise the cause the capture decided at the anchor. Read only to say
+    /// why an entry is untyped: never a verdict input, never part of
+    /// `surface_hash`.
+    #[serde(default)]
+    pub unread_cause: Option<String>,
 }
 
 impl CaptureAliasRecord {
@@ -502,11 +698,8 @@ pub struct TypeProvenance {
     pub path: String,
     /// `any`, `unknown`, or `budget_exhausted`.
     pub kind: String,
-    /// Categorized cause: `declared`, `unresolved_import`, `budget_exhausted`,
-    /// `no_payload_evidence`, `machinery_envelope`, `coerced_input`,
-    /// `no_success_payload`, `no_request_body`, `projected_value_only`,
-    /// `serialised_body_unread`, `body_built_by_callee`, `result_member_missing`,
-    /// `reshaped_by_callback`, `not_recorded`.
+    /// Categorized cause: a key of `src/sidecar/src/capture/type-reasons.json`,
+    /// the one list of reasons (carrick#4231).
     pub reason: String,
     /// One scrubbed sentence a reader can act on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -542,6 +735,18 @@ pub struct PositionRowsCounts {
     pub bytes: u64,
     pub load_ms: u64,
     pub walk_ms: u64,
+    /// `program_files` entries the sidecar could not load.
+    #[serde(default)]
+    pub program_files_skipped: usize,
+    /// The compiler the walk ran on, in the words of the rows' stamp
+    /// (carrick#3245). `None` from an engine that does not state it.
+    #[serde(default)]
+    pub walked_with: Option<crate::position_rows::WalkCompiler>,
+    /// Set by [`crate::position_rows::record_service_rows`]: the walk's own
+    /// compiler is not the one the stamp was made from, so no record of the
+    /// walk is written.
+    #[serde(skip)]
+    pub stamp_disagrees: bool,
 }
 
 /// One `implementations` question (carrick#2432): a call that goes through a
@@ -557,32 +762,102 @@ pub struct ImplementationsQuery {
 }
 
 /// A declaration as a position row names one: what `row_calls::join` reads.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+/// Written into the index blob as part of a saved implementations answer
+/// ([`crate::request_summary::saved_implementations`]).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct NamedDeclaration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decl_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decl_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decl_package: Option<String>,
 }
 
-/// The answer to one [`ImplementationsQuery`].
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+/// The answer to one [`ImplementationsQuery`]. Saved in the index blob as
+/// the sidecar gave it ([`crate::request_summary::saved_implementations`]).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ImplementationsAnswer {
     /// The declaration the call goes through, as its row names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<NamedDeclaration>,
     /// By file, then position; empty when `too_many`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implementations: Vec<NamedDeclaration>,
     /// More than the sidecar's cap (16) were found, and none is listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub too_many: bool,
     /// Why nothing was searched: `not_in_program`, `no_call`, `no_symbol`,
     /// `no_declaration`, `has_body` or `checker_threw`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ImplementationsResult {
     answers: Vec<ImplementationsAnswer>,
+}
+
+/// A process started to read a service's files for its capture while the
+/// service's types are resolved in another (carrick#5422). The capture is
+/// asked of it, in place of a fresh one, when its answer to the warm-up has
+/// come; a process that does not answer is killed and the capture starts a
+/// fresh one as it always did.
+pub struct CaptureWarmup {
+    process: TypeSidecar,
+    /// The warm-up's request id, until its answer has been read.
+    asked: Option<String>,
+    dead: bool,
+    _hold: Box<dyn Send>,
+}
+
+impl CaptureWarmup {
+    /// The process, once it has read its files. Waits for the answer within
+    /// the operation deadline; an answer that says the warm-up failed leaves
+    /// a process that is as fresh as any, and a silence or a death ends it.
+    pub fn process(&mut self) -> Option<&TypeSidecar> {
+        if let Some(request_id) = self.asked.take() {
+            let answer = self.process.wait_ready(ready_budget()).and_then(|()| {
+                self.process
+                    .read_result_value(&request_id, self.process.operation_timeout)
+            });
+            match answer {
+                Ok(value) => debug!(
+                    "[type_sidecar] Capture warm-up answered: {}",
+                    value
+                        .get("kept")
+                        .map_or("no count".to_string(), |k| k.to_string())
+                ),
+                Err(e) => {
+                    warn!(
+                        "The capture's warm-up process gave no answer ({e}); the capture starts a fresh one"
+                    );
+                    self.process.kill();
+                    self.dead = true;
+                }
+            }
+        }
+        (!self.dead).then_some(&self.process)
+    }
+
+    /// The process itself, for the sidecar to take over once the capture was
+    /// asked of it ([`TypeSidecar::adopt`]). The memory it was admitted on is
+    /// let go: it replaces the sidecar's process rather than running beside.
+    pub fn into_process(self) -> TypeSidecar {
+        self.process
+    }
+}
+
+/// How much of the first stub's declaration tree its surface reaches: the
+/// files and bytes `surface_hash` reads. Counts only; nothing is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SurfaceReach {
+    pub files: u64,
+    pub tree_files: u64,
+    pub bytes: u64,
+    pub tree_bytes: u64,
 }
 
 /// Result of a `capture_v2` action (mirrors `CaptureStubResult`).
@@ -608,6 +883,29 @@ pub struct CaptureV2Result {
     pub ts_version: String,
     #[serde(default)]
     pub errors: Vec<String>,
+    /// What the surface reaches of the first stub's tree.
+    #[serde(default)]
+    pub surface_reach: Option<SurfaceReach>,
+    /// carrick#2041: the second stub of a literal backfill, when the capture
+    /// demoted an alias it was given a text for.
+    #[serde(default)]
+    pub backfill: Option<CaptureV2Backfill>,
+}
+
+/// The literal backfill a `capture_v2` request asks for (carrick#2041): the
+/// texts the scanner can stand behind, and where the second stub goes.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureBackfillRequest<'a> {
+    pub texts: &'a std::collections::HashMap<String, String>,
+    pub out_dir: &'a str,
+}
+
+/// The backfilled stub a `capture_v2` answered beside the first: the aliases
+/// it re-anchored as literals, and the stub as a capture of them answers it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaptureV2Backfill {
+    pub backfilled: Vec<String>,
+    pub result: Box<CaptureV2Result>,
 }
 
 /// Four-bucket verdict classifier output (pinned decision 7), plus the
@@ -672,6 +970,22 @@ pub struct CheckVerdict {
     /// check — the same terms every other additive field here is read on.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// On a `foreign:<side>` verdict only (carrick#1047 J1-1): why that side
+    /// could not be judged.
+    #[serde(default)]
+    pub foreign_kind: Option<ForeignKind>,
+}
+
+/// Why a `foreign:<side>` verdict could not judge that side (carrick#1047).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForeignKind {
+    /// Its type reads another service's declaration.
+    Hit,
+    /// The walk ran out of budget before it could rule one out.
+    Budget,
+    /// No program could be built to walk it in.
+    NoProgram,
 }
 
 /// One side of a checked pair.
@@ -709,6 +1023,46 @@ pub struct RetypeItem {
     pub producer_unwidened_type: Option<String>,
     /// Judge the form JSON puts on the wire (an `http` response).
     pub wire: bool,
+    /// The key path of the procedure the call names (`orders.list`): the
+    /// call's own type is the router's, so the retype judges the consumer's
+    /// code against it (carrick#937).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub procedure_path: Option<String>,
+}
+
+/// One consumer call to prescreen for the retype (carrick#3132): the call's
+/// locator, without a producer type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetypePrescreenItem {
+    pub item_id: String,
+    pub file_path: String,
+    pub line_number: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_start: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_end: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression_line: Option<u32>,
+}
+
+/// One call's prescreen: the reason the retype abstains for before any
+/// rewrite, or none when only the rewrite can decide it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetypePrescreen {
+    pub item_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The "does not reach" reason for any stated type that is a new object
+    /// type (carrick#3158); the caller applies it only for such a producer type.
+    #[serde(default)]
+    pub fresh_type_reason: Option<String>,
+    /// The same sentence for a call whose result stays deferred (carrick#3165);
+    /// the caller applies it only for a producer type with no top-level
+    /// `undefined`.
+    #[serde(default)]
+    pub undefined_free_reason: Option<String>,
 }
 
 /// What the consumer file's type-check said once the call stated the
@@ -745,6 +1099,10 @@ pub struct RetypeOutcome {
     pub diagnostics: Vec<RetypeDiagnostic>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The item abstained because of how the run went (a time budget, a
+    /// request that failed), not because of the call (carrick#3104).
+    #[serde(default)]
+    pub run_failed: bool,
 }
 
 /// One library-semantics claim to check against the package's own type
@@ -861,11 +1219,17 @@ const NOT_REACHED_IN_TIME: &str = "budget";
 pub fn not_reached_in_time(results: &[SemanticsResult]) -> usize {
     results
         .iter()
-        .filter(|result| {
-            result.verdict == SemanticsVerdict::Unchecked
-                && result.reason.as_deref() == Some(NOT_REACHED_IN_TIME)
-        })
+        .filter(|result| result.not_reached_in_time())
         .count()
+}
+
+impl SemanticsResult {
+    /// The sidecar did not reach this check before the request's time limit
+    /// ran out.
+    pub fn not_reached_in_time(&self) -> bool {
+        self.verdict == SemanticsVerdict::Unchecked
+            && self.reason.as_deref() == Some(NOT_REACHED_IN_TIME)
+    }
 }
 
 /// How one package of a `verify_client_semantics` request resolved, for logs.
@@ -896,11 +1260,119 @@ pub enum LibraryRole {
 
 /// Where one part of a library call sits: argument `arg` (0-based), or,
 /// with `key`, the property `key` of the object passed there.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Amendment 7 of carrick#2434 adds `at` (a member path walked from the value
+/// there, `[]` stepping into an array element), `each` (a rest slot, every
+/// element read), and, on a slot that holds a name, `document` and `ref`.
+/// QW-1 adds `or_file` on a `handler` slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimSlot {
     pub arg: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Box<[String]>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub each: bool,
+    /// On a `handler` slot only (QW-1): the function that runs, or the path
+    /// of a file that exports it. The sidecar refuses it on any other slot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub or_file: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<ClaimDocument>,
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ClaimRef>,
+    /// On a scope's `mounts` only (carrick#2434, K1): the slot takes a
+    /// handler (a middleware), which the verifier judges by the handler
+    /// rule rather than the instance rule. `false` is no flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handle: bool,
+}
+
+impl ClaimSlot {
+    /// A slot at argument `arg`, and nothing else.
+    pub fn at_arg(arg: u32) -> Self {
+        Self {
+            arg,
+            ..Self::default()
+        }
+    }
+}
+
+/// A name slot that holds a document in this language (amendment 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimDocument {
+    Graphql,
+}
+
+/// A name slot that holds a function or a class, named by its declaration
+/// (amendment 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimRef {
+    Function,
+    Class,
+}
+
+/// How a service writes an op (amendment 7); absent is [`OpForm::Call`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpForm {
+    Call,
+    New,
+    Set,
+    Override,
+    Decorate,
+}
+
+impl OpForm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::New => "new",
+            Self::Set => "set",
+            Self::Override => "override",
+            Self::Decorate => "decorate",
+        }
+    }
+}
+
+/// How a service writes a scope (amendment 7); absent is [`ScopeForm::Call`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeForm {
+    Call,
+    Decorate,
+}
+
+/// The protocol an op speaks (amendment 7); absent is the role's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimProtocol {
+    Http,
+    Graphql,
+    Rpc,
+    Socket,
+    Message,
+}
+
+/// The op applies only where argument `arg` (or its `key`) holds `literal`
+/// (amendment 7: `on("message", ...)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimWhen {
+    pub arg: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub literal: String,
+}
+
+/// What a route's receive op sends back (amendment 7): `{}` is a response of
+/// no stated shape, `result` says which part of what the call returns holds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpReturns {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultShape>,
 }
 
 /// A name the call does not carry itself.
@@ -914,6 +1386,57 @@ pub enum BoundName {
     /// The key path the op's value sits under in a `collects` object
     /// (#2474 R6a, contract amendment 3 on carrick#2434).
     Key,
+    /// The property names walked on the receiver, joined (amendment 7).
+    Path,
+    /// The export's own name (amendment 7).
+    Export,
+    /// The name a subscription handler is handed (amendment 7).
+    Subscribed,
+    /// The name of the class member the decorator is applied to
+    /// (amendment 8): a decorate-form receive op.
+    Decorated,
+}
+
+/// One entry of a `first` name (amendment 8): a plain slot, or the
+/// decorated member's name. Both refuse any other field, as the compiler
+/// engine's request schema does: a check it refuses fails the whole request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NameEntry {
+    Decorated(DecoratedEntry),
+    Slot(NameEntrySlot),
+}
+
+/// `{"bound": "decorated"}`, and only that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecoratedEntry {
+    pub bound: DecoratedBound,
+}
+
+/// The one bound name a `first` entry may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoratedBound {
+    Decorated,
+}
+
+/// A `first` slot entry: argument `arg`, or its property `key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameEntrySlot {
+    pub arg: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// `{"first": [...]}` (amendment 8): the first entry the call fills names
+/// the op, read in order. How many entries and in what order is the
+/// verifier's verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameFirst {
+    pub first: Vec<NameEntry>,
 }
 
 /// Where a router member takes its procedures (#2474 R6a, contract
@@ -932,8 +1455,41 @@ pub struct Collects {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OpName {
-    Bound { bound: BoundName },
+    /// `join` is for `path`; `param` and `at` for `subscribed` (amendment 7).
+    Bound {
+        bound: BoundName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        param: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Box<[String]>>,
+    },
+    /// Two or three slots joined (amendment 7).
+    Parts {
+        parts: Vec<ClaimSlot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join: Option<String>,
+    },
+    /// A name the library fixes (amendment 7).
+    Literal {
+        literal: String,
+    },
+    /// The first entry the call fills (amendment 8).
+    First(NameFirst),
     Slot(ClaimSlot),
+}
+
+impl OpName {
+    /// A bound name with none of amendment 7's extras.
+    pub fn bound(bound: BoundName) -> Self {
+        Self::Bound {
+            bound,
+            join: None,
+            param: None,
+            at: None,
+        }
+    }
 }
 
 /// Which call a `runs` slot reads (label structure v2, carrick#2434).
@@ -958,14 +1514,19 @@ pub struct RunsSlot {
 }
 
 /// What a receive op's handler is handed (label structure v2, carrick#2434):
-/// its parameter `param` is an instance of the package's export `export`, on
-/// `side` of the connection. The verifier judges `side` (`client` or
+/// its parameter `param` is an instance of the package's export `export`, or
+/// is the package's type export `export` itself (carrick#2977), on `side` of
+/// the connection. The verifier judges `side` (`client` or
 /// `server`); it is carried as the store wrote it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Yields {
     pub param: u32,
     pub export: String,
     pub side: String,
+    /// The package that declares `export`, when it is not the claim's own
+    /// (amendment 7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
 }
 
 /// Where a route handler's request holds its path and method (#2474 R0,
@@ -1064,6 +1625,13 @@ pub enum LibraryClaim {
         base: Option<ClaimSlot>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<ClaimSlot>,
+        /// Contract amendment 11 (cloud#2743 item 5): `graphql` says the
+        /// maker serves GraphQL operations over HTTP, with `runs` where the
+        /// schema it executes is and `prefix` where its endpoint path is.
+        /// Absent is a make as before. Read by the GraphQL mount half of
+        /// the procedure pass (`decided_sites/procedures.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<ClaimProtocol>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<ClaimSlot>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1086,10 +1654,15 @@ pub enum LibraryClaim {
     },
     /// `member(name)` (after `path`) returns a receiver bound to that name.
     /// A procedure router's member (`collects`, #2474 R6a) has no name: a
-    /// scope carries exactly one of `name` and `collects`, and the store
-    /// reader drops one with neither.
+    /// scope carries exactly one of `name`, `collects`, `merges` and
+    /// `passes`, or none of them when it binds (`mounts`, or `runs` with
+    /// `yields`: served at its parent's address, K1); the store reader
+    /// drops one that does neither.
     Scope {
         member: String,
+        /// Amendment 7: absent is `call`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<ScopeForm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<ClaimSlot>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1118,6 +1691,20 @@ pub enum LibraryClaim {
         /// key and returns the collection.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         collects: Option<Collects>,
+        /// Merged collections (contract amendment 9): the member takes the
+        /// collections a verified `collects` member returns at `arg` and at
+        /// every argument after it (`each`), and returns one collection
+        /// serving all their procedures at the same level. A scope carries
+        /// exactly one of `name`, `collects` and `merges`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merges: Option<ClaimSlot>,
+        /// A pass-through (carrick#2434, K1): the call's value is the
+        /// receiver itself, served at the receiver's own address
+        /// (`router.routes()`). It stands alone: no `name`, `collects`,
+        /// `merges`, `runs`, `yields` or `mounts` beside it. `false` is no
+        /// flag.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passes: bool,
     },
     /// A member that acts on the wire; `member: None` is the object `path`
     /// reaches (the receiver itself when `path` is empty).
@@ -1135,7 +1722,19 @@ pub enum LibraryClaim {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         of: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<OpName>,
+        name: Option<Box<OpName>>,
+        /// Amendment 7: how the service writes the op; absent is `call`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<OpForm>,
+        /// Amendment 7: the protocol the op speaks; absent is the role's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<ClaimProtocol>,
+        /// Amendment 7: the op applies only where this slot holds this literal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<Box<ClaimWhen>>,
+        /// Amendment 7: what a route's receive op sends back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        returns: Option<Box<OpReturns>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<ClaimSlot>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1215,6 +1814,60 @@ pub enum LibraryClaim {
 }
 
 impl LibraryClaim {
+    /// Whether the claim is written as a call. An op or scope whose `form` is
+    /// set and not `call` (amendment 7: `set`, `override`, `decorate`, `new`)
+    /// is not met at a call site, and the readers of call sites skip it.
+    pub fn is_call_form(&self) -> bool {
+        match self {
+            Self::Op { form, .. } => form.is_none_or(|form| form == OpForm::Call),
+            Self::Scope { form, .. } => form.is_none_or(|form| form == ScopeForm::Call),
+            Self::Make { .. } | Self::Result { .. } | Self::Reserved { .. } => true,
+        }
+    }
+
+    /// Whether the claim is an op written as a construction of its export
+    /// (`new SendMessageCommand({ QueueUrl })`, `form: new`, carrick#3439).
+    /// A maker's own `new` is a `Make`, not an op.
+    pub fn is_new_form_op(&self) -> bool {
+        matches!(
+            self,
+            Self::Op {
+                form: Some(OpForm::New),
+                ..
+            }
+        )
+    }
+
+    /// Whether the claim is an op written as a method decorator
+    /// (`@OnMessage("x") handle() {}`, `form: decorate`, carrick#3043): read
+    /// where the decorator is applied, and the decorated method is its
+    /// handler.
+    pub fn is_decorate_form_op(&self) -> bool {
+        matches!(
+            self,
+            Self::Op {
+                form: Some(OpForm::Decorate),
+                ..
+            }
+        )
+    }
+
+    /// How a call site writes the op, for an op claim: `None` for a claim
+    /// that is no op, or an op written as a set or an override, which no
+    /// call site is.
+    pub fn op_site_form(&self) -> Option<crate::request_summary::MakerForm> {
+        use crate::request_summary::MakerForm;
+        match self {
+            Self::Op { form, .. } => match form {
+                None | Some(OpForm::Call) => Some(MakerForm::Call),
+                Some(OpForm::New) => Some(MakerForm::New),
+                Some(OpForm::Decorate) => Some(MakerForm::Decorate),
+                Some(OpForm::Set | OpForm::Override) => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The claim as an op or maker check sends it: without its `result`, so
     /// the verdict on the claim is the one it had before results existed
     /// (carrick#2819). Every other claim is returned as it is.
@@ -1223,6 +1876,38 @@ impl LibraryClaim {
         match &mut claim {
             LibraryClaim::Make { result, .. } | LibraryClaim::Op { result, .. } => *result = None,
             _ => {}
+        }
+        claim
+    }
+
+    /// The claim without the picker that chose it: two exports' claims that
+    /// read a call the same way are equal whichever picker stated them
+    /// (carrick#3185).
+    pub fn without_picker(&self) -> LibraryClaim {
+        let mut claim = self.clone();
+        match &mut claim {
+            LibraryClaim::Make { picker, .. }
+            | LibraryClaim::Scope { picker, .. }
+            | LibraryClaim::Op { picker, .. }
+            | LibraryClaim::Result { picker, .. }
+            | LibraryClaim::Reserved { picker, .. } => *picker = None,
+        }
+        claim
+    }
+
+    /// The claim without the receiver selector (`on`, `of`): an export label
+    /// and a type label that read a member the same way are equal apart from
+    /// which receivers they name (carrick#3044 S2).
+    pub fn without_receiver(&self) -> LibraryClaim {
+        let mut claim = self.clone();
+        match &mut claim {
+            LibraryClaim::Op { on, of, .. }
+            | LibraryClaim::Result { on, of, .. }
+            | LibraryClaim::Reserved { on, of, .. } => {
+                *on = None;
+                *of = None;
+            }
+            LibraryClaim::Make { .. } | LibraryClaim::Scope { .. } => {}
         }
         claim
     }
@@ -1286,8 +1971,10 @@ pub struct ServerClaims {
 
 /// One claim to check on one receiver: `export`, `instance:<member>`,
 /// `instance:()`, `instance:new` or `instance:new:<member>`, each optionally
-/// followed by `>scope:<path.member>` (what that scope member returns). The
-/// unit of verification is `(claim_id, receiver)`.
+/// followed by `>scope:<path.member>` (what that scope member returns); or
+/// `type`, the export read as a type at its defaults, which only a claim with
+/// `of: "type"` is read on (carrick#2977). The unit of verification is
+/// `(claim_id, receiver)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryCheck {
     pub claim_id: String,
@@ -1338,6 +2025,22 @@ pub struct CheckV2Result {
     /// abnormally (every pair is then unverifiable) (carrick#2209).
     #[serde(default)]
     pub compiler_end: Option<CompilerEnd>,
+    /// Wall time of each phase of a check that ran to its end. For the log
+    /// only: no verdict reads it. Absent on every early return
+    /// (carrick#1047).
+    #[serde(default)]
+    pub phase_ms: Option<CheckPhaseMs>,
+}
+
+/// Where a check's time went, in milliseconds (mirrors `CheckPhaseMs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckPhaseMs {
+    pub assemble: u64,
+    pub probes: u64,
+    pub install: u64,
+    pub tsc: u64,
+    pub probe_program: u64,
+    pub classify: u64,
 }
 
 /// How the check's compiler process ended (mirrors `CompilerEnd`).
@@ -1388,6 +2091,12 @@ enum SidecarRequest {
         tsconfig_path: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         scan_root: Option<String>,
+        /// Set only on the position rows' process (carrick#1910): its
+        /// programs read the workspace packages the install links into the
+        /// checkout from their source. Never on a process whose types the
+        /// compat judge reads.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        workspace_source: bool,
     },
     #[serde(rename = "bundle")]
     Bundle {
@@ -1409,6 +2118,10 @@ enum SidecarRequest {
         /// through.
         #[serde(skip_serializing_if = "Option::is_none")]
         server_claims: Option<ServerClaims>,
+        /// Blueprint row N8: the packages the store labels `server_framework`
+        /// for this service; a type one of them declares is machinery.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        framework_packages: Vec<String>,
     },
     #[serde(rename = "capture_v2")]
     CaptureV2 {
@@ -1421,6 +2134,25 @@ enum SidecarRequest {
         tsconfig_path: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         scan_root: Option<String>,
+        /// carrick#2041: alias -> literal text for the backfill the capture
+        /// runs itself when it demotes one of these aliases.
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        backfill_texts: std::collections::BTreeMap<String, String>,
+        /// Where that backfilled stub is written.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backfill_out_dir: Option<String>,
+    },
+    /// Read ahead of a capture the files its analysis program is built from
+    /// (carrick#5422). Asked of a process the capture will be asked of next.
+    #[serde(rename = "warm_capture")]
+    WarmCapture {
+        request_id: String,
+        repo_root: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tsconfig_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scan_root: Option<String>,
+        files: Vec<String>,
     },
     #[serde(rename = "check_v2")]
     CheckV2 {
@@ -1434,12 +2166,19 @@ enum SidecarRequest {
     ResolveDefinitions {
         request_id: String,
         stub_dir: String,
-        aliases: Vec<String>,
+        aliases: Vec<DefinitionAlias>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        graphql_types: Option<crate::graphql::GraphqlTypes>,
     },
     #[serde(rename = "retype_check")]
     RetypeCheck {
         request_id: String,
         items: Vec<RetypeItem>,
+    },
+    #[serde(rename = "retype_prescreen")]
+    RetypePrescreen {
+        request_id: String,
+        items: Vec<RetypePrescreenItem>,
     },
     #[serde(rename = "verify_client_semantics")]
     VerifyClientSemantics {
@@ -1460,13 +2199,29 @@ enum SidecarRequest {
         /// from it, as position rows are.
         #[serde(skip_serializing_if = "Option::is_none")]
         scan_root: Option<String>,
+        /// Another service's tsconfig: the checks are judged in a probe-only
+        /// program under its compiler options (carrick#4472).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tsconfig_path: Option<String>,
     },
     #[serde(rename = "list_program_files")]
     ListProgramFiles { request_id: String },
+    #[serde(rename = "reach_graph")]
+    ReachGraph { request_id: String },
+    #[serde(rename = "reach")]
+    Reach {
+        request_id: String,
+        graph: serde_json::Value,
+        changes: Vec<ReachChange>,
+    },
     #[serde(rename = "position_rows")]
     PositionRows {
         request_id: String,
         files: Vec<String>,
+        /// Every file the program is built from, `files` among them; rows are
+        /// written for `files` only. Not sent yet (walk P4 part 2).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        program_files: Option<Vec<String>>,
         scan_root: String,
         out_path: String,
         service: String,
@@ -1493,15 +2248,19 @@ impl SidecarRequest {
         match self {
             SidecarRequest::Init { .. }
             | SidecarRequest::ListProgramFiles { .. }
+            | SidecarRequest::ReachGraph { .. }
             | SidecarRequest::Shutdown { .. } => 0,
+            SidecarRequest::Reach { changes, .. } => changes.len(),
             SidecarRequest::AddProgramFiles { files, .. }
             | SidecarRequest::PositionRows { files, .. } => files.len(),
             SidecarRequest::Bundle { symbols, .. } => symbols.len(),
             SidecarRequest::Infer { requests, .. } => requests.len(),
             SidecarRequest::CaptureV2 { anchors, .. } => anchors.len(),
+            SidecarRequest::WarmCapture { files, .. } => files.len(),
             SidecarRequest::CheckV2 { pairs, .. } => pairs.len(),
             SidecarRequest::ResolveDefinitions { aliases, .. } => aliases.len(),
             SidecarRequest::RetypeCheck { items, .. } => items.len(),
+            SidecarRequest::RetypePrescreen { items, .. } => items.len(),
             SidecarRequest::Implementations { queries, .. } => queries.len(),
             SidecarRequest::VerifyClientSemantics { checks, .. } => checks.len(),
             SidecarRequest::VerifyLibraryClaims { checks, .. } => checks.len(),
@@ -1509,12 +2268,64 @@ impl SidecarRequest {
     }
 }
 
+/// One edit for [`TypeSidecar::reach`]: the file's text before and after, `""`
+/// for the missing side of an added or deleted file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReachChange {
+    pub file: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// What a set of edits can reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reached {
+    /// An installed file, a file that is not source, or a `.json` file changed.
+    All,
+    /// The changed files and every file whose types read a changed declaration.
+    Files(Vec<String>),
+}
+
+/// The answer to [`TypeSidecar::reach`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachAnswer {
+    pub reached: Reached,
+    /// The changed files holding a script or an augmentation: the caller
+    /// widens each to every file of the programs that hold it.
+    pub augmented: Vec<String>,
+    /// A file that exists on both sides added or removed an export.
+    pub exports_moved: bool,
+}
+
 // ============================================================================
 // Response Types (matching TypeScript types)
 // ============================================================================
 
+/// Where a named type is declared, as the compiler engine reports it
+/// (carrick#2148): the name, the declaring file (absolute, past any barrel)
+/// and the 1-based line of the declaration's name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeHomeReport {
+    pub symbol: String,
+    pub file_path: String,
+    pub line: u32,
+    /// `schema` where the home is the `const` of the schema value a contract
+    /// was read off, not a type declaration (carrick#2148 H3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::cloud_storage::TypeHomeKind>,
+}
+
+/// One node an answer read (carrick#4244), in the compiler's positions:
+/// UTF-16 code units from the start of `file_path` (absolute), `[start, end)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadSpan {
+    pub file_path: String,
+    pub start: u32,
+    pub end: u32,
+}
+
 /// Source location information for a type
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceLocation {
     /// File path relative to repo root
     pub file_path: String,
@@ -1543,6 +2354,9 @@ pub struct ManifestEntry {
     pub type_string: String,
     /// Whether this was an explicit annotation or inferred
     pub is_explicit: bool,
+    /// carrick#2148: where the bundled declaration is, past any barrel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<TypeHomeReport>,
 }
 
 /// An inferred type result
@@ -1556,6 +2370,13 @@ pub struct InferredType {
     pub is_explicit: bool,
     /// Source location information
     pub source_location: SourceLocation,
+    /// carrick#4244: the nodes the published `type_string` was built from
+    /// (each success send or returned value a response joined, the
+    /// annotation or schema a declared contract came from, the one body read
+    /// a request was taken from). Empty on a decided abstain and on bare
+    /// `any`/`unknown` text. Carried only; the scanner stores none yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_spans: Vec<ReadSpan>,
     /// The kind of inference that was performed
     pub infer_kind: InferKind,
     /// Deterministic source symbol of the resolved type (`Payment`), from the
@@ -1577,18 +2398,30 @@ pub struct InferredType {
     /// is not always what `type_string` prints (a def-use walk's terminal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub array_depth: Option<u32>,
-    /// Declaration file (absolute path) of `primary_type_symbol`. Not every
-    /// inference reports it: the pub/sub infer kinds (`function_param`,
-    /// `expression`) do (#413), and so does a response whose anchor was read
-    /// off the annotation as written (carrick#768). Two readers:
-    /// `demote_witnessed_borrowed_anchors` re-aims a demoted explicit
-    /// `SymbolRequest` at it, because the bundler resolves a symbol only
-    /// against declarations IN the request's `source_file` and the inference
-    /// is the only party that knows where the tsc-witnessed payload type
-    /// lives; and the engine's `anchor_inferred_symbols` states it as the home
-    /// of an anchor it fills (carrick#1819).
+    /// carrick#2148: where the type `type_string` was printed from is
+    /// declared. Where `primary_type_symbol` is reported, it is that symbol's
+    /// declaration; otherwise the printed type's, with array levels and a
+    /// `| null`/`| undefined` around one named type peeled. Absent for a shape
+    /// nobody named, a TypeScript lib type, framework machinery, a type
+    /// declared inside an ambient `declare module "<specifier>"` block, and a
+    /// decided abstain. Two readers: `demote_witnessed_borrowed_anchors`
+    /// re-aims a demoted explicit `SymbolRequest` at its file, because the
+    /// bundler resolves a symbol only against declarations IN the request's
+    /// `source_file`; and `type_home::store_type_homes` states it as the
+    /// entry's `defined_in` (carrick#2148).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primary_type_symbol_source: Option<String>,
+    pub type_home: Option<TypeHomeReport>,
+    /// Blueprint row N8: the type `type_string` prints is framework
+    /// machinery, decided by the sidecar from where it is declared (a library
+    /// or installed package carrying the transport's members, or a package
+    /// the store labels a server framework), never from its name. Such a text
+    /// is read as `unknown`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub machinery: bool,
+    /// Blueprint row N8: the type `primary_type_symbol` names is framework
+    /// machinery, by the same test. Machinery never anchors a row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anchor_machinery: bool,
     /// Why this inference carries `any`/`unknown` (carrick#376), recorded by
     /// the inferrer at the decision point that produced it. The inferrer is the
     /// only layer that can tell "the compiler resolved this to `any`" from
@@ -1597,6 +2430,14 @@ pub struct InferredType {
     /// whole answer to why an endpoint reports `any`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub any_provenance: Vec<TypeProvenance>,
+    /// carrick#4196: the member of the call's value this answer read as the
+    /// response body, set by the sidecar only where the call's function
+    /// hands back an object holding the transport response beside the body
+    /// it read (carrick#4185). A caller row the request summaries own keeps
+    /// its answer only when the answer carries this
+    /// ([`hand_back_bodies`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_member: Option<String>,
     /// declares the resolved type, when that file sits under a `node_modules`
     /// tree. `None` for a type the workspace declares itself AND for a type
     /// that did not resolve — absence is never evidence of locality, which is
@@ -1649,6 +2490,14 @@ pub struct InferredType {
     /// the check phase reads the pair unverifiable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw_text_read: bool,
+    /// carrick#5738, a model place read of a consumer's response: the quoted
+    /// node is a member of the value the side's call returned (`r.data as T`,
+    /// `r.data`), never the call. The side's own read, when it is
+    /// `projected_value_only`, took that member out too, so this is the member
+    /// the caller reads. Set by the compiler engine; the scanner never reads
+    /// the quote's text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub place_member_read: bool,
     /// carrick#2814, a route's request body or a subscriber's payload: the
     /// handler is in reach and works when nothing is sent (it defaults the
     /// body or reads it only through `?.` / `?? {}`). `derive_capture_anchors`
@@ -1668,6 +2517,41 @@ pub struct InferredType {
     /// nothing. Read by `demote_witnessed_borrowed_anchors`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_symbol_relation: Option<ModelSymbolRelation>,
+}
+
+/// Every optional field absent, every flag off. The five identity fields have
+/// no honest default (`infer_kind` has no neutral variant), so this fills them
+/// with placeholders: a literal sets them and takes the rest from here with
+/// `..Default::default()`, which keeps a field added later from breaking it.
+impl Default for InferredType {
+    fn default() -> Self {
+        Self {
+            alias: String::new(),
+            type_string: String::new(),
+            is_explicit: false,
+            source_location: SourceLocation::default(),
+            infer_kind: InferKind::Expression,
+            read_spans: Vec::new(),
+            primary_type_symbol: None,
+            array_depth: None,
+            type_home: None,
+            machinery: false,
+            anchor_machinery: false,
+            any_provenance: Vec::new(),
+            body_member: None,
+            declaring_package: None,
+            member_return_type: None,
+            unwidened_type_string: None,
+            unwidened_out_of_budget: false,
+            stated_body: None,
+            printed_names: Vec::new(),
+            raw_text_read: false,
+            place_member_read: false,
+            absent_body_tolerated: false,
+            response_modes: None,
+            model_symbol_relation: None,
+        }
+    }
 }
 
 /// A type the model named for a producer's response, sent beside the infer
@@ -1718,6 +2602,11 @@ pub enum MessageSource {
     Query,
     /// A top-level property of a JSON body.
     Body,
+    /// Not the message: what the route's handler passes (an argument, or a
+    /// member of one) to a function other callers also call (carrick#2372).
+    /// The function's bodies depend on it, and the route's own value could
+    /// not pick one of them.
+    Argument,
     /// Anything else: a header, a path parameter, a framework accessor.
     #[serde(other)]
     Unplaced,
@@ -1729,8 +2618,14 @@ impl MessageSource {
         match self {
             MessageSource::Query => "query",
             MessageSource::Body => "body",
+            MessageSource::Argument => "argument",
             MessageSource::Unplaced => "unplaced",
         }
+    }
+
+    /// A source a call states values of: a query parameter or a body field.
+    pub fn is_placed(self) -> bool {
+        matches!(self, MessageSource::Query | MessageSource::Body)
     }
 }
 
@@ -1781,9 +2676,10 @@ pub struct StatedBody {
     /// an object literal type, or a union of several types.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
-    /// Declaration file (absolute path) of `root`, when it resolves to one.
+    /// Where `root` is declared (carrick#2148), by `InferredType::type_home`'s
+    /// rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_source: Option<String>,
+    pub root_home: Option<TypeHomeReport>,
     /// Array levels peeled on the way to `root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub array_depth: Option<u32>,
@@ -1791,6 +2687,16 @@ pub struct StatedBody {
     /// `root` alone does not name the body such a statement states.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_type_arguments: Option<u32>,
+    /// Blueprint row N8: `root` is framework machinery, decided by where it
+    /// is declared, as `InferredType::machinery`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub machinery: bool,
+    /// Blueprint row N30: how `root`'s declared type, what bundling `root`
+    /// alone publishes, relates to the stated type (`readonly User[]` against
+    /// `User`: `List`, depth 1). The sidecar's compiler decides it; `None`
+    /// where nothing could be compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_relation: Option<ModelSymbolRelation>,
 }
 
 /// Information about a symbol that failed to resolve
@@ -1802,6 +2708,24 @@ pub struct SymbolFailure {
     pub source_file: String,
     /// Reason for the failure
     pub reason: String,
+    /// What kind of failure, where the bundler states one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SymbolFailureKind>,
+}
+
+/// A failure kind the bundler states (`SymbolFailure.kind` in the sidecar's
+/// `types.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolFailureKind {
+    /// The symbol is declared, but as a value (a variable or a function), not
+    /// as a type: it is not a payload type, and the inference asked for the
+    /// same alias defines it (blueprint row N10c).
+    NotAType,
+    /// A kind this scanner does not know: a newer sidecar must not break the
+    /// response.
+    #[serde(other)]
+    Other,
 }
 
 /// Response from the sidecar
@@ -1838,6 +2762,9 @@ pub struct SidecarResponse {
     /// Retype outcomes (for retype_check)
     #[serde(default)]
     pub outcomes: Option<Vec<RetypeOutcome>>,
+    /// Prescreen answers (for retype_prescreen), one per item in order
+    #[serde(default)]
+    pub prescreens: Option<Vec<RetypePrescreen>>,
     /// Claim verdicts (for verify_client_semantics), one per check in order
     #[serde(default)]
     pub semantics: Option<Vec<SemanticsResult>>,
@@ -1861,9 +2788,57 @@ pub struct SidecarResponse {
     /// How many files were added (for add_program_files)
     #[serde(default)]
     pub added: Option<usize>,
+    /// The import graph of the built programs (for reach_graph), opaque here
+    #[serde(default)]
+    pub graph: Option<serde_json::Value>,
+    /// `"all"` or the reached files (for reach)
+    #[serde(default)]
+    pub reached: Option<serde_json::Value>,
+    /// The changed files holding a script or an augmentation (for reach)
+    #[serde(default)]
+    pub augmented: Option<Vec<String>>,
+    /// Whether a file that exists on both sides added or removed an export (for reach)
+    #[serde(default)]
+    pub exports_moved: Option<bool>,
     /// Error messages
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Vec<String>>,
+    /// What an error frame says happened, read in place of its words:
+    /// [`COMPILER_STOPPED`] when the compiler stopped twice on the request.
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// The `code` of an error frame whose request the compiler stopped twice on
+/// (`src/sidecar/src/compiler-process.ts`).
+pub const COMPILER_STOPPED: &str = "compiler_stopped";
+
+/// Whether an error frame says the compiler stopped twice on its request.
+fn compiler_stopped(frame: &serde_json::Value) -> bool {
+    frame.get("code").and_then(|code| code.as_str()) == Some(COMPILER_STOPPED)
+}
+
+/// An infer answer: [`SidecarError::CompilerStopped`] when its frame is the
+/// error the compiler stopped twice on (carrick#5770), else the frame as it
+/// came, an unmarked error frame included (its rows go untyped with its
+/// errors, as before the mark).
+fn infer_answer(response: SidecarResponse) -> Result<SidecarResponse, SidecarError> {
+    if response.status != "success" && response.code.as_deref() == Some(COMPILER_STOPPED) {
+        return Err(SidecarError::CompilerStopped(
+            response.errors.unwrap_or_default().join("; "),
+        ));
+    }
+    Ok(response)
+}
+
+/// The error an error frame answers with: [`SidecarError::CompilerStopped`]
+/// when its `code` says so, else `failed` of its words.
+fn frame_failure(frame: &serde_json::Value, failed: fn(String) -> SidecarError) -> SidecarError {
+    if compiler_stopped(frame) {
+        SidecarError::CompilerStopped(frame_errors(frame))
+    } else {
+        failed(frame_errors(frame))
+    }
 }
 
 /// The `infer_timing` of an answer, or `None` when it is absent or is not
@@ -1934,6 +2909,32 @@ pub struct InferTiming {
     pub longest_printed: Option<InferSlotTiming>,
 }
 
+/// One surface alias to resolve, and the payload it types: its protocol, its
+/// kind and the side of the operation its entry is on (carrick-cloud#3503).
+/// The compiler engine prints the alias's structural form in JSON wire form
+/// exactly where the check compares that form (the sending side of an http
+/// payload, a GraphQL producer response); the rule is the engine's own
+/// (`wireFormFor`), so this carries the facts and never the answer. A
+/// derived alias (an unwidened reading, a response-mode case) carries its
+/// base entry's facts.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DefinitionAlias {
+    pub alias: String,
+    pub protocol: ProbeProtocol,
+    pub type_kind: crate::cloud_storage::ManifestTypeKind,
+    pub side: crate::cloud_storage::ManifestRole,
+    /// The entry is a procedure of an RPC router (tRPC and similar). Its wire
+    /// form is the router's transformer's, which may keep a `Date` as a
+    /// `Date`, so the engine prints it as declared until that is known.
+    pub procedure: bool,
+    /// The root field a GraphQL producer response is read from
+    /// (carrick#4403), from its entry (a derived alias carries its base
+    /// entry's). With the request's `graphql_types`, the stored text prints
+    /// each built-in scalar leaf in the type that scalar sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphql_root: Option<crate::graphql::GraphqlRoot>,
+}
+
 /// A single resolved type definition from the sidecar
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResolvedDefinitionResult {
@@ -1964,6 +2965,136 @@ pub struct TypeResolutionResult {
     /// The explicit requests the anchor arbitration re-aimed or dropped
     /// before the bundle ran (carrick#1779).
     pub anchor_changes: Vec<AnchorChange>,
+    /// Each alias the type stage asked about, with the file of every request
+    /// that carried it, as the requests named them (carrick#3101). Filled by
+    /// the caller that built the requests; the type-reach record reads it.
+    pub request_files: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// The aliases of the caller rows asked at their own call whose answer
+    /// named the body member it read (carrick#4196, [`hand_back_bodies`]).
+    /// Every other such row was never inferred and keeps no response entry.
+    pub hand_back_bodies: std::collections::BTreeSet<String>,
+    /// The aliases of the infer requests the compiler stopped twice on
+    /// (carrick#5770). A row of one that ends with no type says so
+    /// ([`crate::passing_loss::COMPILER_STOPPED`]); one a later read types
+    /// does not.
+    pub infer_stopped: std::collections::BTreeSet<String>,
+}
+
+/// A bare `unknown` whose root finding is `body_member_undecided`: the engine
+/// decided the called function does not say which member holds the body, so
+/// the row is kept and reads unverifiable like a model-owned one.
+fn undecided_body_member(answer: &InferredType) -> bool {
+    answer.type_string.trim() == "unknown"
+        && answer
+            .any_provenance
+            .iter()
+            .any(|finding| finding.path.is_empty() && finding.reason == "body_member_undecided")
+}
+
+/// carrick#4196: which of `asks`, each a caller row's own call that the
+/// request summaries own and whose response no request line reads, the
+/// compiler engine answered by naming the body member it read: a wrapper
+/// that hands back the transport response beside the body. Every other
+/// answer (the wrapper's own value, an abstain, no answer) is the wrapper's,
+/// not the wire response, and its row keeps no response type. One question,
+/// one answerer: the member comes from the reader a model-owned row reads.
+pub fn hand_back_bodies(
+    asks: &[InferRequestItem],
+    answers: &[InferredType],
+) -> std::collections::BTreeSet<String> {
+    let asked: HashSet<&str> = asks.iter().filter_map(|ask| ask.alias.as_deref()).collect();
+    answers
+        .iter()
+        .filter(|answer| {
+            asked.contains(answer.alias.as_str())
+                && (answer.body_member.is_some() || undecided_body_member(answer))
+        })
+        .map(|answer| answer.alias.clone())
+        .collect()
+}
+
+/// What the body asks of the caller rows came back with.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BodyAskReads {
+    /// The aliases whose answer named the body member ([`hand_back_bodies`]),
+    /// and the aliases of asks the compiler stopped twice on: a stopped ask
+    /// keeps its row, which ends `compiler_stopped` if nothing types it
+    /// (carrick#5782).
+    pub kept: std::collections::BTreeSet<String>,
+    /// The aliases of the asks the compiler stopped twice on.
+    pub stopped: std::collections::BTreeSet<String>,
+}
+
+/// Ask the caller rows' own calls ([`hand_back_bodies`]). A compiler that
+/// stopped twice (the typed [`SidecarError::CompilerStopped`], never its
+/// words) keeps every ask's row; any other error keeps none, as before.
+pub fn read_body_asks(
+    sidecar: &TypeSidecar,
+    asks: &[InferRequestItem],
+    extraction_config: Option<&ExtractionConfig>,
+) -> BodyAskReads {
+    if asks.is_empty() {
+        return BodyAskReads::default();
+    }
+    match sidecar.infer_types(asks, extraction_config) {
+        Ok(response) => BodyAskReads {
+            kept: hand_back_bodies(asks, response.inferred_types.as_deref().unwrap_or_default()),
+            stopped: Default::default(),
+        },
+        Err(error) => {
+            warn!(
+                "[FileOrchestrator] The {} caller row(s) asked at their own call got no answer; they keep no response type: {}",
+                asks.len(),
+                error
+            );
+            if matches!(error, SidecarError::CompilerStopped(_)) {
+                let stopped: std::collections::BTreeSet<String> =
+                    asks.iter().filter_map(|ask| ask.alias.clone()).collect();
+                return BodyAskReads {
+                    kept: stopped.clone(),
+                    stopped,
+                };
+            }
+            BodyAskReads::default()
+        }
+    }
+}
+
+impl TypeResolutionResult {
+    /// The files each alias was asked about in, over every request the type
+    /// stage sent: explicit symbols and inference sites alike (carrick#3101).
+    /// A request with no alias names no manifest row, so it is not listed.
+    pub fn note_request_files(&mut self, explicit: &[SymbolRequest], infer: &[InferRequestItem]) {
+        for (alias, files) in request_files(explicit, infer) {
+            self.request_files.entry(alias).or_default().extend(files);
+        }
+    }
+}
+
+/// Each alias `explicit` and `infer` carry, with the file of every request
+/// that carries it, as the requests name them. A request with no alias names
+/// no manifest row, so it is not listed. Read by the type-reach record
+/// (carrick#3101) and by a pull request scan's reach decision (carrick#3102).
+pub fn request_files(
+    explicit: &[SymbolRequest],
+    infer: &[InferRequestItem],
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut files: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let named = explicit
+        .iter()
+        .map(|request| (request.alias.as_ref(), &request.source_file))
+        .chain(
+            infer
+                .iter()
+                .map(|request| (request.alias.as_ref(), &request.file_path)),
+        );
+    for (alias, file) in named {
+        if let Some(alias) = alias {
+            files.entry(alias.clone()).or_default().insert(file.clone());
+        }
+    }
+    files
 }
 
 // ============================================================================
@@ -2095,39 +3226,6 @@ fn old_space_cap_mb(total_memory_mb: Option<u64>) -> u64 {
     derived.clamp(MIN_OLD_SPACE_MB, MAX_OLD_SPACE_MB)
 }
 
-/// The cgroup memory limit in MB, when this process runs under one.
-///
-/// `/proc/meminfo` reports the HOST's memory, so a scanner inside a
-/// memory-limited container would otherwise derive a cap from memory it
-/// cannot touch and be OS-killed at the limit — exactly the silent failure
-/// the sizing exists to avoid. cgroup v2 first, then v1. `max` (v2) and v1's
-/// "no limit" sentinel both read as no limit.
-#[cfg(target_os = "linux")]
-fn cgroup_memory_limit_mb() -> Option<u64> {
-    const V2: &str = "/sys/fs/cgroup/memory.max";
-    const V1: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
-    for path in [V2, V1] {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let trimmed = raw.trim();
-        if trimmed == "max" {
-            continue;
-        }
-        let Ok(bytes) = trimmed.parse::<u64>() else {
-            continue;
-        };
-        // v1 writes a near-u64::MAX sentinel when unlimited. Anything past a
-        // terabyte is that sentinel, not a real container limit.
-        let mb = bytes / (1024 * 1024);
-        if mb == 0 || mb > 1024 * 1024 {
-            continue;
-        }
-        return Some(mb);
-    }
-    None
-}
-
 /// How many processes the kernel has killed for memory in this process's
 /// cgroup, when it runs under one that says (carrick#2208).
 ///
@@ -2149,7 +3247,9 @@ pub(crate) fn cgroup_oom_kills() -> Option<u64> {
 }
 
 /// The `oom_kill` count in a cgroup memory file's text. The key is matched
-/// whole: v1's file also carries `oom_kill_disable`.
+/// whole: v1's file also carries `oom_kill_disable`. Read on Linux only, where
+/// [`cgroup_oom_kills`] has a file to read; elsewhere only the test calls it.
+#[cfg(any(target_os = "linux", test))]
 fn oom_kill_count(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
@@ -2173,6 +3273,28 @@ const HARD_SIZE_LIMITS: [&str; 3] = [
     "invalid array length",
     "Invalid array buffer length",
 ];
+
+/// The compiler engine's one line per program it builds (`program built in
+/// <ms> ms (<n> files)`): logged at info so a scan's log shows what a program
+/// build costs; every other engine line stays at debug.
+fn is_program_built_line(line: &str) -> bool {
+    line.contains("program built in ")
+}
+
+/// The compiler engine's lines saying which compiler answered (`compiler
+/// layer: tsrs 7.1.0 at <path>` when it starts one, its counts when it ends,
+/// and the one line naming the fix when none is installed,
+/// src/sidecar/src/ts7/session.ts): logged at info, so a run's log names the
+/// compiler and a missing one is said to the person running it.
+fn is_engine_choice_line(line: &str) -> bool {
+    let line = line.trim_start();
+    // The engine process prefixes its lines with `[sidecar:<tag>] `.
+    let line = line
+        .strip_prefix('[')
+        .and_then(|r| r.split_once("] "))
+        .map_or(line, |(_, r)| r);
+    line.starts_with("compiler layer:")
+}
 
 /// Whether one stderr line is V8's fatal heap-exhaustion line (`Reached heap
 /// limit`, `Ineffective mark-compacts near heap limit`, and the other forms
@@ -2250,7 +3372,7 @@ fn total_memory_mb() -> Option<u64> {
             .parse()
             .ok()?;
         let host_mb = kb / 1024;
-        return Some(match cgroup_memory_limit_mb() {
+        return Some(match crate::services::machine::cgroup_memory_limit_mb() {
             Some(limit) => host_mb.min(limit),
             None => host_mb,
         });
@@ -2281,10 +3403,16 @@ pub fn heap_cap_mb() -> Option<u64> {
     }
 }
 
-/// The `--max-old-space-size` argument for this run, or `None` when the
-/// override disables it.
-fn max_old_space_arg() -> Option<String> {
-    heap_cap_mb().map(|mb| format!("--max-old-space-size={}", mb))
+/// The ids of every sidecar process this process still owns, for what the
+/// run holds against its memory limit (carrick#3084).
+pub fn live_sidecar_pids() -> Vec<u32> {
+    let held: Vec<Arc<Mutex<Child>>> = match LIVE_SIDECARS.lock() {
+        Ok(live) => live.iter().filter_map(std::sync::Weak::upgrade).collect(),
+        Err(_) => return Vec::new(),
+    };
+    held.iter()
+        .filter_map(|child| child.lock().ok().map(|child| child.id()))
+        .collect()
 }
 
 // ============================================================================
@@ -2314,11 +3442,67 @@ fn track(child: &Arc<Mutex<Child>>) {
         }
     }
     // Started after the signal's sweep, by a thread that had not yet
-    // noticed it: ended here, so no sidecar outlives the run.
-    if crate::shutdown::requested().is_some()
+    // noticed it: ended here, so no sidecar outlives the run. The same for a
+    // sidecar this thread's pass has cancelled ([`Cancel`]).
+    let cancelled = CANCEL.with(|cell| {
+        cell.borrow().as_ref().is_some_and(|cancel| {
+            if let Ok(mut held) = cancel.held.lock() {
+                held.retain(|child| child.strong_count() > 0);
+                held.push(Arc::downgrade(child));
+            }
+            cancel.stopped.load(Ordering::SeqCst)
+        })
+    });
+    if (crate::shutdown::requested().is_some() || cancelled)
         && let Ok(mut child) = child.lock()
     {
         let _ = child.kill();
+    }
+}
+
+thread_local! {
+    /// The [`Cancel`] the sidecars this thread starts are held by.
+    static CANCEL: std::cell::RefCell<Option<Cancel>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A way to end the sidecars one thread starts, and no others: a pass that
+/// stops a worker at a deadline kills that worker's sidecar (its capture runs
+/// in the same process) while the rest of this process's sidecars run on.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    stopped: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<std::sync::Weak<Mutex<Child>>>>>,
+}
+
+impl Cancel {
+    /// From now, every sidecar the calling thread starts, a restart included,
+    /// is held here and ended at once once [`Cancel::stop`] has been called.
+    pub fn watch_this_thread(&self) {
+        CANCEL.with(|cell| *cell.borrow_mut() = Some(self.clone()));
+    }
+
+    /// Kill every sidecar the watched thread holds and any it starts later.
+    /// Returns how many were killed. A handle the thread has locked at this
+    /// moment is asked again for up to a second.
+    pub fn stop(&self) -> usize {
+        self.stopped.store(true, Ordering::SeqCst);
+        let held: Vec<Arc<Mutex<Child>>> = match self.held.lock() {
+            Ok(held) => held.iter().filter_map(std::sync::Weak::upgrade).collect(),
+            Err(_) => return 0,
+        };
+        let mut killed = 0;
+        for child in held {
+            for _ in 0..20 {
+                if let Ok(mut child) = child.try_lock() {
+                    if child.kill().is_ok() {
+                        killed += 1;
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        killed
     }
 }
 
@@ -2375,16 +3559,16 @@ struct StderrEvidence {
 }
 
 impl SidecarProcess {
-    /// Start `node <sidecar_path>` with the heap flag for this run and both
-    /// reader threads. Returns as soon as the process exists; nothing has
-    /// been asked of it yet.
-    fn spawn(sidecar_path: &Path) -> Result<Self, SidecarError> {
+    /// Start `node <sidecar_path>` with `heap_cap_mb` as its heap flag (none
+    /// when `None`) and both reader threads. Returns as soon as the process
+    /// exists; nothing has been asked of it yet.
+    fn spawn(sidecar_path: &Path, heap_cap_mb: Option<u64>) -> Result<Self, SidecarError> {
         debug!("[type_sidecar] Spawning sidecar from: {:?}", sidecar_path);
 
         // Spawn the Node.js process. V8 flags MUST precede the script path,
         // or node passes them to the script instead of applying them.
         let mut command = Command::new("node");
-        if let Some(heap_arg) = max_old_space_arg() {
+        if let Some(heap_arg) = heap_cap_mb.map(|mb| format!("--max-old-space-size={mb}")) {
             debug!("[type_sidecar] Sidecar heap flag: {}", heap_arg);
             command.arg(heap_arg);
         }
@@ -2464,7 +3648,9 @@ impl SidecarProcess {
                     if is_heap_limit_line(&line) {
                         evidence.heap_line.store(true, Ordering::SeqCst);
                     }
-                    if !line.trim().is_empty() {
+                    if is_program_built_line(&line) || is_engine_choice_line(&line) {
+                        info!("{}", line);
+                    } else if !line.trim().is_empty() {
                         debug!("{}", line);
                     }
                 }
@@ -2505,6 +3691,145 @@ struct ProgressFrame {
 pub struct OperationProgress {
     pub phase: String,
     pub message: String,
+}
+
+/// The first progress frame of one stage of a request, as it arrived.
+#[derive(Debug, Clone)]
+pub struct StageMark {
+    phase: String,
+    /// The `emit` frame that reports the literal backfill, which the
+    /// compiler engine words as "emitting the backfilled surface".
+    backfill: bool,
+    at: Instant,
+}
+
+impl StageMark {
+    fn new(phase: &str, message: &str, at: Instant) -> Self {
+        Self {
+            phase: phase.to_string(),
+            backfill: phase == "emit" && message == "emitting the backfilled surface",
+            at,
+        }
+    }
+}
+
+/// The frames of the wait in hand: each stage's first frame, and when the
+/// answer came. Frame arrival in Rust is the clock; the compiler engine does
+/// not change.
+#[derive(Debug, Default)]
+struct StageLog {
+    marks: Vec<StageMark>,
+    end: Option<Instant>,
+}
+
+/// Wall time of each stage of a capture, in milliseconds. `None` is a stage
+/// that reported no frame.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CaptureStageMs {
+    pub program: Option<u64>,
+    pub anchors: Option<u64>,
+    pub emit: Option<u64>,
+    pub backfill: Option<u64>,
+    pub self_check: Option<u64>,
+}
+
+/// Each stage runs from its first frame to the next stage's first frame, and
+/// the last one to the answer (or to its own first frame when none came).
+fn stage_ms_from(marks: &[StageMark], end: Option<Instant>) -> CaptureStageMs {
+    let mut ms = CaptureStageMs::default();
+    for (index, mark) in marks.iter().enumerate() {
+        let stop = marks
+            .get(index + 1)
+            .map(|next| next.at)
+            .or(end)
+            .unwrap_or(mark.at);
+        let took = stop.saturating_duration_since(mark.at).as_millis() as u64;
+        let slot = match (mark.phase.as_str(), mark.backfill) {
+            ("program", _) => &mut ms.program,
+            ("anchors", _) => &mut ms.anchors,
+            ("emit", true) => &mut ms.backfill,
+            ("emit", false) => &mut ms.emit,
+            ("self-check", _) => &mut ms.self_check,
+            _ => continue,
+        };
+        *slot = Some(slot.unwrap_or(0) + took);
+    }
+    ms
+}
+
+/// The info line a capture prints (TC-0).
+pub fn capture_stage_line(
+    service: &str,
+    ms: &CaptureStageMs,
+    anchors: usize,
+    files: usize,
+    aliases: usize,
+    reach: Option<SurfaceReach>,
+) -> String {
+    let t = |stage: Option<u64>| stage.unwrap_or(0);
+    let reached = reach.map_or_else(String::new, |r| {
+        let pct = (r.bytes * 100).checked_div(r.tree_bytes).unwrap_or(0);
+        format!(
+            "; the surface reaches {} of {} files ({pct}% of bytes)",
+            r.files, r.tree_files
+        )
+    });
+    format!(
+        "capture: {service} program {}ms, anchors {}ms ({anchors}), emit {}ms ({files} files), \
+         backfill {}ms, self-check {}ms; {aliases} aliases{reached}",
+        t(ms.program),
+        t(ms.anchors),
+        t(ms.emit),
+        t(ms.backfill),
+        t(ms.self_check),
+    )
+}
+
+/// What the type stage asked of the sidecar since the last [`Self::reset`]:
+/// the infer batches and the bundle, with their wall times.
+#[derive(Debug, Default, Clone)]
+pub struct TypeStageStats {
+    infer_ms: Vec<u64>,
+    infer_requests: usize,
+    bundle_ms: u64,
+    bundle_symbols: usize,
+}
+
+impl TypeStageStats {
+    pub fn note_infer(&mut self, ms: u64, requests: usize) {
+        self.infer_ms.push(ms);
+        self.infer_requests += requests;
+    }
+
+    pub fn note_bundle(&mut self, ms: u64, symbols: usize) {
+        self.bundle_ms += ms;
+        self.bundle_symbols += symbols;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The info line the type stage prints (TC-0). `body_ms` and `body_asks` are
+/// the caller rows' own asks, timed by the caller.
+pub fn types_stage_line(
+    service: &str,
+    body_ms: u64,
+    body_asks: usize,
+    stats: &TypeStageStats,
+) -> String {
+    format!(
+        "types: {service} body asks {body_ms}ms ({body_asks}), infer {}ms ({} requests, \
+         {} batches, first {}ms, slowest {}ms), bundle {}ms ({} symbols)",
+        stats.infer_ms.iter().sum::<u64>(),
+        stats.infer_requests,
+        stats.infer_ms.len(),
+        stats.infer_ms.first().copied().unwrap_or(0),
+        stats.infer_ms.iter().copied().max().unwrap_or(0),
+        stats.bundle_ms,
+        stats.bundle_symbols,
+    )
 }
 
 /// How a sidecar process that is gone came to an end.
@@ -2591,6 +3916,8 @@ pub struct TypeSidecar {
     spawn_time: Instant,
     /// Request ID counter
     request_counter: Mutex<u64>,
+    /// `check_v2` requests sent, read around main's side (carrick#3127).
+    check_v2_sent: AtomicUsize,
     /// The root and tsconfig the last `init` scoped the sidecar to. A request
     /// that reads the init'd project for one service checks this before
     /// re-initialising, because a re-init drops the built program.
@@ -2605,6 +3932,10 @@ pub struct TypeSidecar {
     /// The last progress frame of the wait in hand, or of the one that last
     /// ended: see [`Self::last_progress`].
     last_progress: Mutex<Option<OperationProgress>>,
+    /// Each stage's first frame of the wait in hand ([`Self::capture_stage_ms`]).
+    stage_log: Mutex<StageLog>,
+    /// What the type stage asked since [`Self::reset_type_stage`].
+    type_stage: Mutex<TypeStageStats>,
     /// How many items the request last sent carries: what a timeout costs
     /// ([`Self::restarting_on_timeout`]).
     in_flight_items: AtomicUsize,
@@ -2623,6 +3954,39 @@ pub struct TypeSidecar {
     /// Nothing is recorded for the run and nothing is restarted
     /// ([`Self::record_only`]).
     record_only: bool,
+    /// The position rows' process (carrick#1910): its `init` asks the
+    /// sidecar to read unbuilt workspace packages from their source
+    /// ([`SidecarRecipe::spawn_position_rows`]).
+    workspace_source: bool,
+    /// The V8 old-space cap this sidecar's processes start with, in MB:
+    /// [`heap_cap_mb`] unless its recipe set another
+    /// ([`SidecarRecipe::with_heap_cap_mb`]). A restart keeps it, and a
+    /// memory death records it. `None` starts them with V8's own.
+    heap_cap_mb: Option<u64>,
+    /// Where a record-only process's memory death is noted for the caller
+    /// ([`SidecarRecipe::noting_memory_deaths`]).
+    memory_death_note: Option<MemoryDeathNote>,
+}
+
+/// What a record-only process's death was, when it was memory: set when the
+/// sidecar classifies the death ([`TypeSidecar::note_death`]), for the caller
+/// that started the process to read once the work failed (carrick#3085: a
+/// walk that died of memory is walked again at the run's cap). A
+/// record-only death is recorded nowhere else.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryDeathNote(Arc<Mutex<Option<MemoryDeath>>>);
+
+impl MemoryDeathNote {
+    /// The memory death noted since the last take, if any.
+    pub fn take(&self) -> Option<MemoryDeath> {
+        self.0.lock().ok().and_then(|mut death| death.take())
+    }
+
+    fn set(&self, death: MemoryDeath) {
+        if let Ok(mut noted) = self.0.lock() {
+            *noted = Some(death);
+        }
+    }
 }
 
 /// How a sidecar process that is gone came to an end, with what it left to
@@ -2644,6 +4008,15 @@ impl ProcessDeath {
     }
 }
 
+/// Whether an operation whose process died once is asked again of a fresh
+/// process of the same size: always, unless the run stops on a memory death
+/// (`fail_on_memory`, `CARRICK_FAIL_ON_TYPE_MEMORY`) and this death is one
+/// (carrick#2209). The one rule the capture and the library verification
+/// both read.
+pub fn retries_after(death: &ProcessDeath, fail_on_memory: bool) -> bool {
+    !(fail_on_memory && death.memory_death().is_some())
+}
+
 /// What it takes to start another sidecar like one already running: its
 /// script, its operation deadline and its scan root. Owned, so a thread of
 /// its own can start one (carrick#1066).
@@ -2652,9 +4025,31 @@ pub struct SidecarRecipe {
     sidecar_path: PathBuf,
     operation_timeout: Duration,
     scan_root: Option<PathBuf>,
+    heap_cap_mb: Option<u64>,
+    memory_death_note: Option<MemoryDeathNote>,
 }
 
 impl SidecarRecipe {
+    /// This recipe, noting a record-only process's memory death in `note`
+    /// (carrick#3085).
+    pub fn noting_memory_deaths(mut self, note: &MemoryDeathNote) -> Self {
+        self.memory_death_note = Some(note.clone());
+        self
+    }
+
+    /// This recipe, starting its processes with `heap_cap_mb` as their V8
+    /// old-space cap (V8's own when `None`) instead of the one it was taken
+    /// with (carrick#3084: a service's sidecar is capped by its stored peak).
+    pub fn with_heap_cap_mb(mut self, heap_cap_mb: Option<u64>) -> Self {
+        self.heap_cap_mb = heap_cap_mb;
+        self
+    }
+
+    /// The V8 old-space cap this recipe's processes start with, in MB.
+    pub fn heap_cap_mb(&self) -> Option<u64> {
+        self.heap_cap_mb
+    }
+
     /// A process from this recipe, initialised to `repo_root` and ready. Its
     /// program is built by its first request.
     pub fn spawn_scoped(
@@ -2665,10 +4060,13 @@ impl SidecarRecipe {
         self.spawn_ready(repo_root, tsconfig_path, false)
     }
 
-    /// [`Self::spawn_scoped`], record-only from the start
-    /// ([`TypeSidecar::record_only`]): a death while it gets ready is not
-    /// recorded either (carrick#2405).
-    pub fn spawn_scoped_record_only(
+    /// [`Self::spawn_scoped`] for the position rows: record-only from the
+    /// start ([`TypeSidecar::record_only`]), so a death while it gets ready
+    /// is not recorded either (carrick#2405), and initialised to read the
+    /// workspace packages the install links into the checkout from their
+    /// source (carrick#1910). Only the rows read this process, so that
+    /// reading moves no type the compat judge reads.
+    pub fn spawn_position_rows(
         &self,
         repo_root: &Path,
         tsconfig_path: Option<&str>,
@@ -2676,22 +4074,45 @@ impl SidecarRecipe {
         self.spawn_ready(repo_root, tsconfig_path, true)
     }
 
+    /// [`Self::spawn_scoped`] without the wait: the process gets ready while
+    /// the caller works, and [`TypeSidecar::wait_ready`] is owed before its
+    /// first request.
+    pub fn start_scoped(
+        &self,
+        repo_root: &Path,
+        tsconfig_path: Option<&str>,
+    ) -> Result<TypeSidecar, SidecarError> {
+        self.spawn_initialising(repo_root, tsconfig_path, false)
+    }
+
     fn spawn_ready(
         &self,
         repo_root: &Path,
         tsconfig_path: Option<&str>,
-        record_only: bool,
+        position_rows: bool,
     ) -> Result<TypeSidecar, SidecarError> {
-        let mut sidecar =
-            TypeSidecar::spawn(&self.sidecar_path)?.with_operation_timeout(self.operation_timeout);
-        if record_only {
+        let sidecar = self.spawn_initialising(repo_root, tsconfig_path, position_rows)?;
+        sidecar.wait_ready(ready_budget())?;
+        Ok(sidecar)
+    }
+
+    fn spawn_initialising(
+        &self,
+        repo_root: &Path,
+        tsconfig_path: Option<&str>,
+        position_rows: bool,
+    ) -> Result<TypeSidecar, SidecarError> {
+        let mut sidecar = TypeSidecar::spawn_with_heap_cap(&self.sidecar_path, self.heap_cap_mb)?
+            .with_operation_timeout(self.operation_timeout);
+        sidecar.memory_death_note = self.memory_death_note.clone();
+        if position_rows {
             sidecar = sidecar.record_only();
+            sidecar.workspace_source = true;
         }
         if let Some(scan_root) = &self.scan_root {
             sidecar.set_scan_root(scan_root);
         }
         sidecar.start_init(repo_root, tsconfig_path);
-        sidecar.wait_ready(ready_budget())?;
         Ok(sidecar)
     }
 }
@@ -2709,13 +4130,22 @@ impl TypeSidecar {
     /// # Returns
     /// A new `TypeSidecar` instance in the `Spawning` state.
     pub fn spawn(sidecar_path: &Path) -> Result<Self, SidecarError> {
+        Self::spawn_with_heap_cap(sidecar_path, heap_cap_mb())
+    }
+
+    /// [`Self::spawn`], its processes started with `heap_cap_mb` as their V8
+    /// old-space cap (V8's own when `None`) instead of the run's.
+    fn spawn_with_heap_cap(
+        sidecar_path: &Path,
+        heap_cap_mb: Option<u64>,
+    ) -> Result<Self, SidecarError> {
         let spawn_time = Instant::now();
         let SidecarProcess {
             child,
             stdin,
             responses,
             evidence,
-        } = SidecarProcess::spawn(sidecar_path)?;
+        } = SidecarProcess::spawn(sidecar_path, heap_cap_mb)?;
 
         debug!(
             "[type_sidecar] Sidecar spawned in {:?}",
@@ -2733,15 +4163,21 @@ impl TypeSidecar {
             state: Arc::new(Mutex::new(SidecarState::Spawning)),
             spawn_time,
             request_counter: Mutex::new(0),
+            check_v2_sent: AtomicUsize::new(0),
             scope: Mutex::new(None),
             scan_root: Mutex::new(None),
             operation_timeout: OPERATION_TIMEOUT,
             last_progress: Mutex::new(None),
+            stage_log: Mutex::new(StageLog::default()),
+            type_stage: Mutex::new(TypeStageStats::default()),
             in_flight_items: AtomicUsize::new(0),
             evidence: Mutex::new(evidence),
             death_noted: AtomicBool::new(false),
             replaced_peak: AtomicU64::new(0),
             record_only: false,
+            workspace_source: false,
+            heap_cap_mb,
+            memory_death_note: None,
         })
     }
 
@@ -2752,6 +4188,23 @@ impl TypeSidecar {
     /// stage it had reached. Each wait for an answer starts it empty, so it
     /// is read after the request failed and before anything else is asked,
     /// a restart included.
+    /// Wall time of each stage of the last capture, from the frames of its
+    /// wait (TC-0). Read after the capture and before anything else is asked.
+    pub fn capture_stage_ms(&self) -> CaptureStageMs {
+        let log = self.stage_log.lock().unwrap();
+        stage_ms_from(&log.marks, log.end)
+    }
+
+    /// Start counting what the type stage asks (TC-0).
+    pub fn reset_type_stage(&self) {
+        self.type_stage.lock().unwrap().reset();
+    }
+
+    /// What the type stage asked since [`Self::reset_type_stage`].
+    pub fn type_stage_stats(&self) -> TypeStageStats {
+        self.type_stage.lock().unwrap().clone()
+    }
+
     pub fn last_progress(&self) -> Option<OperationProgress> {
         self.last_progress.lock().unwrap().clone()
     }
@@ -2828,11 +4281,16 @@ impl TypeSidecar {
                  kills rose: {}); nothing is recorded for the run",
                 death.end, death.heap_line, death.oom_kills_rose
             );
+            if let (Some(note), Some(kind)) = (&self.memory_death_note, death.memory_death()) {
+                note.set(kind);
+            }
             return;
         }
         match death.memory_death() {
             Some(kind) => {
-                let cap = heap_cap_mb();
+                // The dying process's own cap, not the run's: a service's
+                // sidecar may start below the run's cap (carrick#3084).
+                let cap = self.heap_cap_mb;
                 // The log's, not the terminal's: a run told to stop on it says
                 // so in its failure, and one that is not loses the service's
                 // types with today's words (carrick#2208).
@@ -2896,6 +4354,8 @@ impl TypeSidecar {
             sidecar_path: self.sidecar_path.clone(),
             operation_timeout: self.operation_timeout,
             scan_root: self.scan_root.lock().unwrap().clone(),
+            heap_cap_mb: self.heap_cap_mb,
+            memory_death_note: None,
         }
     }
 
@@ -2954,6 +4414,7 @@ impl TypeSidecar {
             repo_root: repo_root_str,
             tsconfig_path: tsconfig,
             scan_root: self.scan_root_arg(),
+            workspace_source: self.workspace_source,
         };
 
         if let Err(e) = self.send_request(&request) {
@@ -3163,7 +4624,7 @@ impl TypeSidecar {
             Err(SidecarError::NotReady(reason))
         };
 
-        let process = match SidecarProcess::spawn(&self.sidecar_path) {
+        let process = match SidecarProcess::spawn(&self.sidecar_path, self.heap_cap_mb) {
             Ok(process) => process,
             Err(e) => return failed(e.to_string()),
         };
@@ -3270,6 +4731,7 @@ impl TypeSidecar {
                 infer_timing: None,
                 definitions: None,
                 outcomes: None,
+                prescreens: None,
                 semantics: None,
                 semantics_modules: None,
                 verdicts: None,
@@ -3277,7 +4739,12 @@ impl TypeSidecar {
                 duration_ms: None,
                 files: None,
                 added: None,
+                graph: None,
+                reached: None,
+                augmented: None,
+                exports_moved: None,
                 errors: None,
+                code: None,
             });
         }
 
@@ -3286,8 +4753,14 @@ impl TypeSidecar {
             symbols: symbols.to_vec(),
         };
 
+        let started = Instant::now();
         self.send_request(&request)?;
-        self.operation_response()
+        let response = self.operation_response();
+        self.type_stage
+            .lock()
+            .unwrap()
+            .note_bundle(started.elapsed().as_millis() as u64, symbols.len());
+        response
     }
 
     /// Infer implicit types at specified locations.
@@ -3330,6 +4803,7 @@ impl TypeSidecar {
                 infer_timing: None,
                 definitions: None,
                 outcomes: None,
+                prescreens: None,
                 semantics: None,
                 semantics_modules: None,
                 verdicts: None,
@@ -3337,7 +4811,12 @@ impl TypeSidecar {
                 duration_ms: None,
                 files: None,
                 added: None,
+                graph: None,
+                reached: None,
+                augmented: None,
+                exports_moved: None,
                 errors: None,
+                code: None,
             });
         }
 
@@ -3354,10 +4833,17 @@ impl TypeSidecar {
                     ..claims.clone()
                 }
             }),
+            framework_packages: framework_packages(server_claims),
         };
 
+        let started = Instant::now();
         self.send_request(&request)?;
-        self.operation_response()
+        let response = self.operation_response();
+        self.type_stage
+            .lock()
+            .unwrap()
+            .note_infer(started.elapsed().as_millis() as u64, requests.len());
+        infer_answer(response?)
     }
 
     /// Resolve surface type definitions from a v2 capture stub package.
@@ -3367,11 +4853,12 @@ impl TypeSidecar {
     ///
     /// # Arguments
     /// * `stub_dir` - Absolute path to the capture stub dir (types/ tree)
-    /// * `aliases` - Surface type alias names to resolve
+    /// * `aliases` - Surface type aliases to resolve, each with its payload
     pub fn resolve_definitions(
         &self,
         stub_dir: &str,
-        aliases: &[String],
+        aliases: &[DefinitionAlias],
+        graphql_types: Option<&crate::graphql::GraphqlTypes>,
     ) -> Result<Vec<ResolvedDefinitionResult>, SidecarError> {
         self.ensure_ready()?;
 
@@ -3383,6 +4870,7 @@ impl TypeSidecar {
             request_id: self.next_request_id(),
             stub_dir: stub_dir.to_string(),
             aliases: aliases.to_vec(),
+            graphql_types: graphql_types.cloned(),
         };
 
         self.send_request(&request)?;
@@ -3420,6 +4908,66 @@ impl TypeSidecar {
             )
         })?;
         Ok(files.into_iter().map(PathBuf::from).collect())
+    }
+
+    /// The import graph of every program the sidecar has built (it builds the
+    /// default one when none is), without statement texts, with paths relative
+    /// to the scan root (carrick#3100). Opaque here: hand it back to
+    /// [`Self::reach`].
+    pub fn reach_graph(&self) -> Result<serde_json::Value, SidecarError> {
+        self.ensure_ready()?;
+        let request = SidecarRequest::ReachGraph {
+            request_id: self.next_request_id(),
+        };
+        self.send_request(&request)?;
+        let response = self.operation_response()?;
+        if response.status != "success" {
+            let errors = response.errors.unwrap_or_default();
+            return Err(SidecarError::ReachFailed(errors.join("; ")));
+        }
+        response.graph.ok_or_else(|| {
+            SidecarError::DeserializationError("reach_graph answered without a graph".to_string())
+        })
+    }
+
+    /// The files `changes` can reach in a graph [`Self::reach_graph`] wrote
+    /// (carrick#3100). Paths are relative to the scan root, and `before` or
+    /// `after` is empty for the missing side of an added or deleted file.
+    /// Reads no program.
+    pub fn reach(
+        &self,
+        graph: &serde_json::Value,
+        changes: &[ReachChange],
+    ) -> Result<ReachAnswer, SidecarError> {
+        self.ensure_ready()?;
+        let request = SidecarRequest::Reach {
+            request_id: self.next_request_id(),
+            graph: graph.clone(),
+            changes: changes.to_vec(),
+        };
+        self.send_request(&request)?;
+        let response = self.operation_response()?;
+        if response.status != "success" {
+            let errors = response.errors.unwrap_or_default();
+            return Err(SidecarError::ReachFailed(errors.join("; ")));
+        }
+        let unreadable =
+            || SidecarError::DeserializationError("reach answered without its files".to_string());
+        let reached = match response.reached.ok_or_else(unreadable)? {
+            serde_json::Value::String(all) if all == "all" => Reached::All,
+            serde_json::Value::Array(files) => Reached::Files(
+                files
+                    .into_iter()
+                    .map(|file| file.as_str().map(str::to_string).ok_or_else(unreadable))
+                    .collect::<Result<_, _>>()?,
+            ),
+            _ => return Err(unreadable()),
+        };
+        Ok(ReachAnswer {
+            reached,
+            augmented: response.augmented.unwrap_or_default(),
+            exports_moved: response.exports_moved.unwrap_or(false),
+        })
     }
 
     /// Add `files` the init'd project has not loaded, in the given order,
@@ -3488,6 +5036,38 @@ impl TypeSidecar {
         Ok(response.outcomes.unwrap_or_default())
     }
 
+    /// The reason the retype abstains for before any rewrite, per call, read
+    /// in the init'd project with no producer type (carrick#3132). One answer
+    /// per item, in order.
+    pub fn retype_prescreen(
+        &self,
+        items: &[RetypePrescreenItem],
+    ) -> Result<Vec<RetypePrescreen>, SidecarError> {
+        self.ensure_ready()?;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = SidecarRequest::RetypePrescreen {
+            request_id: self.next_request_id(),
+            items: items.to_vec(),
+        };
+        self.send_request(&request)?;
+        let response = self.operation_response()?;
+        if response.status != "success" {
+            let errors = response.errors.unwrap_or_default();
+            return Err(SidecarError::CheckFailed(errors.join("; ")));
+        }
+        let prescreens = response.prescreens.unwrap_or_default();
+        if prescreens.len() != items.len() {
+            return Err(SidecarError::DeserializationError(format!(
+                "retype_prescreen answered {} of {} call(s)",
+                prescreens.len(),
+                items.len()
+            )));
+        }
+        Ok(prescreens)
+    }
+
     /// Check library-semantics claims against each package's own type
     /// declarations, resolved from `from_dir` (carrick#1564). Reads the init'd
     /// project: the caller scopes the sidecar to the service first, so module
@@ -3523,10 +5103,42 @@ impl TypeSidecar {
     /// `(package, export)` in ONE request: two roles for one export, and an
     /// instance or scope op whose maker or scope claim is not in the same
     /// request, are judged across the request.
+    ///
+    /// **A process that died is replaced, and the question asked once more.**
+    /// The verification runs after everything that can kill the process
+    /// (inference, signatures), so a death before it, or during it, would
+    /// otherwise cost the service every library row and the member
+    /// declarations with them. A fresh process rebuilds its program on this
+    /// request and reads nothing an earlier request added. A second death is
+    /// returned, and one more process is left in place for the rest of the
+    /// scan. No retry for a timeout (the process was already replaced and the
+    /// answer would come back the same), for a [`Self::record_only`] process,
+    /// or when the run stops on a memory death and this was one
+    /// ([`retries_after`]).
+    ///
+    /// `tsconfig` names another service's tsconfig: the checks are then judged
+    /// in a probe-only program under its compiler options, not in this
+    /// service's own program (carrick#4472). `None` is the service's program.
     pub fn verify_library_claims(
         &self,
         from_dir: &Path,
+        tsconfig: Option<&Path>,
         checks: &[LibraryCheck],
+    ) -> Result<LibraryClaimsAnswer, SidecarError> {
+        self.verify_library_claims_stopping_on_memory(
+            from_dir,
+            tsconfig,
+            checks,
+            crate::scan_health::fail_on_type_memory_from_env(),
+        )
+    }
+
+    fn verify_library_claims_stopping_on_memory(
+        &self,
+        from_dir: &Path,
+        tsconfig: Option<&Path>,
+        checks: &[LibraryCheck],
+        fail_on_memory: bool,
     ) -> Result<LibraryClaimsAnswer, SidecarError> {
         self.ensure_ready()?;
         if checks.is_empty() {
@@ -3536,12 +5148,48 @@ impl TypeSidecar {
                 duration_ms: None,
             });
         }
+        let error = match self.ask_library_claims(from_dir, tsconfig, checks) {
+            Err(error) if error.is_process_death() && !self.record_only => error,
+            answer => return answer,
+        };
+        // Read before anything else is asked: the restart replaces the process.
+        let died = self.how_the_process_died();
+        if !retries_after(&died, fail_on_memory) {
+            warn!(
+                "The type sidecar died of memory during the library verification ({error}); not \
+                 retried at the same size, as this run stops on a memory death"
+            );
+            return Err(error);
+        }
+        warn!(
+            "The type sidecar died during the library verification ({error}); retrying once in a \
+             fresh process"
+        );
+        self.restart(
+            "the sidecar died before or during the library verification, which is retried once",
+        )?;
+        let second = self.ask_library_claims(from_dir, tsconfig, checks);
+        if matches!(&second, Err(error) if error.is_process_death()) {
+            // The scan goes on asking this sidecar: leave a live one.
+            let _ = self.restart("the sidecar died during the library verification and its retry");
+        }
+        second
+    }
+
+    fn ask_library_claims(
+        &self,
+        from_dir: &Path,
+        tsconfig: Option<&Path>,
+        checks: &[LibraryCheck],
+    ) -> Result<LibraryClaimsAnswer, SidecarError> {
+        self.ensure_ready()?;
         let request = SidecarRequest::VerifyLibraryClaims {
             request_id: self.next_request_id(),
             from_dir: from_dir.to_string_lossy().into_owned(),
             checks: checks.to_vec(),
             budget_ms: None,
             scan_root: self.scan_root_arg(),
+            tsconfig_path: tsconfig.map(|path| path.to_string_lossy().into_owned()),
         };
         self.send_request(&request)?;
         let response = self.operation_response()?;
@@ -3562,6 +5210,7 @@ impl TypeSidecar {
         anchors: &[CaptureAnchor],
         out_dir: &str,
         tsconfig_path: Option<&str>,
+        backfill: Option<CaptureBackfillRequest<'_>>,
     ) -> Result<CaptureV2Result, SidecarError> {
         self.ensure_ready()?;
 
@@ -3580,6 +5229,15 @@ impl TypeSidecar {
             out_dir: out_dir.to_string(),
             tsconfig_path: tsconfig_path.map(str::to_owned),
             scan_root: self.scan_root_arg(),
+            backfill_texts: backfill
+                .map(|b| {
+                    b.texts
+                        .iter()
+                        .map(|(alias, text)| (alias.clone(), text.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            backfill_out_dir: backfill.map(|b| b.out_dir.to_string()),
         };
 
         self.send_request(&request)?;
@@ -3602,14 +5260,92 @@ impl TypeSidecar {
         Ok(result)
     }
 
+    /// Start a second process like this one, initialised to this one's scope,
+    /// and ask it to read `files` for a capture of `repo_root` while this one
+    /// goes on with its own requests (carrick#5422). Returns once the request
+    /// is sent: the answer is read by [`CaptureWarmup::process`], when the
+    /// capture needs the process. `hold` is kept until the process is dropped
+    /// (the memory it was admitted on).
+    ///
+    /// `None` when this process was never initialised: there is no scope to
+    /// start the other in.
+    pub fn start_capture_warmup(
+        &self,
+        repo_root: &str,
+        tsconfig_path: Option<&str>,
+        files: Vec<String>,
+        hold: Box<dyn Send>,
+    ) -> Result<Option<CaptureWarmup>, SidecarError> {
+        let scope = self.scope.lock().unwrap().clone();
+        let Some((root, tsconfig)) = scope else {
+            return Ok(None);
+        };
+        // Not waited for: the request queues behind the process's init, and
+        // the types stage goes on while it starts.
+        let process = self.recipe().start_scoped(&root, tsconfig.as_deref())?;
+        let request_id = process.next_request_id();
+        process.send_request(&SidecarRequest::WarmCapture {
+            request_id: request_id.clone(),
+            repo_root: repo_root.to_string(),
+            tsconfig_path: tsconfig_path.map(str::to_owned),
+            scan_root: process.scan_root_arg(),
+            files,
+        })?;
+        Ok(Some(CaptureWarmup {
+            process,
+            asked: Some(request_id),
+            dead: false,
+            _hold: hold,
+        }))
+    }
+
+    /// Count `bytes` among the memory this sidecar's processes have held: a
+    /// process of another sidecar that did this one's work (carrick#5422).
+    pub fn absorb_peak(&self, bytes: u64) {
+        self.replaced_peak.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    /// Go on in `other`'s process, ending this one's: the process a capture
+    /// was asked of holds what reads its stub next (the stub's module
+    /// resolution, kept per process), so every request after the capture
+    /// goes to it, as when the capture ran in this sidecar's own process
+    /// (carrick#5422). `other` is scoped as this one is
+    /// ([`Self::start_capture_warmup`]).
+    pub fn adopt(&self, other: TypeSidecar) {
+        self.kill();
+        self.absorb_peak(other.replaced_peak.load(Ordering::Relaxed));
+        // Swapped, not moved: `other` is dropped holding the ended process.
+        std::mem::swap(
+            &mut *self.child.lock().unwrap(),
+            &mut *other.child.lock().unwrap(),
+        );
+        std::mem::swap(
+            &mut *self.stdin.lock().unwrap(),
+            &mut *other.stdin.lock().unwrap(),
+        );
+        std::mem::swap(
+            &mut *self.responses.lock().unwrap(),
+            &mut *other.responses.lock().unwrap(),
+        );
+        std::mem::swap(
+            &mut *self.evidence.lock().unwrap(),
+            &mut *other.evidence.lock().unwrap(),
+        );
+        *self.state.lock().unwrap() = other.state.lock().unwrap().clone();
+        self.death_noted.store(false, Ordering::SeqCst);
+    }
+
     /// Write the compiler's rows for each call, member access, comparison
     /// and identifier in `files` to `out_path` (carrick#2405). Asked of a
-    /// record-only process of its own ([`SidecarRecipe::spawn_scoped_record_only`]):
+    /// record-only process of its own ([`SidecarRecipe::spawn_position_rows`]):
     /// the walk releases each owner's program as it goes, so it inherits
-    /// nothing from the service's analysis.
+    /// nothing from the service's analysis. With `program_files`, the
+    /// program is built from those files and rows are written for `files`
+    /// alone (a subset walk, carrick#5449).
     pub fn position_rows(
         &self,
         files: &[PathBuf],
+        program_files: Option<&[PathBuf]>,
         scan_root: &Path,
         out_path: &Path,
         service: &str,
@@ -3622,6 +5358,12 @@ impl TypeSidecar {
                 .iter()
                 .map(|file| file.to_string_lossy().into_owned())
                 .collect(),
+            program_files: program_files.map(|files| {
+                files
+                    .iter()
+                    .map(|file| file.to_string_lossy().into_owned())
+                    .collect()
+            }),
             scan_root: scan_root.to_string_lossy().into_owned(),
             out_path: out_path.to_string_lossy().into_owned(),
             service: service.to_string(),
@@ -3631,7 +5373,7 @@ impl TypeSidecar {
         // operation deadline is a silence, not a total.
         let value = self.operation_result(&request_id)?;
         if value.get("status").and_then(|s| s.as_str()) != Some("success") {
-            return Err(SidecarError::PositionRowsFailed(frame_errors(&value)));
+            return Err(frame_failure(&value, SidecarError::PositionRowsFailed));
         }
         serde_json::from_value(value.get("result").cloned().ok_or_else(|| {
             SidecarError::PositionRowsFailed("no result in the answer".to_string())
@@ -3660,7 +5402,7 @@ impl TypeSidecar {
         // A progress frame follows each answer, so the deadline is a silence.
         let value = self.operation_result(&request_id)?;
         if value.get("status").and_then(|s| s.as_str()) != Some("success") {
-            return Err(SidecarError::ImplementationsFailed(frame_errors(&value)));
+            return Err(frame_failure(&value, SidecarError::ImplementationsFailed));
         }
         let result: ImplementationsResult =
             serde_json::from_value(value.get("result").cloned().ok_or_else(|| {
@@ -3707,6 +5449,10 @@ impl TypeSidecar {
         format!("{:x}", h.finalize())
     }
 
+    pub(crate) fn check_v2_sent(&self) -> usize {
+        self.check_v2_sent.load(Ordering::SeqCst)
+    }
+
     /// Run the v2 "tsc as the judge" check over assembled capture stubs.
     ///
     /// The sidecar runs this async (spawned pnpm install + tsc) and emits
@@ -3725,6 +5471,7 @@ impl TypeSidecar {
         stubs: &[CheckStubInput],
         pairs: &[CheckPairSpec],
     ) -> Result<CheckV2Result, SidecarError> {
+        self.check_v2_sent.fetch_add(1, Ordering::SeqCst);
         self.ensure_ready()?;
 
         if stubs.is_empty() || pairs.is_empty() {
@@ -3779,24 +5526,41 @@ impl TypeSidecar {
             symbol_failures: vec![],
             errors: vec![],
             anchor_changes: vec![],
+            request_files: Default::default(),
+            hand_back_bodies: Default::default(),
+            infer_stopped: Default::default(),
         };
 
         // Infer implicit types FIRST: a successful inference is the compiler's
         // view of the actual use site, and it carries the resolved array depth
         // relative to its anchor symbol. The explicit bundle below needs that
         // depth before it runs (#306).
+        // A compiler that stopped twice on the infer request takes only the
+        // infer rows' types: the bundle below still runs, and each infer
+        // alias is noted so its row's final reason says so (carrick#5770).
         if !infer.is_empty() {
-            let infer_response = self.infer_types_beside_model_symbols(
+            match self.infer_types_beside_model_symbols(
                 infer,
                 extraction_config,
-                &producer_response_model_symbols(explicit, infer),
+                &model_symbols_for_reads(explicit, infer),
                 server_claims,
-            )?;
-            if let Some(inferred) = infer_response.inferred_types {
-                result.inferred_types = inferred;
-            }
-            if let Some(errors) = infer_response.errors {
-                result.errors.extend(errors);
+            ) {
+                Ok(infer_response) => {
+                    if let Some(inferred) = infer_response.inferred_types {
+                        result.inferred_types = inferred;
+                    }
+                    if let Some(errors) = infer_response.errors {
+                        result.errors.extend(errors);
+                    }
+                }
+                Err(SidecarError::CompilerStopped(words)) => {
+                    result.errors.push(format!("Compiler stopped: {words}"));
+                    result.infer_stopped = infer
+                        .iter()
+                        .filter_map(|request| request.alias.clone())
+                        .collect();
+                }
+                Err(other) => return Err(other),
             }
         }
 
@@ -3874,7 +5638,7 @@ impl TypeSidecar {
         let mut inferred_aliases = HashSet::new();
         for inferred in &result.inferred_types {
             inferred_aliases.insert(inferred.alias.clone());
-            let type_string = if Self::is_untyped_response_type(&inferred.type_string) {
+            let type_string = if inferred.machinery {
                 "unknown"
             } else {
                 inferred.type_string.as_str()
@@ -3883,9 +5647,10 @@ impl TypeSidecar {
         }
 
         // Scrub inferred_types so downstream consumers (enrich_manifest_with_type_resolution)
-        // see "unknown" for framework types and leave type_state as Unknown.
+        // see "unknown" for a text the sidecar marked as framework machinery
+        // (blueprint row N8) and leave type_state as Unknown.
         for inferred in &mut result.inferred_types {
-            if Self::is_untyped_response_type(&inferred.type_string) {
+            if inferred.machinery {
                 inferred.type_string = "unknown".to_string();
             }
         }
@@ -3938,32 +5703,6 @@ impl TypeSidecar {
         let mut counter = self.request_counter.lock().unwrap();
         *counter += 1;
         format!("req-{}", counter)
-    }
-
-    pub(crate) fn is_untyped_response_type(type_string: &str) -> bool {
-        let trimmed = type_string.trim().trim_end_matches(';');
-        if trimmed.is_empty() {
-            return false;
-        }
-        let base = trimmed.rsplit('.').next().unwrap_or(trimmed);
-        matches!(
-            base,
-            // Express
-            "Response" | "Request" | "NextFunction" |
-            "Express" | "Application" | "Router" |
-            // Fastify
-            "Context" | "FastifyInstance" | "FastifyReply" | "FastifyRequest" |
-            // Koa
-            "Koa" | "ParameterizedContext" |
-            // Hapi
-            "ResponseToolkit" | "ResponseObject" | "Lifecycle" |
-            // NestJS
-            "ExecutionContext" | "ArgumentsHost" | "CallHandler" | "HttpException" |
-            // Hono
-            "Hono" | "HonoRequest" |
-            // Node.js HTTP core
-            "IncomingMessage" | "ServerResponse"
-        )
     }
 
     fn ensure_ready(&self) -> Result<(), SidecarError> {
@@ -4058,6 +5797,7 @@ impl TypeSidecar {
         let mut last_sign_of_life = Instant::now();
         let mut last_logged: Option<Instant> = None;
         *self.last_progress.lock().unwrap() = None;
+        *self.stage_log.lock().unwrap() = StageLog::default();
 
         loop {
             let remaining = timeout.saturating_sub(last_sign_of_life.elapsed());
@@ -4085,6 +5825,22 @@ impl TypeSidecar {
             if let Some(frame) = progress_frame(trimmed) {
                 if request_id.is_none_or(|id| id == frame.request_id) {
                     last_sign_of_life = Instant::now();
+                    {
+                        let mut log = self.stage_log.lock().unwrap();
+                        let phase = frame.phase.as_deref().unwrap_or_default();
+                        let mark = StageMark::new(
+                            phase,
+                            frame.message.as_deref().unwrap_or_default(),
+                            last_sign_of_life,
+                        );
+                        if !log
+                            .marks
+                            .iter()
+                            .any(|m| m.phase == mark.phase && m.backfill == mark.backfill)
+                        {
+                            log.marks.push(mark);
+                        }
+                    }
                     *self.last_progress.lock().unwrap() = Some(OperationProgress {
                         phase: frame.phase.clone().unwrap_or_default(),
                         message: frame.message.clone().unwrap_or_default(),
@@ -4103,6 +5859,7 @@ impl TypeSidecar {
             }
 
             if let Some(answer) = terminal(trimmed)? {
+                self.stage_log.lock().unwrap().end = Some(Instant::now());
                 return Ok(answer);
             }
         }
@@ -4196,7 +5953,8 @@ fn frame_errors(value: &serde_json::Value) -> String {
 /// source says the body is not: an element inside it (`as Promise<{ members:
 /// Member[] }>`, model `Member`) or a value the caller computed from it (the
 /// enclosing function's mapped return). The explicit request is then re-aimed
-/// at the stated root when the inference is its bare named form and its
+/// at the stated root when the compiler relates the root's declared type to
+/// the statement as the same type or a list of it (blueprint row N30) and its
 /// declaration file is known, and dropped otherwise, so the alias is defined
 /// by the inference itself. The fan-in keep above applies to both witnesses.
 ///
@@ -4207,7 +5965,10 @@ fn frame_errors(value: &serde_json::Value) -> String {
 /// The symbol is kept where it is the read or one member of it beside
 /// another body, kept at the read's depth where the read is a list of it,
 /// and dropped otherwise, so the inference defines the alias
-/// (`arbitrate_model_symbol`). No relation, no change. A symbol dropped only
+/// (`arbitrate_model_symbol`). No relation, no change. A consumer call's
+/// result (`call_result`, blueprint row N27 (i)) carries a relation only
+/// where the call's result is untyped and the symbol is the type of what the
+/// call sends: `Different`, so the borrowed request type is dropped. A symbol dropped only
 /// because the read adds `null` or `undefined` to it is not reported in
 /// `changed`: it still names the body.
 ///
@@ -4248,10 +6009,9 @@ pub(crate) fn demote_witnessed_borrowed_anchors(
             if inf.infer_kind == InferKind::CallResult
                 && let Some(stated) = inf.stated_body.as_ref()
             {
-                return arbitrate_stated_body(req, alias, inf, stated);
+                return arbitrate_stated_body(req, alias, stated);
             }
-            if reads_producer_response(&inf.infer_kind)
-                && names_producer_response(req)
+            if model_symbol_is_related(req, &inf.infer_kind)
                 && let Some(relation) = inf.model_symbol_relation.as_ref()
             {
                 return arbitrate_model_symbol(req, alias, relation);
@@ -4267,11 +6027,12 @@ pub(crate) fn demote_witnessed_borrowed_anchors(
                 return Some(req.clone());
             }
             // Re-aiming needs the root's declaration file.
-            let Some(root_source) = inf.primary_type_symbol_source.as_deref() else {
+            let Some(root_source) = inf.type_home.as_ref().map(|home| home.file_path.as_str())
+            else {
                 return Some(req.clone());
             };
             // Never install machinery as a payload.
-            if TypeSidecar::is_untyped_response_type(root) {
+            if inf.anchor_machinery {
                 return Some(req.clone());
             }
             // The inference must BE the bare named form of its root (modulo
@@ -4327,6 +6088,9 @@ pub(crate) fn demote_witnessed_borrowed_anchors(
                 Some(AnchorRoot {
                     symbol: kept.symbol_name.clone(),
                     source_file: kept.source_file.clone(),
+                    home: inferred_by_alias
+                        .get(alias)
+                        .and_then(|inf| reaimed_home(inf, kept)),
                 }),
             )),
             _ => None,
@@ -4370,6 +6134,24 @@ pub struct AnchorChange {
 pub struct AnchorRoot {
     pub symbol: String,
     pub source_file: String,
+    /// carrick#2148: the home the re-aim was read from, with its line.
+    pub home: Option<TypeHomeReport>,
+}
+
+/// The home an inference reported for the root a request was re-aimed at:
+/// the stated body's root or the inference's own type, whichever names that
+/// root in that file.
+fn reaimed_home(inf: &InferredType, kept: &SymbolRequest) -> Option<TypeHomeReport> {
+    [
+        inf.stated_body
+            .as_ref()
+            .and_then(|stated| stated.root_home.as_ref()),
+        inf.type_home.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|home| home.symbol == kept.symbol_name && home.file_path == kept.source_file)
+    .cloned()
 }
 
 /// The server claims an `infer` request carries (carrick#2674): only where
@@ -4392,6 +6174,27 @@ fn claims_for_route_rows<'a>(
     })
 }
 
+/// Blueprint row N8: the packages the store labels a server framework for
+/// the service, with the type-only packages it says their surfaces re-export.
+/// Sent with every infer batch, whatever its rows: a type one of them
+/// declares is framework machinery wherever it is read.
+fn framework_packages(server_claims: Option<&ServerClaims>) -> Vec<String> {
+    let Some(claims) = server_claims else {
+        return Vec::new();
+    };
+    let mut packages: BTreeSet<String> = BTreeSet::new();
+    for check in &claims.checks {
+        if check.role != LibraryRole::ServerFramework {
+            continue;
+        }
+        packages.insert(check.package.clone());
+        if let Some(types) = claims.type_packages.get(&check.package) {
+            packages.extend(types.iter().cloned());
+        }
+    }
+    packages.into_iter().collect()
+}
+
 /// An infer kind that reads what a producer sends (carrick#2111). Not a
 /// `call_result`, whose text can be a later expression of the caller's, and
 /// not a request body or a pub/sub payload.
@@ -4406,18 +6209,35 @@ fn names_producer_response(req: &SymbolRequest) -> bool {
     !req.consumer_response && !req.payload_borrow_witness && req.array_depth.is_none()
 }
 
-/// The model's symbol for each producer response `infer` reads: an explicit
+/// Whether the sidecar relates `req`'s symbol to an inference of `kind`: a
+/// producer's response read (carrick#2111), or a consumer call's result
+/// (blueprint row N27 (i)), where the sidecar answers only `Different`, for a
+/// symbol that is the type of what an untyped call sends. A consumer's
+/// symbol may be a status table: the sidecar never finds one as an argument's
+/// type, so it is sent like any other.
+fn model_symbol_is_related(req: &SymbolRequest, kind: &InferKind) -> bool {
+    match kind {
+        InferKind::ResponseBody | InferKind::FunctionReturn => names_producer_response(req),
+        InferKind::CallResult => !req.payload_borrow_witness && req.array_depth.is_none(),
+        _ => false,
+    }
+}
+
+/// The model's symbol for each read the sidecar relates it to (a producer
+/// response, carrick#2111; a consumer call result, N27 (i)): an explicit
 /// request and an infer item that share an alias no other explicit request
-/// carries (carrick#2111).
-pub(crate) fn producer_response_model_symbols(
+/// carries.
+pub(crate) fn model_symbols_for_reads(
     explicit: &[SymbolRequest],
     infer: &[InferRequestItem],
 ) -> Vec<ModelSymbol> {
-    let read: HashSet<&str> = infer
-        .iter()
-        .filter(|item| reads_producer_response(&item.infer_kind))
-        .filter_map(|item| item.alias.as_deref())
-        .collect();
+    // First item per alias wins, as the inference join does.
+    let mut read: HashMap<&str, &InferKind> = HashMap::new();
+    for item in infer {
+        if let Some(alias) = item.alias.as_deref() {
+            read.entry(alias).or_insert(&item.infer_kind);
+        }
+    }
     let mut alias_counts: HashMap<&str, usize> = HashMap::new();
     for req in explicit {
         if let Some(alias) = req.alias.as_deref() {
@@ -4426,13 +6246,15 @@ pub(crate) fn producer_response_model_symbols(
     }
     explicit
         .iter()
-        .filter(|req| names_producer_response(req))
         .filter_map(|req| {
             let alias = req.alias.as_deref()?;
-            (read.contains(alias) && alias_counts.get(alias) == Some(&1)).then(|| ModelSymbol {
-                alias: alias.to_string(),
-                symbol_name: req.symbol_name.clone(),
-                source_file: req.source_file.clone(),
+            let kind = read.get(alias)?;
+            (model_symbol_is_related(req, kind) && alias_counts.get(alias) == Some(&1)).then(|| {
+                ModelSymbol {
+                    alias: alias.to_string(),
+                    symbol_name: req.symbol_name.clone(),
+                    source_file: req.source_file.clone(),
+                }
             })
         })
         .collect()
@@ -4479,19 +6301,33 @@ fn arbitrate_model_symbol(
 fn arbitrate_stated_body(
     req: &SymbolRequest,
     alias: &str,
-    inf: &InferredType,
     stated: &StatedBody,
 ) -> Option<SymbolRequest> {
     if stated.root.as_deref() == Some(req.symbol_name.as_str()) {
         return Some(req.clone());
     }
-    let mut named_form = inf.type_string.trim();
-    while let Some(stripped) = named_form.strip_suffix("[]") {
-        named_form = stripped.trim_end();
-    }
-    if let (Some(root), Some(root_source)) = (stated.root.as_deref(), stated.root_source.as_deref())
-        && named_form == root
-        && !TypeSidecar::is_untyped_response_type(root)
+    // Blueprint row N30: the compiler says whether bundling the root alone
+    // publishes the stated type (`Same`) or a list of it (`List`), whatever
+    // the statement prints (`readonly User[]`, `Users`).
+    let reaim_depth = match stated.root_relation.as_ref() {
+        Some(ModelSymbolRelation {
+            relation: SymbolRelationKind::Same,
+            ..
+        }) => Some(None),
+        Some(ModelSymbolRelation {
+            relation: SymbolRelationKind::List,
+            depth,
+        }) => Some(depth.filter(|depth| *depth > 0)),
+        _ => None,
+    };
+    if let (Some(root), Some(root_source), Some(array_depth)) = (
+        stated.root.as_deref(),
+        stated
+            .root_home
+            .as_ref()
+            .map(|home| home.file_path.as_str()),
+        reaim_depth,
+    ) && !stated.machinery
     {
         info!(
             alias = %alias,
@@ -4504,7 +6340,7 @@ fn arbitrate_stated_body(
             symbol_name: root.to_string(),
             source_file: root_source.to_string(),
             alias: req.alias.clone(),
-            array_depth: stated.array_depth,
+            array_depth,
             payload_borrow_witness: false,
             consumer_response: false,
         });
@@ -4657,15 +6493,36 @@ pub enum SidecarError {
     CheckFailed(String),
     /// The sidecar could not list or add its program's files
     ProgramFilesFailed(String),
+    /// The sidecar answered a reach_graph or reach request with an error (carrick#3100)
+    ReachFailed(String),
     /// The sidecar answered a position-rows walk with an error (carrick#2405)
     PositionRowsFailed(String),
     /// The sidecar answered an implementations request with an error (carrick#2432)
     ImplementationsFailed(String),
+    /// The compiler stopped twice on the request (an error frame with
+    /// `code: "compiler_stopped"`): its sites are saved unread with
+    /// [`crate::request_summary::Stop::CompilerStopped`]. The engine is still
+    /// up and answers the next request.
+    CompilerStopped(String),
     /// This process was signalled while the wait was on (carrick#1387).
     Interrupted(crate::shutdown::Interrupted),
 }
 
 impl SidecarError {
+    /// Why the compiler engine failed, in words a customer reads (it ends up
+    /// in a service's `types_degraded` detail). The raw error is for the log.
+    pub fn customer_cause(&self) -> &'static str {
+        match self {
+            SidecarError::SpawnFailed(_)
+            | SidecarError::InitFailed(_)
+            | SidecarError::NotReady(_) => "it could not be started",
+            SidecarError::Timeout => "it ran out of time",
+            SidecarError::ProcessDied | SidecarError::IoError(_) => "it stopped unexpectedly",
+            SidecarError::Interrupted(_) => "it was interrupted",
+            _ => "it reported an error",
+        }
+    }
+
     /// Whether this failure is environmental — the machine or this run having
     /// a bad day — rather than a repeatable property of the checkout.
     ///
@@ -4711,8 +6568,10 @@ impl SidecarError {
             | SidecarError::CaptureFailed(_)
             | SidecarError::CheckFailed(_)
             | SidecarError::ProgramFilesFailed(_)
+            | SidecarError::ReachFailed(_)
             | SidecarError::PositionRowsFailed(_)
-            | SidecarError::ImplementationsFailed(_) => false,
+            | SidecarError::ImplementationsFailed(_)
+            | SidecarError::CompilerStopped(_) => false,
             SidecarError::SpawnFailed(_)
             | SidecarError::InitFailed(_)
             | SidecarError::NotReady(_)
@@ -4738,10 +6597,12 @@ impl std::fmt::Display for SidecarError {
             SidecarError::CaptureFailed(e) => write!(f, "v2 capture failed: {}", e),
             SidecarError::CheckFailed(e) => write!(f, "v2 check failed: {}", e),
             SidecarError::ProgramFilesFailed(e) => write!(f, "Program files request failed: {}", e),
+            SidecarError::ReachFailed(e) => write!(f, "Reach request failed: {}", e),
             SidecarError::PositionRowsFailed(e) => write!(f, "Position rows walk failed: {}", e),
             SidecarError::ImplementationsFailed(e) => {
                 write!(f, "Implementations request failed: {}", e)
             }
+            SidecarError::CompilerStopped(e) => write!(f, "Compiler stopped: {}", e),
             SidecarError::Interrupted(e) => write!(f, "{e}"),
         }
     }
@@ -4784,8 +6645,12 @@ fn read_library_claims(
 ) -> Result<LibraryClaimsAnswer, SidecarError> {
     const ACTION: &str = "verify_library_claims";
     if response.status != "success" {
-        let errors = response.errors.unwrap_or_default();
-        return Err(SidecarError::CheckFailed(errors.join("; ")));
+        let errors = response.errors.unwrap_or_default().join("; ");
+        return Err(if response.code.as_deref() == Some(COMPILER_STOPPED) {
+            SidecarError::CompilerStopped(errors)
+        } else {
+            SidecarError::CheckFailed(errors)
+        });
     }
     let modules = response.modules.unwrap_or_default();
     log_modules(ACTION, &modules);
@@ -4843,7 +6708,82 @@ fn answered_in_order(
 
 #[cfg(test)]
 mod tests {
+    /// A failure kind a newer sidecar states must not break the response.
+    #[test]
+    fn an_unknown_symbol_failure_kind_still_parses() {
+        let failure: SymbolFailure = serde_json::from_str(
+            r#"{"symbol_name":"A","source_file":"a.ts","reason":"r","kind":"brand_new"}"#,
+        )
+        .expect("parses");
+        assert_eq!(failure.kind, Some(SymbolFailureKind::Other));
+    }
+
     use super::*;
+
+    /// QW-1: a stored `handler { arg, or_file: true }` reaches the sidecar
+    /// with its flag, and a slot without it is written as before.
+    #[test]
+    fn claim_slot_carries_or_file_and_omits_it_when_false() {
+        let flagged: ClaimSlot = serde_json::from_str(r#"{"arg":1,"or_file":true}"#).unwrap();
+        assert!(flagged.or_file);
+        assert_eq!(
+            serde_json::to_string(&flagged).unwrap(),
+            r#"{"arg":1,"or_file":true}"#
+        );
+        let plain: ClaimSlot = serde_json::from_str(r#"{"arg":1,"key":"k"}"#).unwrap();
+        assert!(!plain.or_file);
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"arg":1,"key":"k"}"#
+        );
+    }
+
+    /// carrick#4244: the engine's `read_spans` reach the scanner as written,
+    /// and an answer without them reads and writes no key.
+    /// `infer-read-spans.test.ts` pins the same key on the engine's answer.
+    #[test]
+    fn inferred_type_carries_the_read_spans_the_engine_sent() {
+        let mut wire = serde_json::json!({
+            "alias": "Items",
+            "type_string": "{ made: string; } | { none: boolean; }",
+            "is_explicit": false,
+            "source_location": { "file_path": "/repo/src/routes.ts", "start_line": 4, "end_line": 9 },
+            "infer_kind": "response_body",
+        });
+        let bare: InferredType = serde_json::from_value(wire.clone()).unwrap();
+        assert!(bare.read_spans.is_empty());
+        assert!(
+            serde_json::to_value(&bare)
+                .unwrap()
+                .get("read_spans")
+                .is_none()
+        );
+
+        wire["read_spans"] = serde_json::json!([
+            { "file_path": "/repo/src/routes.ts", "start": 120, "end": 147 },
+            { "file_path": "/repo/src/handlers.ts", "start": 30, "end": 44 },
+        ]);
+        let read: InferredType = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            read.read_spans,
+            vec![
+                ReadSpan {
+                    file_path: "/repo/src/routes.ts".to_string(),
+                    start: 120,
+                    end: 147
+                },
+                ReadSpan {
+                    file_path: "/repo/src/handlers.ts".to_string(),
+                    start: 30,
+                    end: 44
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&read).unwrap()["read_spans"][1]["start"],
+            serde_json::json!(30)
+        );
+    }
 
     /// carrick#2100: the key the sidecar sets when the unwidened reading ran
     /// out of time. `infer-unwidened-response.test.ts` pins the same key on
@@ -4979,6 +6919,43 @@ mod tests {
         }
     }
 
+    /// The one line the engine prints per program build is the one engine
+    /// line that reaches the scan log at info.
+    #[test]
+    fn the_program_built_line_is_recognised() {
+        assert!(is_program_built_line(
+            "[sidecar:project-loader] program built in 4210 ms (1830 files)"
+        ));
+        assert!(!is_program_built_line(
+            "[sidecar:project-loader] Initialization complete in 3ms"
+        ));
+    }
+
+    #[test]
+    fn engine_choice_lines_reach_info_and_plain_lines_do_not() {
+        for line in [
+            "[sidecar] compiler layer: tsrs 7.1.0 at /x/node_modules/@tsrs/linux-arm64-gnu/tsrs",
+            "[sidecar] compiler layer: 7.1.2, 1 start(s), 40 request(s), 0 refused",
+            "[sidecar] compiler layer: The TypeScript compiler for this platform is not installed.",
+        ] {
+            assert!(is_engine_choice_line(line), "{line}");
+        }
+        assert!(!is_engine_choice_line(
+            "[sidecar:project-loader] Initialization complete in 3ms"
+        ));
+        assert!(!is_engine_choice_line("see compiler layer: in the docs"));
+        // The bridge's lines are gone with it (L9).
+        assert!(!is_engine_choice_line(
+            "[sidecar:project-loader] infer engine: tsrs (12 bridge call(s))"
+        ));
+        assert!(is_program_built_line(
+            "[sidecar:project-loader] program built in 4210 ms (1830 files)"
+        ));
+        assert!(!is_engine_choice_line(
+            "[sidecar:project-loader] program built in 4210 ms (1830 files)"
+        ));
+    }
+
     /// The heap-line rule here and the sidecar's `carriesHeapLimitLine`
     /// (check.ts) read one table, so the two cannot drift apart unnoticed.
     #[test]
@@ -5075,6 +7052,21 @@ mod tests {
         assert_eq!(read.location, MessageSource::Unplaced);
     }
 
+    /// carrick#2372: the sidecar's `argument` source round-trips, and is no
+    /// source a call states values of.
+    #[test]
+    fn an_argument_read_round_trips_and_is_not_placed() {
+        let read: MessageRead =
+            serde_json::from_value(serde_json::json!({ "location": "argument", "field": "mode" }))
+                .unwrap();
+        assert_eq!(read.location, MessageSource::Argument);
+        assert!(!read.location.is_placed());
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::json!({ "location": "argument", "field": "mode" })
+        );
+    }
+
     /// The cap tracks the machine, with a floor and a ceiling. Without one,
     /// V8's own default (~4 GB) killed the sidecar on a ~2.9k-file program
     /// (carrick#535); without the other, a small runner would be handed a
@@ -5141,6 +7133,12 @@ mod tests {
             infer_kind: InferKind::ResponseBody,
             alias: None,
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""file_path":"src/routes.ts""#));
@@ -5158,12 +7156,28 @@ mod tests {
             repo_root: "/path/to/repo/apps/web".to_string(),
             tsconfig_path: Some("tsconfig.json".to_string()),
             scan_root: Some("/path/to/repo".to_string()),
+            workspace_source: false,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""action":"init""#));
         assert!(json.contains(r#""request_id":"req-1""#));
         assert!(json.contains(r#""repo_root":"/path/to/repo/apps/web""#));
         assert!(json.contains(r#""scan_root":"/path/to/repo""#));
+        // Only the position rows' process asks for workspace sources.
+        assert!(!json.contains("workspace_source"));
+    }
+
+    #[test]
+    fn test_sidecar_request_init_asks_for_workspace_source_only_when_set() {
+        let request = SidecarRequest::Init {
+            request_id: "req-1".to_string(),
+            repo_root: "/path/to/repo/apps/web".to_string(),
+            tsconfig_path: None,
+            scan_root: None,
+            workspace_source: true,
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""workspace_source":true"#));
     }
 
     #[test]
@@ -5229,9 +7243,13 @@ mod tests {
             expression_text: None,
             param_name: None,
             result: None,
+            infer_kind: Some(InferKind::CallResult),
+            handler_lines: None,
         };
         let json = serde_json::to_string(&infer).unwrap();
         assert!(json.contains(r#""kind":"infer""#));
+        // carrick#4232: the capture reads the request's kind off the anchor.
+        assert!(json.contains(r#""infer_kind":"call_result""#), "{json}");
         assert!(json.contains(r#""anchor_origin":"deterministic-infer""#));
         assert!(!json.contains("line_number"));
 
@@ -5243,6 +7261,7 @@ mod tests {
             printed_names: Vec::new(),
             raw_text_read: false,
             absent_body_tolerated: false,
+            unread_cause: None,
         };
         let json = serde_json::to_string(&literal).unwrap();
         assert!(json.contains(r#""kind":"literal""#));
@@ -5262,6 +7281,7 @@ mod tests {
             }],
             raw_text_read: false,
             absent_body_tolerated: false,
+            unread_cause: None,
         };
         let json = serde_json::to_string(&located).unwrap();
         assert!(json.contains(r#""source_file":"src/routes.ts""#));
@@ -5311,6 +7331,7 @@ mod tests {
         let slot = || ClaimSlot {
             arg: 0,
             key: Some("key".into()),
+            ..ClaimSlot::default()
         };
         let key_labels = || BTreeMap::from([("id".to_string(), KeyLabel::Name)]);
         let name_scope = || NameScope {
@@ -5333,6 +7354,7 @@ mod tests {
             claim,
         };
         let pair = |protocol: ProbeProtocol, type_kind: ProbeTypeKind| CheckPairSpec {
+            graphql_root: None,
             pair_key: "p".into(),
             protocol,
             type_kind,
@@ -5345,6 +7367,7 @@ mod tests {
                 alias: "B".into(),
             },
             topic: (protocol == ProbeProtocol::Pubsub).then(|| "orders".to_string()),
+            procedure: false,
         };
         vec![
             SidecarRequest::Init {
@@ -5352,6 +7375,7 @@ mod tests {
                 repo_root: "/repo/apps/web".into(),
                 tsconfig_path: Some("tsconfig.json".into()),
                 scan_root: Some("/repo".into()),
+                workspace_source: true,
             },
             SidecarRequest::Bundle {
                 request_id: id(),
@@ -5380,6 +7404,16 @@ mod tests {
                         infer_kind,
                         alias: Some("A".into()),
                         param_name: Some("event".into()),
+                        route_path: None,
+                        at_registration: false,
+                        result_unanswered: false,
+                        through_call: Some(ThroughCall {
+                            file_path: "/repo/src/checkout.ts".into(),
+                            span_start: 30,
+                            span_end: 60,
+                        }),
+                        handler_lines: None,
+                        place: None,
                     })
                     .collect(),
                 extraction_config: Some(ExtractionConfig {
@@ -5408,13 +7442,17 @@ mod tests {
                         role: LibraryRole::ServerFramework,
                         receiver: "export".into(),
                         claim: LibraryClaim::Op {
+                            form: None,
+                            protocol: None,
+                            when: None,
+                            returns: None,
                             op: LibraryOp::Send,
                             member: Some("json".into()),
                             path: vec![],
                             on: Some(ClaimOn::Export),
                             of: None,
                             name: None,
-                            payload: Some(ClaimSlot { arg: 0, key: None }),
+                            payload: Some(ClaimSlot::at_arg(0)),
                             handler: None,
                             ack: None,
                             key_labels: BTreeMap::new(),
@@ -5436,6 +7474,10 @@ mod tests {
                         vec!["@fixture/server-core".to_string()],
                     )]),
                 }),
+                framework_packages: vec![
+                    "@fixture/server".to_string(),
+                    "@fixture/server-core".to_string(),
+                ],
             },
             SidecarRequest::CaptureV2 {
                 request_id: id(),
@@ -5467,6 +7509,8 @@ mod tests {
                         expression_text: Some("req.body".into()),
                         param_name: Some("event".into()),
                         result: None,
+                        infer_kind: None,
+                        handler_lines: None,
                     },
                     CaptureAnchor::Literal {
                         alias: "D".into(),
@@ -5480,15 +7524,19 @@ mod tests {
                         }],
                         raw_text_read: true,
                         absent_body_tolerated: true,
+                        unread_cause: None,
                     },
                 ],
                 out_dir: "/tmp/stub".into(),
                 tsconfig_path: Some("tsconfig.json".into()),
                 scan_root: Some("/repo".into()),
+                backfill_texts: BTreeMap::from([("A".to_string(), "{ id: string }".to_string())]),
+                backfill_out_dir: Some("/tmp/stub-backfill".into()),
             },
             SidecarRequest::CheckV2 {
                 request_id: id(),
                 stubs: vec![CheckStubInput {
+                    graphql_types: None,
                     service_name: "api".into(),
                     stub_dir: "/tmp/stub".into(),
                 }],
@@ -5501,9 +7549,17 @@ mod tests {
                 workspace_root: Some("/tmp/workspace".into()),
             },
             SidecarRequest::ResolveDefinitions {
+                graphql_types: None,
                 request_id: id(),
                 stub_dir: "/tmp/stub".into(),
-                aliases: vec!["A".into()],
+                aliases: vec![DefinitionAlias {
+                    graphql_root: None,
+                    alias: "A".into(),
+                    protocol: ProbeProtocol::Http,
+                    type_kind: crate::cloud_storage::ManifestTypeKind::Response,
+                    side: crate::cloud_storage::ManifestRole::Producer,
+                    procedure: false,
+                }],
             },
             SidecarRequest::RetypeCheck {
                 request_id: id(),
@@ -5518,6 +7574,19 @@ mod tests {
                     producer_type: "{ id: string }".into(),
                     producer_unwidened_type: Some("{ id: \"a\" }".into()),
                     wire: true,
+                    procedure_path: None,
+                }],
+            },
+            SidecarRequest::RetypePrescreen {
+                request_id: id(),
+                items: vec![RetypePrescreenItem {
+                    item_id: "i".into(),
+                    file_path: "/repo/src/checkout.ts".into(),
+                    line_number: 2,
+                    span_start: Some(10),
+                    span_end: Some(20),
+                    expression_text: Some("fetch(url)".into()),
+                    expression_line: Some(2),
                 }],
             },
             SidecarRequest::VerifyClientSemantics {
@@ -5562,6 +7631,7 @@ mod tests {
                         member: Some("task".into()),
                         base: Some(slot()),
                         prefix: Some(slot()),
+                        protocol: Some(ClaimProtocol::Graphql),
                         name: Some(slot()),
                         handler: Some(slot()),
                         runs: Some(slot()),
@@ -5571,6 +7641,7 @@ mod tests {
                         result: None,
                     }),
                     library(LibraryClaim::Scope {
+                        form: None,
                         member: "channel".into(),
                         name: Some(slot()),
                         path: vec!["tasks".into()],
@@ -5581,16 +7652,20 @@ mod tests {
                         picker: Some("model/q1".into()),
                         runs: Some(slot()),
                         yields: Some(Box::new(Yields {
+                            package: None,
                             param: 0,
                             export: "App".into(),
                             side: "server".into(),
                         })),
                         mounts: Some(slot()),
                         collects: None,
+                        merges: None,
+                        passes: false,
                     }),
                     // Procedure routers (#2474 R6a): a router member with no
                     // name, and an op named by its key.
                     library(LibraryClaim::Scope {
+                        form: None,
                         member: "router".into(),
                         name: None,
                         path: vec![],
@@ -5607,16 +7682,20 @@ mod tests {
                             key: Some("routes".into()),
                             join: ".".into(),
                         }),
+                        merges: None,
+                        passes: false,
                     }),
                     library(LibraryClaim::Op {
+                        form: None,
+                        protocol: None,
+                        when: None,
+                        returns: None,
                         op: LibraryOp::Receive,
                         member: Some("query".into()),
                         path: vec!["procedure".into()],
                         on: Some(ClaimOn::Instance),
                         of: None,
-                        name: Some(OpName::Bound {
-                            bound: BoundName::Key,
-                        }),
+                        name: Some(Box::new(OpName::bound(BoundName::Key))),
                         payload: None,
                         handler: Some(slot()),
                         ack: None,
@@ -5634,12 +7713,16 @@ mod tests {
                         result: None,
                     }),
                     library(LibraryClaim::Op {
+                        form: None,
+                        protocol: None,
+                        when: None,
+                        returns: None,
                         op: LibraryOp::Send,
                         member: Some("trigger".into()),
                         path: vec!["tasks".into()],
                         on: Some(ClaimOn::Instance),
                         of: Some("instance:task".into()),
-                        name: Some(OpName::Slot(slot())),
+                        name: Some(Box::new(OpName::Slot(slot()))),
                         payload: Some(slot()),
                         handler: Some(slot()),
                         ack: Some(slot()),
@@ -5657,6 +7740,7 @@ mod tests {
                             bound: Some(RunsBound::Maker),
                         })),
                         yields: Some(Box::new(Yields {
+                            package: None,
                             param: 0,
                             export: "Socket".into(),
                             side: "server".into(),
@@ -5671,14 +7755,16 @@ mod tests {
                         result: None,
                     }),
                     library(LibraryClaim::Op {
+                        form: None,
+                        protocol: None,
+                        when: None,
+                        returns: None,
                         op: LibraryOp::Receive,
                         member: Some("on".into()),
                         path: vec!["tasks".into()],
                         on: Some(ClaimOn::Export),
                         of: Some("instance:task".into()),
-                        name: Some(OpName::Bound {
-                            bound: BoundName::Maker,
-                        }),
+                        name: Some(Box::new(OpName::bound(BoundName::Maker))),
                         payload: Some(slot()),
                         handler: Some(slot()),
                         ack: Some(slot()),
@@ -5706,8 +7792,26 @@ mod tests {
                 ],
                 budget_ms: Some(500),
                 scan_root: Some("/repo".into()),
+                tsconfig_path: None,
             },
             SidecarRequest::ListProgramFiles { request_id: id() },
+            SidecarRequest::ReachGraph { request_id: id() },
+            SidecarRequest::Reach {
+                request_id: id(),
+                graph: serde_json::json!({
+                    "version": 1,
+                    "strings": ["src/a.ts", "x", "src/b.ts", "*"],
+                    "files": [{
+                        "p": 0, "g": 0, "d": [1], "r": [[1, 1]], "l": [[1]], "e": [1],
+                        "t": [[1, 1]], "b": [[1, 1, [2, 3]]], "w": [1], "s": [[2, [1], [2]]]
+                    }]
+                }),
+                changes: vec![ReachChange {
+                    file: "src/a.ts".into(),
+                    before: "export const x = 1;".into(),
+                    after: "export const x = 2;".into(),
+                }],
+            },
             SidecarRequest::AddProgramFiles {
                 request_id: id(),
                 files: vec!["/repo/apps/web/tools/seed.ts".into()],
@@ -5788,6 +7892,12 @@ mod tests {
             infer_kind,
             alias: None,
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let others = [item(InferKind::CallResult), item(InferKind::FunctionReturn)];
         assert_eq!(claims_for_route_rows(&others, Some(&claims)), None);
@@ -5871,6 +7981,7 @@ mod tests {
     #[test]
     fn check_pair_and_verdict_wire_shapes() {
         let spec = CheckPairSpec {
+            graphql_root: None,
             pair_key: "p".into(),
             protocol: ProbeProtocol::Pubsub,
             type_kind: ProbeTypeKind::Both,
@@ -5883,17 +7994,32 @@ mod tests {
                 alias: "B".into(),
             },
             topic: Some("orders".into()),
+            procedure: false,
         };
         let json = serde_json::to_string(&spec).unwrap();
         assert!(json.contains(r#""protocol":"pubsub""#));
         assert!(json.contains(r#""type_kind":"both""#));
         assert!(json.contains(r#""topic":"orders""#));
         let http = CheckPairSpec {
+            graphql_root: None,
             protocol: ProbeProtocol::Http,
             topic: None,
+            procedure: false,
             ..spec.clone()
         };
         assert!(!serde_json::to_string(&http).unwrap().contains("topic"));
+        // carrick#4402: `procedure` is sent only when true, so every other
+        // pair's request is byte for byte what it was.
+        assert!(!serde_json::to_string(&http).unwrap().contains("procedure"));
+        let procedure = CheckPairSpec {
+            procedure: true,
+            ..http.clone()
+        };
+        assert!(
+            serde_json::to_string(&procedure)
+                .unwrap()
+                .contains(r#""procedure":true"#)
+        );
 
         for (wire, bucket) in [
             ("compatible", VerdictBucket::Compatible),
@@ -6194,6 +8320,7 @@ mod tests {
         let slot = |arg: u32, key: Option<&str>| ClaimSlot {
             arg,
             key: key.map(str::to_string),
+            ..ClaimSlot::default()
         };
         let request = SidecarRequest::VerifyLibraryClaims {
             request_id: "req-11".into(),
@@ -6208,6 +8335,7 @@ mod tests {
                         member: Some("task".into()),
                         base: None,
                         prefix: None,
+                        protocol: None,
                         name: Some(slot(0, Some("id"))),
                         handler: Some(slot(0, Some("run"))),
                         runs: None,
@@ -6230,14 +8358,16 @@ mod tests {
                     LibraryRole::Broker,
                     "instance:task",
                     LibraryClaim::Op {
+                        form: None,
+                        protocol: None,
+                        when: None,
+                        returns: None,
                         op: LibraryOp::Send,
                         member: Some("trigger".into()),
                         path: vec![],
                         on: None,
                         of: Some("instance:task".into()),
-                        name: Some(OpName::Bound {
-                            bound: BoundName::Maker,
-                        }),
+                        name: Some(Box::new(OpName::bound(BoundName::Maker))),
                         payload: Some(slot(0, None)),
                         handler: None,
                         ack: None,
@@ -6260,12 +8390,16 @@ mod tests {
                     LibraryRole::Broker,
                     "export",
                     LibraryClaim::Op {
+                        form: None,
+                        protocol: None,
+                        when: None,
+                        returns: None,
                         op: LibraryOp::Send,
                         member: Some("trigger".into()),
                         path: vec!["tasks".into()],
                         on: Some(ClaimOn::Export),
                         of: None,
-                        name: Some(OpName::Slot(slot(0, None))),
+                        name: Some(Box::new(OpName::Slot(slot(0, None)))),
                         payload: Some(slot(1, None)),
                         handler: None,
                         ack: None,
@@ -6291,6 +8425,7 @@ mod tests {
                     LibraryRole::Broker,
                     "instance:connect",
                     LibraryClaim::Scope {
+                        form: None,
                         member: "channel".into(),
                         name: Some(slot(0, None)),
                         path: vec![],
@@ -6303,6 +8438,8 @@ mod tests {
                         yields: None,
                         mounts: None,
                         collects: None,
+                        merges: None,
+                        passes: false,
                     },
                 ),
                 check(
@@ -6327,6 +8464,7 @@ mod tests {
                         member: None,
                         base: None,
                         prefix: None,
+                        protocol: None,
                         name: Some(slot(0, None)),
                         handler: Some(slot(1, None)),
                         runs: None,
@@ -6341,12 +8479,16 @@ mod tests {
                     LibraryRole::HttpClient,
                     "export",
                     LibraryClaim::Op {
+                        form: None,
+                        protocol: None,
+                        when: None,
+                        returns: None,
                         op: LibraryOp::Request,
                         member: None,
                         path: vec![],
                         on: None,
                         of: None,
-                        name: Some(OpName::Slot(slot(0, Some("url")))),
+                        name: Some(Box::new(OpName::Slot(slot(0, Some("url"))))),
                         payload: None,
                         handler: None,
                         ack: None,
@@ -6367,11 +8509,13 @@ mod tests {
             ],
             budget_ms: Some(500),
             scan_root: Some("/repo".into()),
+            tsconfig_path: Some("/repo/packages/kit/tsconfig.json".into()),
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["action"], "verify_library_claims");
         assert_eq!(value["budget_ms"], 500);
         assert_eq!(value["scan_root"], "/repo");
+        assert_eq!(value["tsconfig_path"], "/repo/packages/kit/tsconfig.json");
         let checks = value["checks"].as_array().unwrap();
         assert_eq!(
             checks[0],
@@ -6438,6 +8582,22 @@ mod tests {
         }
     }
 
+    /// carrick#4472: no tsconfig named is no field on the wire, so a request
+    /// the scanner sends today reads byte for byte as it did.
+    #[test]
+    fn verify_library_claims_request_omits_tsconfig_path_when_none() {
+        let request = SidecarRequest::VerifyLibraryClaims {
+            request_id: "req-12".into(),
+            from_dir: "/svc".into(),
+            checks: vec![],
+            budget_ms: None,
+            scan_root: None,
+            tsconfig_path: None,
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert!(value.get("tsconfig_path").is_none(), "{value}");
+    }
+
     fn request_checks(request: &SidecarRequest) -> Vec<LibraryCheck> {
         match request {
             SidecarRequest::VerifyLibraryClaims { checks, .. } => checks.clone(),
@@ -6462,6 +8622,7 @@ mod tests {
                 member: None,
                 base: None,
                 prefix: None,
+                protocol: None,
                 name: None,
                 handler: None,
                 runs: None,
@@ -6718,19 +8879,66 @@ mod tests {
             infer_kind: InferKind::FunctionReturn,
             primary_type_symbol: symbol.map(str::to_string),
             array_depth,
-            primary_type_symbol_source: None,
-            declaring_package: None,
-            member_return_type: None,
-            any_provenance: Vec::new(),
-            unwidened_type_string: None,
-            unwidened_out_of_budget: false,
-            stated_body: None,
-            printed_names: Vec::new(),
-            raw_text_read: false,
-            absent_body_tolerated: false,
-            response_modes: None,
-            model_symbol_relation: None,
+            ..Default::default()
         }
+    }
+
+    /// carrick#4196: a caller row whose owner never asked for a body keeps
+    /// its response entry where the engine named the body member it read, or
+    /// decided it cannot say which member holds the body
+    /// (`body_member_undecided`, a bare `unknown`), so the row reads
+    /// unverifiable like a model-owned one. Any other answer is the wrapper's.
+    #[test]
+    fn hand_back_bodies_keeps_a_named_member_and_a_decided_undecided_member() {
+        let ask = |alias: &str| InferRequestItem {
+            member: None,
+            result: None,
+            file_path: "src/app.ts".to_string(),
+            line_number: 1,
+            span_start: None,
+            span_end: None,
+            expression_text: None,
+            expression_line: None,
+            infer_kind: InferKind::CallResult,
+            alias: Some(alias.to_string()),
+            param_name: None,
+            route_path: None,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            at_registration: false,
+            place: None,
+        };
+        let finding = |reason: &str| TypeProvenance {
+            path: String::new(),
+            kind: "unknown".to_string(),
+            reason: reason.to_string(),
+            detail: None,
+        };
+        let mut named = inferred("Named", None, None);
+        named.body_member = Some("json".to_string());
+        let mut undecided = inferred("Undecided", None, None);
+        undecided.type_string = "unknown".to_string();
+        undecided.any_provenance = vec![finding("body_member_undecided")];
+        let mut envelope = inferred("Envelope", None, None);
+        envelope.type_string = "unknown".to_string();
+        envelope.any_provenance = vec![finding("machinery_envelope")];
+        let mut shaped = inferred("Shaped", None, None);
+        shaped.any_provenance = vec![finding("body_member_undecided")];
+        let mut elsewhere = inferred("Elsewhere", None, None);
+        elsewhere.type_string = "unknown".to_string();
+        elsewhere.any_provenance = vec![finding("body_member_undecided")];
+        let asks = [
+            ask("Named"),
+            ask("Undecided"),
+            ask("Envelope"),
+            ask("Shaped"),
+        ];
+        let kept = hand_back_bodies(&asks, &[named, undecided, envelope, shaped, elsewhere]);
+        assert_eq!(
+            kept.into_iter().collect::<Vec<_>>(),
+            ["Named".to_string(), "Undecided".to_string()]
+        );
     }
 
     /// #306: the timeline shape. The LLM anchor is the bare element
@@ -6859,7 +9067,12 @@ mod tests {
     ) -> InferredType {
         let mut inf = inferred(alias, symbol, None);
         inf.type_string = type_string.to_string();
-        inf.primary_type_symbol_source = symbol_source.map(str::to_string);
+        inf.type_home = symbol_source.map(|file| TypeHomeReport {
+            kind: None,
+            symbol: symbol.unwrap_or_default().to_string(),
+            file_path: file.to_string(),
+            line: 1,
+        });
         inf
     }
 
@@ -7002,13 +9215,17 @@ mod tests {
             ),
             // No declaration source: the bundler could not resolve the root.
             inferred_with_anchor("Alias_Response", Some("OrderPlaced"), "OrderPlaced", None),
-            // Framework machinery root.
-            inferred_with_anchor(
-                "Alias_Response",
-                Some("FastifyReply"),
-                "FastifyReply",
-                Some("/repo/node_modules/fastify/types.d.ts"),
-            ),
+            // Framework machinery root, as the sidecar marks it by where it
+            // is declared (blueprint row N8).
+            InferredType {
+                anchor_machinery: true,
+                ..inferred_with_anchor(
+                    "Alias_Response",
+                    Some("FastifyReply"),
+                    "FastifyReply",
+                    Some("/repo/node_modules/fastify/types.d.ts"),
+                )
+            },
         ];
         for inf in cases {
             let explicit = vec![witnessed(symbol_request(
@@ -7115,9 +9332,16 @@ mod tests {
             "{ results: { name: string; }[]; messageKey?: string; }",
             StatedBody {
                 root: Some("SearchResponse".to_string()),
-                root_source: Some("/repo/src/search.ts".to_string()),
+                root_home: Some(TypeHomeReport {
+                    kind: None,
+                    symbol: "SearchResponse".to_string(),
+                    file_path: "/repo/src/search.ts".to_string(),
+                    line: 1,
+                }),
                 array_depth: None,
                 root_type_arguments: None,
+                machinery: false,
+                root_relation: None,
             },
         )];
 
@@ -7137,9 +9361,16 @@ mod tests {
             "{ id: string; name: string; email: string; }",
             StatedBody {
                 root: Some("Member".to_string()),
-                root_source: Some("/repo/src/members.ts".to_string()),
+                root_home: Some(TypeHomeReport {
+                    kind: None,
+                    symbol: "Member".to_string(),
+                    file_path: "/repo/src/members.ts".to_string(),
+                    line: 1,
+                }),
                 array_depth: None,
                 root_type_arguments: None,
+                machinery: false,
+                root_relation: None,
             },
         )];
 
@@ -7161,9 +9392,19 @@ mod tests {
             "MemberPage[]",
             StatedBody {
                 root: Some("MemberPage".to_string()),
-                root_source: Some("/repo/src/pages.ts".to_string()),
+                root_home: Some(TypeHomeReport {
+                    kind: None,
+                    symbol: "MemberPage".to_string(),
+                    file_path: "/repo/src/pages.ts".to_string(),
+                    line: 1,
+                }),
                 array_depth: Some(1),
                 root_type_arguments: None,
+                machinery: false,
+                root_relation: Some(ModelSymbolRelation {
+                    relation: SymbolRelationKind::List,
+                    depth: Some(1),
+                }),
             },
         )];
 
@@ -7174,6 +9415,110 @@ mod tests {
         assert_eq!(kept[0].source_file, "/repo/src/pages.ts");
         assert_eq!(kept[0].array_depth, Some(1));
         assert_eq!(kept[0].alias.as_deref(), Some("Page_Response_Call1"));
+    }
+
+    /// Blueprint row N30: a statement the root's name does not print
+    /// (`readonly MemberPage[]`) is re-aimed by the compiler's relation of
+    /// the root to it, never by the text with `[]` stripped.
+    #[test]
+    fn arbitration_reaims_at_a_root_the_compiler_relates_as_a_readonly_list() {
+        let explicit = vec![symbol_request("Member", "Page_Response_Call1", None)];
+        let inferred = vec![stated_call_result(
+            "Page_Response_Call1",
+            "readonly MemberPage[]",
+            StatedBody {
+                root: Some("MemberPage".to_string()),
+                root_home: Some(TypeHomeReport {
+                    kind: None,
+                    symbol: "MemberPage".to_string(),
+                    file_path: "/repo/src/pages.ts".to_string(),
+                    line: 1,
+                }),
+                array_depth: Some(1),
+                root_relation: Some(ModelSymbolRelation {
+                    relation: SymbolRelationKind::List,
+                    depth: Some(1),
+                }),
+                ..StatedBody::default()
+            },
+        )];
+
+        let kept = demote_witnessed_borrowed_anchors(&explicit, &inferred).requests;
+
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].symbol_name, "MemberPage");
+        assert_eq!(kept[0].source_file, "/repo/src/pages.ts");
+        assert_eq!(kept[0].array_depth, Some(1));
+    }
+
+    /// N30: a root the statement prints by its bare name, whose relation the
+    /// compiler did not answer `Same` or `List`, is not re-aimed at: a
+    /// generic root (`Page<Member>`) loses its argument when bundled alone,
+    /// and a root with `null` beside it publishes without the `null`.
+    #[test]
+    fn arbitration_never_reaims_at_a_root_the_compiler_does_not_relate() {
+        for (text, relation) in [
+            ("Page", Some(SymbolRelationKind::Different)),
+            ("Page", Some(SymbolRelationKind::Nullable)),
+            ("Page", None),
+        ] {
+            let explicit = vec![symbol_request("Member", "Page_Response_Call1", None)];
+            let inferred = vec![stated_call_result(
+                "Page_Response_Call1",
+                text,
+                StatedBody {
+                    root: Some("Page".to_string()),
+                    root_home: Some(TypeHomeReport {
+                        kind: None,
+                        symbol: "Page".to_string(),
+                        file_path: "/repo/src/pages.ts".to_string(),
+                        line: 1,
+                    }),
+                    root_type_arguments: Some(1),
+                    root_relation: relation.map(|relation| ModelSymbolRelation {
+                        relation,
+                        depth: None,
+                    }),
+                    ..StatedBody::default()
+                },
+            )];
+
+            let kept = demote_witnessed_borrowed_anchors(&explicit, &inferred).requests;
+
+            assert!(kept.is_empty(), "{relation:?}: {kept:?}");
+        }
+    }
+
+    /// Blueprint row N27 (i): the model named the type an untyped call
+    /// sends (`client.post(url, event)`, `event: AuditEvent`) as the type it
+    /// receives. The sidecar answers `Different` on the call's result, and
+    /// the request is dropped, so the inference defines the alias and the
+    /// manifest row lets the symbol go.
+    #[test]
+    fn arbitration_drops_a_model_symbol_the_untyped_call_sends() {
+        let explicit = vec![SymbolRequest {
+            consumer_response: true,
+            ..symbol_request("AuditEvent", "Audit_Response_Call1", None)
+        }];
+        let mut inf = related(
+            "Audit_Response_Call1",
+            InferKind::CallResult,
+            SymbolRelationKind::Different,
+            None,
+        );
+        inf.type_string = "any".to_string();
+
+        let arbitrated = demote_witnessed_borrowed_anchors(&explicit, &[inf]);
+
+        assert!(arbitrated.requests.is_empty(), "{:?}", arbitrated.requests);
+        assert_eq!(
+            arbitrated.changed,
+            vec![AnchorChange {
+                alias: "Audit_Response_Call1".to_string(),
+                rejected: "AuditEvent".to_string(),
+                reaimed: None,
+            }]
+        );
     }
 
     /// A stated root that is transport machinery is never installed as a
@@ -7187,9 +9532,16 @@ mod tests {
             "Response",
             StatedBody {
                 root: Some("Response".to_string()),
-                root_source: Some("/repo/node_modules/types/fetch.d.ts".to_string()),
+                root_home: Some(TypeHomeReport {
+                    kind: None,
+                    symbol: "Response".to_string(),
+                    file_path: "/repo/node_modules/types/fetch.d.ts".to_string(),
+                    line: 1,
+                }),
                 array_depth: None,
                 root_type_arguments: None,
+                machinery: true,
+                root_relation: None,
             },
         )];
 
@@ -7284,9 +9636,19 @@ mod tests {
             "MemberPage[]",
             StatedBody {
                 root: Some("MemberPage".to_string()),
-                root_source: Some("/repo/src/pages.ts".to_string()),
+                root_home: Some(TypeHomeReport {
+                    kind: None,
+                    symbol: "MemberPage".to_string(),
+                    file_path: "/repo/src/pages.ts".to_string(),
+                    line: 1,
+                }),
                 array_depth: Some(1),
                 root_type_arguments: None,
+                machinery: false,
+                root_relation: Some(ModelSymbolRelation {
+                    relation: SymbolRelationKind::List,
+                    depth: Some(1),
+                }),
             },
         );
         let borrowed = inferred_with_anchor(
@@ -7311,6 +9673,12 @@ mod tests {
                     reaimed: Some(AnchorRoot {
                         symbol: "MemberPage".to_string(),
                         source_file: "/repo/src/pages.ts".to_string(),
+                        home: Some(TypeHomeReport {
+                            kind: None,
+                            symbol: "MemberPage".to_string(),
+                            file_path: "/repo/src/pages.ts".to_string(),
+                            line: 1,
+                        }),
                     }),
                 },
                 AnchorChange {
@@ -7319,6 +9687,12 @@ mod tests {
                     reaimed: Some(AnchorRoot {
                         symbol: "OrderPlaced".to_string(),
                         source_file: "/repo/src/orders.ts".to_string(),
+                        home: Some(TypeHomeReport {
+                            kind: None,
+                            symbol: "OrderPlaced".to_string(),
+                            file_path: "/repo/src/orders.ts".to_string(),
+                            line: 1,
+                        }),
                     }),
                 },
             ]
@@ -7343,9 +9717,16 @@ mod tests {
                 "{ id: string; }",
                 StatedBody {
                     root: Some("Member".to_string()),
-                    root_source: Some("/repo/src/members.ts".to_string()),
+                    root_home: Some(TypeHomeReport {
+                        kind: None,
+                        symbol: "Member".to_string(),
+                        file_path: "/repo/src/members.ts".to_string(),
+                        line: 1,
+                    }),
                     array_depth: None,
                     root_type_arguments: None,
+                    machinery: false,
+                    root_relation: None,
                 },
             ),
             stated_call_result(
@@ -7459,11 +9840,13 @@ mod tests {
         assert!(arbitrated.changed.is_empty(), "{:?}", arbitrated.changed);
     }
 
-    /// The relation is a producer's response read only. A consumer call, a
-    /// status table named for a consumer, a borrowed pub/sub anchor and a
-    /// request whose depth the caller stated each keep the answer they had.
+    /// The relation decides a producer's response read and a consumer
+    /// call's result (N27 (i), `arbitration_drops_a_model_symbol_the_untyped_call_sends`)
+    /// only. A request body, a parameter, an expression, a status table named
+    /// for a producer read, a borrowed pub/sub anchor and a request whose
+    /// depth the caller stated each keep the answer they had.
     #[test]
-    fn a_relation_decides_nothing_outside_a_producers_response_read() {
+    fn a_relation_decides_nothing_outside_a_response_or_call_result_read() {
         let different = |kind: InferKind| {
             vec![related(
                 "Alias_Response",
@@ -7475,7 +9858,6 @@ mod tests {
         let plain = symbol_request("ItemDto", "Alias_Response", None);
 
         for kind in [
-            InferKind::CallResult,
             InferKind::RequestBody,
             InferKind::FunctionParam,
             InferKind::Expression,
@@ -7522,7 +9904,7 @@ mod tests {
     }
 
     #[test]
-    fn model_symbols_are_sent_for_producer_response_reads_only() {
+    fn model_symbols_are_sent_for_the_reads_the_sidecar_relates() {
         let item = |alias: &str, infer_kind: InferKind| InferRequestItem {
             member: None,
             result: None,
@@ -7535,6 +9917,12 @@ mod tests {
             infer_kind,
             alias: Some(alias.into()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let explicit = vec![
             symbol_request("ItemDto", "Returned", None),
@@ -7549,6 +9937,10 @@ mod tests {
                 ..symbol_request("Table", "Tabled", None)
             },
             SymbolRequest {
+                consumer_response: true,
+                ..symbol_request("AuditEvent", "Consumed", None)
+            },
+            SymbolRequest {
                 payload_borrow_witness: true,
                 ..symbol_request("Event", "Borrowed", None)
             },
@@ -7561,13 +9953,16 @@ mod tests {
             item("Listed", InferKind::ResponseBody),
             item("Tabled", InferKind::ResponseBody),
             item("Borrowed", InferKind::ResponseBody),
+            item("Consumed", InferKind::CallResult),
         ];
 
-        let sent = producer_response_model_symbols(&explicit, &infer);
+        let sent = model_symbols_for_reads(&explicit, &infer);
 
+        // A consumer call's result (N27 (i)) is related too, whatever the
+        // request's consumer flag; a producer read's status table is not.
         assert_eq!(
             sent.iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(),
-            vec!["Returned", "Sent"]
+            vec!["Returned", "Sent", "Called", "Consumed"]
         );
         assert_eq!(sent[0].symbol_name, "ItemDto");
         assert_eq!(sent[0].source_file, explicit[0].source_file);
@@ -7645,15 +10040,6 @@ mod tests {
     fn test_dts_defines_alias_matches_enum() {
         let dts = "export enum Status { Active, Inactive }\n";
         assert!(crate::type_manifest::dts_defines_alias(dts, "Status"));
-    }
-
-    #[test]
-    fn test_is_untyped_response_type() {
-        assert!(TypeSidecar::is_untyped_response_type("Response"));
-        assert!(TypeSidecar::is_untyped_response_type("express.Response"));
-        assert!(TypeSidecar::is_untyped_response_type("FastifyReply"));
-        assert!(!TypeSidecar::is_untyped_response_type("{ id: string }"));
-        assert!(!TypeSidecar::is_untyped_response_type("UserResponse"));
     }
 
     /// Verify that resolve_all_types does not append `type X = unknown` when
@@ -7762,6 +10148,12 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 infer_kind: InferKind::Expression,
                 alias: Some(format!("A{line}")),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             })
             .collect();
         crate::scan_health::forget_service_losses(Some(SERVICE));
@@ -7808,8 +10200,14 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             infer_kind: InferKind::CallResult,
             alias: None,
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            through_call: None,
+            handler_lines: None,
             member: None,
             result,
+            result_unanswered: false,
+            place: None,
         };
         let json = |r| serde_json::to_string(&item(r)).unwrap();
         assert!(!json(None).contains(r#""result":"#), "{}", json(None));
@@ -7832,10 +10230,278 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             expression_text: None,
             param_name: None,
             result: Some(ResultShape::Member(["data".into()])),
+            infer_kind: None,
+            handler_lines: None,
         };
         let wire = serde_json::to_string(&anchor).unwrap();
         assert!(wire.contains(r#""result":{"member":["data"]}"#), "{wire}");
         let back: ResultShape = serde_json::from_str(r#"{"parse":"json"}"#).unwrap();
         assert_eq!(back, ResultShape::Parse("json".into()));
+    }
+
+    /// A stand-in sidecar for the library verification's retry. It answers
+    /// `init`; on its first request after `init` (the one named by `dies_on`,
+    /// or any when `any`) in a process that finds no marker file it writes the
+    /// marker, prints V8's heap line and exits 134; a process that finds the
+    /// marker answers `verified` for every check. `always` dies on every
+    /// verify. Each process start appends a line to the spawn log.
+    fn dying_library_sidecar(root: &Path, dies_on: &str, always: bool) -> (PathBuf, PathBuf) {
+        let marker = root.join("died-once");
+        let spawns = root.join("spawns.log");
+        let script = root.join("dying-sidecar.cjs");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+const fs = require('fs');
+fs.appendFileSync({spawns:?}, 'spawn\n');
+const write = (frame) => fs.writeSync(1, JSON.stringify(frame) + '\n');
+const die = () => {{
+  fs.writeSync(2, 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n');
+  process.exit(134);
+}};
+require('readline').createInterface({{ input: process.stdin, terminal: false }}).on('line', (line) => {{
+  const request = JSON.parse(line);
+  const request_id = request.request_id;
+  if (request.action === 'shutdown') process.exit(0);
+  if (request.action === 'init') return write({{ request_id, status: 'ready' }});
+  const named = {dies_on:?} === 'any' || request.action === {dies_on:?};
+  if ({always} && request.action === 'verify_library_claims') die();
+  if (named && !fs.existsSync({marker:?})) {{ fs.writeFileSync({marker:?}, 'x'); die(); }}
+  write({{
+    request_id,
+    status: 'success',
+    verdicts: (request.checks || []).map((check) => ({{
+      claim_id: check.claim_id, receiver: check.receiver, verdict: 'verified',
+    }})),
+  }});
+}});
+"#,
+                spawns = spawns.to_string_lossy(),
+                marker = marker.to_string_lossy(),
+                dies_on = dies_on,
+                always = always,
+            ),
+        )
+        .expect("write stand-in");
+        (script, spawns)
+    }
+
+    fn one_library_check() -> Vec<LibraryCheck> {
+        vec![LibraryCheck {
+            claim_id: "a".into(),
+            package: "@fixture/bus".into(),
+            export: "bus".into(),
+            role: LibraryRole::Broker,
+            receiver: "export".into(),
+            claim: LibraryClaim::Make {
+                form: MakeForm::Call,
+                member: None,
+                base: None,
+                prefix: None,
+                protocol: None,
+                name: None,
+                handler: None,
+                runs: None,
+                key_labels: BTreeMap::new(),
+                name_scope: None,
+                picker: None,
+                result: None,
+            },
+        }]
+    }
+
+    fn ready_dying_sidecar(root: &Path, dies_on: &str, always: bool) -> (TypeSidecar, PathBuf) {
+        let (script, spawns) = dying_library_sidecar(root, dies_on, always);
+        let sidecar = TypeSidecar::spawn(&script).expect("spawn stand-in");
+        sidecar.start_init(root, None);
+        sidecar
+            .wait_ready(Duration::from_secs(20))
+            .expect("the stand-in answers init");
+        (sidecar, spawns)
+    }
+
+    fn spawn_count(spawns: &Path) -> usize {
+        std::fs::read_to_string(spawns)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[test]
+    fn verify_library_claims_asks_a_fresh_process_after_a_death_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (sidecar, spawns) = ready_dying_sidecar(&root, "any", false);
+        let infer = [InferRequestItem {
+            member: None,
+            result: None,
+            file_path: "src/a.ts".to_string(),
+            line_number: 1,
+            span_start: None,
+            span_end: None,
+            expression_text: None,
+            expression_line: None,
+            infer_kind: InferKind::Expression,
+            alias: Some("A".to_string()),
+            param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
+        }];
+        assert!(
+            sidecar.infer_types(&infer, None).is_err(),
+            "the process dies on infer"
+        );
+        let checks = one_library_check();
+        let answer = sidecar
+            .verify_library_claims_stopping_on_memory(&root, None, &checks, false)
+            .expect("a fresh process answers");
+        assert_eq!(answer.verdicts.len(), checks.len());
+        assert_eq!(spawn_count(&spawns), 2);
+    }
+
+    #[test]
+    fn verify_library_claims_asks_a_fresh_process_after_a_death_during_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (sidecar, spawns) = ready_dying_sidecar(&root, "verify_library_claims", false);
+        let checks = one_library_check();
+        let answer = sidecar
+            .verify_library_claims_stopping_on_memory(&root, None, &checks, false)
+            .expect("a fresh process answers");
+        assert_eq!(answer.verdicts.len(), checks.len());
+        assert_eq!(spawn_count(&spawns), 2);
+    }
+
+    #[test]
+    fn verify_library_claims_is_not_retried_when_the_run_stops_on_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (sidecar, spawns) = ready_dying_sidecar(&root, "verify_library_claims", false);
+        let result = sidecar.verify_library_claims_stopping_on_memory(
+            &root,
+            None,
+            &one_library_check(),
+            true,
+        );
+        assert!(result.is_err(), "the death is returned");
+        assert_eq!(spawn_count(&spawns), 1, "no second process was started");
+    }
+
+    #[test]
+    fn verify_library_claims_returns_the_second_death_and_leaves_a_live_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (sidecar, spawns) = ready_dying_sidecar(&root, "never", true);
+        let first = sidecar.pid();
+        let result = sidecar.verify_library_claims_stopping_on_memory(
+            &root,
+            None,
+            &one_library_check(),
+            false,
+        );
+        assert!(
+            matches!(&result, Err(error) if error.is_process_death()),
+            "{result:?}"
+        );
+        assert_ne!(sidecar.pid(), first, "a fresh process is left in place");
+        assert_eq!(spawn_count(&spawns), 3, "first, the retry, the one left");
+    }
+}
+
+#[cfg(test)]
+mod stage_line_tests {
+    use super::*;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn stage_gaps_are_read_from_first_frames_and_the_backfill_is_told_apart() {
+        let t0 = Instant::now();
+        let marks = vec![
+            StageMark::new("program", "building", at(t0, 0)),
+            StageMark::new("anchors", "0 of 9", at(t0, 1_000)),
+            StageMark::new("emit", "emitting declarations", at(t0, 1_500)),
+            StageMark::new("emit", "emitting the backfilled surface", at(t0, 4_500)),
+            StageMark::new("self-check", "checking the stub", at(t0, 5_000)),
+        ];
+        let ms = stage_ms_from(&marks, Some(at(t0, 9_000)));
+        assert_eq!(
+            ms,
+            CaptureStageMs {
+                program: Some(1_000),
+                anchors: Some(500),
+                emit: Some(3_000),
+                backfill: Some(500),
+                self_check: Some(4_000),
+            }
+        );
+    }
+
+    #[test]
+    fn a_stage_that_never_reported_has_no_time() {
+        let t0 = Instant::now();
+        let marks = vec![StageMark::new("program", "building", at(t0, 0))];
+        let ms = stage_ms_from(&marks, Some(at(t0, 700)));
+        assert_eq!(ms.program, Some(700));
+        assert_eq!(ms.backfill, None);
+        assert_eq!(ms.self_check, None);
+    }
+
+    #[test]
+    fn the_capture_line_names_every_stage_and_counts() {
+        let ms = CaptureStageMs {
+            program: Some(1_000),
+            anchors: Some(500),
+            emit: Some(3_000),
+            backfill: Some(500),
+            self_check: Some(4_000),
+        };
+        assert_eq!(
+            capture_stage_line("api", &ms, 9, 31, 12, None),
+            "capture: api program 1000ms, anchors 500ms (9), emit 3000ms (31 files), \
+             backfill 500ms, self-check 4000ms; 12 aliases"
+        );
+    }
+
+    #[test]
+    fn the_capture_line_ends_with_the_surface_reach() {
+        let ms = CaptureStageMs::default();
+        let reach = SurfaceReach {
+            files: 118,
+            tree_files: 300,
+            bytes: 970,
+            tree_bytes: 1_000,
+        };
+        assert_eq!(
+            capture_stage_line("api", &ms, 9, 300, 12, Some(reach)),
+            "capture: api program 0ms, anchors 0ms (9), emit 0ms (300 files), \
+             backfill 0ms, self-check 0ms; 12 aliases; the surface reaches 118 of 300 files (97% of bytes)"
+        );
+    }
+
+    #[test]
+    fn the_types_line_counts_two_batches_and_names_the_first_and_slowest() {
+        let mut stats = TypeStageStats::default();
+        stats.note_infer(300, 500);
+        stats.note_infer(12_000, 40);
+        stats.note_bundle(6_500, 220);
+        assert_eq!(
+            types_stage_line("api", 2_500, 7, &stats),
+            "types: api body asks 2500ms (7), infer 12300ms (540 requests, 2 batches, \
+             first 300ms, slowest 12000ms), bundle 6500ms (220 symbols)"
+        );
+        stats.reset();
+        assert_eq!(
+            types_stage_line("api", 0, 0, &stats),
+            "types: api body asks 0ms (0), infer 0ms (0 requests, 0 batches, \
+             first 0ms, slowest 0ms), bundle 0ms (0 symbols)"
+        );
     }
 }

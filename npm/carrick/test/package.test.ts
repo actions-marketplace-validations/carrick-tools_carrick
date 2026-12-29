@@ -11,8 +11,11 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { PLATFORMS, platformPackage } from "../src/native.ts";
-import { manifest } from "../../platform/build.mjs";
+import { PLUGIN_LAUNCHER_CALL } from "../src/init/launcher.ts";
+import { carrickHooks, flattenHooks } from "../src/init/settings.ts";
+import { PLATFORMS, binaryName, platformPackage } from "../src/native.ts";
+import { build, manifest } from "../../platform/build.mjs";
+import { PLATFORM_PACKAGES, stamp } from "../../platform/stamp-optional-dependencies.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(packageRoot, "..", "..");
@@ -30,38 +33,31 @@ test("the package is named carrick and its command is the shim", () => {
   assert.ok(entry.startsWith("#!/usr/bin/env node\n"));
 });
 
-test("every platform this package can resolve is an optional dependency at this version", () => {
-  const optional = pkg["optionalDependencies"] as Record<string, string>;
+test("the checked-in manifest names no platform package; the published one names every platform it can resolve", () => {
+  // The five `@carrick-tools/cli-*` packages are written into the package when
+  // it is packed (npm/platform/stamp-optional-dependencies.mjs, carrick#5116),
+  // at the version being published. Checked in, a pin to a version that is not
+  // on npm yet could not resolve, and the lockfile was red on every release
+  // commit. test/published-manifest.test.ts packs the package and compares it
+  // with what 0.3.229 shipped.
+  assert.equal(pkg["optionalDependencies"], undefined);
   const expected = PLATFORMS.map(({ platform, arch }) => platformPackage(platform, arch)).sort();
-  assert.deepEqual(Object.keys(optional).sort(), expected);
-  for (const [name, range] of Object.entries(optional)) {
-    assert.equal(
-      range,
-      pkg["version"],
-      `${name} is pinned to ${range}, not ${pkg["version"]}: a release publishes them together, so a range that is not the exact version resolves to a package that does not exist yet`,
-    );
+  assert.deepEqual(PLATFORM_PACKAGES, expected);
+  const stamped = JSON.parse(stamp(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")));
+  assert.deepEqual(Object.keys(stamped["optionalDependencies"]), expected);
+  for (const [name, range] of Object.entries(stamped["optionalDependencies"])) {
+    assert.equal(range, pkg["version"], `${name} is pinned to ${range}, not ${pkg["version"]}: a release publishes them together`);
   }
 });
 
-test("the lockfile agrees with the manifest about the version and the five pins", () => {
+test("the lockfile agrees with the manifest about the version", () => {
   // release-please bumps both, through `extra-files`. When it stops doing so
-  // — a renamed field, a jsonpath that no longer matches, a pin added without
-  // a config entry — the release publishes a package whose lockfile describes
-  // a different version, and the first thing anyone sees is a failed publish.
-  //
-  // Only the manifest-level fields are compared. The `node_modules/...`
-  // entries hold whatever the registry held when the lock was last written,
-  // which for a version that is not published yet is nothing at all; the
-  // workflows run `npm install` rather than `npm ci` in this package for
-  // exactly that reason (carrick#906).
+  // — a renamed field, a jsonpath that no longer matches — the release
+  // publishes a package whose lockfile describes a different version.
   const lock = readJson(path.join(packageRoot, "package-lock.json"));
   assert.equal(lock["version"], pkg["version"], "package-lock.json version");
   assert.equal(lock["packages"][""]["version"], pkg["version"], "lock root package version");
-  assert.deepEqual(
-    lock["packages"][""]["optionalDependencies"],
-    pkg["optionalDependencies"],
-    "the lockfile's root optionalDependencies must be the manifest's, pin for pin",
-  );
+  assert.equal(lock["packages"][""]["optionalDependencies"], undefined);
 });
 
 test("the version tracks the scanner's, because the Action installs it by that number", () => {
@@ -116,32 +112,13 @@ test("the entry point imports the emit, never the TypeScript", () => {
   assert.doesNotMatch(hookTable, /\.ts"/);
 });
 
-test("the templates are importable by the tool that has to render the same bytes", () => {
-  // The hosted scaffold tool depends on this package at a pinned version and
-  // renders from here. Without an export map it would have to reach into
-  // dist/ by path, which is not a contract anyone should rely on.
-  //
-  // And it is a TypeScript consumer, so the export has to carry its types: a
-  // subpath with no `types` condition is TS7016 under any strict config, and
-  // the consumer's only way out is to hand-write a declaration of this
-  // module's surface — a second copy of the thing the shared template exists
-  // to remove (#845).
-  const templates = pkg["exports"]["./templates"] as Record<string, string>;
-  assert.equal(templates["default"], "./dist/templates.js");
-  assert.equal(templates["types"], "./dist/templates.d.ts");
-  assert.equal(
-    Object.keys(templates)[0],
-    "types",
-    "conditions resolve in order, so `types` has to come first",
-  );
-  // Read as text: the build config carries comments, so it is JSONC.
-  const build = fs.readFileSync(path.join(packageRoot, "tsconfig.build.json"), "utf8");
-  assert.match(
-    build,
-    /"declaration":\s*true/,
-    "the file the types condition names has to be emitted",
-  );
-  assert.ok(fs.existsSync(path.join(packageRoot, "src", "templates.ts")));
+test("the old build path is gone: no templates command, no workflow file", () => {
+  // Carrick's runners build the index, so the package neither prints a CI
+  // workflow nor ships one.
+  const entry = fs.readFileSync(path.join(packageRoot, "bin", "carrick.mjs"), "utf8");
+  assert.doesNotMatch(entry, /templates workflow|case "templates"/);
+  assert.equal(fs.existsSync(path.join(packageRoot, "templates", "carrick.yml")), false);
+  assert.equal(pkg["exports"]["./templates"], undefined);
 });
 
 test("the host manifests name this CLI's commands, and travel with the package", () => {
@@ -149,15 +126,9 @@ test("the host manifests name this CLI's commands, and travel with the package",
   // manifests are copied in at prepack; the repo's copy is the source.
   assert.ok((pkg["files"] as string[]).includes("plugin"));
   const hooks = readJson(path.join(repoRoot, "plugin", "hooks", "hooks.json"));
-  const commands = Object.values(hooks["hooks"]).flatMap((groups: any) =>
-    groups.flatMap((group: any) => group.hooks.map((entry: any) => entry.command)),
-  );
-  assert.deepEqual(commands.sort(), [
-    "carrick hook post-edit",
-    "carrick hook post-read",
-    "carrick hook session-start",
-    "carrick hook stop",
-  ]);
+  // One list: the plugin registers exactly what `carrick init` writes, event,
+  // matcher, command and timeout (carrick#4084).
+  assert.deepEqual(flattenHooks(hooks["hooks"]), flattenHooks(carrickHooks(PLUGIN_LAUNCHER_CALL)));
   const lsp = readJson(path.join(repoRoot, "plugin", ".lsp.json"));
   assert.equal(lsp["carrick"]["command"], "carrick");
   assert.deepEqual(lsp["carrick"]["args"], ["lsp", "--stdio", "--hooks-installed"]);
@@ -176,20 +147,24 @@ test("the sidecar's dependencies are declared here, since nothing installs insid
       name in (pkg["dependencies"] ?? {}),
       `${name} is a sidecar dependency and is not declared by npm/carrick/package.json`,
     );
-    // The same range: the sidecar pins `typescript` to the version `ts-morph`
-    // bundles, so a looser range here would install a second compiler.
+    // The same range: a looser one here would install a compiler or a pnpm the
+    // engine was not built and tested with.
     assert.equal(pkg["dependencies"][name], version, `${name} is pinned differently from the sidecar's own package.json`);
   }
 });
 
-test("the tools the sidecar spawns are dependencies too, not just the ones it imports", () => {
-  // `pnpm` and `tsc` are run as processes, so no import scan finds them, and
-  // the release tarball only ever had them because its `npm ci` installed the
-  // sidecar's devDependencies. Here they have to be real dependencies.
+test("the engine needs only the native compiler and pnpm installed beside it, and no TypeScript 6 is installed", () => {
+  // The engine ships as one bundle with the compiler layer as its `typescript`
+  // (L9): ts-morph's wrappers are inside it, and TypeScript 6 is a build tool.
+  // `pnpm` and the native compiler are run as processes, so they stay real
+  // dependencies, in the sidecar's manifest and here.
   const sidecar = readJson(path.join(repoRoot, "src", "sidecar", "package.json"));
-  const dev = sidecar["devDependencies"] ?? {};
-  assert.equal(pkg["dependencies"]["pnpm"], dev["pnpm"], "pnpm must be pinned to the version the sidecar vendors");
-  assert.ok(pkg["dependencies"]["typescript"], "typescript is spawned as tsc and imported by the capture");
+  assert.deepEqual(Object.keys(sidecar["dependencies"]).sort(), ["pnpm", "typescript-native"]);
+  for (const name of ["typescript", "ts-morph", "@ts-morph/common"]) {
+    assert.ok(!(name in pkg["dependencies"]), `${name} is installed with carrick`);
+    assert.ok(!(name in sidecar["dependencies"]), `${name} is a runtime dependency of the engine`);
+  }
+  assert.equal(pkg["devDependencies"]["typescript"], sidecar["devDependencies"]["typescript"], "the CLI builds with the engine's TypeScript 6");
 });
 
 test("a platform package declares no command of its own", () => {
@@ -260,4 +235,29 @@ test("the tarball carries the dependency-install script, executable (carrick#221
     !files.some((file) => file.path.startsWith("scripts/") && file.path !== script.path),
     "the other scripts here are build tooling and do not ship",
   );
+});
+
+test("a customer platform package holds the scanner and no tsrs addon (carrick#5701)", () => {
+  // Nothing on a customer's machine loads the addon, and it is 17 MB. An addon
+  // beside the binary it was built with, or named to the builder, stays out.
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(process.env["TMPDIR"] ?? "/tmp"), "platform-"));
+  try {
+    const binary = path.join(dir, "carrick");
+    const addon = path.join(dir, "carrick-tsrs.node");
+    fs.writeFileSync(binary, "binary");
+    fs.writeFileSync(addon, "addon");
+    for (const { platform, arch } of PLATFORMS) {
+      const options = { platform, arch, version: "0.0.0", binary, addon, out: path.join(dir, "out") };
+      assert.deepEqual(fs.readdirSync(path.join(build(options), "bin")), [binaryName(platform)], `${platform}-${arch}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("no workflow builds or ships the tsrs addon (L9)", () => {
+  for (const workflow of ["release.yml", "build.yml", "release-build.yml"]) {
+    const body = fs.readFileSync(path.join(repoRoot, ".github", "workflows", workflow), "utf8");
+    assert.ok(!/addon|carrick-tsrs/i.test(body), `${workflow} names the addon`);
+  }
 });

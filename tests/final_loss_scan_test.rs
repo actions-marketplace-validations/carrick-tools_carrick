@@ -18,6 +18,9 @@ use carrick::agents::file_orchestrator::{FILE_TOO_LARGE_CODE, WHOLE_PROMPT_MAX_B
 use std::path::Path;
 use std::process::Command;
 
+#[path = "support/real_packages.rs"]
+mod real_packages;
+
 fn git(repo: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args(args)
@@ -65,12 +68,12 @@ fn repo_with_one_oversized_file(root: &Path) -> std::path::PathBuf {
         &repo,
         "src/huge.ts",
         &format!(
-            "declare const client: any;\n\
-             export function sendEverything() {{\n  \
-               return client.post({{ url: \"/everything/items\", body: \"{filler}\" }});\n\
+            "export function sendEverything() {{\n  \
+               return fetch(\"/everything/items\", {{ method: \"POST\", body: \"{filler}\" }});\n\
              }}\n"
         ),
     );
+    real_packages::install(&repo, &["express"]);
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "init"]);
@@ -89,10 +92,18 @@ fn scan(repo: &Path, scratch: &Path) -> Run {
     let cache = scratch.join("cache");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::create_dir_all(&cache).unwrap();
+    // The store's answer for the installed package and for the global `fetch`;
+    // every other answer is the generated mock.
+    let cassettes = scratch.join("cassettes");
+    real_packages::write_claims(&cassettes, &["express", "lib-dom-fetch"]);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrick"));
     cmd.arg(".")
         .current_dir(repo)
         .env("CARRICK_MOCK_ALL", "1")
+        .env(
+            "CARRICK_MOCK_FIXTURE_DIR",
+            format!("{}/", cassettes.display()),
+        )
         .env("CARRICK_SKIP_INTENTS", "1")
         .env("CARRICK_CACHE_DIR", &cache)
         .env("CARRICK_LOCAL_STORAGE_DIR", &store)
@@ -177,4 +188,59 @@ fn a_file_too_large_to_analyse_is_lost_for_good_and_the_scan_succeeds() {
         blob["boundary"]
     );
     assert_eq!(blob["boundary"]["files_lost"]["total"], 1);
+    // The end-of-run sweep's write reaches the uploaded payload (carrick#4226):
+    // both declaration texts parsed, so the service says zero, not nothing.
+    assert_eq!(
+        blob["boundary"]["declarations_unparsed"],
+        serde_json::json!({"total": 0}),
+        "the sweep's record is on the boundary:\n{:#}",
+        blob["boundary"]
+    );
+}
+
+/// A source file the parser refuses (a closing brace with no
+/// opener) is counted in `boundary.files_not_parsed` with its path and
+/// `does_not_parse`, and in neither `files_lost` nor `final_losses`.
+#[test]
+fn a_file_that_does_not_parse_is_counted_on_the_blob_and_not_as_a_loss() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("parse-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    write(
+        &repo,
+        "carrick.json",
+        r#"{ "services": [ { "name": "routes", "directory": "." } ] }"#,
+    );
+    write(
+        &repo,
+        "package.json",
+        r#"{ "name": "routes", "private": true, "dependencies": { "express": "^4.18.0" } }"#,
+    );
+    write(
+        &repo,
+        "src/app.ts",
+        "import express from \"express\";\nconst app = express();\n\
+         app.get(\"/health\", (_req, res) => {\n  res.json({ ok: true });\n});\n\
+         export default app;\n",
+    );
+    write(
+        &repo,
+        "types/broken.d.ts",
+        "declare namespace Shapes {\n  interface A { x: number }\n}\n  interface B { y: string }\n}\n",
+    );
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let run = scan(&repo, &tmp.path().join("action"));
+    let blob = run
+        .blob
+        .unwrap_or_else(|| panic!("no index was written:\n{}", run.output));
+    assert_eq!(
+        blob["boundary"]["files_not_parsed"],
+        serde_json::json!({"total": 1, "reasons": ["types/broken.d.ts: does_not_parse"]}),
+        "{:#}",
+        blob["boundary"]
+    );
+    assert_eq!(blob["boundary"]["files_lost"]["total"], 0);
+    assert_eq!(blob["boundary"]["final_losses"]["total"], 0);
 }

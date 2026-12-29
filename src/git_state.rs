@@ -113,10 +113,12 @@ const SCAFFOLD_FILES: &[&str] = &[
     ".claude/skills/carrick-reuse/SKILL.md",
     ".claude/skills/carrick-drift/SKILL.md",
     ".claude/skills/carrick-census/SKILL.md",
+    ".claude/skills/carrick-audit/SKILL.md",
     ".agents/skills/carrick-impact/SKILL.md",
     ".agents/skills/carrick-reuse/SKILL.md",
     ".agents/skills/carrick-drift/SKILL.md",
     ".agents/skills/carrick-census/SKILL.md",
+    ".agents/skills/carrick-audit/SKILL.md",
     ".claude/session-start.sh",
     ".claude/turn-reminder.sh",
     ".claude/search-gate.sh",
@@ -363,16 +365,25 @@ pub fn parse_hunk_header(line: &str) -> Option<Hunk> {
     })
 }
 
-/// The hunks that turn `path` as `commit` holds it into the working tree's
-/// copy, in file order, with no context lines (carrick#2894).
+/// The hunks that turn `path` as `commit` holds it into the copy `to` holds
+/// (another commit, or the working tree when `None`), in file order, with no
+/// context lines (carrick#2894).
 ///
-/// Run from `repo_path`, with `path` relative to it. Guarded as
-/// [`unchanged_since`] is: a value that is not a hex object name never reaches
-/// git, a partial clone's stat-refresh is off, and no blob is fetched. `Err`
-/// is "git could not answer", which is not the same as no hunks.
-pub fn changed_hunks(repo_path: &str, commit: &str, path: &str) -> Result<Vec<Hunk>, String> {
-    if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("{commit:?} is not a commit id"));
+/// Run from `repo_path`, with `path` relative to it, read literally (a
+/// `[id].ts` route is not a glob). Guarded as [`unchanged_since`] is: a value
+/// that is not a hex object name never reaches git, a partial clone's
+/// stat-refresh is off, and no blob is fetched. `Err` is "git could not
+/// answer", which is not the same as no hunks.
+pub fn changed_hunks(
+    repo_path: &str,
+    commit: &str,
+    path: &str,
+    to: Option<&str>,
+) -> Result<Vec<Hunk>, String> {
+    for id in std::iter::once(commit).chain(to) {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{id:?} is not a commit id"));
+        }
     }
     let mut args = vec![];
     if is_partial_clone(repo_path) {
@@ -386,12 +397,13 @@ pub fn changed_hunks(repo_path: &str, commit: &str, path: &str) -> Result<Vec<Hu
         "--no-renames",
         "--relative",
         commit,
-        "--",
-        path,
     ]);
+    args.extend(to);
+    args.extend(["--", path]);
     let output = Command::new("git")
         .args(&args)
         .current_dir(repo_path)
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -461,6 +473,34 @@ pub fn head_commit(repo_path: &str) -> Result<String, String> {
     Ok(run_git(repo_path, &["rev-parse", "HEAD"])?
         .trim()
         .to_string())
+}
+
+/// How many commits `to` holds that `from` does not (`git rev-list --count
+/// from..to`). `Err` when either is not a commit this clone holds.
+pub fn commits_ahead(repo_path: &str, from: &str, to: &str) -> Result<u64, String> {
+    run_git(
+        repo_path,
+        &["rev-list", "--count", &format!("{from}..{to}")],
+    )?
+    .trim()
+    .parse()
+    .map_err(|_| "git rev-list gave no count".to_string())
+}
+
+/// Whether HEAD is detached: on no branch, where `git pull` has nothing to
+/// pull into.
+pub fn head_is_detached(repo_path: &str) -> bool {
+    run_git(repo_path, &["symbolic-ref", "-q", "HEAD"]).is_err()
+}
+
+/// Whether HEAD is on the repo's default branch ([`main_branch`], without its
+/// remote prefix): where `git pull` brings a checkout up to the hosted
+/// commit. `None` when HEAD is detached or no default branch resolves.
+pub fn on_default_branch(repo_path: &str) -> Option<bool> {
+    let current = run_git(repo_path, &["symbolic-ref", "-q", "--short", "HEAD"]).ok()?;
+    let default = main_branch(repo_path)?;
+    let default = default.strip_prefix("origin/").unwrap_or(&default);
+    Some(current.trim() == default)
 }
 
 /// Whether the trees of commits `a` and `b` differ under `repo_path`.
@@ -540,6 +580,15 @@ impl ChangedPath {
 /// Against the working tree, a file git does not track yet is listed as
 /// added. `Err` means git could not compare: a commit this clone does not
 /// hold, or no answer.
+///
+/// Renames are never paired (`--no-renames`): a renamed file is a deletion
+/// and an addition. This is the rename policy of every reader that decides
+/// something from a change (scope, answer reuse, the delta anchor, removals,
+/// the local check), because the scope rule reads an add and a delete
+/// ([`ChangedPath::adds_or_deletes`]) and pairing reads file contents a
+/// partial clone may lack. Only [`changed_files`] pairs renames, for a reader
+/// that names a file's two copies (carrick#3697). Read it through
+/// `change_scope::ChangedSince`, the one listing a run shares.
 pub fn changed_paths(
     repo_path: &str,
     from: &str,
@@ -595,6 +644,48 @@ pub fn changed_paths(
     Ok(changed)
 }
 
+/// The paths git names (relative to the repository's top level, as
+/// [`changed_paths`] lists them) as paths relative to the scan root, the form
+/// a row carries and a local query reads: one path form for every reader of
+/// a listing (carrick#3697).
+pub struct RootPaths {
+    top: std::path::PathBuf,
+    root: std::path::PathBuf,
+}
+
+impl RootPaths {
+    pub fn of(repo_path: &str) -> Result<Self, String> {
+        let canonical = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
+        Ok(RootPaths {
+            top: canonical(toplevel(repo_path)?),
+            root: canonical(std::path::PathBuf::from(repo_path)),
+        })
+    }
+
+    /// `git_path` relative to the scan root; `None` for one outside it.
+    pub fn scan_relative(&self, git_path: &str) -> Option<String> {
+        crate::pr_functions::blob_path(&self.top.join(git_path), &self.root)
+    }
+}
+
+/// Every path under `repo_path` that git does not track, ignored or not,
+/// relative to the repository's top level: a file, or a folder written with a
+/// trailing `/` when nothing under it is tracked. Empty folders are left out.
+/// `Err` means git could not answer.
+pub fn untracked_paths(repo_path: &str) -> Result<Vec<String>, String> {
+    Ok(nul_paths(run_git(
+        repo_path,
+        &[
+            "ls-files",
+            "--others",
+            "--directory",
+            "--no-empty-directory",
+            "--full-name",
+            "-z",
+        ],
+    )?))
+}
+
 /// The top-level-relative path of the scan root's `carrick.json` when the
 /// tree holds one that no commit does: untracked, and absent from HEAD. The
 /// runner writes the project config there before it scans, so it is the
@@ -647,6 +738,24 @@ pub fn file_at_commit(repo_path: &str, commit: &str, path: &str) -> Option<Strin
         .flatten()
 }
 
+/// Which of `paths` (relative to the repository's top level) `commit`'s tree
+/// holds. Read from the tree alone, so a blobless clone answers without
+/// fetching.
+pub fn paths_at_commit(
+    repo_path: &str,
+    commit: &str,
+    paths: &[String],
+) -> Result<HashSet<String>, String> {
+    if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("{commit:?} is not a commit id"));
+    }
+    let mut args = vec!["ls-tree", "--full-tree", "--name-only", "-z", commit, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    Ok(nul_paths(run_git_env(repo_path, &args, &NO_LAZY_FETCH)?)
+        .into_iter()
+        .collect())
+}
+
 /// One file that differs between two trees, with the path it was renamed
 /// from when git pairs it with one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,6 +768,15 @@ pub struct FileChange {
     pub path: String,
     /// The path in `from`, for a renamed file.
     pub previous: Option<String>,
+}
+
+/// Where a pull request's branch left its base: the merge base of `pr_base`
+/// and HEAD. Every reader of what a pull request changed diffs from here
+/// (carrick#3697). On a merge checkout it is `pr_base` itself; on a checkout
+/// of the PR's own head it is the fork point, so commits the base branch
+/// gained after the branch left it are never read as the PR's.
+pub fn pr_fork_point(repo_path: &str, pr_base: &str) -> Result<String, String> {
+    merge_base(repo_path, pr_base, &head_commit(repo_path)?)
 }
 
 /// The best common ancestor of commits `a` and `b`: where the history of one
@@ -766,26 +884,33 @@ fn no_base_message(repo_path: &str, branch: &str) -> String {
 /// path (carrick#2285), for a reader that compares a file's two copies. Kept
 /// apart because the scope rule reads an addition and a deletion where this
 /// names a rename. Two commits and never the working tree: what a build step
-/// wrote there is no part of either.
+/// wrote there is no part of either. This is the only lister that pairs
+/// renames (the policy is at [`changed_paths`]; carrick#3697).
 ///
-/// `Err` also for a partial clone: pairing renames reads file contents, and a
-/// copy the clone does not hold would be fetched from its remote.
+/// Pairing renames reads file contents. A partial clone (the cloud runner's)
+/// is read from the copies it holds and never fetches one (carrick#2285): the
+/// runner fetches the changed files on both sides before the scan, which
+/// holds no credential to fetch more. A copy the clone lacks is an `Err`, and
+/// so is a git too old to read a partial clone without fetching. The clone
+/// this needs is stated in `docs/reference/runner.md`, "Clone shape".
 pub fn changed_files(repo_path: &str, from: &str, to: &str) -> Result<Vec<FileChange>, String> {
+    // Before any read: a git that ignores `NO_LAZY_FETCH` would fetch.
+    if is_partial_clone(repo_path) && run_git(repo_path, &["--no-lazy-fetch", "version"]).is_err() {
+        return Err("a partial clone needs git 2.44 or later to read without fetching".to_string());
+    }
     for commit in [from, to] {
         // As in `changed_paths`: nothing but a hex object name reaches git.
         if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(format!("{commit:?} is not a commit id"));
         }
-        run_git(
+        run_git_env(
             repo_path,
             &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+            &NO_LAZY_FETCH,
         )?;
     }
-    if is_partial_clone(repo_path) {
-        return Err("a partial clone does not hold every file's earlier copy".to_string());
-    }
     let args = ["diff", "--name-status", "-M", "-z", from, to, "--"];
-    let mut fields = nul_paths(run_git(repo_path, &args)?).into_iter();
+    let mut fields = nul_paths(run_git_env(repo_path, &args, &NO_LAZY_FETCH)?).into_iter();
     let mut changed = Vec::new();
     while let Some(status) = fields.next() {
         let Some(letter) = status.chars().next() else {
@@ -812,7 +937,8 @@ pub fn changed_files(repo_path: &str, from: &str, to: &str) -> Result<Vec<FileCh
 /// The text of `path` (relative to the repository's top level) as `commit`
 /// holds it. Bytes that are not UTF-8 are replaced, so one odd file reads as
 /// text that does not parse and not as git failing. `Err` means git could not
-/// read it.
+/// read it, which on a partial clone includes a copy it does not hold: as in
+/// [`changed_files`], nothing is fetched.
 pub fn file_at(repo_path: &str, commit: &str, path: &str) -> Result<String, String> {
     if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!("{commit:?} is not a commit id"));
@@ -823,6 +949,7 @@ pub fn file_at(repo_path: &str, commit: &str, path: &str) -> Result<String, Stri
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .envs(NO_LAZY_FETCH)
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
@@ -876,15 +1003,28 @@ pub fn ignored_paths(repo_path: &Path) -> Result<Vec<String>, String> {
     )?))
 }
 
+/// Set on a read that must not fetch: git answers from the objects the clone
+/// holds, and an absent one is an error, never a fetch from a partial clone's
+/// remote. Nothing is fetched lazily from a full clone, so there it changes
+/// nothing. Honoured by git 2.44 and later; [`changed_files`] refuses an
+/// older git on a partial clone before reading.
+const NO_LAZY_FETCH: [(&str, &str); 1] = [("GIT_NO_LAZY_FETCH", "1")];
+
 /// Run git in `repo_path` with the inherited git environment cleared (see
 /// [`inspect`]), returning stdout, or stderr as the error.
 fn run_git(repo_path: &str, args: &[&str]) -> Result<String, String> {
+    run_git_env(repo_path, args, &[])
+}
+
+/// [`run_git`] with `env` set on the git process.
+fn run_git_env(repo_path: &str, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo_path)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .envs(env.iter().copied())
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
@@ -1350,10 +1490,12 @@ pub(crate) mod tests {
             ".claude/skills/carrick-reuse/SKILL.md",
             ".claude/skills/carrick-drift/SKILL.md",
             ".claude/skills/carrick-census/SKILL.md",
+            ".claude/skills/carrick-audit/SKILL.md",
             ".agents/skills/carrick-impact/SKILL.md",
             ".agents/skills/carrick-reuse/SKILL.md",
             ".agents/skills/carrick-drift/SKILL.md",
             ".agents/skills/carrick-census/SKILL.md",
+            ".agents/skills/carrick-audit/SKILL.md",
             ".claude/session-start.sh",
             ".claude/turn-reminder.sh",
             ".claude/search-gate.sh",
@@ -1361,7 +1503,7 @@ pub(crate) mod tests {
             // The Codex half of the same install (carrick#1335).
             ".codex/hooks.json",
             ".carrick/.gitignore",
-            ".carrick/proposal.json",
+            ".carrick/cli-version",
         ] {
             let path = dir.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1598,22 +1740,52 @@ pub(crate) mod tests {
         std::fs::write(server.join("a.txt"), "two\n").unwrap();
         git_in(&server, &["commit", "-qam", "head"]);
 
+        let clone = clone_and_fetch(root.path(), &server, &base, filter);
+        std::fs::rename(&server, root.path().join("server-gone")).unwrap();
+        (root, clone, base)
+    }
+
+    /// A runner's partial clone of the repository at `server` as
+    /// [`partial_clone_without_remote`] makes it, whose remote then names a
+    /// path that does not exist. The clone is the returned directory's
+    /// `clone`.
+    pub(crate) fn clone_without_remote(
+        server: &std::path::Path,
+        stored: &str,
+        filter: bool,
+    ) -> tempfile::TempDir {
+        git_in(server, &["config", "uploadpack.allowFilter", "true"]);
+        git_in(server, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let root = tempfile::TempDir::new().unwrap();
+        let clone = clone_and_fetch(root.path(), server, stored, filter);
+        let gone = format!("file://{}", root.path().join("gone").display());
+        git_in(&clone, &["remote", "set-url", "origin", &gone]);
+        root
+    }
+
+    /// `server` cloned at depth 1 into `root/clone`, then `stored` fetched
+    /// the same way, without blobs when `filter`.
+    fn clone_and_fetch(
+        root: &std::path::Path,
+        server: &std::path::Path,
+        stored: &str,
+        filter: bool,
+    ) -> std::path::PathBuf {
         let url = format!("file://{}", server.display());
-        let clone = root.path().join("clone");
+        let clone = root.join("clone");
         let mut args = vec!["clone", "-q", "--depth=1"];
         if filter {
             args.push("--filter=blob:none");
         }
         args.extend([url.as_str(), clone.to_str().unwrap()]);
-        git_in(root.path(), &args);
+        git_in(root, &args);
         let mut fetch = vec!["fetch", "-q", "--depth=1"];
         if filter {
             fetch.push("--filter=blob:none");
         }
-        fetch.extend(["origin", base.as_str()]);
+        fetch.extend(["origin", stored]);
         git_in(&clone, &fetch);
-        std::fs::rename(&server, root.path().join("server-gone")).unwrap();
-        (root, clone, base)
+        clone
     }
 
     fn missing_objects(clone: &std::path::Path) -> usize {

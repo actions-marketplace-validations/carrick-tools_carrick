@@ -7,6 +7,8 @@
  * classifying by diagnostic code + file + line (never by line position alone):
  *
  *   poison (stub-file diagnostic)         -> unverifiable   [highest precedence]
+ *   a side reads another service's        -> unverifiable (foreign:<side>,
+ *   declaration (or could not rule it out)    carrick#1047)
  *   surface import error (probe lines 1-2)-> unverifiable
  *   IsAny gate fired (TS2344)             -> gate_caught_baked_any
  *   IsUnknown/IsNever gate fired (TS2344) -> unverifiable
@@ -15,6 +17,8 @@
  *                                            else unverifiable (no body read)
  *   IsFormBody gate fired (TS2344)        -> unverifiable (form-encoded body)
  *   IsByteBody gate fired (TS2344)        -> unverifiable (bytes, even agreeing)
+ *   procedure wire-form gate (TS2344)     -> unverifiable (declared and JSON
+ *                                            readings disagree, carrick#4402)
  *   raw-text read marked on a side        -> unverifiable (text, even agreeing)
  *   assignment error, sent union taken in part by a weak expected type
  *                                         -> unverifiable (carrick#1995)
@@ -41,8 +45,8 @@ import {
   type Side,
 } from './check-probe.js';
 import { scrubDiagnostic, scrubPaths, type ScrubContext } from './check-scrub.js';
-import type { PairDeepFindings } from './check-deep.js';
-import { onlyDeclaredOpenAny } from './deep-walk.js';
+import type { PairDeepFindings, PairForeignFindings } from './check-deep.js';
+import { onlyDeclaredOpenMembers } from './deep-walk.js';
 import type { DispatchUnion } from './check-union.js';
 import {
   describeFieldReport,
@@ -141,12 +145,25 @@ export interface ClassifyInput {
    */
   dispatchUnion?: DispatchUnion;
   /**
+   * The first required member of the receiving type's root that is a method
+   * the sent type lacks and the default library does not declare
+   * (carrick#5801): no JSON body carries a function, so that type is an
+   * object built from the body. Read only where the decisive assignment
+   * failed, on HTTP and GraphQL pairs.
+   */
+  builtMember?: string;
+  /**
    * The side whose capture record says it reads the body as raw text
    * (carrick#1842), the sent side when both do. Read from the record, not the
    * type: a text read publishes `string`, which no type gate can tell from a
    * JSON body that is a string.
    */
   rawTextSide?: Side;
+  /**
+   * What each side reads of another service's declarations (carrick#1047
+   * J1-1). Absent when neither side can reach one.
+   */
+  foreign?: PairForeignFindings;
 }
 
 /** Classify one pair into exactly one bucket, honouring the precedence order. */
@@ -192,6 +209,35 @@ export function classifyPair(input: ClassifyInput): CheckVerdict {
         ...notAFact(`the ${side} stub does not typecheck`, side),
       };
     }
+  }
+
+  // 1b. A side whose type reads a declaration only another service declares
+  //     (carrick#1047 J1-1): a global merged in from a stub loaded beside it.
+  //     Each service compiles alone, so neither compiles that type, and the
+  //     verdict would hang on which other pairs this run probed. A walk that
+  //     could not rule it out fails closed. The producer is named first, as
+  //     poison names it.
+  for (const side of ['producer', 'consumer'] as const) {
+    const found = input.foreign?.[side];
+    if (!found) continue;
+    const service = plan.spec[side].service_name;
+    const [kind, reason] =
+      found === 'unwalked'
+        ? (['no_program', foreignUnwalkedReason(side)] as const)
+        : 'exhaustedAt' in found
+          ? ([
+              'budget',
+              `the ${side} type is too deep or wide to verify at ${found.exhaustedAt === '<root>' ? 'its root' : `'${found.exhaustedAt}'`}`,
+            ] as const)
+          : (['hit', foreignHitReason(side, found.service)] as const);
+    return {
+      ...base,
+      bucket: 'unverifiable',
+      gate: `foreign:${side}`,
+      diagnostic: foreignDiagnostic(service, typeof found !== 'string' && 'service' in found ? found.service : undefined),
+      ...notAFact(reason, side),
+      foreign_kind: kind,
+    };
   }
 
   // 2. Surface import error (missing/renamed export): probe import lines.
@@ -304,6 +350,22 @@ export function classifyPair(input: ClassifyInput): CheckVerdict {
     };
   }
 
+  // 4c'. A procedure payload whose form travels by its router's transformer
+  //      (carrick#4402): the declared reading fails and the JSON reading
+  //      passes, so which one travels decides the verdict, and that is not a
+  //      known fact. Not a fact either way, and no side to retype: a retype
+  //      would read the same two forms.
+  if (firedGates.has('sent:wire_form')) {
+    const { side } = sideForGate('sent:wire_form', plan);
+    return {
+      ...base,
+      bucket: 'unverifiable',
+      gate: `${side}:wire_form`,
+      diagnostic: `${wireFormUnknownReason(side)}.`,
+      ...notAFact(wireFormUnknownReason(side)),
+    };
+  }
+
   // 4d. A body read as raw text (carrick#1842): a `.text()` read, or a request
   //     library's text format, takes the body unparsed, so `string` there
   //     states no structural contract. Like bytes, the pair is not compared,
@@ -355,9 +417,57 @@ export function classifyPair(input: ClassifyInput): CheckVerdict {
   // disagree only over what serialisation changes (a producer `Date` read as
   // the `string` it becomes) has no error on this line and is not a drift.
   const decisiveLine = decisiveAssignmentLine(plan);
-  const assignDiag = probeDiags.find(
+  let assignDiag = probeDiags.find(
     (d) => d.line === decisiveLine && ASSIGNMENT_CODES.has(d.code)
   );
+  // 5'. A GraphQL wire line that fails is read once more (carrick#4726): with
+  //     the fields the root record lacks or converts in the type the served
+  //     schema declares. That line decides. Any other diagnostic from the wire
+  //     alias down to it (a type too deep to instantiate makes its alias an
+  //     error type that assigns to anything, and the fill is built on the
+  //     wire type) means the fill was never judged: unverifiable, never
+  //     compatible.
+  let declaredCleared = false;
+  if (assignDiag && plan.declaredAssignmentLine !== undefined) {
+    const from = plan.assignmentLine + 1;
+    const to = plan.declaredAssignmentLine;
+    const last = plan.declaredReadLine ?? to;
+    const unjudged = probeDiags.find(
+      (d) => d.line >= from && d.line <= last && !ASSIGNMENT_CODES.has(d.code)
+    );
+    if (unjudged) {
+      return {
+        ...base,
+        bucket: 'unverifiable',
+        gate: 'assignment:other',
+        diagnostic: scrubDiagnostic(
+          unjudged.message,
+          scrubCtx,
+          plan.sentEndpoint.alias,
+          plan.expectedEndpoint.alias
+        ),
+        ...notAFact('the probe raised a diagnostic that is not an assignment mismatch'),
+      };
+    }
+    assignDiag = probeDiags.find((d) => d.line === to && ASSIGNMENT_CODES.has(d.code));
+    // It passed, but only through a key the table could not answer (a
+    // fragment on a union or interface member, an alias): the read line,
+    // where such a key assigns to nothing, fails. Not a fact either way.
+    const unread =
+      assignDiag === undefined &&
+      plan.declaredReadLine !== undefined &&
+      probeDiags.some((d) => d.line === plan.declaredReadLine && ASSIGNMENT_CODES.has(d.code));
+    if (unread) {
+      return {
+        ...base,
+        bucket: 'unverifiable',
+        gate: 'producer:undeclared_selection',
+        diagnostic: `${GRAPHQL_UNDECLARED_SELECTION_REASON}.`,
+        ...notAFact(GRAPHQL_UNDECLARED_SELECTION_REASON),
+      };
+    }
+    declaredCleared = assignDiag === undefined;
+  }
   // 5a. Unless the mismatch is a sent union the expected type takes in part,
   //     the members it rejects sharing no field with a type whose every field
   //     is optional (carrick#1995). That is a route answering a body per
@@ -397,6 +507,22 @@ export function classifyPair(input: ClassifyInput): CheckVerdict {
       };
     }
     return { ...base, bucket: 'producer_wider', ...factness(input) };
+  }
+  // 5c. Or the receiving type is no body at all (carrick#5801): its root
+  //     requires a method the sent type lacks, and parsing JSON never makes a
+  //     function. It is an object built from the body (an SDK's page class
+  //     around the items a route answers), so what the body must be is not in
+  //     the types. Not a fact either way.
+  if (assignDiag && input.builtMember !== undefined) {
+    const side = plan.direction.expected;
+    const reason = builtReceiverReason(side, input.builtMember);
+    return {
+      ...base,
+      bucket: 'unverifiable',
+      gate: `${side}:built`,
+      diagnostic: `${reason}.`,
+      ...notAFact(reason, side),
+    };
   }
   if (assignDiag) {
     const text = scrubDiagnostic(
@@ -448,7 +574,10 @@ export function classifyPair(input: ClassifyInput): CheckVerdict {
     const declaredMismatch = probeDiags.find(
       (d) => d.line === plan.assignmentLine && ASSIGNMENT_CODES.has(d.code)
     );
-    if (declaredMismatch) {
+    // Not for a GraphQL probe with a declared block (carrick#4726): its first
+    // line compares the root record alone, which misses every field a field
+    // resolver supplies, so a mismatch there is no judgment of the pair.
+    if (declaredMismatch && plan.declaredAssignmentLine === undefined) {
       return {
         ...base,
         bucket: 'incompatible',
@@ -469,9 +598,41 @@ export function classifyPair(input: ClassifyInput): CheckVerdict {
     };
   }
 
-  // 6. No diagnostics -> compatible.
-  return { ...base, bucket: 'compatible', ...factness(input) };
+  // 6. No diagnostics -> compatible. A pair the declared line cleared says so.
+  return {
+    ...base,
+    bucket: 'compatible',
+    ...(declaredCleared ? { notes: [...base.notes, GRAPHQL_DECLARED_FIELDS_NOTE] } : {}),
+    ...factness(input),
+  };
 }
+
+/**
+ * Why a procedure pair whose two wire readings disagree is not compared
+ * (carrick#4402). Customer-facing: it prints after "Types not verified".
+ */
+export function wireFormUnknownReason(side: Side): string {
+  return `the ${side} sends this payload through an RPC router whose transformer decides how a Date travels; the types match in one form and not the other, so Carrick cannot verify them without knowing the transformer`;
+}
+
+/**
+ * The note on a GraphQL pair the declared line cleared (carrick#4726): the
+ * wire line failed on fields the root record lacks or converts, and the pair
+ * agrees once they take the type the served schema declares, every key the
+ * consumer reads answered by the schema table (the read line passed too).
+ */
+/**
+ * Why a GraphQL pair the declared line passed only through a consumer key the
+ * schema table could not answer is not compared (carrick#4726).
+ * Customer-facing: it prints after "Types not verified".
+ */
+export const GRAPHQL_UNDECLARED_SELECTION_REASON =
+  "the consumer reads a field that the schema type does not declare and the root resolver's record lacks, " +
+  'such as an alias or a fragment on a union or interface member; Carrick does not read field resolvers';
+
+export const GRAPHQL_DECLARED_FIELDS_NOTE =
+  "fields the root resolver's record lacks or converts were compared in the type the served schema declares; " +
+  'Carrick did not read their field resolvers';
 
 /**
  * The note on a request the consumer's unwidened reading cleared
@@ -583,7 +744,16 @@ function factness(input: ClassifyInput, strict = false): {
   for (const side of ['sent', 'expected'] as const) {
     // Open members only (carrick#2591): the closed members were judged and an
     // open one is never a mismatch, so the verdict is a fact about the type.
-    if (!strict && onlyDeclaredOpenAny(findings[side])) continue;
+    // A declared `unknown` is open on the receiving side alone.
+    if (
+      !strict &&
+      onlyDeclaredOpenMembers(
+        findings[side],
+        side === 'expected',
+        findings[side === 'sent' ? 'expected' : 'sent']
+      )
+    )
+      continue;
     const first = findings[side][0];
     if (!first) continue;
     const label = side === 'sent' ? input.plan.direction.sent : input.plan.direction.expected;
@@ -598,4 +768,25 @@ function factness(input: ClassifyInput, strict = false): {
     };
   }
   return { resolved: true };
+}
+
+/** carrick#5801: the receiving type requires a method, so it is built from the body. */
+export function builtReceiverReason(side: Side, member: string): string {
+  return `the ${side} type requires a method ('${member}') that no JSON body carries, so it is an object built from the body and does not state what the body is`;
+}
+
+/** carrick#1047 J1-1: a side's type reads a declaration `other` declares. */
+export function foreignHitReason(side: Side, other: string): string {
+  return `the ${side} type uses declarations from '${other}'`;
+}
+
+/** carrick#1047 J1-1: no program could be built to rule that out. */
+export function foreignUnwalkedReason(side: Side): string {
+  return `the ${side} type may use declarations from another service`;
+}
+
+function foreignDiagnostic(service: string, other: string | undefined): string {
+  return other === undefined
+    ? `the type for '${service}' may use declarations from another service that '${service}' never compiles with; compatibility cannot be verified.`
+    : `the type for '${service}' uses declarations from '${other}', which '${service}' never compiles with; compatibility cannot be verified.`;
 }

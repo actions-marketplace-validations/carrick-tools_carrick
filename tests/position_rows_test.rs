@@ -14,9 +14,7 @@
 //! 3. the walk is record-only: a walk process that dies of memory or misses
 //!    its deadline records nothing for the run, restarts nothing and leaves no
 //!    rows file;
-//! 4. off means off: a scan without `CARRICK_POSITION_ROWS=1` asks no walk
-//!    and writes no `positions/` directory, and a scan with it writes the rows
-//!    and the same blob;
+//! 4. every scan writes the rows, and a walk that dies loses no blob;
 //! 5. every service's walk has exited before the first analysis sidecar
 //!    starts (carrick#2413 slice G1).
 //!
@@ -31,7 +29,7 @@ use std::time::Duration;
 
 use carrick::position_rows::{
     FLAG_ANY, FLAG_ERROR_TYPE, FLAG_MODULE_DEFAULT, FLAG_PUBLISHED, Kind, RowsFile, ServiceWalk,
-    content_hash, read_rows, read_rows_file, record_service_rows,
+    WalkFailed, content_hash, read_rows, read_rows_file, record_service_rows,
 };
 use carrick::services::type_sidecar::{SidecarRecipe, TypeSidecar};
 use carrick::utils::sidecar_position;
@@ -48,7 +46,7 @@ fn fixture() -> PathBuf {
 }
 
 fn sidecar_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js")
 }
 
 /// Whether the live sidecar can run. CI builds it before the Rust tests, so
@@ -116,6 +114,7 @@ fn walk_fixture(repo: &Path, out: &Path) -> RowsFile {
         tsconfig: Some("tsconfig.json"),
         scan_root: repo,
         files: &files,
+        program_files: None,
         out,
         service: "api",
     };
@@ -208,6 +207,7 @@ fn swc_positions(file: &Path) -> Vec<(Kind, u32, u32)> {
         content.clone(),
         &cm,
         &handler,
+        None,
     )
     .unwrap_or_else(|| panic!("{} parses", file.display()));
     let mut positions = SwcPositions::default();
@@ -392,7 +392,10 @@ fn assert_nothing_recorded() {
     assert!(carrick::scan_health::service_losses(None).is_empty());
 }
 
-fn record_only_walk(behaviour: &str, timeout: Duration) -> (tempfile::TempDir, Result<(), String>) {
+fn record_only_walk(
+    behaviour: &str,
+    timeout: Duration,
+) -> (tempfile::TempDir, Result<(), WalkFailed>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let script = stand_in(dir.path(), behaviour);
     let recipe = stand_in_recipe(&script, timeout);
@@ -405,6 +408,7 @@ fn record_only_walk(behaviour: &str, timeout: Duration) -> (tempfile::TempDir, R
         tsconfig: None,
         scan_root: dir.path(),
         files: &files,
+        program_files: None,
         out: &out,
         service: "api",
     };
@@ -453,6 +457,31 @@ fn a_walk_that_misses_its_deadline_records_nothing_and_is_not_restarted() {
     );
     assert_nothing_recorded();
     assert_eq!(pids(dir.path()), 2, "a record-only walk was restarted");
+}
+
+/// The engine answers a walk the compiler stopped twice on with an error
+/// frame marked `code: "compiler_stopped"`: the walk fails as stopped, and
+/// its sites then read `compiler_stopped`. The same frame with no mark is a
+/// walk that failed, read by its mark and never by its words.
+#[test]
+fn a_walk_the_compiler_stopped_on_fails_as_stopped_and_only_by_its_mark() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let answer = |code: &str| {
+        format!(
+            "write({{ request_id: request.request_id, status: 'error', errors: ['the compiler stopped twice on this request: it exited'] {code} }});"
+        )
+    };
+    let (_dir, stopped) = record_only_walk(
+        &answer(", code: 'compiler_stopped'"),
+        Duration::from_secs(30),
+    );
+    let stopped = stopped.expect_err("the walk failed");
+    assert!(stopped.compiler_stopped, "{stopped}");
+    let (_dir, failed) = record_only_walk(&answer(""), Duration::from_secs(30));
+    let failed = failed.expect_err("the walk failed");
+    assert!(!failed.compiler_stopped, "{failed}");
 }
 
 /// The shim a scan is pointed at with `CARRICK_SIDECAR_DIR`: it runs the real
@@ -506,7 +535,6 @@ struct Scan {
     /// Each stored blob, by file name, with the run's own stamps removed.
     blobs: BTreeMap<String, serde_json::Value>,
     positions: Option<PathBuf>,
-    starts: usize,
     actions: Vec<String>,
     /// `start <pid> <earlier pids alive>` and `action <pid> <action> <out>`
     /// lines, in order.
@@ -518,13 +546,7 @@ struct Scan {
 
 /// One scan of `repo`. With no `store` the blobs go to the mock store and
 /// none is read back; `tmp`, when given, is the scan's `TMPDIR`.
-fn scan(
-    repo: &Path,
-    rows_on: bool,
-    die_on_walk: bool,
-    store: Option<&Path>,
-    tmp: Option<&Path>,
-) -> Scan {
+fn scan(repo: &Path, die_on_walk: bool, store: Option<&Path>, tmp: Option<&Path>) -> Scan {
     let notes = tempfile::tempdir().expect("notes dir");
     let shim = shim(notes.path(), die_on_walk);
     let cache = tempfile::tempdir().expect("cache dir");
@@ -545,12 +567,14 @@ fn scan(
         .env("CARRICK_FAIL_ON_TYPE_MEMORY", "1")
         .env("CARRICK_PROGRESS", "1")
         .env("CARRICK_SIDECAR_DIR", &shim);
-    if rows_on {
-        cmd.env("CARRICK_POSITION_ROWS", "1");
-    } else {
-        cmd.env_remove("CARRICK_POSITION_ROWS");
-    }
     for var in [
+        // The retired fact-layer switches (carrick#3283): removed, so the
+        // environment cannot mask a scanner that still reads one.
+        "CARRICK_SITE_QUESTIONS",
+        "CARRICK_POSITION_ROWS",
+        "CARRICK_RECEIVER_TRACE",
+        "CARRICK_FACT_FILES",
+        "CARRICK_SITE_PAYLOADS",
         "GITHUB_REPOSITORY",
         "GITHUB_REF",
         "GITHUB_EVENT_NAME",
@@ -581,7 +605,13 @@ fn scan(
             let mut blob: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
             if let Some(object) = blob.as_object_mut() {
-                for stamp in ["scanner_version", "scanner_build", "last_updated"] {
+                for stamp in [
+                    "scanner_version",
+                    "scanner_build",
+                    "last_updated",
+                    // Measured, so it differs run to run (carrick#3083).
+                    "memory_peaks",
+                ] {
                     object.remove(stamp);
                 }
             }
@@ -596,7 +626,6 @@ fn scan(
     Scan {
         blobs,
         positions: positions.filter(|positions| positions.exists()),
-        starts: read("starts").lines().count(),
         actions: read("actions").lines().map(str::to_string).collect(),
         events: read("events").lines().map(str::to_string).collect(),
         rows: String::from_utf8_lossy(&output.stderr)
@@ -678,8 +707,7 @@ fn two_service_repo(root: &Path) -> PathBuf {
 }
 
 /// carrick#2413 slice G1: every service's walk runs before the loop, so
-/// each walk's process has exited before the first analysis sidecar starts,
-/// and the blobs are the ones a scan without walks writes.
+/// each walk's process has exited before the first analysis sidecar starts.
 #[test]
 fn every_walk_ends_before_the_first_analysis_sidecar_starts() {
     if !sidecar_available() {
@@ -689,10 +717,8 @@ fn every_walk_ends_before_the_first_analysis_sidecar_starts() {
     let dir = tempfile::tempdir().unwrap();
     let repo = two_service_repo(&fs::canonicalize(dir.path()).unwrap());
 
-    let off_store = tempfile::tempdir().unwrap();
-    let off = scan(&repo, false, false, Some(off_store.path()), None);
     let on_store = tempfile::tempdir().unwrap();
-    let on = scan(&repo, true, false, Some(on_store.path()), None);
+    let on = scan(&repo, false, Some(on_store.path()), None);
 
     let split = |line: &String| line.split(' ').map(str::to_string).collect::<Vec<_>>();
     let walks: BTreeSet<String> = on
@@ -741,14 +767,10 @@ fn every_walk_ends_before_the_first_analysis_sidecar_starts() {
             "a walk's process was alive when an analysis sidecar started: {starts:?}"
         );
     }
-    assert_eq!(off.blobs.len(), 2, "one blob a service");
-    assert_eq!(
-        on.blobs, off.blobs,
-        "walking ahead of the loop moved a blob"
-    );
+    assert_eq!(on.blobs.len(), 2, "one blob a service");
 }
 
-/// carrick#2413: with no local store (the Action, the cloud runner) the flag
+/// carrick#2413: with no local store (the Action, the cloud runner) the scan
 /// still walks, into a directory of the run's own under the OS temp dir,
 /// outside the repo, and the rows file and the directory are gone when the
 /// scan ends.
@@ -761,7 +783,7 @@ fn without_a_store_the_walk_writes_to_the_temp_dir_and_cleans_up() {
     let (_dir, repo) = materialise();
     let tmp = tempfile::tempdir().unwrap();
     let tmp_root = fs::canonicalize(tmp.path()).unwrap();
-    let on = scan(&repo, true, false, None, Some(&tmp_root));
+    let on = scan(&repo, false, None, Some(&tmp_root));
     // `TMPDIR` is canonical, so the path the scan sends is under it as
     // written.
     let out = assert_walk_first(&on.events);
@@ -787,40 +809,29 @@ fn without_a_store_the_walk_writes_to_the_temp_dir_and_cleans_up() {
     );
 }
 
-/// Off means off; on writes the rows and the same blob; a walk that dies of
+/// Every scan writes the rows, with no switch set; a walk that dies of
 /// memory under `CARRICK_FAIL_ON_TYPE_MEMORY=1` leaves the scan to finish,
-/// with the same blob and no rows. Each scan states, for a parent reading
-/// its stderr, what its service read the rows as (`off`, `read`, `missing`).
+/// with the same blobs stored and no rows. Each scan states, for a parent
+/// reading its stderr, what its service read the rows as (`read`,
+/// `missing`).
 #[test]
-fn a_scan_writes_rows_only_when_asked_and_its_blob_never_moves() {
+fn every_scan_writes_rows_and_a_dead_walk_loses_no_blob() {
     if !sidecar_available() {
         eprintln!("Skipping: node or the built sidecar is missing");
         return;
     }
     let (_dir, repo) = materialise();
-
-    let off_store = tempfile::tempdir().unwrap();
-    let off = scan(&repo, false, false, Some(off_store.path()), None);
-    assert!(
-        off.positions.is_none(),
-        "a scan without the flag wrote rows"
-    );
-    assert!(
-        !off.actions.iter().any(|action| action == "position_rows"),
-        "a scan without the flag asked for a walk"
-    );
-    assert!(!off.blobs.is_empty(), "the scan stored no blob");
     let read_as = |scan: &Scan| -> BTreeSet<String> {
         scan.rows.iter().map(|(_, rows)| rows.clone()).collect()
     };
-    assert_eq!(read_as(&off), BTreeSet::from(["off".to_string()]));
 
     let on_store = tempfile::tempdir().unwrap();
-    let on = scan(&repo, true, false, Some(on_store.path()), None);
+    let on = scan(&repo, false, Some(on_store.path()), None);
+    assert!(!on.blobs.is_empty(), "the scan stored no blob");
     let rows_file = on
         .positions
         .as_ref()
-        .expect("a scan with the flag wrote rows")
+        .expect("the scan wrote rows")
         .join(format!(
             "{}.jsonl.gz",
             on.blobs.keys().next().unwrap().trim_end_matches(".json")
@@ -828,27 +839,17 @@ fn a_scan_writes_rows_only_when_asked_and_its_blob_never_moves() {
     let rows = read_rows_file(&rows_file).expect("the scan's rows file reads");
     assert_eq!(rows.files.len(), service_files(&repo).len());
     assert_eq!(
-        on.starts,
-        off.starts + 1,
-        "the walk is one process of its own"
+        on.actions
+            .iter()
+            .filter(|action| *action == "position_rows")
+            .count(),
+        1,
+        "one walk for the one service"
     );
     assert_walk_first(&on.events);
-    assert_eq!(on.blobs, off.blobs, "writing rows moved the blob");
-    assert_eq!(read_as(&on), BTreeSet::from(["read".to_string()]));
-    assert_eq!(
-        on.rows
-            .iter()
-            .map(|(service, _)| service)
-            .collect::<Vec<_>>(),
-        off.rows
-            .iter()
-            .map(|(service, _)| service)
-            .collect::<Vec<_>>(),
-        "one line a service"
-    );
 
     let died_store = tempfile::tempdir().unwrap();
-    let died = scan(&repo, true, true, Some(died_store.path()), None);
+    let died = scan(&repo, true, Some(died_store.path()), None);
     assert!(
         died.actions.iter().any(|action| action == "position_rows"),
         "the walk was not asked"
@@ -859,8 +860,48 @@ fn a_scan_writes_rows_only_when_asked_and_its_blob_never_moves() {
         .flat_map(|dir| fs::read_dir(dir).unwrap())
         .collect();
     assert!(left.is_empty(), "a walk that died left files: {left:?}");
-    assert_eq!(died.blobs, off.blobs, "a walk that died moved the blob");
     assert_eq!(read_as(&died), BTreeSet::from(["missing".to_string()]));
+    // A walk that died leaves the scan to finish: the same blobs are stored.
+    assert_eq!(
+        died.blobs.keys().collect::<Vec<_>>(),
+        on.blobs.keys().collect::<Vec<_>>(),
+        "a walk that died lost a blob"
+    );
+    // Rows state the calls the code left open (carrick#813).
+    let mut left_open = Vec::new();
+    for blob in on.blobs.values() {
+        if let Some(rows) = blob.get("unfollowed_member_calls") {
+            left_open.extend(rows.as_array().expect("rows are a list").clone());
+        }
+    }
+    assert_eq!(
+        left_open
+            .iter()
+            .map(|row| (
+                row["file"].as_str().unwrap_or_default().to_string(),
+                row["line"].as_u64().unwrap_or_default(),
+                row["reason"].as_str().unwrap_or_default().to_string()
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            "apps/api/src/broken.ts".to_string(),
+            4,
+            "unresolved_name".to_string()
+        )],
+        "{left_open:#?}"
+    );
+    assert_eq!(read_as(&on), BTreeSet::from(["read".to_string()]));
+    assert_eq!(
+        on.rows
+            .iter()
+            .map(|(service, _)| service)
+            .collect::<Vec<_>>(),
+        died.rows
+            .iter()
+            .map(|(service, _)| service)
+            .collect::<Vec<_>>(),
+        "one line a service"
+    );
 }
 
 /// carrick#1604: a service with no config at its root, scanned with rows on,
@@ -908,7 +949,7 @@ fn imports_resolve_through_the_nearest_config_of_a_service_with_none_at_its_root
             &repo,
         );
         let store = tempfile::tempdir().unwrap();
-        let on = scan(&repo, true, false, Some(store.path()), None);
+        let on = scan(&repo, false, Some(store.path()), None);
         let rows_file = on
             .positions
             .as_ref()
@@ -948,6 +989,416 @@ fn imports_resolve_through_the_nearest_config_of_a_service_with_none_at_its_root
             );
         }
     }
+}
+
+/// The decompressed text of a rows file.
+fn rows_text(path: &Path) -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(fs::File::open(path).expect("the rows file opens"))
+        .read_to_string(&mut text)
+        .expect("the rows file inflates");
+    text
+}
+
+/// Walk P4, on the real compiler engine: a walk of only the reverse import
+/// closure of an edit, spliced with main's stored rows of every other file,
+/// is the rows file a whole walk of the edited tree writes, line for line.
+/// `b.ts` imports `a.ts` only, and a row of it names a declaration in
+/// `hub.ts`: it is stale after a line is inserted above that declaration
+/// unless the walk reaches it through the indirect import.
+#[test]
+fn a_subset_walk_spliced_with_main_s_rows_is_the_whole_walk() {
+    if !sidecar_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    // The walk refuses to write inside the tree it scans.
+    let outputs = tempfile::tempdir().expect("temp dir");
+    let repo = fs::canonicalize(dir.path()).unwrap().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "target": "es2022" }, "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    let hub = |moved: bool| {
+        format!(
+            "{}export interface Hub {{ id: string }}\nexport function hub(): Hub {{ return {{ id: 'a' }}; }}\n",
+            if moved {
+                "// a line inserted above the declarations\n"
+            } else {
+                ""
+            }
+        )
+    };
+    for (file, text) in [
+        ("hub.ts", hub(false)),
+        (
+            "a.ts",
+            "import { hub } from './hub';\nexport const a = hub();\n".to_string(),
+        ),
+        (
+            "b.ts",
+            "import { a } from './a';\nexport const b = a.id;\n".to_string(),
+        ),
+        ("barrel.ts", "export * from './hub';\n".to_string()),
+        (
+            "c.ts",
+            "import { hub } from './barrel';\nexport const c = hub().id;\n".to_string(),
+        ),
+        (
+            "e.ts",
+            "import type { Hub } from './hub';\nexport const e = (h: Hub) => h.id;\n".to_string(),
+        ),
+        (
+            "d.ts",
+            "export const d = [1].map((n) => n + 1);\n".to_string(),
+        ),
+    ] {
+        fs::write(repo.join(file), text).unwrap();
+    }
+    let sidecar = TypeSidecar::spawn(&sidecar_script()).expect("spawn the sidecar");
+    sidecar.set_scan_root(&repo);
+    let recipe = sidecar.recipe();
+    drop(sidecar);
+    let mut files: Vec<PathBuf> = fs::read_dir(&repo)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ts"))
+        .collect();
+    files.sort();
+    let walk = |files: &[PathBuf], program_files: Option<&[PathBuf]>, out: &Path| {
+        let walk = ServiceWalk {
+            service_root: &repo,
+            tsconfig: Some("tsconfig.json"),
+            scan_root: &repo,
+            files,
+            program_files,
+            out,
+            service: "api",
+        };
+        record_service_rows(&recipe, &walk).expect("the walk writes its rows");
+    };
+    // Main's walk of the base tree, stored.
+    let stored = outputs.path().join("stored.jsonl.gz");
+    walk(&files, None, &stored);
+    carrick::position_rows::record_walked_at(&stored, Some("base"));
+    // The edit, and a whole walk of the edited tree.
+    fs::write(repo.join("hub.ts"), hub(true)).unwrap();
+    let whole = outputs.path().join("whole.jsonl.gz");
+    walk(&files, None, &whole);
+    // Only the closure of the edit is walked.
+    let service: carrick::config::Config =
+        serde_json::from_value(serde_json::json!({ "name": "api" })).unwrap();
+    let closure = carrick::change_scope::reverse_closure(
+        repo.to_str().unwrap(),
+        &service,
+        &carrick::change_scope::ClosureReads::default(),
+        &[repo.join("hub.ts")].into(),
+    );
+    let in_closure: BTreeSet<PathBuf> = files
+        .iter()
+        .filter(|file| closure.files.contains(*file))
+        .cloned()
+        .collect();
+    let rewalk =
+        carrick::position_rows::files_to_rewalk(&stored, "base", &repo, &files, &in_closure)
+            .expect("main's rows stand in");
+    let names = |files: &[PathBuf]| -> Vec<String> {
+        files
+            .iter()
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&rewalk),
+        ["a.ts", "b.ts", "barrel.ts", "c.ts", "e.ts", "hub.ts"]
+    );
+    let fresh = carrick::position_rows::subset_path(&outputs.path().join("spliced.jsonl.gz"));
+    walk(&rewalk, Some(&files), &fresh);
+    let spliced = outputs.path().join("spliced.jsonl.gz");
+    carrick::position_rows::splice_rows(&stored, Some(&fresh), &repo, &files, &rewalk, &spliced)
+        .expect("the rows splice");
+    let (spliced_text, whole_text) = (rows_text(&spliced), rows_text(&whole));
+    assert_eq!(
+        spliced_text.lines().collect::<Vec<_>>(),
+        whole_text.lines().collect::<Vec<_>>(),
+        "the spliced rows are the whole walk's"
+    );
+    // The test can fail: the indirect importer's line moved with the edit.
+    let line_of = |text: &str, file: &str| {
+        text.lines()
+            .find(|line| line.contains(&format!("\"f\":\"{file}\"")))
+            .unwrap()
+            .to_string()
+    };
+    assert_ne!(
+        line_of(&rows_text(&stored), "b.ts"),
+        line_of(&whole_text, "b.ts"),
+        "b.ts holds a row that the edit moves"
+    );
+}
+
+/// What a PR run writes for an edited tree, as `walk_lane::subset_walk` does
+/// it: the walk of the reverse closure spliced with main's stored rows, or a
+/// whole walk when the closure holds a file that declares globals. Returns the
+/// rows of that run, of a whole walk, and of the base tree, as lines, and the
+/// file that forced the whole walk.
+struct Splice {
+    spliced: Vec<String>,
+    whole: Vec<String>,
+    stored: Vec<String>,
+    global: Option<String>,
+}
+
+fn splice_after_edit(
+    base: &[(&str, &str)],
+    edits: &[(&str, &str)],
+    seed: &str,
+    tsconfig: &str,
+) -> Splice {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let outputs = tempfile::tempdir().expect("temp dir");
+    let repo = fs::canonicalize(dir.path()).unwrap().join("repo");
+    let write = |files: &[(&str, &str)]| {
+        for (file, text) in files {
+            let path = repo.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    };
+    write(base);
+    let sidecar = TypeSidecar::spawn(&sidecar_script()).expect("spawn the sidecar");
+    sidecar.set_scan_root(&repo);
+    let recipe = sidecar.recipe();
+    drop(sidecar);
+    let service: carrick::config::Config =
+        serde_json::from_value(serde_json::json!({ "name": "api", "tsconfig": tsconfig })).unwrap();
+    let files = || {
+        let mut files =
+            carrick::file_finder::walk_service(repo.to_str().unwrap(), &service, &[]).files;
+        files.retain(|file| carrick::file_finder::has_source_extension(file));
+        files.sort();
+        files
+    };
+    let walk = |files: &[PathBuf], program_files: Option<&[PathBuf]>, out: &Path| {
+        let walk = ServiceWalk {
+            service_root: &repo,
+            tsconfig: Some(tsconfig),
+            scan_root: &repo,
+            files,
+            program_files,
+            out,
+            service: "api",
+        };
+        record_service_rows(&recipe, &walk).expect("the walk writes its rows");
+    };
+    let lines =
+        |path: &Path| -> Vec<String> { rows_text(path).lines().map(String::from).collect() };
+    let stored = outputs.path().join("stored.jsonl.gz");
+    walk(&files(), None, &stored);
+    carrick::position_rows::record_walked_at(&stored, Some("base"));
+    write(edits);
+    let files = files();
+    let whole = outputs.path().join("whole.jsonl.gz");
+    walk(&files, None, &whole);
+    let closure = carrick::change_scope::reverse_closure(
+        repo.to_str().unwrap(),
+        &service,
+        &carrick::change_scope::ClosureReads::default(),
+        &[repo.join(seed)].into(),
+    );
+    let global = closure.global_declaration().map(|file| {
+        file.strip_prefix(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    });
+    let out = outputs.path().join("spliced.jsonl.gz");
+    if global.is_some() {
+        walk(&files, None, &out);
+    } else {
+        let in_closure: BTreeSet<PathBuf> = files
+            .iter()
+            .filter(|file| closure.files.contains(*file))
+            .cloned()
+            .collect();
+        let rewalk =
+            carrick::position_rows::files_to_rewalk(&stored, "base", &repo, &files, &in_closure)
+                .expect("main's rows stand in");
+        let fresh = carrick::position_rows::subset_path(&out);
+        walk(&rewalk, Some(&files), &fresh);
+        carrick::position_rows::splice_rows(&stored, Some(&fresh), &repo, &files, &rewalk, &out)
+            .expect("the rows splice");
+    }
+    Splice {
+        spliced: lines(&out),
+        whole: lines(&whole),
+        stored: lines(&stored),
+        global,
+    }
+}
+
+/// The rows line of `file` in `lines`.
+fn line_of_file<'a>(lines: &'a [String], file: &str) -> &'a str {
+    lines
+        .iter()
+        .find(|line| line.contains(&format!("\"f\":\"{file}\"")))
+        .unwrap_or_else(|| panic!("no rows for {file}"))
+}
+
+const GLOBALS_TSCONFIG: &str = r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "target": "es2022" }, "include": ["**/*.ts"] }"#;
+
+/// Walk P4: an unchanged file that imports the changed one and declares
+/// globals moves the types of a file that imports neither. That file sits
+/// outside the closure and hashes unchanged, so its stored rows would be kept
+/// stale: the closure holding such a file walks the whole service.
+#[test]
+fn a_global_declared_in_the_closure_gives_the_whole_walk_s_rows() {
+    if !sidecar_available() {
+        return;
+    }
+    let models = |moved: bool| {
+        format!(
+            "{}export interface User {{ id: string }}\n",
+            if moved { "// moved\n" } else { "" }
+        )
+    };
+    let handler = "export const h = (c: Ctx) => c.user.id;\n";
+    // Whether the edit moves a row of `handler.ts`: `declare module` adds no
+    // global `Ctx`, so only the decision is read there.
+    for (case, global, moves) in [
+        (
+            "declare global",
+            "import type { User } from '../models';\ndeclare global { interface Ctx { user: User } }\n",
+            true,
+        ),
+        (
+            "declare module",
+            "import type { User } from '../models';\ndeclare module 'x' { interface Ctx { user: User } }\n",
+            false,
+        ),
+        (
+            "script",
+            "interface Ctx { user: import('../models').User }\n",
+            true,
+        ),
+    ] {
+        let (before, after) = (models(false), models(true));
+        let base = [
+            ("tsconfig.json", GLOBALS_TSCONFIG),
+            ("models.ts", before.as_str()),
+            ("types/global.d.ts", global),
+            ("handler.ts", handler),
+        ];
+        let result = splice_after_edit(
+            &base,
+            &[("models.ts", after.as_str())],
+            "models.ts",
+            "tsconfig.json",
+        );
+        assert_eq!(
+            result.spliced, result.whole,
+            "{case}: the whole walk's rows"
+        );
+        assert_eq!(
+            result.global.as_deref(),
+            Some("types/global.d.ts"),
+            "{case}: the closure holds the declaring file"
+        );
+        // The test can fail: the third file's row moved with the edit.
+        if moves {
+            assert_ne!(
+                line_of_file(&result.stored, "handler.ts"),
+                line_of_file(&result.whole, "handler.ts"),
+                "{case}: the edit moves a row of the file outside the closure"
+            );
+        }
+    }
+}
+
+/// Walk P4: the closure is the scanner's resolver's and the walk is the
+/// compiler's. An import through a tsconfig `paths` alias reaches the changed
+/// file in both, so the spliced rows are the whole walk's.
+#[test]
+fn an_import_through_a_paths_alias_splices_to_the_whole_walk() {
+    if !sidecar_available() {
+        return;
+    }
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "target": "es2022", "baseUrl": ".", "paths": { "@lib/*": ["lib/*"] } }, "include": ["**/*.ts"] }"#;
+    let b = |moved: bool| {
+        format!(
+            "{}export interface B {{ id: string }}\nexport const b: B = {{ id: 'b' }};\n",
+            if moved { "// moved\n" } else { "" }
+        )
+    };
+    let a = "import { b } from '@lib/b';\nexport const a = b.id;\n";
+    let (before, after) = (b(false), b(true));
+    let base = [
+        ("tsconfig.json", tsconfig),
+        ("lib/b.ts", before.as_str()),
+        ("a.ts", a),
+        ("other.ts", "export const other = 1;\n"),
+    ];
+    let result = splice_after_edit(
+        &base,
+        &[("lib/b.ts", after.as_str())],
+        "lib/b.ts",
+        "tsconfig.json",
+    );
+    assert_ne!(
+        line_of_file(&result.stored, "a.ts"),
+        line_of_file(&result.whole, "a.ts"),
+        "the edit moves a row of the importer"
+    );
+    assert_eq!(
+        result.spliced, result.whole,
+        "the spliced rows are the whole walk's"
+    );
+}
+
+/// The same through a Deno import map (`deno.json` `imports`), the service's
+/// config in place of a tsconfig, as the walk loads a Deno service.
+#[test]
+fn an_import_through_a_deno_import_map_splices_to_the_whole_walk() {
+    if !sidecar_available() || Command::new("deno").arg("--version").output().is_err() {
+        return;
+    }
+    let b = |moved: bool| {
+        format!(
+            "{}export interface B {{ id: string }}\nexport const b: B = {{ id: 'b' }};\n",
+            if moved { "// moved\n" } else { "" }
+        )
+    };
+    let (before, after) = (b(false), b(true));
+    let base = [
+        (
+            "deno.json",
+            r#"{ "imports": { "lib/": "./src/" }, "compilerOptions": { "strict": true } }"#,
+        ),
+        ("src/b.ts", before.as_str()),
+        (
+            "a.ts",
+            "import { b } from 'lib/b.ts';\nexport const a = b.id;\n",
+        ),
+        ("other.ts", "export const other = 1;\n"),
+    ];
+    let result = splice_after_edit(
+        &base,
+        &[("src/b.ts", after.as_str())],
+        "src/b.ts",
+        "deno.json",
+    );
+    assert_ne!(
+        line_of_file(&result.stored, "a.ts"),
+        line_of_file(&result.whole, "a.ts"),
+        "the edit moves a row of the importer"
+    );
+    assert_eq!(
+        result.spliced, result.whole,
+        "the spliced rows are the whole walk's"
+    );
 }
 
 /// The census (`#[ignore]`): for each `<repo>:<rows file>` in
@@ -1068,10 +1519,9 @@ fn census() {
 
 /// The calls a scan of `tests/fixtures/position-rows-names/` states, run as
 /// the Action runs it (`.` from the repo root) with the real sidecar, with
-/// or without the walk, and with or without its module that imports a
-/// package nothing declares (`src/other.ts`). Each call as its file, line,
-/// source, method and URL.
-fn names_scan_calls(rows_on: bool, unfollowable: bool) -> BTreeSet<String> {
+/// or without its module that imports a package nothing declares
+/// (`src/other.ts`). Each call as its file, line, source, method and URL.
+fn names_scan_calls(unfollowable: bool) -> BTreeSet<String> {
     let dir = tempfile::tempdir().expect("temp dir");
     let repo = fs::canonicalize(dir.path())
         .expect("canonical temp dir")
@@ -1093,11 +1543,6 @@ fn names_scan_calls(rows_on: bool, unfollowable: bool) -> BTreeSet<String> {
         .env("CARRICK_SKIP_INTENTS", "1")
         .env_remove("CARRICK_SIDECAR_DIR")
         .env_remove("CARRICK_LOCAL_STORAGE_DIR");
-    if rows_on {
-        cmd.env("CARRICK_POSITION_ROWS", "1");
-    } else {
-        cmd.env_remove("CARRICK_POSITION_ROWS");
-    }
     for var in [
         "GITHUB_REPOSITORY",
         "GITHUB_ACTIONS",
@@ -1134,20 +1579,16 @@ fn names_scan_calls(rows_on: bool, unfollowable: bool) -> BTreeSet<String> {
 
 /// carrick#2413 slice B, end to end (carrick#2402): a request whose URL is
 /// built from a constant another module declares (`api.ts`, called from
-/// `page.ts`). Without the walk, a module that imports a package nothing
-/// declares and only calls it turns every imported constant off, so the
-/// summary states the call with the constant unread. With the walk, that
-/// module changes nothing: the scan states what it states without it.
+/// `page.ts`). A module that imports a package nothing declares and only
+/// calls it changes nothing: the scan states what it states without it, and
+/// never the call with the constant unread.
 #[test]
 fn an_unrelated_unfollowable_import_changes_no_call_with_rows() {
     if !sidecar_available() {
         return;
     }
     let unread = "services/names/src/page.ts:4 request_summary GET ${API_BASE}/users";
-    let followable = names_scan_calls(false, false);
+    let followable = names_scan_calls(false);
     assert!(!followable.contains(unread), "{followable:#?}");
-    let off = names_scan_calls(false, true);
-    assert!(off.contains(unread), "{off:#?}");
-    assert_eq!(names_scan_calls(true, true), followable);
-    assert_eq!(names_scan_calls(true, false), followable);
+    assert_eq!(names_scan_calls(true), followable);
 }

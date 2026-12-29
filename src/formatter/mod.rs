@@ -1,5 +1,5 @@
 use crate::analyzer::ApiAnalysisResult;
-use crate::findings::{Finding, PrDelta, Topology, tier};
+use crate::findings::{BreakStatus, EndpointRef, FileNotRead, Finding, PrDelta, Topology, tier};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Display helpers for the wire [`Topology`]. Defined here (not in
@@ -112,12 +112,14 @@ pub fn format_analysis_results(
         total_issues,
         has_baseline,
         topology,
+        shown_unread_count(&result.unread_files),
     ));
     output.push_str("\n\n");
+    output.push_str(&format_unread_files(&result.unread_files));
 
     output.push_str(&format_pr_delta(
         pr_delta,
-        &categorized.missing_keys(),
+        &removal_findings(&result.findings),
         &result.sdk_edges,
     ));
 
@@ -141,6 +143,14 @@ pub fn format_analysis_results(
     }
     if !categorized.risks.is_empty() {
         output.push_str(&format_critical_section(&categorized.risks));
+        output.push_str("\n\n");
+    }
+    if !categorized.model_judged.is_empty() {
+        output.push_str(&format_model_judged_section(&categorized.model_judged));
+        output.push_str("\n\n");
+    }
+    if !categorized.unproven.is_empty() {
+        output.push_str(&format_unproven_section(&categorized.unproven));
         output.push_str("\n\n");
     }
     if !categorized.missing.is_empty() {
@@ -198,20 +208,85 @@ pub fn format_analysis_results(
     output
 }
 
+/// The rows the scanner marked as a pairing main had and this PR lost
+/// (`mark_lost_pairings`, carrick#3092): the one answer to "is this removed
+/// operation still used". The delta section reads these and pairs nothing
+/// itself (carrick#4292).
+fn removal_findings(findings: &[Finding]) -> Vec<&Finding> {
+    findings.iter().filter(|f| f.removal().is_some()).collect()
+}
+
+/// A removed operation named by marked rows, with the surviving services that
+/// still use it.
+struct StillUsed<'a> {
+    removed: &'a crate::findings::RemovedSide,
+    surviving: Vec<&'a str>,
+}
+
+/// Group the marked rows by the removed side they name, in row order.
+fn still_used_groups<'a>(removals: &[&'a Finding]) -> Vec<StillUsed<'a>> {
+    let mut groups: Vec<StillUsed<'a>> = Vec::new();
+    for finding in removals {
+        let Some(removal) = finding.removal() else {
+            continue;
+        };
+        let surviving = match finding {
+            Finding::MissingEndpoint { service, .. }
+            | Finding::OrphanedEndpoint { service, .. } => service.as_deref(),
+            _ => None,
+        };
+        let existing = groups.iter_mut().find(|g| g.removed == &removal.removed);
+        let group = match existing {
+            Some(group) => group,
+            None => {
+                groups.push(StillUsed {
+                    removed: &removal.removed,
+                    surviving: Vec::new(),
+                });
+                groups.last_mut().expect("just pushed")
+            }
+        };
+        if let Some(name) = surviving
+            && !group.surviving.contains(&name)
+        {
+            group.surviving.push(name);
+        }
+    }
+    groups
+}
+
+/// Whether a marked removed side is the delta row's operation: method, path
+/// and service all equal, as the scanner spells them on both.
+fn removed_side_is(removed: &crate::findings::RemovedSide, ep: &EndpointRef) -> bool {
+    removed.method == ep.method && removed.path == ep.path && removed.service == ep.service
+}
+
 /// The "In this PR" block: endpoints this change added or removed relative to
-/// the repo's last-indexed state. Empty (renders nothing) outside a PR run,
-/// when there is no prior index to diff against, or when nothing changed.
-/// A removed endpoint whose (method, path) still shows up as a missing
-/// endpoint is flagged — the PR deletes a producer something still calls.
+/// the repo's last-indexed state. Empty (renders nothing) outside a PR run
+/// or when nothing changed.
+/// A removed endpoint is flagged when a marked row names it as its removed
+/// side (same method, path and service): the PR deletes a producer something
+/// still uses. A marked row with no delta row (a removed sender, or a removal
+/// the diff did not place) gets a line of its own.
 fn format_pr_delta(
     pr_delta: Option<&PrDelta>,
-    still_missing: &[(String, String)],
+    removals: &[&Finding],
     sdk_edges: &[crate::cloud_storage::SdkEdge],
 ) -> String {
     let Some(delta) = pr_delta else {
         return String::new();
     };
-    if delta.is_empty() {
+    let groups = still_used_groups(removals);
+    let unplaced: Vec<&StillUsed> = groups
+        .iter()
+        .filter(|g| {
+            !delta
+                .removed_endpoints
+                .iter()
+                .any(|ep| removed_side_is(g.removed, ep))
+        })
+        .collect();
+    if delta.is_empty() && unplaced.is_empty() {
         return String::new();
     }
     let mut output = String::from("**In this PR**\n\n");
@@ -224,15 +299,12 @@ fn format_pr_delta(
         ));
     }
     for ep in &delta.removed_endpoints {
-        let consumed = if still_missing
-            .iter()
-            .any(|(method, path)| endpoints_overlap(&ep.method, &ep.path, method, path))
-        {
+        let consumed = if groups.iter().any(|g| removed_side_is(g.removed, ep)) {
             " — ⚠ still consumed".to_string()
         } else {
             // A consumer that reaches this route through a published client
-            // writes no URL, so it can never appear as a missing endpoint.
-            // The SDK edge is the only evidence the route still has a caller.
+            // writes no URL, so it never has a marked row. The SDK edge is
+            // the only evidence the route still has a caller.
             sdk_consumers_of(&ep.method, &ep.path, sdk_edges)
         };
         output.push_str(&format!(
@@ -241,6 +313,29 @@ fn format_pr_delta(
             code_span(&ep.path),
             service_suffix(ep.service.as_deref()),
             consumed
+        ));
+    }
+    for group in unplaced {
+        let by = if group.surviving.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " by {}",
+                join_human(
+                    &group
+                        .surviving
+                        .iter()
+                        .map(|name| format!("`{}`", code_span(name)))
+                        .collect::<Vec<_>>()
+                )
+            )
+        };
+        output.push_str(&format!(
+            "- Removed `{} {}`{} — ⚠ still consumed{}\n",
+            code_span(&group.removed.method),
+            code_span(&group.removed.path),
+            service_suffix(group.removed.service.as_deref()),
+            by
         ));
     }
     output.push('\n');
@@ -290,6 +385,7 @@ fn format_verdict(
     total_issues: usize,
     has_baseline: bool,
     topology: &Topology,
+    unread_shown: usize,
 ) -> String {
     let kind = if !categorized.risks.is_empty() || !categorized.degraded_types.is_empty() {
         "CAUTION"
@@ -313,6 +409,20 @@ fn format_verdict(
             "**{} contract risk{}**",
             categorized.risks.len(),
             plural(categorized.risks.len())
+        ));
+    }
+    if !categorized.model_judged.is_empty() {
+        parts.push(format!(
+            "{} model-judged mismatch{}",
+            categorized.model_judged.len(),
+            mismatch_plural(categorized.model_judged.len())
+        ));
+    }
+    if !categorized.unproven.is_empty() {
+        parts.push(format!(
+            "{} unproven mismatch{}",
+            categorized.unproven.len(),
+            mismatch_plural(categorized.unproven.len())
         ));
     }
     if !categorized.missing.is_empty() {
@@ -356,7 +466,9 @@ fn format_verdict(
         ));
     }
 
-    let summary = if parts.is_empty() {
+    let summary = if parts.is_empty() && unread_shown > 0 {
+        "Nothing to flag in the files Carrick read".to_string()
+    } else if parts.is_empty() {
         "Nothing to flag".to_string()
     } else {
         join_human(&parts)
@@ -378,6 +490,63 @@ fn format_verdict(
         topology.scope_phrase(),
         baseline_note
     )
+}
+
+/// At most this many unread files are named; the rest are counted.
+const UNREAD_FILES_SHOWN: usize = 5;
+
+/// The unread files whose reason is shown (see `FileNotReadReason::phrase`).
+fn shown_unread(unread: &[FileNotRead]) -> Vec<&FileNotRead> {
+    unread
+        .iter()
+        .filter(|file| file.reason.phrase().is_some())
+        .collect()
+}
+
+fn shown_unread_count(unread: &[FileNotRead]) -> usize {
+    shown_unread(unread).len()
+}
+
+/// The warning block that names the files this scan could not read, so the
+/// result never says every call matches while one went unread (carrick#3748).
+/// Empty when there are none to show. Words follow the PR check's.
+fn format_unread_files(unread: &[FileNotRead]) -> String {
+    let shown = shown_unread(unread);
+    let n = shown.len();
+    if n == 0 {
+        return String::new();
+    }
+    let mut out = format!(
+        "> [!WARNING]\n> Carrick could not read {} file{}, so nothing in {} is indexed or checked.\n>\n",
+        n,
+        plural(n),
+        if n == 1 { "it" } else { "them" }
+    );
+    let lines: Vec<String> = shown
+        .iter()
+        .take(UNREAD_FILES_SHOWN)
+        .filter_map(|file| {
+            file.reason.phrase().map(|phrase| {
+                format!(
+                    "> Carrick could not read `{}`{} because {}.",
+                    code_span(&file.file),
+                    service_suffix(file.service.as_deref()),
+                    phrase
+                )
+            })
+        })
+        .collect();
+    out.push_str(&lines.join("\n"));
+    if n > UNREAD_FILES_SHOWN {
+        let more = n - UNREAD_FILES_SHOWN;
+        out.push_str(&format!(
+            "\n>\n> Carrick could not read {} more file{}.",
+            more,
+            plural(more)
+        ));
+    }
+    out.push_str("\n\n");
+    out
 }
 
 fn plural(n: usize) -> &'static str {
@@ -405,10 +574,15 @@ fn format_no_issues(
     let mut output = String::new();
     output.push_str("<!-- CARRICK_OUTPUT_START -->\n<!-- CARRICK_ISSUE_COUNT:0 -->\n");
     output.push_str(&format!("## 🪢 Carrick{}\n\n", topology.header_suffix()));
-    output.push_str(&format!(
-        "> [!TIP]\n> All cross-service calls match the indexed contracts across {}.\n\n",
-        topology.scope_phrase()
-    ));
+    let unread = format_unread_files(&result.unread_files);
+    if unread.is_empty() {
+        output.push_str(&format!(
+            "> [!TIP]\n> All cross-service calls match the indexed contracts across {}.\n\n",
+            topology.scope_phrase()
+        ));
+    } else {
+        output.push_str(&unread);
+    }
     output.push_str(&format_pr_delta(pr_delta, &[], &result.sdk_edges));
     output.push_str(&format!(
         "Indexed **{} endpoints** and **{} cross-service calls**.\n\n",
@@ -790,6 +964,13 @@ struct EnvVarSuggestionGroup {
 struct CategorizedFindings<'a> {
     /// Contract risks: type mismatches and method mismatches.
     risks: Vec<&'a Finding>,
+    /// Mismatches `break_status()` marks `Candidate` that a model decided:
+    /// listed in their own group and never counted as contract risks
+    /// (carrick#5629).
+    model_judged: Vec<&'a Finding>,
+    /// The other `Candidate` mismatches: the compiler could not resolve a type
+    /// or a row rests on a model-stated edge. Own group, never counted.
+    unproven: Vec<&'a Finding>,
     /// Consumer calls with no producer.
     missing: Vec<&'a Finding>,
     /// Producers with no consumer.
@@ -826,25 +1007,12 @@ impl CategorizedFindings<'_> {
     fn dependencies_is_empty(&self) -> bool {
         self.major_dependencies.is_empty() && self.unparseable_dependencies.is_empty()
     }
-
-    /// (method, path) of every missing-endpoint finding — the join keys for
-    /// the delta section's "still consumed" flag on removed endpoints
-    /// (matched param-aware by `endpoints_overlap`, not literally).
-    fn missing_keys(&self) -> Vec<(String, String)> {
-        self.missing
-            .iter()
-            .filter_map(|finding| match finding {
-                Finding::MissingEndpoint { method, path, .. } => {
-                    Some((method.clone(), path.clone()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
 }
 
 fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
     let mut risks = Vec::new();
+    let mut model_judged = Vec::new();
+    let mut unproven = Vec::new();
     let mut missing = Vec::new();
     let mut orphaned = Vec::new();
     let mut env_var_calls = Vec::new();
@@ -856,7 +1024,18 @@ fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
 
     for finding in findings {
         match finding {
-            Finding::TypeMismatch { .. } | Finding::MethodMismatch { .. } => risks.push(finding),
+            // One answerer: `break_status()`. A candidate is not proven and gets
+            // its own group; only "not a break" stays out of both lists.
+            Finding::TypeMismatch { .. } | Finding::MethodMismatch { .. } => {
+                match finding.break_status() {
+                    BreakStatus::NotABreak => {}
+                    BreakStatus::Candidate { .. } if finding.model_decided() => {
+                        model_judged.push(finding)
+                    }
+                    BreakStatus::Candidate { .. } => unproven.push(finding),
+                    _ => risks.push(finding),
+                }
+            }
             Finding::MissingEndpoint { .. } => missing.push(finding),
             Finding::OrphanedEndpoint { .. } => orphaned.push(finding),
             Finding::EnvVarCall { .. } => env_var_calls.push(finding),
@@ -875,6 +1054,8 @@ fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
 
     CategorizedFindings {
         risks,
+        model_judged,
+        unproven,
         missing,
         orphaned,
         configuration: group_env_var_suggestions(&env_var_calls),
@@ -922,14 +1103,44 @@ fn format_degraded_types_section(degraded: &[&Finding]) -> String {
 }
 
 fn format_critical_section(risks: &[&Finding]) -> String {
+    format_mismatch_table(
+        "Contract risks",
+        "A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.",
+        risks,
+    )
+}
+
+/// Mismatches a model decided, listed apart from the contract risks and left
+/// out of the headline count (carrick#5629).
+fn format_model_judged_section(rows: &[&Finding]) -> String {
+    format_mismatch_table(
+        "Model-judged mismatches",
+        "A model decided these are incompatible. The compiler did not check them, and they are not counted as contract risks.",
+        rows,
+    )
+}
+
+/// Candidate mismatches no model decided: not proven, so listed apart too.
+fn format_unproven_section(rows: &[&Finding]) -> String {
+    format_mismatch_table(
+        "Unproven mismatches",
+        "The compiler could not resolve a type on one side, so it did not check these. They are not counted as contract risks.",
+        rows,
+    )
+}
+
+fn mismatch_plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "es" }
+}
+
+fn format_mismatch_table(heading: &str, intro: &str, risks: &[&Finding]) -> String {
     let mut output = String::new();
     output.push_str(&format!(
-        "<details>\n<summary><strong>Contract risks ({})</strong></summary>\n\n",
+        "<details>\n<summary><strong>{} ({})</strong></summary>\n\n",
+        heading,
         risks.len()
     ));
-    output.push_str(
-        "> A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.\n\n",
-    );
+    output.push_str(&format!("> {}\n\n", intro));
     output.push_str("| Endpoint | Issue |\n| :--- | :--- |\n");
     for finding in risks {
         let (endpoint, detail) = match finding {
@@ -1429,7 +1640,9 @@ fn group_env_var_suggestions(findings: &[&Finding]) -> Vec<EnvVarSuggestionGroup
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::findings::{EndpointRef, Finding, PackageVersionRef, tier};
+    use crate::findings::{
+        FileNotReadReason, Finding, PackageVersionRef, Removal, RemovedSide, VerdictState, tier,
+    };
     use crate::operation::EndpointProvenance;
 
     /// A poly-repo topology with peers, so connectivity findings are
@@ -1482,6 +1695,7 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         }
     }
 
@@ -1572,6 +1786,7 @@ mod tests {
             unresolved_reason: Some("the consumer type carries `any` at `<0>`".to_string()),
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         });
         let output = format_analysis_results(
             result_with_sdk(vec![edge], vec![]),
@@ -1673,11 +1888,13 @@ mod tests {
     #[test]
     fn test_pr_delta_flags_a_removed_endpoint_still_consumed_via_an_sdk() {
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![],
             removed_endpoints: vec![EndpointRef {
                 method: "POST".to_string(),
                 path: "/v1/payments".to_string(),
                 service: None,
+                edge_source: None,
             }],
         };
         let output = format_analysis_results(
@@ -1697,11 +1914,13 @@ mod tests {
     #[test]
     fn sdk_still_consumed_marker_is_param_aware() {
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![],
             removed_endpoints: vec![EndpointRef {
                 method: "POST".to_string(),
                 path: "/v1/payments/:id/refunds".to_string(),
                 service: None,
+                edge_source: None,
             }],
         };
         let output = format_analysis_results(
@@ -1721,11 +1940,13 @@ mod tests {
     #[test]
     fn sdk_marker_ignores_non_http_producer_keys() {
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![],
             removed_endpoints: vec![EndpointRef {
                 method: "POST".to_string(),
                 path: "/v1/payments".to_string(),
                 service: None,
+                edge_source: None,
             }],
         };
         let output = format_analysis_results(
@@ -1747,9 +1968,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         }
     }
 
@@ -1835,6 +2059,113 @@ mod tests {
         assert!(output.contains("Property 'role' is missing"));
         assert!(output.contains("> [!CAUTION]"));
         assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:1 -->"));
+    }
+
+    const PINNED_REPORT_NO_UNSURE: &str = "<!-- CARRICK_OUTPUT_START -->\n<!-- CARRICK_ISSUE_COUNT:1 -->\n## 🪢 Carrick\n\n> [!CAUTION]\n> **1 contract risk** across 3 repos.\n\nIndexed **0 endpoints** and **0 cross-service calls**.\n\n<details>\n<summary><strong>Contract risks (1)</strong></summary>\n\n> A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.\n\n| Endpoint | Issue |\n| :--- | :--- |\n| `GET /api/users` | producer `UserResponse` vs consumer `User[]`: Property 'role' is missing |\n\n</details>\n\n<!-- CARRICK_OUTPUT_END -->\n";
+
+    fn model_judged_type_mismatch_finding() -> Finding {
+        Finding::type_mismatch(
+            "POST",
+            "/api/items",
+            None,
+            vec!["web/src/items.ts:8".to_string()],
+            "ItemBody",
+            "ItemInput",
+            "a model judged these incompatible",
+        )
+        .with_verdict_state(Some(VerdictState::Unresolved))
+        .with_model_decided(true)
+    }
+
+    fn unproven_type_mismatch_finding() -> Finding {
+        Finding::type_mismatch(
+            "PUT",
+            "/api/items",
+            None,
+            vec!["web/src/items.ts:9".to_string()],
+            "ItemBody",
+            "ItemInput",
+            "a type could not be resolved",
+        )
+        .with_verdict_state(Some(VerdictState::Unresolved))
+    }
+
+    /// carrick#5629: one proven and one model-judged mismatch. The headline and
+    /// "Contract risks" hold the proven row only; the model-judged row has its own
+    /// group.
+    #[test]
+    fn test_model_judged_mismatch_is_listed_apart_and_not_counted() {
+        let output = format_analysis_results(
+            result_with(vec![
+                type_mismatch_finding(),
+                model_judged_type_mismatch_finding(),
+            ]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(output.contains("**1 contract risk**"));
+        assert!(output.contains("1 model-judged mismatch"));
+        assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:1 -->"));
+        let risks_start = output.find("Contract risks (1)").unwrap();
+        let judged_start = output.find("Model-judged mismatches (1)").unwrap();
+        assert!(risks_start < judged_start);
+        let risks = &output[risks_start..judged_start];
+        assert!(risks.contains("GET /api/users"));
+        assert!(!risks.contains("POST /api/items"));
+        assert!(output[judged_start..].contains("POST /api/items"));
+    }
+
+    /// carrick#5629: a result with only a model-judged mismatch has no contract
+    /// risk headline and no issue count.
+    #[test]
+    fn test_only_model_judged_mismatch_has_no_contract_risk_count() {
+        let output = format_analysis_results(
+            result_with(vec![model_judged_type_mismatch_finding()]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(!output.contains("**1 contract risk"));
+        assert!(!output.contains("Contract risks ("));
+        assert!(!output.contains("[!CAUTION]"));
+        assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:0 -->"));
+        assert!(output.contains("Model-judged mismatches (1)"));
+        assert!(!output.contains("nsure"));
+    }
+
+    /// A candidate no model decided has its own group and says why.
+    #[test]
+    fn test_unproven_mismatch_is_listed_apart_and_not_counted() {
+        let output = format_analysis_results(
+            result_with(vec![
+                type_mismatch_finding(),
+                model_judged_type_mismatch_finding(),
+                unproven_type_mismatch_finding(),
+            ]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(output.contains("**1 contract risk**"));
+        assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:1 -->"));
+        let unproven = &output[output.find("Unproven mismatches (1)").unwrap()..];
+        assert!(unproven.contains("The compiler could not resolve a type"));
+        assert!(unproven.contains("PUT /api/items"));
+        assert!(!unproven.contains("POST /api/items"));
+        assert!(!output.contains("nsure"));
+    }
+
+    /// carrick#5629: the report for a result with no candidate finding stays as
+    /// it was, byte for byte.
+    #[test]
+    fn test_report_without_candidate_finding_is_unchanged() {
+        let output = format_analysis_results(
+            result_with(vec![type_mismatch_finding()]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(
+            !output.contains("Model-judged mismatches") && !output.contains("Unproven mismatches")
+        );
+        assert_eq!(output, PINNED_REPORT_NO_UNSURE);
     }
 
     #[test]
@@ -2612,16 +2943,19 @@ mod tests {
     #[test]
     fn test_pr_delta_strip_lists_new_endpoints() {
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![
                 EndpointRef {
                     method: "POST".to_string(),
                     path: "/v2/invoices".to_string(),
                     service: Some("billing".to_string()),
+                    edge_source: None,
                 },
                 EndpointRef {
                     method: "GET".to_string(),
                     path: "/charges".to_string(),
                     service: None,
+                    edge_source: None,
                 },
             ],
             removed_endpoints: vec![],
@@ -2652,10 +2986,12 @@ mod tests {
         // A PR can add an endpoint without introducing any issue, so the strip
         // must also appear on the clean (TIP) path.
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![EndpointRef {
                 method: "GET".to_string(),
                 path: "/health".to_string(),
                 service: None,
+                edge_source: None,
             }],
             removed_endpoints: vec![],
         };
@@ -2667,30 +3003,67 @@ mod tests {
         assert!(output.contains("- New endpoint `GET /health`"));
     }
 
+    /// A row the scanner marked as a pairing main had and the PR lost: the
+    /// removed side is `method path` served by `service`.
+    fn with_removed(row: Finding, method: &str, path: &str, service: Option<&str>) -> Finding {
+        row.with_removal(
+            Removal {
+                removed: RemovedSide {
+                    method: method.to_string(),
+                    path: path.to_string(),
+                    service: service.map(str::to_string),
+                    place: "src/routes.ts:1".to_string(),
+                },
+                edge_source: None,
+                verdict_state: None,
+                on_main: Some(false),
+                on_main_unknown: None,
+            },
+            Vec::new(),
+        )
+    }
+
+    fn removed_ref(method: &str, path: &str, service: Option<&str>) -> EndpointRef {
+        EndpointRef {
+            method: method.to_string(),
+            path: path.to_string(),
+            service: service.map(str::to_string),
+            edge_source: None,
+        }
+    }
+
     #[test]
     fn test_pr_delta_lists_removed_endpoints_and_flags_still_consumed() {
         // A removed endpoint whose (method, path) still shows up as a missing
         // endpoint is a producer this PR deletes out from under a consumer.
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![],
             removed_endpoints: vec![
                 EndpointRef {
                     method: "DELETE".to_string(),
                     path: "/api/sessions".to_string(),
                     service: None,
+                    edge_source: None,
                 },
                 EndpointRef {
                     method: "GET".to_string(),
                     path: "/api/unused".to_string(),
                     service: Some("auth".to_string()),
+                    edge_source: None,
                 },
             ],
         };
-        let findings = vec![Finding::missing_endpoint(
+        let findings = vec![with_removed(
+            Finding::missing_endpoint(
+                "DELETE",
+                "/api/sessions",
+                None,
+                vec!["web/src/auth.ts:9".to_string()],
+            ),
             "DELETE",
             "/api/sessions",
             None,
-            vec!["web/src/auth.ts:9".to_string()],
         )];
         let output =
             format_analysis_results(result_with(findings), &topology_baseline(), Some(&delta));
@@ -2700,51 +3073,101 @@ mod tests {
         assert!(!output.contains("`GET /api/unused` (`auth`) — ⚠"));
     }
 
-    /// The "still consumed" join must be param-aware: the removed side
-    /// carries declared param names (`/orders/:id`) while the missing side is
-    /// normalized (`/orders/:param`) or concrete — literal equality would
-    /// never flag a parameterized route.
+    /// The "still consumed" flag joins a delta row to a marked row by identity
+    /// (method, path, service), never by overlap: the scanner spells the
+    /// removed side as it spells the delta row.
     #[test]
-    fn test_pr_delta_still_consumed_join_is_param_aware() {
+    fn test_pr_delta_still_consumed_join_is_identity() {
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![],
             removed_endpoints: vec![
-                // Param name differs from the missing finding's `:param`.
-                EndpointRef {
-                    method: "GET".to_string(),
-                    path: "/orders/:id".to_string(),
-                    service: None,
-                },
-                // Same prefix, different segment count — must NOT be flagged.
-                EndpointRef {
-                    method: "GET".to_string(),
-                    path: "/orders".to_string(),
-                    service: None,
-                },
-                // Param matches a concrete missing segment, but the method
-                // differs — must NOT be flagged.
-                EndpointRef {
-                    method: "DELETE".to_string(),
-                    path: "/users/:id".to_string(),
-                    service: None,
-                },
+                removed_ref("GET", "/orders/:id", None),
+                // Same prefix, different segment count: not flagged.
+                removed_ref("GET", "/orders", None),
+                // Same path, different method: not flagged.
+                removed_ref("DELETE", "/orders/:id", None),
             ],
         };
-        let findings = vec![
+        let findings = vec![with_removed(
             Finding::missing_endpoint(
                 "GET",
                 "/orders/:param",
                 None,
                 vec!["web/src/orders.ts:3".to_string()],
             ),
-            Finding::missing_endpoint("GET", "/users/42", None, vec![]),
-        ];
+            "GET",
+            "/orders/:id",
+            None,
+        )];
         let output =
             format_analysis_results(result_with(findings), &topology_baseline(), Some(&delta));
 
         assert!(output.contains("- Removed `GET /orders/:id` — ⚠ still consumed"));
         assert!(output.contains("- Removed `GET /orders`\n"));
-        assert!(output.contains("- Removed `DELETE /users/:id`\n"));
+        assert!(output.contains("- Removed `DELETE /orders/:id`\n"));
+    }
+
+    /// (a) An unmarked missing call that merely overlaps a removed route is
+    /// not evidence the PR removed its producer: main never paired it.
+    #[test]
+    fn test_pr_delta_unmarked_missing_row_does_not_flag_a_removal() {
+        let delta = PrDelta {
+            files_not_read: Vec::new(),
+            new_endpoints: vec![],
+            removed_endpoints: vec![removed_ref("GET", "/api/v1/reports/daily", None)],
+        };
+        let findings = vec![Finding::missing_endpoint(
+            "GET",
+            "/api/v1/reports/:param",
+            Some("other-web".to_string()),
+            vec!["other-web/src/r.ts:4".to_string()],
+        )];
+        let output =
+            format_analysis_results(result_with(findings), &topology_baseline(), Some(&delta));
+
+        assert!(output.contains("- Removed `GET /api/v1/reports/daily`\n"));
+        assert!(!output.contains("still consumed"));
+    }
+
+    /// (b) A removed sender has no delta row; its marked row prints a line.
+    #[test]
+    fn test_pr_delta_marked_row_without_a_delta_row_gets_its_own_line() {
+        let delta = PrDelta::default();
+        let findings = vec![with_removed(
+            Finding::orphaned_endpoint("CLIENT->SERVER", "order:update", Some("gateway".into())),
+            "SERVER->CLIENT",
+            "order:update",
+            Some("orders"),
+        )];
+        let output =
+            format_analysis_results(result_with(findings), &topology_baseline(), Some(&delta));
+
+        assert!(output.contains("**In this PR**"));
+        assert!(output.contains(
+            "- Removed `SERVER->CLIENT order:update` (`orders`) — ⚠ still consumed by `gateway`\n"
+        ));
+    }
+
+    /// (c) A marked row for another service's operation does not flag a delta
+    /// row that only shares method and path.
+    #[test]
+    fn test_pr_delta_marked_row_of_another_service_does_not_flag() {
+        let delta = PrDelta {
+            files_not_read: Vec::new(),
+            new_endpoints: vec![],
+            removed_endpoints: vec![removed_ref("GET", "/x", Some("a"))],
+        };
+        let findings = vec![with_removed(
+            Finding::missing_endpoint("GET", "/x", Some("web".into()), vec![]),
+            "GET",
+            "/x",
+            Some("b"),
+        )];
+        let output =
+            format_analysis_results(result_with(findings), &topology_baseline(), Some(&delta));
+
+        assert!(output.contains("- Removed `GET /x` (`a`)\n"));
     }
 
     #[test]
@@ -2766,10 +3189,12 @@ mod tests {
         // In a prose code span a pipe is literal (must not be backslash-escaped
         // the way a table cell would), and a backtick in the service is dropped.
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![EndpointRef {
                 method: "GET".to_string(),
                 path: "/a|b".to_string(),
                 service: Some("sv`c".to_string()),
+                edge_source: None,
             }],
             removed_endpoints: vec![],
         };
@@ -2788,10 +3213,12 @@ mod tests {
         // A service name that sanitizes to empty (e.g. only backticks) must not
         // render an empty " (``)" suffix.
         let delta = PrDelta {
+            files_not_read: Vec::new(),
             new_endpoints: vec![EndpointRef {
                 method: "GET".to_string(),
                 path: "/x".to_string(),
                 service: Some("``".to_string()),
+                edge_source: None,
             }],
             removed_endpoints: vec![],
         };
@@ -2816,5 +3243,121 @@ mod tests {
             assert!(!output.contains("{{CARRICK_LINK"));
             assert!(!output.contains("Carrick dashboard"));
         }
+    }
+
+    fn unread(file: &str, service: Option<&str>, reason: FileNotReadReason) -> FileNotRead {
+        FileNotRead {
+            file: file.to_string(),
+            service: service.map(str::to_string),
+            reason,
+            operations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_scan_that_could_not_read_a_file_names_it_instead_of_saying_every_call_matches() {
+        let mut result = result_with(vec![]);
+        result.unread_files = vec![unread(
+            "src/admin.ts",
+            None,
+            FileNotReadReason::DoesNotParse,
+        )];
+        let output = format_analysis_results(result, &topology_baseline(), None);
+        assert!(
+            output.contains(
+                "> Carrick could not read 1 file, so nothing in it is indexed or checked."
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains("> Carrick could not read `src/admin.ts` because it does not parse."),
+            "{output}"
+        );
+        assert!(
+            !output.contains("All cross-service calls match"),
+            "{output}"
+        );
+        assert!(output.contains("CARRICK_ISSUE_COUNT:0"));
+        assert!(output.contains("Indexed **0 endpoints**"));
+    }
+
+    #[test]
+    fn an_unread_file_is_named_beside_findings_and_counts_no_issue() {
+        let without = format_analysis_results(
+            result_with(vec![type_mismatch_finding()]),
+            &topology_baseline(),
+            None,
+        );
+        let mut result = result_with(vec![type_mismatch_finding()]);
+        result.unread_files = vec![unread(
+            "lib/legacy.ts",
+            Some("billing"),
+            FileNotReadReason::NotUtf8Text,
+        )];
+        let with = format_analysis_results(result, &topology_baseline(), None);
+        let count = |s: &str| {
+            s.lines()
+                .find(|l| l.contains("CARRICK_ISSUE_COUNT"))
+                .map(str::to_string)
+        };
+        assert_eq!(count(&with), count(&without));
+        let line =
+            "> Carrick could not read `lib/legacy.ts` (`billing`) because it is not UTF-8 text.";
+        assert!(with.contains(line), "{with}");
+        assert!(with.find("[!WARNING]").unwrap() > with.find("[!CAUTION]").unwrap());
+    }
+
+    #[test]
+    fn at_most_five_unread_files_are_named() {
+        let mut result = result_with(vec![]);
+        result.unread_files = (0..7)
+            .map(|i| {
+                unread(
+                    &format!("src/f{i}.ts"),
+                    None,
+                    FileNotReadReason::DoesNotParse,
+                )
+            })
+            .collect();
+        let output = format_analysis_results(result, &topology_baseline(), None);
+        assert_eq!(
+            output.matches("> Carrick could not read `").count(),
+            5,
+            "{output}"
+        );
+        assert!(
+            output.contains("Carrick could not read 2 more files."),
+            "{output}"
+        );
+        assert!(output.contains("Carrick could not read 7 files, so nothing in them"));
+    }
+
+    #[test]
+    fn an_operations_missing_entry_is_never_shown() {
+        let mut result = result_with(vec![]);
+        result.unread_files = vec![unread("a.ts", None, FileNotReadReason::OperationsMissing)];
+        let output = format_analysis_results(result, &topology_baseline(), None);
+        assert!(!output.contains("[!WARNING]"), "{output}");
+        assert!(output.contains("All cross-service calls match"));
+    }
+
+    #[test]
+    fn nothing_to_flag_is_not_said_while_a_file_is_unread() {
+        let finding = Finding::DispatchOperations {
+            service: "api".to_string(),
+            route: None,
+            dispatch_location: "src/a.ts:1".to_string(),
+            dispatch_field: "type".to_string(),
+            values: vec!["a".to_string()],
+            call_sites: vec![],
+        };
+        let mut result = result_with(vec![finding]);
+        result.unread_files = vec![unread("a.ts", None, FileNotReadReason::DoesNotParse)];
+        let output = format_analysis_results(result, &topology_baseline(), None);
+        assert!(
+            output.contains("Nothing to flag in the files Carrick read across"),
+            "{output}"
+        );
+        assert!(!output.contains("Nothing to flag across"));
     }
 }

@@ -1,7 +1,8 @@
 use crate::agent_service::is_oidc_rejection;
 use crate::cloud_storage::{
-    CloudRepoData, CloudStorage, JobSubmission, RunContext, RunStart, StorageError, UnanalysedFile,
-    UploadOutcome,
+    CloudRepoData, CloudStorage, PositionRowsObject, PositionRowsRef, RunContext, RunStart,
+    StorageError, TypeReachObject, TypeReachRecord, TypeReachRef, UnanalysedFile, UploadOutcome,
+    decode_type_reach, position_rows_match,
 };
 use crate::credentials::CloudAuth;
 use crate::oidc::OidcProvider;
@@ -531,11 +532,6 @@ pub struct AwsStorage {
     /// that predates the flag, where the engine closes a partial run with
     /// `scan-failed` instead.
     accepts_pending_services: std::sync::atomic::AtomicBool,
-    /// `start-scan` answered `accepts_analysis_job`: this cloud takes a whole
-    /// scan's prompts as one job and answers them on its own time
-    /// (carrick#1229). False on every cloud deployed before it, which is what
-    /// keeps a scanner that can dispatch working against one that cannot.
-    accepts_analysis_job: std::sync::atomic::AtomicBool,
     /// The services this run leaves pending, set by the engine before the
     /// uploads through [`CloudStorage::name_pending_on_final_write`] and sent
     /// only on the write marked final.
@@ -669,6 +665,75 @@ struct LambdaRequest {
     /// it ignores it.
     #[serde(skip_serializing_if = "Option::is_none")]
     declared_services: Option<Vec<Option<String>>>,
+    /// On check-or-upload only, and only for a service with a type-reach
+    /// record (carrick#3101): ask for a presigned PUT for it. A cloud before
+    /// carrick-cloud#2785 ignores it and answers no URL.
+    #[serde(rename = "wantsTypeReachUrl")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wants_type_reach_url: Option<bool>,
+    /// On the two write actions, and only after the record's PUT answered
+    /// 2xx: the lowercase-hex SHA-256 of the gzipped bytes PUT. The cloud
+    /// heads the object and stamps the blob's `type_reach` when it matches.
+    #[serde(rename = "typeReachSha256")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    type_reach_sha256: Option<String>,
+    /// The length of those same bytes, beside `typeReachSha256`.
+    #[serde(rename = "typeReachSize")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    type_reach_size: Option<u64>,
+    /// On check-or-upload only, and only for a service with a position-rows
+    /// record (carrick#3086): ask for a presigned PUT for it. A cloud before
+    /// carrick-cloud#4336 ignores it and answers no URL.
+    #[serde(rename = "wantsPositionRowsUrl")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wants_position_rows_url: Option<bool>,
+    /// On the two write actions, and only after the record's PUT answered
+    /// 2xx: the digest and length of the bytes PUT, and the two lines of the
+    /// walk's record. The cloud heads the object and stamps the blob's
+    /// `position_rows` when they match.
+    #[serde(rename = "positionRowsSha256")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_rows_sha256: Option<String>,
+    #[serde(rename = "positionRowsSize")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_rows_size: Option<u64>,
+    #[serde(rename = "positionRowsWalkedBy")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_rows_walked_by: Option<String>,
+    #[serde(rename = "positionRowsWalkedAt")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_rows_walked_at: Option<String>,
+}
+
+/// `get-type-reach` (carrick#3101): presigned GETs for the type-reach records
+/// of the services named, under the project `get-cross-repo-data` reads.
+#[derive(Serialize)]
+struct GetTypeReachRequest<'a> {
+    action: &'a str,
+    repo: &'a str,
+    services: Vec<TypeReachKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+}
+
+/// One record, by the key its blob is stored under.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+struct TypeReachKey {
+    service: String,
+    hash: String,
+}
+
+#[derive(Deserialize)]
+struct GetTypeReachResponse {
+    #[serde(default)]
+    records: Vec<TypeReachUrl>,
+}
+
+#[derive(Deserialize)]
+struct TypeReachUrl {
+    service: String,
+    hash: String,
+    url: String,
 }
 
 /// `start-scan`: the first thing a laptop run does, before a single model
@@ -711,10 +776,6 @@ struct StartScanResponse {
     /// what the default reads as.
     #[serde(default)]
     accepts_pending_services: bool,
-    /// Additive on the `/0` tag, like the field above: absent means a cloud
-    /// that does not run analysis jobs, and the scan stays synchronous.
-    #[serde(default)]
-    accepts_analysis_job: bool,
 }
 
 /// The tag `start-scan` must answer under. Anything else is a cloud that has
@@ -843,12 +904,14 @@ impl StagedPayload {
 
 #[derive(Deserialize)]
 struct LambdaResponse {
-    #[allow(dead_code)]
-    exists: bool,
+    // `exists`, `hash` and `adjacent` are never read, but the cloud sends them
+    // and a reply without them is refused today; the underscore keeps that
+    // refusal without a lint allow.
+    #[serde(rename = "exists")]
+    _exists: bool,
     #[serde(rename = "s3Url")]
     s3_url: String,
     #[serde(rename = "uploadUrl")]
-    #[allow(dead_code)]
     upload_url: Option<String>,
     /// Presigned PUT URL for the payload-staging object (carrick#486). Only
     /// present when the request set `wantsPayloadUrl` AND the deployed cloud
@@ -856,11 +919,22 @@ struct LambdaResponse {
     #[serde(rename = "payloadUploadUrl")]
     #[serde(default)]
     payload_upload_url: Option<String>,
-    #[allow(dead_code)]
-    hash: String,
+    /// Presigned PUT URL for the service's type-reach record (carrick#3101).
+    /// Only present when the request set `wantsTypeReachUrl` and the cloud
+    /// deployed carrick-cloud#2785.
+    #[serde(rename = "typeReachUploadUrl")]
     #[serde(default)]
-    #[allow(dead_code)]
-    adjacent: Vec<AdjacentRepo>,
+    type_reach_upload_url: Option<String>,
+    /// Presigned PUT URL for the service's position-rows record
+    /// (carrick#3086). Only present when the request set
+    /// `wantsPositionRowsUrl` and the cloud deployed carrick-cloud#4336.
+    #[serde(rename = "positionRowsUploadUrl")]
+    #[serde(default)]
+    position_rows_upload_url: Option<String>,
+    #[serde(rename = "hash")]
+    _hash: String,
+    #[serde(default, rename = "adjacent")]
+    _adjacent: Vec<AdjacentRepo>,
     /// Cloud capability: true once the index key includes a service
     /// discriminator, so multiple services per repo can coexist. Absent on
     /// older clouds, defaulting to false (gated).
@@ -905,26 +979,13 @@ struct WriteActionResponse {
     /// a cloud that does not read the count.
     #[serde(default, deserialize_with = "whole_number_or_nothing")]
     unanalysed_total: Option<usize>,
-    /// What this scan cost, on the write action that carried `scan_final` and
-    /// on a `cli` credential only (carrick-cloud#806/#813). Absent on every
-    /// other response, including every CI upload, and on a cloud deployed
-    /// before the field existed — all of which read as "no figure to state"
-    /// rather than as a zero (carrick#995).
-    #[serde(default)]
-    scan_spend: Option<crate::scan_spend::ScanSpend>,
 }
 
 impl WriteActionResponse {
     /// What this write action did, for the run that made it.
-    ///
-    /// A spend under a tag this scanner does not read is dropped here rather
-    /// than carried: one place decides, so no surface downstream has to.
     fn outcome(self) -> UploadOutcome {
         UploadOutcome {
             already_current: self.already_current.unwrap_or(false),
-            scan_spend: self
-                .scan_spend
-                .filter(crate::scan_spend::ScanSpend::understood),
         }
     }
 }
@@ -935,17 +996,15 @@ struct AdjacentRepo {
     hash: String,
     #[serde(rename = "s3Url")]
     s3_url: String,
-    #[allow(dead_code)]
-    filename: String,
+    // Never read; the cloud sends it and a sibling without it is refused today.
+    #[serde(rename = "filename")]
+    _filename: String,
     /// The sibling's index blob, kept as its own text and read one blob at a
     /// time by [`crate::cloud_storage::read_peer_blob`], so a blob this build
     /// cannot read is named rather than failing the whole response
     /// anonymously (carrick#1740). Raw rather than a parsed value, so holding
     /// it costs its bytes once.
     metadata: Option<Box<serde_json::value::RawValue>>,
-    #[serde(rename = "lastUpdated")]
-    #[allow(dead_code)]
-    last_updated: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1043,7 +1102,6 @@ impl AwsStorage {
             analyzed: std::sync::atomic::AtomicBool::new(false),
             multi_service: std::sync::atomic::AtomicBool::new(false),
             accepts_pending_services: std::sync::atomic::AtomicBool::new(false),
-            accepts_analysis_job: std::sync::atomic::AtomicBool::new(false),
             pending_services: std::sync::Mutex::new(Vec::new()),
             declared_services: std::sync::Mutex::new(None),
             force_reindex,
@@ -1155,9 +1213,8 @@ impl AwsStorage {
     /// (carrick#1022).
     ///
     /// So the name that leaves the machine is the one `start-scan` was
-    /// authorised with, and the directory label stays on the blob — the local
-    /// join keys every cached blob on it, and `TeeStorage` writes that copy
-    /// from the caller's `data`, which this never touches.
+    /// authorised with, and the directory label stays on the caller's `data`,
+    /// which this never touches.
     ///
     /// `None` on the CI path, where no scan is opened: those bodies are
     /// byte-for-byte what they were, and the repo identity there comes from the
@@ -1511,6 +1568,10 @@ impl AwsStorage {
                 .http_client
                 .put(upload_url)
                 .header("Content-Type", content_type)
+                // S3 refuses a PUT that names no length with a 411. reqwest
+                // sends none for an empty body, so say it out loud: the
+                // length is known here and is always sent, zero included.
+                .header(reqwest::header::CONTENT_LENGTH, content.len())
                 .body(content.to_vec())
                 .send()
                 .await
@@ -1560,6 +1621,8 @@ impl AwsStorage {
         data: &CloudRepoData,
         s3_url: &str,
         staged: Option<&StagedPayload>,
+        type_reach: Option<&TypeReachRef>,
+        position_rows: Option<&PositionRowsRef>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
         let lost = self.unanalysed_files(data);
@@ -1585,6 +1648,14 @@ impl AwsStorage {
             scan_final: final_in_run.then_some(true),
             pending_services: self.pending_services_on(final_in_run),
             declared_services: self.declared_services(),
+            wants_type_reach_url: None,
+            type_reach_sha256: type_reach.map(|r| r.sha256.clone()),
+            type_reach_size: type_reach.map(|r| r.bytes),
+            wants_position_rows_url: None,
+            position_rows_sha256: position_rows.map(|r| r.sha256.clone()),
+            position_rows_size: position_rows.map(|r| r.bytes),
+            position_rows_walked_by: position_rows.map(|r| r.walked_by.clone()),
+            position_rows_walked_at: position_rows.map(|r| r.walked_at.clone()),
         };
 
         let response: WriteActionResponse = self.call_lambda(&request).await?;
@@ -1630,10 +1701,6 @@ impl AwsStorage {
             .store(response.multi_service, std::sync::atomic::Ordering::Relaxed);
         self.accepts_pending_services.store(
             response.accepts_pending_services,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        self.accepts_analysis_job.store(
-            response.accepts_analysis_job,
             std::sync::atomic::Ordering::Relaxed,
         );
         self.dirty
@@ -1803,212 +1870,230 @@ impl AwsStorage {
             .await
     }
 
-    /// Hand over a dispatched scan's prompts: mint the URL, PUT the object,
-    /// say it is there (carrick#1229).
+    /// PUT a service's record to the URL check-or-upload minted for it, and
+    /// say whether the bytes are stored (carrick#3101, carrick#3086).
     ///
-    /// Three steps rather than one because the object is too large to inline
-    /// and a presigned PUT carries no integrity condition — the same shape
-    /// payload staging already uses (carrick#486). The cloud MINTS the job id
-    /// on the first call, heads the object it derived the key for on the
-    /// second, and compares what it finds against the digest and the length
-    /// this names. Both describe the COMPRESSED object, which is what S3 holds
-    /// and what `HeadObject` measures.
-    ///
-    /// Field names are the deployed ones (`carrick-cloud`
-    /// `lambdas/check-or-upload/analysis_job_actions.js`), not the design
-    /// document's: `wants_upload_url`, `payload_sha256`, `payload_size`.
-    async fn submit_job(
+    /// Best-effort: the index is stored either way. No URL means a cloud
+    /// before the record kind, which is an ordinary state, so it is said at
+    /// info. A PUT that fails is said at warn, and the write then names no
+    /// record, so the cloud stamps none. `what` is the record's name in
+    /// those lines.
+    async fn put_record(
         &self,
-        bundle: &crate::analysis_job::JobBundle,
-    ) -> Result<JobSubmission, StorageError> {
-        let bytes = bundle.encode().map_err(StorageError::SerializationError)?;
-        let (payload_sha256, payload_size) = crate::analysis_job::digest(&bytes);
-        // Both calls below carry it, and the cloud validates it first on each.
-        // Answering here rather than letting the cloud 400 keeps the reason in
-        // the user's own terms: a dispatch is part of a scan, and without one
-        // there is nothing for the job to belong to.
-        let scan_id = self.scan_id().ok_or_else(|| {
-            StorageError::ConnectionError(
-                "This dispatch is not part of an open scan, so Carrick Cloud has nothing to \
-                 attach the job to. Run the scan again so it can open with start-scan."
-                    .to_string(),
-            )
-        })?;
-
-        let opened: AnalysisJobResponse = self
-            .call_lambda_generic(
-                "submit-analysis-job",
-                &SubmitAnalysisJobRequest {
-                    action: "submit-analysis-job",
-                    scan_id: &scan_id,
-                    repo: &bundle.header.repo,
-                    commit: &bundle.header.commit,
-                    scanner_version: &bundle.header.scanner_version,
-                    cache_version: Some(bundle.header.cache_version),
-                    counts: &bundle.header.counts,
-                    wants_upload_url: Some(true),
-                    job_id: None,
-                    payload_sha256: None,
-                    payload_size: None,
-                },
-            )
-            .await
-            .map_err(already_running)?;
-        if opened.schema != ANALYSIS_JOB_SCHEMA {
-            return Err(StorageError::ConnectionError(format!(
-                "Carrick Cloud answered submit-analysis-job with schema '{}'; this scanner \
-                 reads {ANALYSIS_JOB_SCHEMA}.",
-                opened.schema
-            )));
-        }
-        let (job_id, url) = match (opened.job_id.as_deref(), opened.upload_url.as_deref()) {
-            (Some(job_id), Some(url)) if !job_id.is_empty() && !url.is_empty() => (job_id, url),
-            _ => {
-                return Err(StorageError::ConnectionError(
-                    "Carrick Cloud took the job but named no place to put it.".to_string(),
-                ));
-            }
+        what: &str,
+        gz: &[u8],
+        upload_url: Option<&str>,
+        data: &CloudRepoData,
+    ) -> bool {
+        let service = super::type_reach::service_id(data);
+        let Some(url) = upload_url else {
+            info!(
+                "The cloud offered no place for the {what} of {service}; storing the index \
+                 without it"
+            );
+            return false;
         };
-        // Read the cap rather than discover it by rejection: the cloud heads
-        // the object and refuses one over its ceiling AFTER the whole thing
-        // has been uploaded, which on this object is the expensive way to
-        // learn a number it already told us (carrick#1244 is the fix, which is
-        // to stop holding the rows in memory in the first place).
-        if let Some(max) = opened.max_bytes
-            && payload_size > max
+        match self
+            .upload_to_s3_with_content_type(url, gz, "application/gzip")
+            .await
         {
-            return Err(StorageError::ConnectionError(format!(
-                "This scan built {payload_size} bytes of prompts and Carrick Cloud accepts \
-                 {max}. Run `carrick index` to analyse {} here instead.",
-                bundle.header.repo
-            )));
+            Ok(()) => true,
+            Err(e) => {
+                warn!(
+                    "Could not store the {what} of {service} ({e}); storing the index without it"
+                );
+                false
+            }
+        }
+    }
+
+    async fn store_type_reach<'a>(
+        &self,
+        object: &'a TypeReachObject,
+        upload_url: Option<&str>,
+        data: &CloudRepoData,
+    ) -> Option<&'a TypeReachRef> {
+        if !self
+            .put_record("type-reach record", object.gz(), upload_url, data)
+            .await
+        {
+            return None;
         }
         debug!(
-            "Staging a {payload_size} byte analysis job for {}",
-            bundle.header.repo
+            "Stored the type-reach record of {} ({} bytes gzipped)",
+            super::type_reach::service_id(data),
+            object.reference().bytes
         );
-        self.upload_to_s3_with_content_type(url, &bytes, "application/gzip")
-            .await?;
+        Some(object.reference())
+    }
 
-        let confirmed: AnalysisJobResponse = self
-            .call_lambda_generic(
-                "submit-analysis-job",
-                &SubmitAnalysisJobRequest {
-                    action: "submit-analysis-job",
-                    scan_id: &scan_id,
-                    repo: &bundle.header.repo,
-                    commit: &bundle.header.commit,
-                    scanner_version: &bundle.header.scanner_version,
-                    cache_version: Some(bundle.header.cache_version),
-                    counts: &bundle.header.counts,
-                    wants_upload_url: None,
-                    job_id: Some(job_id),
-                    payload_sha256: Some(&payload_sha256),
-                    payload_size: Some(payload_size),
-                },
+    /// [`Self::store_type_reach`] for the position rows. Names the stored
+    /// object in one info line with its size and file count.
+    async fn store_position_rows<'a>(
+        &self,
+        object: &'a PositionRowsObject,
+        upload_url: Option<&str>,
+        data: &CloudRepoData,
+    ) -> Option<&'a PositionRowsRef> {
+        if !self
+            .put_record("position rows", object.gz(), upload_url, data)
+            .await
+        {
+            return None;
+        }
+        info!(
+            "Stored the position rows of {} ({} B gz, {} files)",
+            super::type_reach::service_id(data),
+            object.reference().bytes,
+            object.files()
+        );
+        Some(object.reference())
+    }
+
+    /// One `get-*` call for the records of `stored`'s services that `names`
+    /// says have one, then each presigned URL paired with the blob it
+    /// answers. Any failure, including `404 unknown_action` from a cloud
+    /// before the action and `403 wrong_key_kind`, gives none; none is
+    /// retried past what the transport already does for a 5xx. `what` names
+    /// the record in the log line.
+    async fn record_urls<'a, T: 'a>(
+        &self,
+        action: &str,
+        what: &str,
+        stored: &'a [CloudRepoData],
+        names: impl Fn(&'a CloudRepoData) -> Option<&'a T>,
+    ) -> Vec<(&'a CloudRepoData, &'a T, String)> {
+        // One repo per call, as the trait states: the first blob's.
+        let repo = stored.first().map(|data| data.repo_name.as_str());
+        let named: HashMap<TypeReachKey, (&CloudRepoData, &T)> = stored
+            .iter()
+            .filter(|data| Some(data.repo_name.as_str()) == repo)
+            .filter_map(|data| {
+                let reference = names(data)?;
+                // The slug the cloud keys the object by and echoes back, so
+                // the answer matches the ask whatever the service's spelling.
+                let key = TypeReachKey {
+                    service: indexed_service_slug(data.service_name.as_deref(), &data.repo_name),
+                    hash: data.commit_hash.clone(),
+                };
+                Some((key, (data, reference)))
+            })
+            .collect();
+        let Some((first, _)) = named.values().next() else {
+            return Vec::new();
+        };
+        let mut services: Vec<TypeReachKey> = named.keys().cloned().collect();
+        services.sort_by(|a, b| (&a.service, &a.hash).cmp(&(&b.service, &b.hash)));
+        let request = GetTypeReachRequest {
+            action,
+            repo: &first.repo_name,
+            services,
+            project_id: self.project_id.get().cloned(),
+        };
+        let response: GetTypeReachResponse =
+            match self.call_lambda_generic(request.action, &request).await {
+                Ok(response) => response,
+                Err(e) => {
+                    info!("No {what} read ({e})");
+                    return Vec::new();
+                }
+            };
+        response
+            .records
+            .into_iter()
+            .filter_map(|entry| {
+                let key = TypeReachKey {
+                    service: entry.service,
+                    hash: entry.hash,
+                };
+                let (data, reference) = named.get(&key)?;
+                Some((*data, *reference, entry.url))
+            })
+            .collect()
+    }
+
+    /// Main's type-reach records for the services of `stored` whose blob
+    /// names one (carrick#3101). One `get-type-reach` for all of them, then
+    /// a GET per record, each checked against its blob's digest and length.
+    async fn read_type_reach(&self, stored: &[CloudRepoData]) -> HashMap<String, TypeReachRecord> {
+        let mut records = HashMap::new();
+        for (data, reference, url) in self
+            .record_urls(
+                "get-type-reach",
+                "type-reach records; each service is typed whole",
+                stored,
+                |data| data.type_reach.as_ref(),
             )
             .await
-            .map_err(already_running)?;
-        // A 200 that says the driver could not be started. The bundle is
-        // stored and the job row exists, but nothing is coming for it, so this
-        // is a failure however it is spelled.
-        if confirmed.state.as_deref() == Some("failed") {
-            return Err(StorageError::ConnectionError(
-                confirmed
-                    .error
-                    .unwrap_or_else(|| "Carrick Cloud could not start this analysis.".to_string()),
-            ));
+        {
+            match self.fetch_type_reach(&url, reference).await {
+                Some(record) => {
+                    records.insert(super::type_reach::service_id(data).to_string(), record);
+                }
+                None => info!(
+                    "The type-reach record of {} could not be read; it is typed whole",
+                    super::type_reach::service_id(data)
+                ),
+            }
         }
-        Ok(JobSubmission {
-            job_id: confirmed.job_id.unwrap_or_else(|| job_id.to_string()),
-            analyze_rows: bundle.analyze.len(),
-        })
+        records
+    }
+
+    /// The position-rows bytes of the services of `stored` whose blob names
+    /// a record (carrick#3086), the same call and GET as the type-reach
+    /// read, each checked against its blob's digest and length.
+    async fn read_position_rows(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        let urls = self
+            .record_urls(
+                "get-position-rows",
+                "position rows; each service is walked",
+                stored,
+                |data| data.position_rows.as_ref(),
+            )
+            .await;
+        // At most four reads at once (READY-K section 6).
+        let mut fetched = Vec::with_capacity(urls.len());
+        for batch in urls.chunks(4) {
+            let bodies = futures::future::join_all(
+                batch.iter().map(|(_, _, url)| self.fetch_record_bytes(url)),
+            )
+            .await;
+            fetched.extend(batch.iter().zip(bodies));
+        }
+        let mut records = HashMap::new();
+        for ((data, reference, _), bytes) in fetched {
+            match bytes {
+                Some(bytes) if position_rows_match(&bytes, reference) => {
+                    records.insert(super::type_reach::service_id(data).to_string(), bytes);
+                }
+                _ => info!(
+                    "The position rows of {} could not be read; it is walked",
+                    super::type_reach::service_id(data)
+                ),
+            }
+        }
+        records
+    }
+
+    /// One record's bytes from its presigned GET: plain request, no
+    /// Authorization header (the URL carries its own auth).
+    async fn fetch_record_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        let response = self.http_client.get(url).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        Some(response.bytes().await.ok()?.to_vec())
+    }
+
+    /// One type-reach record from its presigned GET, checked and parsed.
+    async fn fetch_type_reach(
+        &self,
+        url: &str,
+        reference: &TypeReachRef,
+    ) -> Option<TypeReachRecord> {
+        decode_type_reach(&self.fetch_record_bytes(url).await?, reference)
     }
 }
-
-/// Re-state the one refusal that is not a fault: this repo already has an
-/// analysis running (carrick#1229).
-///
-/// Matched on the CODE the cloud sends, which `refusal_message` puts in the
-/// sentence beside its own words. The user's move is to look at the job that
-/// exists, not to send a second one, and "the scan failed" reads as an
-/// instruction to try again.
-///
-/// The sentence grows; the kind of failure does not. A refusal the cloud
-/// stated stays one, so the line the user reads still starts with the cloud's
-/// own words (carrick#1471).
-fn already_running(error: StorageError) -> StorageError {
-    let message = match &error {
-        StorageError::Refused(message) | StorageError::ConnectionError(message) => message,
-        _ => return error,
-    };
-    if !message.contains("analysis_job_in_flight") {
-        return error;
-    }
-    let restated = format!(
-        "{message}. Nothing new was sent; `carrick status` says how far the one that is \
-         running has got."
-    );
-    match error {
-        StorageError::Refused(_) => StorageError::Refused(restated),
-        _ => StorageError::ConnectionError(restated),
-    }
-}
-
-/// `submit-analysis-job`, sent twice: once to open the job and take the URL
-/// the cloud mints with it, once to say the object is there and what it should
-/// hash and measure.
-#[derive(Serialize)]
-struct SubmitAnalysisJobRequest<'a> {
-    action: &'a str,
-    /// The scan this job belongs to. The cloud reads the row it names and
-    /// refuses a submission that is not part of a scan this workspace opened
-    /// with `start-scan`, so this is the live scan id, never a fresh one.
-    /// Required: `analysis_job_actions.js` rejects a body without it before
-    /// it looks at anything else (carrick#1257).
-    scan_id: &'a str,
-    repo: &'a str,
-    commit: &'a str,
-    scanner_version: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache_version: Option<u32>,
-    counts: &'a crate::analysis_job::JobCounts,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wants_upload_url: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    job_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_sha256: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_size: Option<usize>,
-}
-
-/// The 200 body of either call. Additive-tolerant, like every other response
-/// on this endpoint: a field this scanner does not read is ignored.
-#[derive(Deserialize)]
-struct AnalysisJobResponse {
-    #[serde(default)]
-    schema: String,
-    #[serde(default)]
-    job_id: Option<String>,
-    /// Minted with the job id on the first call, and the exact URL the object
-    /// must land at: the cloud heads the key it derived, not one it is told.
-    #[serde(default)]
-    upload_url: Option<String>,
-    /// What this endpoint accepts, stated rather than discovered.
-    #[serde(default)]
-    max_bytes: Option<usize>,
-    /// `queued` on the second call, or `failed` when the driver could not be
-    /// started.
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// The tag `submit-analysis-job` answers under, which is the bundle's own tag:
-/// the action takes a `carrick.analysis-job/0` and says so back.
-const ANALYSIS_JOB_SCHEMA: &str = "carrick.analysis-job/0";
 
 #[async_trait]
 impl CloudStorage for AwsStorage {
@@ -2020,27 +2105,25 @@ impl CloudStorage for AwsStorage {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn accepts_analysis_job(&self) -> bool {
-        self.accepts_analysis_job
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    async fn submit_analysis_job(
-        &self,
-        bundle: &crate::analysis_job::JobBundle,
-    ) -> Result<Option<JobSubmission>, StorageError> {
-        // Asked for by the run, offered by the cloud, and only then done. A
-        // cloud that has not deployed analysis jobs says nothing about them,
-        // and this run scans the way it always has.
-        if !CloudStorage::accepts_analysis_job(self) {
-            return Ok(None);
-        }
-        self.submit_job(bundle).await.map(Some)
-    }
-
     async fn upload_repo_data(
         &self,
         data: &CloudRepoData,
+        final_in_run: bool,
+    ) -> Result<UploadOutcome, StorageError> {
+        self.upload_repo_data_with_records(data, None, None, final_in_run)
+            .await
+    }
+
+    /// Each record rides the same three steps as the blob (carrick#3101,
+    /// carrick#3086): check-or-upload asks for its URL, the bytes are PUT,
+    /// and the write action names them. The cloud stamps the blob's
+    /// `type_reach` and `position_rows` itself, after heading the object, so
+    /// this side never sets them.
+    async fn upload_repo_data_with_records(
+        &self,
+        data: &CloudRepoData,
+        type_reach: Option<&TypeReachObject>,
+        position_rows: Option<&PositionRowsObject>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
         // Everything below — the action bodies' `repo`, the inline
@@ -2092,6 +2175,14 @@ impl CloudStorage for AwsStorage {
             scan_final: None,
             pending_services: None,
             declared_services: None,
+            wants_type_reach_url: type_reach.is_some().then_some(true),
+            type_reach_sha256: None,
+            type_reach_size: None,
+            wants_position_rows_url: position_rows.is_some().then_some(true),
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
 
         let lambda_response: LambdaResponse = self.call_lambda(&check_request).await?;
@@ -2104,6 +2195,31 @@ impl CloudStorage for AwsStorage {
             )
             .await?;
         }
+
+        // Named on the write only once its bytes are stored.
+        let stored_reach = match type_reach {
+            Some(object) => {
+                self.store_type_reach(
+                    object,
+                    lambda_response.type_reach_upload_url.as_deref(),
+                    data,
+                )
+                .await
+            }
+            None => None,
+        };
+
+        let stored_rows = match position_rows {
+            Some(object) => {
+                self.store_position_rows(
+                    object,
+                    lambda_response.position_rows_upload_url.as_deref(),
+                    data,
+                )
+                .await
+            }
+            None => None,
+        };
 
         // Step 2: Upload type file if needed
         if let Some(upload_url) = lambda_response.upload_url {
@@ -2135,6 +2251,14 @@ impl CloudStorage for AwsStorage {
                     scan_final: final_in_run.then_some(true),
                     pending_services: self.pending_services_on(final_in_run),
                     declared_services: self.declared_services(),
+                    wants_type_reach_url: None,
+                    type_reach_sha256: stored_reach.map(|r| r.sha256.clone()),
+                    type_reach_size: stored_reach.map(|r| r.bytes),
+                    wants_position_rows_url: None,
+                    position_rows_sha256: stored_rows.map(|r| r.sha256.clone()),
+                    position_rows_size: stored_rows.map(|r| r.bytes),
+                    position_rows_walked_by: stored_rows.map(|r| r.walked_by.clone()),
+                    position_rows_walked_at: stored_rows.map(|r| r.walked_at.clone()),
                 };
 
                 let complete_response: WriteActionResponse =
@@ -2151,15 +2275,35 @@ impl CloudStorage for AwsStorage {
                     data,
                     &lambda_response.s3_url,
                     staged.as_ref(),
+                    stored_reach,
+                    stored_rows,
                     final_in_run,
                 )
                 .await
             }
         } else {
             debug!("Type file already exists, just updating metadata");
-            self.store_repo_metadata(data, &lambda_response.s3_url, staged.as_ref(), final_in_run)
-                .await
+            self.store_repo_metadata(
+                data,
+                &lambda_response.s3_url,
+                staged.as_ref(),
+                stored_reach,
+                stored_rows,
+                final_in_run,
+            )
+            .await
         }
+    }
+
+    async fn type_reach_records(
+        &self,
+        stored: &[CloudRepoData],
+    ) -> HashMap<String, TypeReachRecord> {
+        self.read_type_reach(stored).await
+    }
+
+    async fn position_rows_records(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        self.read_position_rows(stored).await
     }
 
     async fn upload_type_file(
@@ -2193,6 +2337,14 @@ impl CloudStorage for AwsStorage {
             scan_final: None,
             pending_services: None,
             declared_services: None,
+            wants_type_reach_url: None,
+            type_reach_sha256: None,
+            type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
 
         let lambda_response: LambdaResponse = self.call_lambda(&request).await?;
@@ -2255,6 +2407,9 @@ impl CloudStorage for AwsStorage {
             } else {
                 warn!("No metadata found for repo: {}", adjacent.repo);
                 let repo_data = CloudRepoData {
+                    implementation_answers: None,
+                    library_verdicts: None,
+                    tried: Vec::new(),
                     repo_name: adjacent.repo.clone(),
                     service_name: None,
                     endpoints: Vec::new(),
@@ -2281,6 +2436,12 @@ impl CloudStorage for AwsStorage {
                     type_extraction_status: None,
                     types_degraded: None,
                     compat_verdicts: None,
+                    type_queue: None,
+                    type_queue_not_listed: None,
+                    type_places: None,
+                    type_places_not_listed: None,
+                    pair_judgements: None,
+                    pair_judgements_not_listed: None,
                     capture_stub: None,
                     external_call_candidates: None,
                     sdk_surface: None,
@@ -2290,10 +2451,26 @@ impl CloudStorage for AwsStorage {
                     scanner_build: None,
                     boundary: None,
                     dispatch_tables: None,
+                    graphql_types: None,
                     possible_calls: None,
                     possible_calls_omitted: None,
+                    unread_sites: None,
+                    unread_sites_total: None,
+                    unread_sites_not_listed: None,
+                    claim_queue: None,
+                    claim_queue_not_listed: None,
+                    claim_queue_unresolved: None,
+                    house_claims: None,
+                    claim_queue_unresolved_by_cause: None,
+                    unread_sites_by_reason: None,
                     call_through: None,
                     route_boundaries: None,
+                    memory_peaks: None,
+                    unfollowed_member_calls: Vec::new(),
+                    unfollowed_member_calls_total: 0,
+                    type_reach: None,
+                    position_rows: None,
+                    pair_outcomes: None,
                 };
                 repo_s3_urls.insert(adjacent.repo.clone(), adjacent.s3_url);
                 all_repo_data.push(repo_data);
@@ -2624,6 +2801,14 @@ impl CloudStorage for AwsStorage {
             scan_final: None,
             pending_services: None,
             declared_services: None,
+            wants_type_reach_url: None,
+            type_reach_sha256: None,
+            type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
 
         match self.call_lambda::<LambdaResponse>(&request).await {
@@ -2690,132 +2875,6 @@ mod tests {
     use super::*;
     use reqwest::StatusCode;
 
-    /// The field names the deployed `submit-analysis-job` reads, pinned here
-    /// because getting one wrong is a 400 nothing local can reproduce
-    /// (carrick#1229; `carrick-cloud/lambdas/check-or-upload/analysis_job_actions.js`).
-    ///
-    /// The cloud gates the first call on `wants_upload_url === true && !job_id`
-    /// and the second on `job_id` + `payload_sha256` + `payload_size`, each
-    /// with its own 400. It mints the job id itself, so the first call names
-    /// none.
-    #[test]
-    fn the_submit_request_uses_the_names_the_cloud_reads() {
-        let counts = crate::analysis_job::JobCounts {
-            analyze_file: 3,
-            ..Default::default()
-        };
-        let asking = SubmitAnalysisJobRequest {
-            action: "submit-analysis-job",
-            scan_id: "scan_1",
-            repo: "owner/api",
-            commit: "abc",
-            scanner_version: "0.0.0",
-            cache_version: Some(21),
-            counts: &counts,
-            wants_upload_url: Some(true),
-            job_id: None,
-            payload_sha256: None,
-            payload_size: None,
-        };
-        let body: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&asking).unwrap()).unwrap();
-        // Every field the cloud refuses the body for not having, on EITHER
-        // call. Asserting the names we send are spelled right is not the same
-        // check: carrick#1257 shipped a request that spelled all of them
-        // correctly and simply never sent `scan_id`, which this list would
-        // have caught and the assertions below would not.
-        for required in ["action", "scan_id", "repo", "commit", "scanner_version"] {
-            assert!(
-                body.get(required).is_some(),
-                "submit-analysis-job refuses a body with no `{required}`; \
-                 see carrick-cloud lambdas/check-or-upload/analysis_job_actions.js"
-            );
-        }
-        assert_eq!(body["scan_id"], "scan_1");
-        assert_eq!(body["wants_upload_url"], true);
-        assert!(body.get("job_id").is_none(), "the cloud mints it");
-        assert!(body.get("payload_sha256").is_none());
-        assert_eq!(body["counts"]["analyze_file"], 3);
-        assert_eq!(body["cache_version"], 21);
-
-        let confirming = SubmitAnalysisJobRequest {
-            job_id: Some("job_1"),
-            payload_sha256: Some(&"a".repeat(64)),
-            payload_size: Some(2048),
-            wants_upload_url: None,
-            ..asking
-        };
-        let body: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&confirming).unwrap()).unwrap();
-        assert_eq!(body["job_id"], "job_1");
-        assert_eq!(body["payload_sha256"], "a".repeat(64));
-        assert_eq!(body["payload_size"], 2048);
-        assert!(
-            body.get("wants_upload_url").is_none(),
-            "asking again would mint a second job"
-        );
-        // The second call is validated by the same guard as the first, so it
-        // carries the scan too.
-        assert_eq!(body["scan_id"], "scan_1");
-    }
-
-    /// And the names it answers with. `upload_url` is the exact place the
-    /// object must land: the cloud heads the key it derived, not one it is
-    /// told about.
-    #[test]
-    fn the_submit_response_is_read_by_the_names_the_cloud_sends() {
-        let opened: AnalysisJobResponse = serde_json::from_value(serde_json::json!({
-            "schema": "carrick.analysis-job/0",
-            "job_id": "job_1",
-            "upload_url": "https://example.invalid/put",
-            "max_bytes": 104_857_600u64,
-        }))
-        .unwrap();
-        assert_eq!(opened.schema, ANALYSIS_JOB_SCHEMA);
-        assert_eq!(opened.job_id.as_deref(), Some("job_1"));
-        assert_eq!(
-            opened.upload_url.as_deref(),
-            Some("https://example.invalid/put")
-        );
-        assert_eq!(opened.max_bytes, Some(100 * 1024 * 1024));
-
-        // A 200 that says the driver never started. The bundle is stored and
-        // the row exists, and nothing is coming for it.
-        let dead: AnalysisJobResponse = serde_json::from_value(serde_json::json!({
-            "schema": "carrick.analysis-job/0",
-            "job_id": "job_1",
-            "state": "failed",
-            "failure_reason": "dispatch_failed",
-            "error": "The analysis could not be started. Run the scan again.",
-        }))
-        .unwrap();
-        assert_eq!(dead.state.as_deref(), Some("failed"));
-        assert!(dead.error.is_some());
-    }
-
-    /// A repo that already has an analysis running is not a fault, and the
-    /// move is to look at the job that exists rather than send another.
-    #[test]
-    fn the_in_flight_refusal_is_restated_rather_than_read_as_a_failure() {
-        let body = serde_json::json!({
-            "error": "owner/api already has an analysis running. Run carrick status to see how far along it is.",
-            "code": "analysis_job_in_flight",
-            "job_id": "job_1",
-        })
-        .to_string();
-        let refused =
-            stated_refusal_or_connection(&body, refusal_message(StatusCode::CONFLICT, &body));
-        let StorageError::Refused(said) = already_running(refused) else {
-            panic!("the error keeps its kind");
-        };
-        assert!(said.contains("already has an analysis running"), "{said}");
-        assert!(said.contains("Nothing new was sent"), "{said}");
-
-        // Anything else is passed through untouched.
-        let other = already_running(StorageError::ConnectionError("no".to_string()));
-        assert!(matches!(other, StorageError::ConnectionError(said) if said == "no"));
-    }
-
     #[test]
     fn transient_statuses_are_retryable() {
         assert!(is_transient_status(StatusCode::REQUEST_TIMEOUT));
@@ -2869,6 +2928,14 @@ mod tests {
             scan_final: None,
             pending_services: None,
             declared_services: None,
+            wants_type_reach_url: None,
+            type_reach_sha256: None,
+            type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
         let json = serde_json::to_string(&bare).unwrap();
         assert!(!json.contains("wantsPayloadUrl"));
@@ -2971,6 +3038,14 @@ mod tests {
             scan_final: None,
             pending_services: None,
             declared_services: None,
+            wants_type_reach_url: None,
+            type_reach_sha256: None,
+            type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
         let json = serde_json::to_string(&inline).unwrap();
         assert!(!json.contains("payloadSha256"));
@@ -3017,6 +3092,14 @@ mod tests {
             scan_final: None,
             pending_services: None,
             declared_services: None,
+            wants_type_reach_url: None,
+            type_reach_sha256: None,
+            type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
         let json = serde_json::to_string(&cached).unwrap();
         assert!(
@@ -3615,6 +3698,14 @@ mod tests {
             scan_final: None,
             pending_services: None,
             declared_services: None,
+            wants_type_reach_url: None,
+            type_reach_sha256: None,
+            type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
         let json = serde_json::to_string(&ci).unwrap();
         for field in [
@@ -3725,6 +3816,14 @@ mod tests {
             scan_final: Some(true),
             pending_services: Some(vec!["api".to_string()]),
             declared_services: None,
+            wants_type_reach_url: None,
+            type_reach_sha256: None,
+            type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         })
         .unwrap()
     }
@@ -4008,6 +4107,7 @@ mod tests {
                     &crate::framework_detector::DetectionResult::default(),
                     &root,
                     &root,
+                    &crate::workspace_resolver::WorkspaceIndex::build_with_aliases(&root, None),
                     &[],
                     &Default::default(),
                     &Default::default(),
@@ -4621,6 +4721,64 @@ mod tests {
         include_str!("../../tests/fixtures/final-losses/contract.json");
     const FINAL_LOSS_CONTRACT_SHA256: &str =
         "9b72a0481077aec2fc53b474837f75f83b7631c45bd12749489c5ad83f427c72";
+
+    /// The one example of the unfollowed member calls both repos read
+    /// (carrick#813). The cloud pins the same bytes by the same hash in
+    /// `lambdas/mcp-server/src/tools/unfollowed_calls_contract.fixture.json`.
+    const UNFOLLOWED_CONTRACT: &str =
+        include_str!("../../tests/fixtures/unfollowed-calls/contract.json");
+    const UNFOLLOWED_CONTRACT_SHA256: &str =
+        "667563e31bb5cb8135a206a5bbd4f397a23c01dfe40a06840a1bccfb3d4b0af8";
+
+    #[test]
+    fn the_unfollowed_calls_contract_is_the_one_the_cloud_pins() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            format!("{:x}", Sha256::digest(UNFOLLOWED_CONTRACT.as_bytes())),
+            UNFOLLOWED_CONTRACT_SHA256
+        );
+    }
+
+    /// The blob writes the contract's spelling: the contract's service reads
+    /// into the blob's own types and writes back as the same keys, and a blob
+    /// without the fields reads (an older scan) and writes neither.
+    #[test]
+    fn the_blob_spells_unfollowed_calls_as_the_contract_does() {
+        let contract: serde_json::Value = serde_json::from_str(UNFOLLOWED_CONTRACT).unwrap();
+        let service = &contract["service"];
+        let mut data = blob();
+        let bare = serde_json::to_value(&data).unwrap();
+        assert!(bare.get("unfollowed_member_calls").is_none());
+        assert!(bare.get("unfollowed_member_calls_total").is_none());
+        let older: CloudRepoData = serde_json::from_value(bare).unwrap();
+        assert!(older.unfollowed_member_calls.is_empty());
+        assert_eq!(older.unfollowed_member_calls_total, 0);
+
+        data.unfollowed_member_calls =
+            serde_json::from_value(service["unfollowed_member_calls"].clone()).unwrap();
+        data.unfollowed_member_calls_total =
+            service["unfollowed_member_calls_total"].as_u64().unwrap() as u32;
+        let written = serde_json::to_value(&data).unwrap();
+        assert_eq!(
+            written["unfollowed_member_calls"],
+            service["unfollowed_member_calls"]
+        );
+        assert_eq!(
+            written["unfollowed_member_calls_total"],
+            service["unfollowed_member_calls_total"]
+        );
+        let back: CloudRepoData = serde_json::from_value(written).unwrap();
+        assert_eq!(back.unfollowed_member_calls, data.unfollowed_member_calls);
+        assert_eq!(
+            back.unfollowed_member_calls[0].reason,
+            crate::request_summary::Stop::InterfaceMember
+        );
+        assert_eq!(
+            back.unfollowed_member_calls[0].declared_at.as_deref(),
+            Some("src/store.ts:2")
+        );
+        assert_eq!(back.unfollowed_member_calls[1].declared_at, None);
+    }
 
     #[test]
     fn the_final_loss_contract_is_the_one_the_cloud_pins() {
@@ -5437,160 +5595,6 @@ mod tests {
         );
     }
 
-    /// The wire shape of `carrick.scan-spend/0`, as the cloud sends it on the
-    /// write action that carried `scan_final` (carrick-cloud#813). Every field
-    /// reaches the outcome, because the surface that prints it cannot ask
-    /// again.
-    #[tokio::test]
-    async fn the_last_write_action_carries_what_the_scan_cost() {
-        let (storage, server) = bearer_storage_in_scan(
-            vec![
-                check_ok(),
-                (
-                    200,
-                    serde_json::json!({
-                        "success": true,
-                        "scan_spend": {
-                            "schema": "carrick.scan-spend/0",
-                            "scan_id": "scan_01J",
-                            "first_index": true,
-                            "priced": true,
-                            "unpriced_models": [],
-                            "usd": 4.32,
-                            "input_tokens": 1170432,
-                            "output_tokens": 288114,
-                            "cached_tokens": 0,
-                            "calls": 412,
-                            "first_index_ceiling_usd": 15,
-                            "first_index_remaining_usd": 10.68,
-                            "monthly_allowance_usd": 10,
-                            "monthly_remaining_usd": 10,
-                            "period": "2026-09"
-                        }
-                    })
-                    .to_string(),
-                ),
-            ],
-            "scan_01J",
-        );
-
-        let outcome = storage.upload_repo_data(&blob(), true).await.unwrap();
-        let spend = outcome.scan_spend.expect("the figure the cloud sent");
-
-        assert_eq!(spend.scan_id, "scan_01J");
-        assert!(spend.first_index && spend.priced);
-        assert_eq!(spend.usd, Some(4.32));
-        assert_eq!(spend.input_tokens, 1_170_432);
-        assert_eq!(spend.output_tokens, 288_114);
-        assert_eq!(spend.calls, 412);
-        assert_eq!(spend.first_index_ceiling_usd, Some(15.0));
-        assert_eq!(spend.first_index_remaining_usd, Some(10.68));
-        assert_eq!(spend.monthly_allowance_usd, Some(10.0));
-        assert_eq!(spend.monthly_remaining_usd, Some(10.0));
-        assert_eq!(spend.period, "2026-09");
-        server.join().unwrap();
-    }
-
-    /// An unpriced run is the shipped state on day one: the price map is empty
-    /// in production, so the meters are real and the dollars are null. It must
-    /// parse, and it must not read as a scan that cost nothing.
-    #[tokio::test]
-    async fn an_unpriced_scan_still_parses_and_states_no_figure() {
-        let (storage, server) = bearer_storage_in_scan(
-            vec![
-                check_ok(),
-                (
-                    200,
-                    serde_json::json!({
-                        "success": true,
-                        "scan_spend": {
-                            "schema": "carrick.scan-spend/0",
-                            "scan_id": "scan_01J",
-                            "first_index": true,
-                            "priced": false,
-                            "unpriced_models": ["a-preview-model"],
-                            "usd": null,
-                            "input_tokens": 1170432,
-                            "output_tokens": 288114,
-                            "cached_tokens": 0,
-                            "calls": 412,
-                            "first_index_ceiling_usd": null,
-                            "first_index_remaining_usd": null,
-                            "monthly_allowance_usd": null,
-                            "monthly_remaining_usd": null,
-                            "period": "2026-09"
-                        }
-                    })
-                    .to_string(),
-                ),
-            ],
-            "scan_01J",
-        );
-
-        let spend = storage
-            .upload_repo_data(&blob(), true)
-            .await
-            .unwrap()
-            .scan_spend
-            .expect("a body that carries the block carries it unpriced too");
-        assert!(!spend.priced);
-        assert_eq!(spend.usd, None);
-        assert_eq!(spend.unpriced_models, vec!["a-preview-model".to_string()]);
-        // The tokens are facts whatever the price map says.
-        assert_eq!(spend.calls, 412);
-        server.join().unwrap();
-    }
-
-    /// Every other answer carries no figure, and the absence is the statement:
-    /// a CI upload is not metered this way, a write before the last one has
-    /// nothing to report yet, and a cloud deployed before the field simply
-    /// omits it. None of them is a scan that cost nothing.
-    #[tokio::test]
-    async fn a_body_without_the_block_reports_no_spend() {
-        let (storage, server) = bearer_storage_in_scan(
-            vec![
-                check_ok(),
-                (200, serde_json::json!({ "success": true }).to_string()),
-            ],
-            "scan_01J",
-        );
-
-        let outcome = storage.upload_repo_data(&blob(), true).await.unwrap();
-        assert!(outcome.scan_spend.is_none());
-        server.join().unwrap();
-    }
-
-    /// A tag this scanner does not read is a cloud that has moved on. Printing
-    /// dollars off a shape whose meaning may have changed is worse than
-    /// printing nothing, so the block is dropped here, once, rather than
-    /// guarded at every surface.
-    #[tokio::test]
-    async fn a_spend_under_an_unknown_tag_is_dropped() {
-        let (storage, server) = bearer_storage_in_scan(
-            vec![
-                check_ok(),
-                (
-                    200,
-                    serde_json::json!({
-                        "success": true,
-                        "scan_spend": {
-                            "schema": "carrick.scan-spend/1",
-                            "scan_id": "scan_01J",
-                            "priced": true,
-                            "usd": 4.32
-                        }
-                    })
-                    .to_string(),
-                ),
-            ],
-            "scan_01J",
-        );
-
-        let outcome = storage.upload_repo_data(&blob(), true).await.unwrap();
-        assert!(outcome.scan_spend.is_none());
-        server.join().unwrap();
-    }
-
     /// The fail-closed half of the first-scan partial rule. The cloud refuses
     /// with a 409, the scanner does not retry it — the existence check plus
     /// one write action and no more — and the error names the files, because
@@ -5953,5 +5957,537 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("a_source_from_a_later_release"), "{error}");
+    }
+
+    // carrick#3101: the type-reach record rides check-or-upload, a presigned
+    // PUT and the write action, and is read back through `get-type-reach`.
+
+    fn reach_object() -> TypeReachObject {
+        TypeReachObject::encode(&serde_json::json!({
+            "version": 1,
+            "scanner_build": null,
+            "graph": { "version": 1, "strings": ["src/a.ts"], "files": [] },
+            "aliases": { "Endpoint_Response": ["src/a.ts"] }
+        }))
+        .unwrap()
+    }
+
+    fn storage_at(base: &str) -> AwsStorage {
+        AwsStorage::for_test(
+            &format!("{base}/types/check-or-upload"),
+            CloudAuth::Bearer("carrick_sk_live_test".to_string()),
+            false,
+        )
+    }
+
+    /// check-or-upload's answer, offering `reach_url` for the record.
+    fn check_offering(reach_url: Option<&str>) -> (u16, String) {
+        (
+            200,
+            serde_json::json!({
+                "exists": true, "s3Url": "s3://bucket/api.json",
+                "uploadUrl": null, "hash": "4f2a1c9", "multiService": true,
+                "typeReachUploadUrl": reach_url
+            })
+            .to_string(),
+        )
+    }
+
+    fn write_ok() -> (u16, String) {
+        (200, serde_json::json!({ "success": true }).to_string())
+    }
+
+    /// A one-shot server answering one request with `status` and raw `body`
+    /// bytes, as S3 answers a presigned GET.
+    fn byte_server(status: u16, body: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = crate::agent_service::tests::read_stub_request(&mut stream);
+            let head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+            stream.flush().unwrap();
+            request
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn a_record_is_asked_for_put_and_named_on_the_write() {
+        let object = reach_object();
+        let (s3, s3_server) = crate::agent_service::tests::stub_server(vec![(200, String::new())]);
+        let put_url = format!("{s3}/reach-object");
+        let (base, server) = crate::agent_service::tests::stub_server(vec![
+            check_offering(Some(&put_url)),
+            write_ok(),
+        ]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), Some(&object), None, true)
+            .await
+            .unwrap();
+
+        let requests = server.join().unwrap();
+        let check = body_of(&requests[0]);
+        assert_eq!(check["action"], "check-or-upload");
+        assert_eq!(check["wantsTypeReachUrl"], true);
+        let put = &s3_server.join().unwrap()[0];
+        assert!(put.starts_with("PUT /reach-object"), "{put}");
+        assert!(has_header(put, "content-type", "application/gzip"), "{put}");
+        assert!(!has_header(put, "authorization", ""), "{put}");
+        let write = body_of(&requests[1]);
+        assert_eq!(write["action"], "store-metadata");
+        assert_eq!(write["typeReachSha256"], object.reference().sha256);
+        assert_eq!(write["typeReachSize"], object.reference().bytes);
+        // The cloud stamps the blob; this side never does.
+        assert!(
+            write["cloudRepoData"].get("type_reach").is_none(),
+            "{write}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_without_a_record_asks_for_no_url_and_names_none() {
+        let (base, server) =
+            crate::agent_service::tests::stub_server(vec![check_offering(None), write_ok()]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, None, true)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        let check = body_of(&requests[0]);
+        assert!(check.get("wantsTypeReachUrl").is_none(), "{check}");
+        let write = body_of(&requests[1]);
+        assert!(write.get("typeReachSha256").is_none(), "{write}");
+        assert!(write.get("typeReachSize").is_none(), "{write}");
+    }
+
+    /// A cloud before carrick-cloud#2785 offers no URL: the index is stored
+    /// and the record is not.
+    #[tokio::test]
+    async fn a_cloud_that_offers_no_url_stores_the_index_without_the_record() {
+        let object = reach_object();
+        let (base, server) =
+            crate::agent_service::tests::stub_server(vec![check_offering(None), write_ok()]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), Some(&object), None, true)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let write = body_of(&requests[1]);
+        assert!(write.get("typeReachSha256").is_none(), "{write}");
+        assert!(write.get("typeReachSize").is_none(), "{write}");
+    }
+
+    /// The digest rides the write only after a 2xx PUT.
+    #[tokio::test]
+    async fn a_refused_put_names_no_record_on_the_write() {
+        let object = reach_object();
+        let (s3, s3_server) =
+            crate::agent_service::tests::stub_server(vec![(403, "AccessDenied".to_string())]);
+        let put_url = format!("{s3}/reach-object");
+        let (base, server) = crate::agent_service::tests::stub_server(vec![
+            check_offering(Some(&put_url)),
+            write_ok(),
+        ]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), Some(&object), None, true)
+            .await
+            .unwrap();
+        assert_eq!(s3_server.join().unwrap().len(), 1);
+        let write = body_of(&server.join().unwrap()[1]);
+        assert!(write.get("typeReachSha256").is_none(), "{write}");
+        assert!(write.get("typeReachSize").is_none(), "{write}");
+    }
+
+    fn blob_naming(object: &TypeReachObject) -> CloudRepoData {
+        let mut data = blob();
+        data.type_reach = Some(object.reference().clone());
+        data
+    }
+
+    #[tokio::test]
+    async fn no_blob_naming_a_record_reads_nothing() {
+        let (base, server) = crate::agent_service::tests::stub_server(vec![]);
+        let records = storage_at(&base).type_reach_records(&[blob()]).await;
+        assert!(records.is_empty());
+        assert!(server.join().unwrap().is_empty(), "nothing is asked");
+    }
+
+    #[tokio::test]
+    async fn a_named_record_is_read_and_checked() {
+        let object = reach_object();
+        let (s3, s3_server) = byte_server(200, object.gz().to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![(
+            200,
+            serde_json::json!({ "records": [
+                { "service": "api", "hash": "4f2a1c9", "url": format!("{s3}/reach-get") }
+            ] })
+            .to_string(),
+        )]);
+        let records = storage_at(&base)
+            .type_reach_records(&[blob_naming(&object)])
+            .await;
+        let ask = body_of(&server.join().unwrap()[0]);
+        assert_eq!(ask["action"], "get-type-reach");
+        assert_eq!(ask["repo"], "api");
+        assert_eq!(
+            ask["services"],
+            serde_json::json!([{ "service": "api", "hash": "4f2a1c9" }])
+        );
+        let get = s3_server.join().unwrap();
+        assert!(get.starts_with("GET /reach-get"), "{get}");
+        assert!(!has_header(&get, "authorization", ""), "{get}");
+        assert_eq!(
+            records.get("api").map(|record| &record.aliases),
+            Some(&std::collections::BTreeMap::from([(
+                "Endpoint_Response".to_string(),
+                vec!["src/a.ts".to_string()]
+            )]))
+        );
+    }
+
+    /// The cloud keys and echoes a service by its slug; the answer is keyed
+    /// by the blob's own service name.
+    #[tokio::test]
+    async fn a_service_is_asked_for_by_its_slug_and_answered_by_its_name() {
+        let object = reach_object();
+        let (s3, s3_server) = byte_server(200, object.gz().to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![(
+            200,
+            serde_json::json!({ "records": [
+                { "service": "orders-api", "hash": "4f2a1c9", "url": format!("{s3}/reach-get") }
+            ] })
+            .to_string(),
+        )]);
+        let mut data = blob_naming(&object);
+        data.service_name = Some("Orders_API".to_string());
+        let records = storage_at(&base).type_reach_records(&[data]).await;
+        let ask = body_of(&server.join().unwrap()[0]);
+        assert_eq!(ask["services"][0]["service"], "orders-api");
+        s3_server.join().unwrap();
+        assert!(records.contains_key("Orders_API"), "{:?}", records.keys());
+    }
+
+    #[tokio::test]
+    async fn a_record_whose_bytes_do_not_match_its_blob_reads_as_none() {
+        let object = reach_object();
+        let other = TypeReachObject::encode(&serde_json::json!({
+            "version": 1, "scanner_build": null, "graph": {}, "aliases": {}
+        }))
+        .unwrap();
+        let (s3, s3_server) = byte_server(200, other.gz().to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![(
+            200,
+            serde_json::json!({ "records": [
+                { "service": "api", "hash": "4f2a1c9", "url": format!("{s3}/reach-get") }
+            ] })
+            .to_string(),
+        )]);
+        let records = storage_at(&base)
+            .type_reach_records(&[blob_naming(&object)])
+            .await;
+        server.join().unwrap();
+        s3_server.join().unwrap();
+        assert!(records.is_empty());
+    }
+
+    /// A cloud before the action answers `404 unknown_action`; one with a key
+    /// that may not read it, `403 wrong_key_kind`. Both read as no record,
+    /// asked once.
+    #[tokio::test]
+    async fn a_cloud_that_refuses_the_read_has_no_records_and_is_asked_once() {
+        let object = reach_object();
+        for (status, code) in [(404, "unknown_action"), (403, "wrong_key_kind")] {
+            let (base, server) = crate::agent_service::tests::stub_server(vec![(
+                status,
+                serde_json::json!({ "error": code, "code": code }).to_string(),
+            )]);
+            let records = storage_at(&base)
+                .type_reach_records(&[blob_naming(&object)])
+                .await;
+            assert!(records.is_empty(), "{code}");
+            assert_eq!(server.join().unwrap().len(), 1, "{code} was retried");
+        }
+    }
+
+    // carrick#3086: the position-rows record takes the same three steps and
+    // is read back through `get-position-rows`.
+
+    fn rows_object() -> PositionRowsObject {
+        PositionRowsObject::from_stored(
+            b"rows file bytes".to_vec(),
+            &PositionRowsRef {
+                sha256: String::new(),
+                bytes: 0,
+                walked_by: "0.3.198 abc".to_string(),
+                walked_at: "b".repeat(40),
+            },
+        )
+    }
+
+    fn check_offering_rows(rows_url: Option<&str>) -> (u16, String) {
+        (
+            200,
+            serde_json::json!({
+                "exists": true, "s3Url": "s3://bucket/api.json",
+                "uploadUrl": null, "hash": "4f2a1c9", "multiService": true,
+                "positionRowsUploadUrl": rows_url
+            })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn position_rows_are_asked_for_put_and_named_on_the_write() {
+        let object = rows_object();
+        let (s3, s3_server) = crate::agent_service::tests::stub_server(vec![(200, String::new())]);
+        let put_url = format!("{s3}/rows-object");
+        let (base, server) = crate::agent_service::tests::stub_server(vec![
+            check_offering_rows(Some(&put_url)),
+            write_ok(),
+        ]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, Some(&object), true)
+            .await
+            .unwrap();
+
+        let requests = server.join().unwrap();
+        let check = body_of(&requests[0]);
+        assert_eq!(check["wantsPositionRowsUrl"], true);
+        assert!(check.get("wantsTypeReachUrl").is_none(), "{check}");
+        let put = &s3_server.join().unwrap()[0];
+        assert!(put.starts_with("PUT /rows-object"), "{put}");
+        assert!(has_header(put, "content-type", "application/gzip"), "{put}");
+        assert!(!has_header(put, "authorization", ""), "{put}");
+        let write = body_of(&requests[1]);
+        let reference = object.reference();
+        assert_eq!(write["positionRowsSha256"], reference.sha256);
+        assert_eq!(write["positionRowsSize"], reference.bytes);
+        assert_eq!(write["positionRowsWalkedBy"], "0.3.198 abc");
+        assert_eq!(write["positionRowsWalkedAt"], "b".repeat(40));
+        // The cloud stamps the blob; this side never does.
+        assert!(
+            write["cloudRepoData"].get("position_rows").is_none(),
+            "{write}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_without_rows_asks_for_no_url_and_names_none() {
+        let (base, server) =
+            crate::agent_service::tests::stub_server(vec![check_offering(None), write_ok()]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, None, true)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert!(body_of(&requests[0]).get("wantsPositionRowsUrl").is_none());
+        let write = body_of(&requests[1]);
+        for key in [
+            "positionRowsSha256",
+            "positionRowsSize",
+            "positionRowsWalkedBy",
+            "positionRowsWalkedAt",
+        ] {
+            assert!(write.get(key).is_none(), "{key}: {write}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_that_offers_no_url_stores_the_index_without_the_rows() {
+        let object = rows_object();
+        let (base, server) =
+            crate::agent_service::tests::stub_server(vec![check_offering_rows(None), write_ok()]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, Some(&object), true)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(body_of(&requests[1]).get("positionRowsSha256").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_rows_put_names_nothing_on_the_write() {
+        let object = rows_object();
+        let (s3, s3_server) =
+            crate::agent_service::tests::stub_server(vec![(403, "AccessDenied".to_string())]);
+        let put_url = format!("{s3}/rows-object");
+        let (base, server) = crate::agent_service::tests::stub_server(vec![
+            check_offering_rows(Some(&put_url)),
+            write_ok(),
+        ]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, Some(&object), true)
+            .await
+            .unwrap();
+        assert_eq!(s3_server.join().unwrap().len(), 1);
+        let write = body_of(&server.join().unwrap()[1]);
+        assert!(write.get("positionRowsSha256").is_none(), "{write}");
+        assert!(write.get("positionRowsSize").is_none(), "{write}");
+    }
+
+    fn blob_naming_rows(object: &PositionRowsObject) -> CloudRepoData {
+        let mut data = blob();
+        data.position_rows = Some(object.reference().clone());
+        data
+    }
+
+    fn rows_answer(url: &str, service: &str) -> (u16, String) {
+        (
+            200,
+            serde_json::json!({ "records": [
+                { "service": service, "hash": "4f2a1c9", "url": url }
+            ] })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn no_blob_naming_rows_reads_nothing() {
+        let (base, server) = crate::agent_service::tests::stub_server(vec![]);
+        let records = storage_at(&base).position_rows_records(&[blob()]).await;
+        assert!(records.is_empty());
+        assert!(server.join().unwrap().is_empty(), "nothing is asked");
+    }
+
+    #[tokio::test]
+    async fn named_rows_are_read_and_checked() {
+        let object = rows_object();
+        let (s3, s3_server) = byte_server(200, object.gz().to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![rows_answer(
+            &format!("{s3}/rows-get"),
+            "api",
+        )]);
+        let records = storage_at(&base)
+            .position_rows_records(&[blob_naming_rows(&object)])
+            .await;
+        let ask = body_of(&server.join().unwrap()[0]);
+        assert_eq!(ask["action"], "get-position-rows");
+        assert_eq!(
+            ask["services"],
+            serde_json::json!([{ "service": "api", "hash": "4f2a1c9" }])
+        );
+        let get = s3_server.join().unwrap();
+        assert!(get.starts_with("GET /rows-get"), "{get}");
+        assert!(!has_header(&get, "authorization", ""), "{get}");
+        assert_eq!(records.get("api").map(Vec::as_slice), Some(object.gz()));
+    }
+
+    #[tokio::test]
+    async fn rows_are_asked_for_by_slug_and_answered_by_name() {
+        let object = rows_object();
+        let (s3, s3_server) = byte_server(200, object.gz().to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![rows_answer(
+            &format!("{s3}/rows-get"),
+            "orders-api",
+        )]);
+        let mut data = blob_naming_rows(&object);
+        data.service_name = Some("Orders_API".to_string());
+        let records = storage_at(&base).position_rows_records(&[data]).await;
+        let ask = body_of(&server.join().unwrap()[0]);
+        assert_eq!(ask["services"][0]["service"], "orders-api");
+        s3_server.join().unwrap();
+        assert!(records.contains_key("Orders_API"), "{:?}", records.keys());
+    }
+
+    #[tokio::test]
+    async fn rows_whose_bytes_do_not_match_their_blob_read_as_none() {
+        let object = rows_object();
+        let (s3, s3_server) = byte_server(200, b"some other bytes".to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![rows_answer(
+            &format!("{s3}/rows-get"),
+            "api",
+        )]);
+        let records = storage_at(&base)
+            .position_rows_records(&[blob_naming_rows(&object)])
+            .await;
+        server.join().unwrap();
+        s3_server.join().unwrap();
+        assert!(records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cloud_that_refuses_the_rows_read_is_asked_once() {
+        let object = rows_object();
+        for (status, code) in [(404, "unknown_action"), (403, "wrong_key_kind")] {
+            let (base, server) = crate::agent_service::tests::stub_server(vec![(
+                status,
+                serde_json::json!({ "error": code, "code": code }).to_string(),
+            )]);
+            let records = storage_at(&base)
+                .position_rows_records(&[blob_naming_rows(&object)])
+                .await;
+            assert!(records.is_empty(), "{code}");
+            assert_eq!(server.join().unwrap().len(), 1, "{code} was retried");
+        }
+    }
+
+    /// A stand-in for S3's presigned PUT: answers 411 `MissingContentLength`
+    /// to any request that names no `Content-Length` (a chunked body counts
+    /// as none, as it does for S3), and 200 to one that does. Answers one
+    /// request and hands back its head.
+    fn length_required_server() -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&raw).contains("\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&raw).to_string();
+            let head = text.split("\r\n\r\n").next().unwrap().to_string();
+            let has_length = head
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("content-length:"));
+            let (status, body) = if has_length {
+                ("200 OK", "")
+            } else {
+                (
+                    "411 Length Required",
+                    "<Error><Code>MissingContentLength</Code></Error>",
+                )
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            head
+        });
+        (base, handle)
+    }
+
+    /// carrick#4781-adjacent: one service of a scanned repo failed every
+    /// scan with `411 Length Required ... MissingContentLength`. The PUT to a
+    /// presigned URL must name its length whatever the body holds, a
+    /// zero-length one included.
+    #[tokio::test]
+    async fn an_empty_body_is_put_with_an_explicit_content_length() {
+        let (s3, server) = length_required_server();
+        let storage = storage_at("http://127.0.0.1:1");
+        let result = storage.upload_to_s3(&format!("{s3}/object"), "").await;
+        let head = server.join().unwrap();
+        assert!(result.is_ok(), "{result:?}; request head was: {head}");
+        assert!(
+            head.to_ascii_lowercase().contains("content-length: 0"),
+            "{head}"
+        );
     }
 }

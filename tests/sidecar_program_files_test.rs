@@ -38,7 +38,8 @@ fn sidecar_path() -> Option<PathBuf> {
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success());
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     let runnable = node && path.exists();
     assert!(
         runnable || std::env::var("CI").is_err(),
@@ -97,6 +98,12 @@ fn ask(sidecar: &TypeSidecar, root: &Path, modules: &[(&str, &str)]) -> Vec<Stri
                 infer_kind: InferKind::SignatureReturn,
                 alias: Some(file.to_string()),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             };
             let response = sidecar.infer_types(&[item], None).expect("infer");
             response

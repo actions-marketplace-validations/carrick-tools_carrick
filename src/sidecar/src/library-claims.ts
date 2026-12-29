@@ -31,7 +31,9 @@
  *
  * The export's type is read the way the service's own code would read it: a
  * probe file in `from_dir` imports it, inside the service's program, under the
- * service's compiler options. The declarations must be the installed
+ * service's compiler options. A request that names another service's tsconfig
+ * (`tsconfig_path`, carrick#4472) reads it in a probe-only program under that
+ * tsconfig's options instead. The declarations must be the installed
  * package's: a `paths` alias or a `declare module` block the service writes
  * for itself is not evidence about the library.
  */
@@ -40,15 +42,18 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ts, type Project } from 'ts-morph';
-import { holdsResult, resultCandidatesOf } from './result-candidates.js';
+import { holdsResult, resultCandidatesOf, resultCandidatesOfReturn } from './result-candidates.js';
+import { RUNTIME_EMITTER_EVENTS, RUNTIME_TYPE_PACKAGES, isRuntimeEmitterMember } from './runtime-emitter.js';
 import { PathNames, declaringFileName, type PackageDirectoryOf } from './position-rows.js';
 import type {
   ClaimSlot,
   KeyLabel,
+  NameEntry,
   LibraryCheck,
   LibraryClaim,
   LibraryRole,
   LibrarySurface,
+  NameSlot,
   RequestAt,
   ResultShape,
   RunsSlot,
@@ -60,13 +65,18 @@ import type {
   SurfaceHandler,
   SurfaceHandlerMember,
   SurfaceHandlerParam,
+  SurfaceHandlerType,
   SurfaceKey,
   SurfaceMember,
   SurfaceParam,
+  SurfaceProperty,
   SurfaceReceiver,
   SurfaceSignature,
+  SurfaceSettable,
+  SurfaceTypeExport,
 } from './types.js';
 import { memberDeclaration } from './declaration-attribution.js';
+import type { InternalTypeChecker } from './capture/index.js';
 
 /** The methods a `verb` claim may name, and a method key may accept. */
 const HTTP_METHODS: ReadonlySet<string> = new Set([
@@ -81,6 +91,65 @@ const HTTP_METHODS: ReadonlySet<string> = new Set([
 
 /** The methods a route may register: every request method, and `ALL` for a member that registers each. */
 const ROUTE_METHODS: ReadonlySet<string> = new Set([...HTTP_METHODS, 'ALL']);
+
+/**
+ * The method words of the protocols that are not HTTP (amendment 7, part 4,
+ * carrick#3048): the kind of an RPC procedure, the operation kind of a
+ * GraphQL request.
+ */
+const RPC_WORDS: ReadonlySet<string> = new Set(['QUERY', 'MUTATE', 'MUTATION', 'SUBSCRIBE', 'SUBSCRIPTION']);
+const GRAPHQL_WORDS: ReadonlySet<string> = new Set(['QUERY', 'MUTATION', 'SUBSCRIPTION']);
+
+/** Every protocol value the grammar names; any other is `claim_invalid`. */
+const PROTOCOLS: ReadonlySet<string> = new Set(['http', 'graphql', 'rpc', 'socket', 'message']);
+
+/**
+ * The protocols an op of each role may speak. An HTTP framework and an HTTP
+ * client carry RPC and GraphQL operations over HTTP, so they speak all three;
+ * the message roles speak only their own.
+ */
+const ROLE_PROTOCOLS: Readonly<Record<LibraryRole, ReadonlySet<string>>> = {
+  http_client: new Set(['http', 'rpc', 'graphql']),
+  server_framework: new Set(['http', 'rpc', 'graphql']),
+  graphql_client: new Set(['graphql']),
+  socket: new Set(['socket']),
+  broker: new Set(['message']),
+  in_process_bus: new Set(['message']),
+  // A direct function call is no claim protocol: the scanner reads it as `invoke`.
+  invoke_client: new Set(),
+  none: new Set(),
+};
+
+/**
+ * A maker's `protocol` (amendment 11): only `graphql` is a make protocol, on
+ * `server_framework` only (any other role is `protocol_role`), and it takes
+ * `runs`, with `prefix` optional, and no `name`, `base`, `handler` or
+ * `key_labels`. Undefined when the check has no make protocol or it is well
+ * formed; the make is then judged as any other.
+ */
+function makeProtocolRefusal(check: LibraryCheck): 'claim_invalid' | 'protocol_role' | undefined {
+  const claim = check.claim;
+  if (claim.kind !== 'make' || claim.protocol === undefined) return undefined;
+  if (claim.protocol !== 'graphql') return 'claim_invalid';
+  if (check.role !== 'server_framework') return 'protocol_role';
+  const stray = claim.name !== undefined || claim.base !== undefined || claim.handler !== undefined || claim.key_labels !== undefined;
+  return claim.runs === undefined || stray ? 'claim_invalid' : undefined;
+}
+
+/** The type names a `document` name slot accepts; a string is accepted too. */
+const DOCUMENT_TYPES: ReadonlySet<string> = new Set([
+  'DocumentNode',
+  'TypedDocumentNode',
+  'RequestDocument',
+  'TypedDocumentString',
+]);
+
+/** The method words an op reads under its protocol; absent, the role's own. */
+function methodWords(claim: OpClaim, rules: RoleRules): ReadonlySet<string> | undefined {
+  if (claim.protocol === 'rpc') return RPC_WORDS;
+  if (claim.protocol === 'graphql') return GRAPHQL_WORDS;
+  return rules.methods;
+}
 
 /**
  * Interfaces whose members every value of that kind inherits. A key found only
@@ -99,20 +168,6 @@ const BUILTIN_INTERFACES: ReadonlySet<string> = new Set([
   'BigInt',
   'Array',
   'ReadonlyArray',
-]);
-
-/**
- * The runtime's own type packages. A type they declare (the runtime's event
- * emitter above all) is never part of another package's own declarations,
- * even when that package's maker returns it: a member only the runtime
- * declares is the runtime's, not the package's. When the named package is
- * one of these, it is its own.
- */
-const RUNTIME_TYPE_PACKAGES: ReadonlySet<string> = new Set([
-  '@types/node',
-  '@types/bun',
-  'bun-types',
-  '@types/deno',
 ]);
 
 /**
@@ -203,6 +258,12 @@ const HTTP_V2_RULES: RoleRules = { http: false, message: true, ops: new Set(['re
  * the method from the member's own name (`get` registers GET) or from a slot.
  */
 const SERVER_RULES: RoleRules = { http: false, message: true, ops: new Set(['receive']), methods: ROUTE_METHODS };
+/**
+ * A client that calls a deployed function by its name (carrick#3439): the
+ * message checks for its one op, `request`. It never receives: the function's
+ * handler is declared in `carrick.json`, not read from a library.
+ */
+const INVOKE_RULES: RoleRules = { http: false, message: true, ops: new Set(['request']) };
 
 /**
  * A server's rules as `labelledMembers` reads them (carrick#2674): a `send`
@@ -226,6 +287,7 @@ const ROLE_TABLE: Readonly<Record<LibraryRole, RoleRules | undefined>> = {
   socket: MESSAGE_RULES,
   graphql_client: undefined,
   server_framework: SERVER_RULES,
+  invoke_client: INVOKE_RULES,
   none: undefined,
 };
 
@@ -237,7 +299,29 @@ const ROLE_TABLE: Readonly<Record<LibraryRole, RoleRules | undefined>> = {
 function hasV2Field(claim: LibraryClaim): boolean {
   if (claim.kind === 'make') return claim.runs !== undefined;
   if (claim.kind !== 'op') return false;
-  return claim.method_default !== undefined || claim.base !== undefined || claim.runs !== undefined || claim.yields !== undefined;
+  return (
+    claim.method_default !== undefined ||
+    claim.base !== undefined ||
+    claim.runs !== undefined ||
+    claim.yields !== undefined ||
+    claim.form === 'new'
+  );
+}
+
+/**
+ * Whether an op uses a field amendment 7 of carrick#2434 adds to the claim
+ * grammar and that picks the v2 rules: a `protocol`, or a name that is bound,
+ * a literal, a document or a reference. A package with one such op reads
+ * every one of its `http_client` exports under the v2 rules (carrick#3048):
+ * the maker of an RPC client carries none of these fields itself.
+ */
+function usesAmendment7(claim: LibraryClaim): boolean {
+  if (claim.kind !== 'op') return false;
+  const name = claim.name;
+  return (
+    claim.protocol !== undefined ||
+    (name !== undefined && (!('arg' in name) || name.document !== undefined || name.ref !== undefined))
+  );
 }
 
 /** How one check came out, before it is stamped with its claim and receiver. */
@@ -258,6 +342,12 @@ type Outcome =
        * itself verified (carrick#2968). Only `request_member_missing`.
        */
       requestDropped?: string;
+      /**
+       * In-process only: on a type receiver, the declarations its type stands
+       * on (`declaredSymbols`), the key a reader joins a receiver by
+       * (carrick#3046).
+       */
+      receiverTypes?: readonly ts.Declaration[];
     }
   | { verdict: 'failed' | 'unchecked'; reason: string };
 
@@ -363,6 +453,8 @@ interface MessageReceiver extends Holder {
    * names this instance (carrick#2663).
    */
   madeBy?: string;
+  /** The export the claim names (a `decorate` op's verb is its name). */
+  exportName?: string;
 }
 
 /** A check's outcome, and for a maker or scope claim the overloads it holds on. */
@@ -377,6 +469,12 @@ interface ReceiverPath {
   maker?: { form: 'call' | 'new'; member: string | null };
   /** The scope member, after its path, joined by `.` (`tasks.channel`). */
   scope?: string;
+  /** The export is a type, read at its defaults (`type`, carrick#2977): no maker, no scope step. */
+  type?: true;
+  /** `type:A.B`: a type the export's namespace declares (carrick#3046). */
+  typePath?: string[];
+  /** `type:<module>#A.B`: a type another module declares, a types package (carrick#3046). */
+  typeModule?: string;
 }
 
 export interface VerifyResult {
@@ -539,6 +637,13 @@ export class LibraryClaimsVerifier {
     for (const check of checks) {
       if (check.role === 'http_client' && hasV2Field(check.claim)) v2Exports.add(exportKey(check));
     }
+    // A package whose labels use the new grammar reads all its http_client exports as v2.
+    const v2Packages = new Set(
+      checks.filter(check => check.role === 'http_client' && usesAmendment7(check.claim)).map(check => check.package)
+    );
+    for (const check of checks) {
+      if (check.role === 'http_client' && v2Packages.has(check.package)) v2Exports.add(exportKey(check));
+    }
     const rulesFor = (check: LibraryCheck): RoleRules | undefined =>
       check.role === 'http_client' && v2Exports.has(exportKey(check))
         ? HTTP_V2_RULES
@@ -584,6 +689,26 @@ export class LibraryClaimsVerifier {
       if (expression === undefined) continue;
       builtIndex.set(key, importLines.length + builtLines.length);
       builtLines.push(`${expression};`);
+    }
+    // A check on a type receiver (carrick#2977) reads its type as declared
+    // after the export's import: the export itself, a type the export's
+    // namespace declares (`type:A.B`), or one another module declares
+    // (`type:<module>#A.B`, carrick#3046). A `lib:` global is named as itself.
+    for (const check of checks) {
+      const typed = parseReceiver(check.receiver);
+      if (!rulesFor(check)?.message || !typed?.type) continue;
+      const key = builtKey(check, check.receiver);
+      if (builtIndex.has(key)) continue;
+      builtIndex.set(key, importLines.length + builtLines.length);
+      const local = DEFAULT_LIBRARY.test(check.package) ? check.export : `__carrick_e${importIndex.get(exportKey(check))!}`;
+      builtLines.push(
+        typeBuildLine(
+          builtLines.length,
+          typed.typeModule !== undefined
+            ? `import(${JSON.stringify(typed.typeModule)}).${typed.typePath!.join('.')}`
+            : [local, ...(typed.typePath ?? [])].join('.')
+        )
+      );
     }
     // A `node:` key may name a file of the runtime's types, whose exports are
     // globals (`runtimeGlobalFile`): the probe reads each as `globalThis` holds
@@ -734,8 +859,68 @@ export class LibraryClaimsVerifier {
             makerHolding,
             ...(keyBound === undefined ? {} : { keyBound }),
             madeBy: receiverPath.maker?.member === null && receiverPath.scope === undefined ? check.export : undefined,
+            exportName: check.export,
           })),
         };
+      };
+
+      /**
+       * The one receiver of a check on `type` (carrick#2977): the export read
+       * as a type at its declared type-parameter defaults (a generic with no
+       * default is read at its declared type, its parameters read through
+       * their constraints, ruling R2), its home from the declaration the
+       * probe line names. A name bound under a maker or scope claim reads
+       * as the claim builds it (`boundByType`). `type_unresolved` when the
+       * name has no type meaning.
+       */
+      const readTypeReceiver = (check: LibraryCheck): Read<MessageReceiver[]> => {
+        const index = builtIndex.get(builtKey(check, check.receiver));
+        const built = index === undefined ? undefined : builtTypeAt(checker, file.statements[index]);
+        if (built === undefined) return { reason: 'type_unresolved' };
+        const bound = boundByType(check, built.type);
+        return {
+          value: [
+            {
+              type: built.type,
+              pkg: check.package,
+              home: withTypePackages(
+                reader.homeOf(check.package, [built.symbol, ...typeSymbols(built.type)]),
+                typePackages[check.package]
+              ),
+              makerBindsName: bound.maker,
+              scoped: bound.scope,
+            },
+          ],
+        };
+      };
+
+      /**
+       * On a receiver keyed by type, a name is bound by a verified maker or
+       * scope claim of the same package that returns a type with a
+       * declaration in common with the receiver's (`sameDeclared`, never the
+       * same name). Judged only for an op that reads a bound name.
+       */
+      const boundByType = (check: LibraryCheck, type: ts.Type): { maker: boolean; scope: boolean } => {
+        const claim = check.claim;
+        const result = { maker: false, scope: false };
+        if (claim.kind !== 'op' || claim.name === undefined || !('bound' in claim.name)) return result;
+        if (claim.name.bound !== 'maker' && claim.name.bound !== 'scope') return result;
+        checks.forEach((other, i) => {
+          if (other.package !== check.package || other === check) return;
+          const made = other.claim;
+          if ((made.kind !== 'make' && made.kind !== 'scope') || made.name === undefined) return;
+          // An `of`-make names the object its member returns, not an instance of this export (rule 7).
+          if (made.kind === 'make' && made.of !== undefined) return;
+          const judgement = judge(i);
+          if (judgement.outcome.verdict !== 'verified' || !judgement.holding) return;
+          const builtOther = builtReceiver(other);
+          const at = builtOther === undefined ? undefined : atDefaults(other, builtOther);
+          if (judgement.holding.some(sig => sameDeclared(checker, reader.returnOf(sig, at), type))) {
+            if (made.kind === 'make') result.maker = true;
+            else result.scope = true;
+          }
+        });
+        return result;
       };
 
       /**
@@ -799,11 +984,20 @@ export class LibraryClaimsVerifier {
 
       const judgeCheck = (index: number): Judged => {
         const check = checks[index];
+        if (check.claim.kind === 'make' && ofMakeInvalid(check.claim)) return { outcome: unchecked('claim_invalid') };
+        const makeProtocol = makeProtocolRefusal(check);
+        if (makeProtocol !== undefined) return { outcome: unchecked(makeProtocol) };
         const rules = rulesFor(check);
         if (!rules) return { outcome: unchecked('role_unsupported') };
         // An export given two roles is classified two ways; neither is a fact.
         if ((roles.get(exportKey(check))?.size ?? 0) > 1) return { outcome: unchecked('role_conflict') };
-        if (placementInvalid(check.claim)) return { outcome: unchecked('claim_invalid') };
+        if (placementInvalid(check.claim) || handleMisplaced(check.claim) || orFileMisplaced(check.claim)) return { outcome: unchecked('claim_invalid') };
+        if (check.claim.kind === 'op' && check.claim.protocol !== undefined) {
+          if (!PROTOCOLS.has(check.claim.protocol)) return { outcome: unchecked('claim_invalid') };
+          if (!ROLE_PROTOCOLS[check.role].has(check.claim.protocol)) return { outcome: unchecked('protocol_role') };
+        }
+        if (unbuiltPart(check.claim) !== undefined) return { outcome: unchecked('part_unbuilt') };
+        if (rules.http && check.claim.kind === 'make' && check.claim.of !== undefined) return { outcome: unchecked('role_unsupported') };
         if (rules.http && !HTTP_RECEIVER.test(check.receiver)) return { outcome: unchecked('receiver_invalid') };
         if (rules.message && !fitsReceiver(check)) return { outcome: unchecked('receiver_invalid') };
         reader.setPackage(check.package);
@@ -813,10 +1007,12 @@ export class LibraryClaimsVerifier {
         if (rules.message && LOCAL_RANGE.test(localRanges.get(packageNameOf(check.package)) ?? '')) {
           return { outcome: unchecked('module_workspace') };
         }
-        const exportRead = readExport(check);
-        if ('reason' in exportRead) return { outcome: unchecked(exportRead.reason) };
+        // A type export has no value to read (carrick#2977): `readTypeReceiver` reads it.
+        const typeReceiver = rules.message && parseReceiver(check.receiver)?.type === true;
+        const exportRead: Read<ExportRead> | undefined = typeReceiver ? undefined : readExport(check);
+        if (exportRead !== undefined && 'reason' in exportRead) return { outcome: unchecked(exportRead.reason) };
 
-        if (rules.http) {
+        if (rules.http && exportRead !== undefined) {
           const key = exportKey(check);
           const receiverKey = `${key}\u0000${check.receiver}`;
           let receiverRead = httpReceivers.get(receiverKey);
@@ -836,13 +1032,17 @@ export class LibraryClaimsVerifier {
         if (check.claim.kind === 'op' && !rules.ops.has(check.claim.op)) {
           return { outcome: unchecked('role_unsupported') };
         }
-        const receivers = readMessageReceivers(index, exportRead.value);
+        const receivers = exportRead === undefined ? readTypeReceiver(check) : readMessageReceivers(index, exportRead.value);
         if ('reason' in receivers) return { outcome: unchecked(receivers.reason) };
         const built = builtReceiver(check);
         const builtAtDefaults = built === undefined ? undefined : atDefaults(check, built);
         // An adapter's `runs` is read against the request's collections only
         // when today's reading refuses it (#2474 R6a): `judgeMake` asks.
-        const collectionsOf = check.claim.kind === 'make' && check.claim.runs !== undefined ? collections : undefined;
+        const collectionsOf =
+          (check.claim.kind === 'make' && check.claim.runs !== undefined) ||
+          (check.claim.kind === 'scope' && check.claim.merges !== undefined)
+            ? collections
+            : undefined;
         const holding: ts.Signature[] = [];
         const declarations: DeclaredAt[] = [];
         const members: ts.Declaration[] = [];
@@ -861,6 +1061,9 @@ export class LibraryClaimsVerifier {
         const verified: Outcome =
           declarations.length > 0 ? { verdict: 'verified', declarations: sortedDeclarations(declarations) } : { ...VERIFIED };
         if (verified.verdict === 'verified' && members.length > 0) verified.members = members;
+        if (verified.verdict === 'verified' && exportRead === undefined) {
+          verified.receiverTypes = receivers.value.flatMap(r => [...declaredSymbols(checker, r.type)].flatMap(s => s.declarations ?? []));
+        }
         if (verified.verdict === 'verified' && requestDropped !== undefined) verified.requestDropped = requestDropped;
         else if (verified.verdict === 'verified' && bodyMembers.length > 0) verified.bodyMembers = bodyMembers;
         return { outcome: verified, holding };
@@ -902,19 +1105,23 @@ export class LibraryClaimsVerifier {
     typePackages: Readonly<Record<string, readonly string[]>> = {}
   ): LabelledMembers {
     const sends = new Map<string, ClaimSlot>();
+    const sets = new Map<string, ClaimSlot>();
+    const returns = new Map<string, { handler: ClaimSlot; result?: ResultShape }>();
     const bodies = new Set<string>();
     const wanted = checks.filter(
       check =>
         check.role === 'server_framework' &&
         check.claim.kind === 'op' &&
         ((check.claim.op === 'send' && check.claim.payload !== undefined) ||
-          (check.claim.op === 'receive' && check.claim.request?.body !== undefined))
+          (check.claim.op === 'receive' &&
+            (check.claim.request?.body !== undefined ||
+              (check.claim.returns !== undefined && check.claim.handler !== undefined))))
     );
     // A receiver an op is read on can need the maker or scope claims beside it.
     const context = checks.filter(
       check => check.role === 'server_framework' && (check.claim.kind === 'make' || check.claim.kind === 'scope')
     );
-    if (wanted.length === 0) return { sends, bodies };
+    if (wanted.length === 0) return { sends, sets, returns, bodies };
     const outcomes: Record<string, number> = {};
     const observe = (check: LibraryCheck, outcome: Outcome): void => {
       if (check.claim.kind !== 'op') return;
@@ -927,12 +1134,17 @@ export class LibraryClaimsVerifier {
       outcomes[read] = (outcomes[read] ?? 0) + 1;
       if (outcome.verdict !== 'verified') return;
       if (check.claim.op === 'send' && check.claim.payload !== undefined) {
-        for (const member of outcome.members ?? []) sends.set(declarationKey(member), check.claim.payload);
+        const into = check.claim.form === 'set' ? sets : sends;
+        for (const member of outcome.members ?? []) into.set(declarationKey(member), check.claim.payload);
+      }
+      if (check.claim.op === 'receive' && check.claim.returns !== undefined && check.claim.handler !== undefined) {
+        const read = { handler: check.claim.handler, ...(check.claim.returns.result ? { result: check.claim.returns.result } : {}) };
+        for (const member of outcome.members ?? []) returns.set(declarationKey(member), read);
       }
       for (const member of outcome.bodyMembers ?? []) bodies.add(declarationKey(member));
     };
     this.run(fromDir, [...context, ...wanted], budgetMs, scanRoot, { observe, readReplies: true, typePackages });
-    return { sends, bodies, outcomes };
+    return { sends, sets, returns, bodies, outcomes };
   }
 
   /**
@@ -996,15 +1208,34 @@ export class LibraryClaimsVerifier {
           };
     };
 
-    const makers = this.readProbe(fromDir, imports, (_checker, reader, file) =>
-      packages.map((pkg, i) => reader.makersOf(pkg, probeOf(file, i), only[pkg]))
-    );
+    const read = this.readProbe(fromDir, imports, (_checker, reader, file) => {
+      const made = packages.map((pkg, i) => reader.exportMakers(pkg, probeOf(file, i), only[pkg]));
+      // One decision for the whole call: the checker's cost is the sum over its specifiers.
+      const estimate = made.reduce((sum, each) => sum + each.foreignMakerMembers, 0);
+      const gated = estimate > (options.foreignMakerBudget ?? FOREIGN_MAKER_BUDGET);
+      return made.map(each => reader.makersOf(each, gated));
+    });
 
     const importLines: string[] = [];
     const buildLines: string[] = [];
     const builtIndex = new Map<string, number>();
+    // The type-only exports a handler's parameter may be (carrick#2977): each
+    // imported and declared at its defaults (`typeBuildLine`), as the verifier
+    // reads a `type` receiver. Only with handlers: the table names them.
+    const typeImports = new Map<string, number>();
     packages.forEach((pkg, i) => {
-      for (const { export: name, receivers, scopes } of makers[i]) {
+      if (options.handlers !== true && options.types !== true) return;
+      for (const name of typeNamesOf(read[i], options)) {
+        const local = `__carrick_e${importLines.length}`;
+        const key = builtKey({ package: pkg, export: name }, TYPE_RECEIVER);
+        typeImports.set(key, importLines.length);
+        importLines.push(probeLine(pkg, name, local));
+        builtIndex.set(key, buildLines.length);
+        buildLines.push(typeBuildLine(buildLines.length, local));
+      }
+    });
+    packages.forEach((pkg, i) => {
+      for (const { export: name, receivers, scopes } of read[i].makers) {
         const local = `__carrick_e${importLines.length}`;
         importLines.push(probeLine(pkg, name, local));
         // The scope receivers a maker's members may return (carrick#2774) are
@@ -1022,12 +1253,25 @@ export class LibraryClaimsVerifier {
     const surfaces = this.readProbe(fromDir, [...imports, ...importLines, ...buildLines], (checker, reader, file) => {
       // One budget for the whole call, spent across its specifiers: the answer is one line.
       reader.startListing(options.maxHandlerMembers ?? HANDLER_LISTING_BUDGET);
-      return packages.map((pkg, i) =>
-        reader.listPackage(pkg, probeOf(file, i), maxEntries, only[pkg], options, (name, receiver) => {
+      return packages.map((pkg, i) => {
+        const typeExports: BuiltType[] = [];
+        if (options.handlers === true || options.types === true) {
+          for (const name of typeNamesOf(read[i], options)) {
+            const key = builtKey({ package: pkg, export: name }, TYPE_RECEIVER);
+            const built = builtType(
+              checker,
+              file.statements[imports.length + typeImports.get(key)!],
+              file.statements[firstBuild + builtIndex.get(key)!]
+            );
+            if (built) typeExports.push({ ...built, name });
+          }
+        }
+        const gate = { gated: read[i].gated, leftOut: read[i].makersLeftOut };
+        return reader.listPackage(pkg, probeOf(file, i), maxEntries, only[pkg], options, typeExports, gate, (name, receiver) => {
           const index = builtIndex.get(builtKey({ package: pkg, export: name }, receiver));
           return index === undefined ? undefined : resolvedBuild(checker, file.statements[firstBuild + index]);
-        })
-      );
+        });
+      });
     });
     return { surfaces, surface_sha256: fullSurfaceSha256(surfaces) };
   }
@@ -1100,6 +1344,139 @@ function resolvedBuild(checker: ts.TypeChecker, statement: ts.Statement | undefi
   return checker.getResolvedSignature(expression);
 }
 
+/** How many `extends` links `receiver_types` follows from a receiver's type. */
+const RECEIVER_BASE_DEPTH = 8;
+
+/** The receiver id a type export is read on (carrick#2977): the type itself, at its defaults. */
+const TYPE_RECEIVER = 'type';
+
+/** A type export read as receiver `type`: the symbol the import names and the type built at its defaults. */
+interface BuiltType {
+  name: string;
+  symbol: ts.Symbol;
+  type: ts.Type;
+}
+
+/** What `idOfSymbol` says a type is: its receiver id, and the export it sits on when the id says (module-declared types sit on the export that reaches them). */
+interface TypeId {
+  id: string;
+  export?: string;
+}
+
+/** A type `types[]` may list (carrick#3050). */
+interface TypeCandidate {
+  id: string;
+  export: string;
+  symbol: ts.Symbol;
+  type: ts.Type;
+}
+
+/** The probe line that builds a type export bound to `local` at its declared type-parameter defaults. */
+function typeBuildLine(index: number, local: string): string {
+  return `declare const __carrick_t${index}: ${local};`;
+}
+
+/**
+ * What a type export's probe lines read (carrick#2977): the declaration its
+ * import names (`importStatement`, one named import) and the type
+ * `typeBuildLine` declares. Undefined when the name has no type meaning
+ * (a `const`) or the line does not resolve to a type (a generic whose type
+ * parameter has no default): the checker reads either as `any`.
+ */
+function builtType(
+  checker: ts.TypeChecker,
+  importStatement: ts.Statement | undefined,
+  buildStatement: ts.Statement | undefined
+): Omit<BuiltType, 'name'> | undefined {
+  if (!importStatement || !ts.isImportDeclaration(importStatement)) return undefined;
+  const bindings = importStatement.importClause?.namedBindings;
+  const element = bindings && ts.isNamedImports(bindings) ? bindings.elements[0] : undefined;
+  if (!element || !buildStatement || !ts.isVariableStatement(buildStatement)) return undefined;
+  const local = checker.getSymbolAtLocation(element.name);
+  if (!local) return undefined;
+  const symbol = local.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(local) : local;
+  if (checker.isUnknownSymbol(symbol) || (symbol.flags & ts.SymbolFlags.Type) === 0) return undefined;
+  const declaration = buildStatement.declarationList.declarations[0];
+  if (!declaration) return undefined;
+  const type = checker.getTypeAtLocation(declaration.name);
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return undefined;
+  return { symbol, type };
+}
+
+/**
+ * The type a type receiver's probe line declares (carrick#3046), read from
+ * the line's own type reference, so a default import, a namespace path, an
+ * `import("module")` path and a `lib:` global all resolve. A generic with no
+ * default is read at its declared type: its type parameters stay, and every
+ * predicate reads them through their constraints (ruling R2). Undefined when
+ * the name has no type meaning (a `const`). The lister reads `builtType`.
+ */
+function builtTypeAt(checker: ts.TypeChecker, buildStatement: ts.Statement | undefined): Omit<BuiltType, 'name'> | undefined {
+  if (!buildStatement || !ts.isVariableStatement(buildStatement)) return undefined;
+  const declaration = buildStatement.declarationList.declarations[0];
+  const node = declaration?.type;
+  if (!declaration || !node) return undefined;
+  let name: ts.Node;
+  if (ts.isTypeReferenceNode(node)) name = ts.isQualifiedName(node.typeName) ? node.typeName.right : node.typeName;
+  else if (ts.isImportTypeNode(node) && node.qualifier) name = ts.isQualifiedName(node.qualifier) ? node.qualifier.right : node.qualifier;
+  else return undefined;
+  const local = checker.getSymbolAtLocation(name);
+  if (!local) return undefined;
+  const symbol = local.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(local) : local;
+  if (checker.isUnknownSymbol(symbol) || (symbol.flags & ts.SymbolFlags.Type) === 0) return undefined;
+  let type = checker.getTypeAtLocation(declaration.name);
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) type = checker.getDeclaredTypeOfSymbol(symbol);
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return undefined;
+  return { symbol, type };
+}
+
+/** How many levels of base types `declaredSymbols` follows. */
+const BASE_DEPTH = 8;
+
+/**
+ * A type's key (carrick#3046): the class, interface and alias symbols the
+ * type stands on. They are the type's own, those of its union and
+ * intersection parts, of its awaited type, of its reference target, and of
+ * its base types, to a bounded depth.  A `this` type is the symbol of its class or
+ * interface, which the checker already hands over instantiated.
+ */
+function declaredSymbols(checker: ts.TypeChecker, type: ts.Type, bases = true): Set<ts.Symbol> {
+  const out = new Set<ts.Symbol>();
+  const wanted = ts.SymbolFlags.Class | ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias;
+  const seen = new Set<ts.Type>();
+  const visit = (t: ts.Type, depth: number): void => {
+    if (seen.has(t) || depth > BASE_DEPTH) return;
+    seen.add(t);
+    const awaited = checker.getAwaitedType(t) ?? t;
+    if (awaited !== t) return visit(awaited, depth);
+    if (t.isUnionOrIntersection()) {
+      for (const part of t.types) visit(part, depth);
+      return;
+    }
+    const reference = t as ts.TypeReference;
+    const target = (t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? reference.target : undefined;
+    for (const symbol of [t.getSymbol(), t.aliasSymbol, target?.getSymbol()]) {
+      if (symbol && symbol.flags & wanted) out.add(symbol);
+    }
+    const own = target ?? t;
+    if (bases && own.isClassOrInterface()) for (const base of checker.getBaseTypes(own)) visit(base, depth + 1);
+  };
+  visit(type, 0);
+  return out;
+}
+
+/**
+ * `built` is a `wanted` type: some declaration `wanted` stands on is one
+ * `built` stands on, bases included (an interface that extends the wanted
+ * one builds it too). Never the reverse, and never through a shared base
+ * alone: the same symbol, never the same name.
+ */
+function sameDeclared(checker: ts.TypeChecker, built: ts.Type, wanted: ts.Type): boolean {
+  const left = declaredSymbols(checker, built);
+  for (const symbol of declaredSymbols(checker, wanted, false)) if (left.has(symbol)) return true;
+  return false;
+}
+
 /** The answer to `list_library_surface`. */
 export interface ListedSurface {
   surfaces: LibrarySurface[];
@@ -1122,10 +1499,19 @@ export function fullSurfaceSha256(surfaces: readonly LibrarySurface[]): string {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   // A member's `handlers` (carrick#2674), a signature's `result_candidates`
   // (carrick#2817) and a member's `scope_receiver` (carrick#2774) are out of
-  // the hash at every depth, so a package's key does not change when the
-  // lister learns to list them.
+  // the hash at every depth, and so is a member's `runtime_events`
+  // (carrick#3032), a receiver's `properties` (carrick#3696) and a construct
+  // signature's `abstract` (L2, R5), so a package's key does not change when
+  // the lister learns to list them.
   const text = JSON.stringify(listed, (key, value) =>
-    key === 'handlers' || key === 'result_candidates' || key === 'scope_receiver' ? undefined : value
+    key === 'handlers' ||
+    key === 'result_candidates' ||
+    key === 'scope_receiver' ||
+    key === 'runtime_events' ||
+    key === 'properties' ||
+    key === 'abstract'
+      ? undefined
+      : value
   );
   return crypto.createHash('sha256').update(text).digest('hex');
 }
@@ -1140,7 +1526,9 @@ function factoryKey(exportKeyText: string, member: string): string {
 
 /**
  * `export`, `instance:()`, `instance:new`, `instance:new:<member>` or
- * `instance:<member>`, optionally followed by `>scope:<path.member>`.
+ * `instance:<member>`, optionally followed by `>scope:<path.member>`; or
+ * `type` (carrick#2977), `type:<A.B>` or `type:<module>#<A.B>` (carrick#3046),
+ * followed by nothing.
  */
 function parseReceiver(text: string): ReceiverPath | undefined {
   const steps = text.split('>');
@@ -1153,6 +1541,13 @@ function parseReceiver(text: string): ReceiverPath | undefined {
     scope = match[1];
   }
   if (base === 'export') return { base, scope };
+  if (base === TYPE_RECEIVER) return scope === undefined ? { base, type: true } : undefined;
+  const typed = /^type:(?:([^#\s]+)#)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)$/.exec(base);
+  if (typed) {
+    return scope === undefined
+      ? { base, type: true, typePath: typed[2].split('.'), ...(typed[1] ? { typeModule: typed[1] } : {}) }
+      : undefined;
+  }
   if (base === 'instance:()') return { base, scope, maker: { form: 'call', member: null } };
   if (base === 'instance:new') return { base, scope, maker: { form: 'new', member: null } };
   let match = /^instance:new:(\S+)$/.exec(base);
@@ -1168,16 +1563,121 @@ function scopeStep(claim: ScopeClaim): string {
 }
 
 /**
+ * A form no judge reads on this op yet (carrick#3047): `override`, and `set`
+ * on anything but a send (a socket's handler by assignment is a later
+ * slice). A form on an op kind it never belongs to (`new` on a receive,
+ * `decorate` on a send) is `claim_invalid`, read by `judgeOp`.
+ */
+function formUnbuilt(claim: OpClaim): boolean {
+  return claim.form === 'override' || (claim.form === 'set' && claim.op !== 'send');
+}
+
+/**
+ * The first part of a claim that amendment 7 of carrick#2434 adds and no
+ * judge reads yet, or undefined (carrick#3045). The schema takes the whole
+ * grammar so one request never fails on a part; an element that uses one
+ * answers `unchecked part_unbuilt` until the judge for it lands. Each slice
+ * removes the parts it judges from here.
+ */
+function unbuiltPart(claim: LibraryClaim): string | undefined {
+  const slots: (ClaimSlot | NameSlot | undefined)[] = [];
+  if (claim.kind === 'make') slots.push(claim.base, claim.prefix, claim.name, claim.handler);
+  if (claim.kind === 'scope') slots.push(claim.name, claim.mounts);
+  if (claim.kind === 'op') {
+    const name = claim.name;
+    slots.push(claim.payload, claim.handler, claim.ack, claim.options, claim.method_key, claim.base);
+    if (name !== undefined) {
+      if ('bound' in name) {
+        if (name.bound === 'subscribed') return `name.bound.${name.bound}`;
+        // A path joins its property names; no other bound name has a join, a param or an `at`.
+        const joins = name.bound === 'path' ? undefined : name.join;
+        if (joins !== undefined || name.param !== undefined || name.at !== undefined) return 'name.bound';
+      } else if ('parts' in name) {
+        return 'name.parts';
+      } else if ('first' in name) {
+        // Judged in `firstNameOutcome`: its entries are plain slots or the decorated name.
+      } else if (!('literal' in name)) {
+        // A literal is judged in `judgeOp`, a document or reference slot too; a make's or scope's still is not.
+        slots.push({ ...name, document: undefined, ref: undefined });
+      }
+    }
+    if (formUnbuilt(claim)) return `form.${claim.form}`;
+    if (claim.when !== undefined) return 'when';
+  }
+  for (const slot of slots) {
+    if (slot === undefined) continue;
+    const named = slot as NameSlot;
+    if (named.at !== undefined) return 'slot.at';
+    if (named.each !== undefined) return 'slot.each';
+    if (named.document !== undefined) return 'slot.document';
+    if (named.ref !== undefined) return 'slot.ref';
+  }
+  return undefined;
+}
+
+/**
  * An op, scope or reserved name carries `on` or `of`, never both, and `of` is
- * a receiver a maker or a scope builds, by its receiver id: never the export
- * itself, which `on: 'export'` names (contract amendment 2, B3). "Both the
- * export and one maker's instances" is two elements, not one.
+ * a receiver a maker or a scope builds, by its receiver id, or `type`, the
+ * export read as a type (carrick#2977): never the export itself, which
+ * `on: 'export'` names (contract amendment 2, B3). "Both the export and one
+ * maker's instances" is two elements, not one.
  */
 function placementInvalid(claim: LibraryClaim): boolean {
-  if (claim.kind === 'make' || claim.of === undefined) return false;
+  if (claim.kind === 'make') return ofMakeInvalid(claim);
+  if (claim.of === undefined) return false;
   if (claim.on !== undefined) return true;
   const of = parseReceiver(claim.of);
-  return of === undefined || (of.maker === undefined && of.scope === undefined);
+  return of === undefined || (of.maker === undefined && of.scope === undefined && of.type === undefined);
+}
+
+/**
+ * Rules 1-3 of amendment 12: a make's `of` is a maker receiver id (never the
+ * export, a scope or a type), the make is a `call` on a named member, and it
+ * takes a `name` at an argument with only `key_labels`, `name_scope` and
+ * `picker` beside it. Rule 4 is read on the member's declared return.
+ */
+function ofMakeInvalid(claim: MakeClaim): boolean {
+  if (claim.of === undefined) return false;
+  const of = parseReceiver(claim.of);
+  if (of?.maker === undefined || of.scope !== undefined) return true;
+  if (claim.form !== 'call' || claim.member === null) return true;
+  if (claim.name === undefined || !('arg' in claim.name)) return true;
+  return [claim.base, claim.prefix, claim.handler, claim.runs, claim.protocol, claim.result].some(part => part !== undefined);
+}
+
+/** The slots a claim's name sits at: one slot, or each of its parts. */
+function nameSlots(claim: LibraryClaim): (ClaimSlot | undefined)[] {
+  const name = (claim as { name?: unknown }).name;
+  if (typeof name !== 'object' || name === null) return [];
+  if ('parts' in name) return [...(name as { parts: ClaimSlot[] }).parts];
+  return 'arg' in name ? [name as ClaimSlot] : [];
+}
+
+/**
+ * `handle: true` sits only on a scope's `mounts` (K1a); on any other slot
+ * the claim is `claim_invalid`. `handle: false` is no flag.
+ */
+function handleMisplaced(claim: LibraryClaim): boolean {
+  const slots = nameSlots(claim);
+  if (claim.kind === 'make') slots.push(claim.base, claim.prefix, claim.handler, claim.runs);
+  if (claim.kind === 'scope') slots.push(claim.runs, claim.merges);
+  if (claim.kind === 'op') {
+    slots.push(claim.payload, claim.handler, claim.ack, claim.options, claim.method_key, claim.base);
+  }
+  return slots.some(slot => slot?.handle === true);
+}
+
+/**
+ * `or_file: true` sits only on a make's or an op's `handler` (QW-1); on any
+ * other slot, a name or a name's parts included, the claim is
+ * `claim_invalid`. `or_file: false` is no flag.
+ */
+function orFileMisplaced(claim: LibraryClaim): boolean {
+  const slots = nameSlots(claim);
+  if (claim.kind === 'make') slots.push(claim.base, claim.prefix, claim.runs);
+  if (claim.kind === 'scope') slots.push(claim.runs, claim.merges, claim.mounts);
+  if (claim.kind === 'op') slots.push(claim.payload, claim.ack, claim.options, claim.method_key, claim.base);
+  return slots.some(slot => slot?.or_file === true);
 }
 
 /**
@@ -1232,6 +1732,19 @@ export function declarationKey(declaration: ts.Node): string {
  */
 export interface LabelledMembers {
   sends: ReadonlyMap<string, ClaimSlot>;
+  /**
+   * The properties a service assigns to reply (`form: set`, carrick#3047),
+   * by {@link declarationKey} of the property, with the slot the assigned
+   * value sits in (always argument 0). Never in `sends`.
+   */
+  sets: ReadonlyMap<string, ClaimSlot>;
+  /**
+   * The route members whose handler's return is the reply (`returns` on a
+   * receive op, carrick#3054), by {@link declarationKey} of the route member,
+   * with the slot the handler sits in and the part of the return that holds
+   * the body. Never in `sends`.
+   */
+  returns: ReadonlyMap<string, { handler: ClaimSlot; result?: ResultShape }>;
   bodies: ReadonlySet<string>;
   /** How each label read came out (`verified`, or the reason it was not), for the log. */
   outcomes?: Readonly<Record<string, number>>;
@@ -1243,7 +1756,8 @@ export interface LabelledMembers {
  * `of` is read on exactly that receiver. One with `on` is read on the export
  * (`export`), on an instance of a maker (`instance`) or on either (`both`),
  * and never on a receiver a scope returns, which only `of` names. One with
- * neither names no receiver of its own. A claim read on a receiver it was
+ * neither names no receiver of its own. A type receiver (`type`, `type:A.B`,
+ * `type:<module>#A.B`) is read only by the `of` that names it (carrick#2977). A claim read on a receiver it was
  * not claimed for could verify a member of the same name with another shape
  * (`client.write(name, value)` against `instance.write(value)`).
  */
@@ -1251,7 +1765,9 @@ function fitsReceiver(check: LibraryCheck): boolean {
   const receiver = parseReceiver(check.receiver);
   if (!receiver) return false;
   const claim = check.claim;
-  if (claim.kind === 'make') return check.receiver === 'export';
+  // A type is read only by a claim placed on it, by the same id (carrick#2977, #3046).
+  if (receiver.type) return claim.kind !== 'make' && claim.of === check.receiver;
+  if (claim.kind === 'make') return claim.of === undefined ? check.receiver === 'export' : check.receiver === claim.of;
   if (claim.of !== undefined) return check.receiver === claim.of;
   if (claim.on === undefined) return true;
   if (receiver.scope !== undefined) return false;
@@ -1269,6 +1785,8 @@ function fitsReceiver(check: LibraryCheck): boolean {
 function builtReceiver(check: LibraryCheck): string | undefined {
   const claim = check.claim;
   if (claim.kind === 'make') {
+    // An `of`-make opens no receiver id on its own export (amendment 12, rule 7).
+    if (claim.of !== undefined) return undefined;
     if (claim.member === null) return claim.form === 'call' ? 'instance:()' : 'instance:new';
     return claim.form === 'call' ? `instance:${claim.member}` : `instance:new:${claim.member}`;
   }
@@ -1380,8 +1898,23 @@ function readLocalRanges(fromDir: string): ReadonlyMap<string, string> {
   }
 }
 
-/** A part of a message claim. `base` and `prefix` are a maker's string parts. */
-type PartName = 'name' | 'base' | 'prefix' | 'payload' | 'handler' | 'ack' | 'method' | 'runs' | 'mounts';
+/**
+ * A part of a message claim. `base` and `prefix` are a maker's string parts;
+ * `document` and `ref` are a name read as a GraphQL document or as a function
+ * or class (amendment 7), which name slot D2 does not compete with strings for.
+ */
+type PartName =
+  | 'name'
+  | 'document'
+  | 'ref'
+  | 'base'
+  | 'prefix'
+  | 'payload'
+  | 'handler'
+  | 'ack'
+  | 'method'
+  | 'runs'
+  | 'mounts';
 
 /** Where the parts of a message claim sit, and which argument holds which keys. */
 interface ClaimLayout {
@@ -1389,6 +1922,13 @@ interface ClaimLayout {
   positional: Map<number, PartName>;
   /** Keyed parts by argument, then by key. */
   keyed: Map<number, Map<string, PartName>>;
+  /** Where a `handler` slot carries `or_file` (`slotKey`). */
+  orFile?: ReadonlySet<string>;
+}
+
+/** One slot's place in a `ClaimLayout`: its argument, and its key when it has one. */
+function slotKey(arg: number, key?: string): string {
+  return key === undefined ? String(arg) : `${arg}.${key}`;
 }
 
 /**
@@ -1396,8 +1936,13 @@ interface ClaimLayout {
  * Every predicate is the contract's (carrick#1564, section 3), stated on the
  * checker's public API, with the definitions the review amended.
  */
+/** How many deferred conditionals one object read follows into one another. */
+const MAX_CONDITIONAL_DEPTH = 8;
+
 class DeclarationReader {
   private readonly checker: ts.TypeChecker;
+  /** Nesting of `isObjectConditional` reads in progress. */
+  private conditionalDepth = 0;
   /** Names declaring files as position rows do: from the scan root, else the service root. */
   private readonly pathNames: PathNames;
   /** The service root, as a realpath. */
@@ -1420,10 +1965,38 @@ class DeclarationReader {
   /** `takesString` per signature, and `scopeMembers` per type and home: the same types recur across receivers. */
   private readonly takesStringRead = new Map<ts.Signature, boolean>();
   private readonly scopeMembersRead = new Map<ts.Type, Map<string, readonly string[]>>();
-  /** Handler-parameter members `HANDLER_MEMBER_CAP` and the listing's budget dropped in the package being listed. */
-  private handlersDropped = 0;
+  /**
+   * The surface being listed's `handler_types` (carrick#2977): its entries in
+   * id order; per type object and export name, the id it was given (0: the
+   * budget left it out); per content key, the id. Reset per surface.
+   */
+  private handlerTypes: SurfaceHandlerType[] = [];
+  private readonly handlerTypeIds = new Map<ts.Type, Map<string | null, number>>();
+  private readonly handlerTypeByContent = new Map<string, number>();
+  /** The handler parameters the listing's budget left out of the surface being listed (carrick#3016). */
+  private handlerParamsLeftOut = 0;
+  /** The surface being listed's nameable type exports, by the symbol each names (carrick#2977). */
+  private typeExportNames = new Map<ts.Symbol, string>();
   /** Handler-parameter members the rest of this `listSurface` call may still list (carrick#3016). */
   private handlerBudget = HANDLER_LISTING_BUDGET;
+  /** The surface being listed lists `types[]` widened (`types: true`, carrick#3050). */
+  private listTypes = false;
+  /** The receivers being outlined are the surface's own: the types they return are candidates for `types[]`. */
+  private collectTypes = false;
+  /** The types `types[]` may list, by declaring symbol, in discovery order. */
+  private readonly typeCandidates = new Map<ts.Symbol, TypeCandidate>();
+  /** `idOfSymbol` per symbol, for the surface being listed. */
+  private readonly typeIds = new Map<ts.Symbol, TypeId | null>();
+  /** The surface's listed value exports, by target symbol: what a namespace-declared type's export is. */
+  private exportTargets = new Map<ts.Symbol, string>();
+  /** The packages the specifier names (itself and its types package): a type declared there is the specifier's own. */
+  private specifierHome: ReadonlySet<string> = new Set();
+  /** The export whose receivers are being outlined: the export a module-declared type is listed under. */
+  private typeContext = '';
+  /** `types[]` entries the budget left out of the surface being listed. */
+  private typesLeftOut = 0;
+  /** The receivers the surface lists, with the type each is built at: what `receiver_types` maps (carrick#3051). */
+  private receiverSources: Array<{ export: string; receiver: string; type: ts.Type }> = [];
 
   /** Begin one `listSurface` call: its specifiers share `handlerBudget` handler-parameter members. */
   startListing(handlerBudget: number): void {
@@ -1482,9 +2055,10 @@ class DeclarationReader {
    * installed dependency. A `paths` alias to the service's own code, or a
    * `declare module` block the service writes, stands in for the package and
    * says nothing about it (`module_local`). The resolver's flag is read, not
-   * `program.isSourceFileFromExternalLibrary`: once ts-morph has loaded a
-   * dependency, the next program lists it as a root file and the program no
-   * longer calls it external. `resolved_file` and `installed_version` both
+   * `program.isSourceFileFromExternalLibrary`: a program names a
+   * dependency a project loaded itself (a file added through the project API)
+   * as a root file, and the program does not call a root file external. The
+   * loader's own rebuilds no longer add dependencies to the roots (carrick#3146). `resolved_file` and `installed_version` both
    * come from that one agreeing answer.
    */
   readModule(pkg: string, declaration: ts.ImportDeclaration, runtimeModules = false): ModuleRead {
@@ -1827,8 +2401,21 @@ class DeclarationReader {
     if (claim.kind !== 'op' || claim.op !== 'request' || claim.handler || claim.ack || claim.path !== undefined) {
       return unchecked('claim_invalid');
     }
+    const outcome = this.judgeHttpOp(receiver, claim);
+    if (outcome.verdict !== 'verified') return outcome;
+    // The member it judged (carrick#3044 S1): the position row of a call of
+    // that member joins on it, whatever holds the call's receiver.
+    const callable = claim.member === null ? this.callSignatures(receiver) : this.callableProperty(receiver, claim.member);
+    if ('failure' in callable) return outcome;
+    const property = claim.member === null ? undefined : this.declaredProperty(receiver, claim.member);
+    const declarations = this.declarationsOf(property ? { ...callable, named: { property, holder: receiver } } : callable);
+    return declarations.length > 0 ? { ...outcome, declarations } : outcome;
+  }
+
+  /** The #1564 request check of an `op` claim already known to be an HTTP request shape. */
+  private judgeHttpOp(receiver: ts.Type, claim: OpClaim): Outcome {
     const name = claim.name;
-    if (name !== undefined && 'bound' in name) return unchecked('claim_invalid');
+    if (name !== undefined && !('arg' in name)) return unchecked('claim_invalid');
     if (claim.method_key) {
       const at = claim.method_key.arg;
       const methodKey = claim.method_key.key;
@@ -2086,7 +2673,7 @@ class DeclarationReader {
       case 'make':
         return this.judgeMake(receiver, claim, built, collections);
       case 'scope':
-        return this.judgeScope(receiver, claim, built);
+        return this.judgeScope(receiver, claim, built, collections);
       case 'op':
         return { outcome: this.judgeOp(receiver, claim, rules) };
       case 'reserved':
@@ -2146,6 +2733,7 @@ class DeclarationReader {
     built?: ts.Signature,
     collections?: () => readonly ts.Type[] | undefined
   ): Judged {
+    if (claim.of !== undefined) return this.judgeOfMake(receiver, claim);
     const layout = this.layout({
       base: claim.base,
       prefix: claim.prefix,
@@ -2160,8 +2748,18 @@ class DeclarationReader {
     const holding: ts.Signature[] = [];
     let best: RankedFailure | undefined;
     for (const signature of callee.signatures) {
-      let result = this.messageSignatureOutcome(signature, layout.value, labels);
-      if (result.outcome.verdict !== 'verified' && result.outcome.reason.startsWith('runs_') && collections !== undefined) {
+      let result = this.messageSignatureOutcome(
+        signature,
+        layout.value,
+        labels,
+        claim.protocol === 'graphql' ? declared => this.graphqlRunsFailure(declared) : undefined
+      );
+      if (
+        claim.protocol !== 'graphql' &&
+        result.outcome.verdict !== 'verified' &&
+        result.outcome.reason.startsWith('runs_') &&
+        collections !== undefined
+      ) {
         const collected = collections();
         if (collected !== undefined) {
           result = this.messageSignatureOutcome(signature, layout.value, labels, declared =>
@@ -2177,6 +2775,42 @@ class DeclarationReader {
     }
     if (holding.length > 0) return { outcome: VERIFIED, holding };
     return { outcome: best!.outcome };
+  }
+
+  /**
+   * An `of`-make (amendment 12): `member` is a home-declared call on the
+   * receiver `of` names, whose name slot takes the name at `name`, and whose
+   * declared return is an object type: not the receiver's own (a fluent
+   * `this`), not a Promise (`claim_invalid`). It opens no receiver, so it
+   * holds no overloads; its verdict carries the member's declarations.
+   */
+  private judgeOfMake(receiver: MessageReceiver, claim: MakeClaim): Judged {
+    const layout = this.layout({ name: claim.name });
+    if ('failure' in layout) return { outcome: layout.failure };
+    const callee = this.ownCallee(receiver, [], claim.member, 'call');
+    if ('failure' in callee) return { outcome: callee.failure };
+    const labels = claim.key_labels ?? {};
+    const holding: ts.Signature[] = [];
+    let best: RankedFailure | undefined;
+    for (const signature of callee.signatures) {
+      let result = this.messageSignatureOutcome(signature, layout.value, labels);
+      if (result.rank === Infinity && !this.makesAnObject(this.checker.getReturnTypeOfSignature(signature), receiver.type)) {
+        result = { rank: 6, outcome: unchecked('claim_invalid') };
+      }
+      if (result.rank === Infinity) holding.push(signature);
+      else best = furthest(best, result.rank, result.outcome);
+    }
+    if (holding.length === 0) return { outcome: best!.outcome };
+    const declarations = this.declarationsOf({ signatures: holding, named: callee.named });
+    return { outcome: declarations.length > 0 ? { verdict: 'verified', declarations } : VERIFIED };
+  }
+
+  /** An `of`-make's return (rule 4): an object type that is neither the receiver's own nor a thenable. */
+  private makesAnObject(returned: ts.Type, receiver: ts.Type): boolean {
+    if (returned.flags & ts.TypeFlags.TypeParameter && (returned as { isThisType?: boolean }).isThisType) return false;
+    if (returned === receiver || sameDeclared(this.checker, returned, receiver)) return false;
+    if (this.checker.getAwaitedType(returned) !== returned) return false;
+    return this.isObjectType(returned);
   }
 
   /**
@@ -2201,35 +2835,102 @@ class DeclarationReader {
    * beside `runs`, `yields` or `mounts` (`claim_invalid`). With `collects`
    * the member takes an object of procedures there (`collectsOutcome`), and
    * its return, the collection, is read as a plain scope's is.
+   *
+   * Merged collections (amendment 9): `merges` is a third way to carry the
+   * scope, alone and as `{ arg, each: true }`. The member's parameter at
+   * `arg`, read through a rest (`parameterAt`), takes what a verified
+   * `collects` scope of the request returns (`collectionSlotOutcome`), and
+   * the return is read as a plain scope's is.
+   *
+   * Path-less mounts and pass-throughs (K1a): a scope that binds (`mounts`,
+   * or `runs` with `yields`) may carry none of the four, and then binds no
+   * name. `mounts: { ..., handle: true }` is judged by `handlerFailure`
+   * (the slot takes a middleware) instead of `mountsOutcome`. `passes: true`
+   * stands alone: the member's value is its receiver, its call takes no
+   * string the claim leaves unread (`nameSiblings`), and its return opens no
+   * `>scope:` receiver.
    */
-  private judgeScope(receiver: MessageReceiver, claim: ScopeClaim, built?: ts.Signature): Judged {
+  private judgeScope(
+    receiver: MessageReceiver,
+    claim: ScopeClaim,
+    built?: ts.Signature,
+    collections?: () => readonly ts.Type[] | undefined
+  ): Judged {
+    // A pass-through is a call's value, never a decorator (K1a).
+    if (claim.form === 'decorate') {
+      if (claim.passes === true) return { outcome: unchecked('claim_invalid') };
+      return { outcome: this.decorateScopeOutcome(receiver, claim) };
+    }
     if ((claim.runs === undefined) !== (claim.yields === undefined)) return { outcome: unchecked('claim_invalid') };
     if (claim.mounts !== undefined && claim.runs !== undefined) return { outcome: unchecked('claim_invalid') };
-    if ((claim.name === undefined) === (claim.collects === undefined)) return { outcome: unchecked('claim_invalid') };
-    if (claim.collects !== undefined && (claim.runs !== undefined || claim.mounts !== undefined)) {
+    const passes = claim.passes === true;
+    const binds = claim.runs !== undefined || claim.mounts !== undefined;
+    // A pass-through stands alone (K1a).
+    if (passes && (binds || claim.yields !== undefined)) return { outcome: unchecked('claim_invalid') };
+    const carried = [claim.name, claim.collects, claim.merges, passes || undefined].filter(
+      part => part !== undefined
+    ).length;
+    // Exactly one carries the scope; a scope that binds may carry none (K1a).
+    if (carried > 1 || (carried === 0 && !binds)) return { outcome: unchecked('claim_invalid') };
+    const namelessMount = carried === 0 && claim.mounts !== undefined;
+    if (
+      (claim.collects !== undefined || claim.merges !== undefined) &&
+      (claim.runs !== undefined || claim.mounts !== undefined)
+    ) {
       return { outcome: unchecked('claim_invalid') };
     }
-    const binds = claim.runs !== undefined || claim.mounts !== undefined;
+    const merges = claim.merges;
+    if (
+      merges !== undefined &&
+      (merges.each !== true || merges.key !== undefined || merges.at !== undefined)
+    ) {
+      return { outcome: unchecked('claim_invalid') };
+    }
+    const collected = merges === undefined ? undefined : collections?.();
     const layout = this.layout({ name: claim.name, runs: claim.runs, mounts: claim.mounts });
     if ('failure' in layout) return { outcome: layout.failure };
     const callee = this.ownCallee(receiver, claim.path ?? [], claim.member, 'call');
     if ('failure' in callee) return { outcome: callee.failure };
+    if (merges !== undefined && collected === undefined) return { outcome: failed('merges_unbound') };
     const labels = claim.key_labels ?? {};
     const holding: ts.Signature[] = [];
     let best: RankedFailure | undefined;
     for (const signature of callee.signatures) {
-      let result = this.messageSignatureOutcome(signature, layout.value, labels);
+      // A pass-through's call, and a name-less mount's, takes no string the
+      // claim leaves unread (D2, `nameSiblings`): one taking a path would
+      // serve under it. For the mount that is `claim_invalid` (K1a ruling).
+      let result = this.messageSignatureOutcome(
+        signature,
+        layout.value,
+        labels,
+        undefined,
+        passes || namelessMount ? [] : undefined
+      );
+      if (namelessMount && result.outcome.verdict === 'failed' && result.outcome.reason === 'name_ambiguous') {
+        // Above every other overload's failure: the claim is the wrong spelling.
+        result = { rank: 7, outcome: unchecked('claim_invalid') };
+      }
       if (result.rank === Infinity && claim.yields !== undefined) {
         const given = this.yieldsOutcome(signature, claim.runs!, claim.yields, receiver);
         if (given) result = { rank: 5, outcome: given };
       }
       if (result.rank === Infinity && claim.mounts !== undefined) {
-        const mounted = this.mountsOutcome(signature, claim.mounts, receiver);
+        // `handle` (K1a): the slot takes a middleware, judged as a handler is.
+        const mounted =
+          claim.mounts.handle === true
+            ? this.handlerFailure(this.mountedSlot(signature, claim.mounts))
+            : this.mountsOutcome(signature, claim.mounts, receiver);
         if (mounted) result = { rank: 5, outcome: mounted };
       }
       if (result.rank === Infinity && claim.collects !== undefined) {
         const collected = this.collectsOutcome(signature, claim.collects);
         if (collected) result = { rank: 5, outcome: collected };
+      }
+      if (result.rank === Infinity && merges !== undefined && collected !== undefined) {
+        const merged =
+          this.mergesNotRest(signature, merges.arg) ??
+          this.collectionSlotOutcome(signature, this.mergedSlotAt(signature, merges.arg), collected, 'merges');
+        if (merged) result = { rank: 5, outcome: merged };
       }
       if (result.rank === Infinity && !binds && this.returnSaysNothing(this.returnOf(signature, built))) {
         result = { rank: 6, outcome: unchecked('scope_unresolved') };
@@ -2241,7 +2942,8 @@ class DeclarationReader {
       // The member's own declarations, as a verified op carries them (#2636).
       const declarations = this.declarationsOf({ signatures: holding, named: callee.named });
       const outcome: Outcome = declarations.length > 0 ? { verdict: 'verified', declarations } : VERIFIED;
-      return binds ? { outcome } : { outcome, holding };
+      // A binding scope and a pass-through open no `>scope:` receiver.
+      return binds || passes ? { outcome } : { outcome, holding };
     }
     return { outcome: best!.outcome };
   }
@@ -2257,11 +2959,7 @@ class DeclarationReader {
    * Undefined when it holds.
    */
   private mountsOutcome(signature: ts.Signature, mounts: ClaimSlot, receiver: Holder): Outcome | undefined {
-    let declared = this.keyParameterAt(signature, mounts.arg);
-    if (declared !== undefined && mounts.key !== undefined) {
-      const property = this.declaredProperty(declared, mounts.key);
-      declared = property ? this.checker.getTypeOfSymbol(property) : undefined;
-    }
+    const declared = this.mountedSlot(signature, mounts);
     if (declared === undefined) return failed('param_missing');
     const slot = this.throughConstraint(declared);
     if (slot === VARIADIC) return unchecked('mounts_untyped');
@@ -2273,6 +2971,14 @@ class DeclarationReader {
     const erased = this.fitsErased(receiver.type, slot, signature.typeParameters ?? []);
     if (erased !== undefined) return erased ? undefined : failed('mounts_not_instance');
     return this.checker.isTypeAssignableTo(receiver.type, slot) ? undefined : failed('mounts_not_instance');
+  }
+
+  /** The parameter a scope's `mounts` names: through a rest, then at `key`. */
+  private mountedSlot(signature: ts.Signature, mounts: ClaimSlot): Slot | undefined {
+    const declared = this.keyParameterAt(signature, mounts.arg);
+    if (declared === undefined || mounts.key === undefined) return declared;
+    const property = this.declaredProperty(declared, mounts.key);
+    return property ? this.checker.getTypeOfSymbol(property) : undefined;
   }
 
   /**
@@ -2303,23 +3009,64 @@ class DeclarationReader {
 
   /**
    * An adapter's `runs` slot (#2474 R6a) takes one of `collections`, the
-   * types the request's verified `collects` scopes return, read as a mounted
-   * instance is (`fitsErased`, then assignability). A slot typed `any`,
-   * `unknown`, `{}` or by an unconstrained type parameter says nothing
-   * (`runs_untyped`). Undefined when it holds.
+   * types the request's verified `collects` scopes return.
    */
   private runsCollectionOutcome(
     signature: ts.Signature,
     declared: Slot | undefined,
     collections: readonly ts.Type[]
   ): Outcome | undefined {
+    return this.collectionSlotOutcome(signature, declared, collections, 'runs');
+  }
+
+  /** A merge's slot at `index` must be a rest parameter (or an element of one): a plain parameter fails `merges_not_rest`. */
+  private mergesNotRest(signature: ts.Signature, index: number): Outcome | undefined {
+    const restIndex = this.restIndexOf(signature);
+    const plain = restIndex === -1 || index < restIndex;
+    return plain && index < signature.getParameters().length ? failed('merges_not_rest') : undefined;
+  }
+
+  /**
+   * What a merge's rest slot takes at `index` (amendment 9): the element
+   * `parameterAt` reads, and when that is itself a type parameter spread into
+   * the rest (`...routers: [...R]` with `R extends Router[]`), its
+   * constraint's element. Only that spread is unwrapped: a parameter that
+   * takes an array of routers (`routers: Router[]`, `...lists: Router[][]`)
+   * is a merge over an array, which amendment 9 leaves out.
+   */
+  private mergedSlotAt(signature: ts.Signature, index: number): Slot | undefined {
+    const slot = this.parameterAt(signature, index, true);
+    if (slot === undefined || slot === VARIADIC) return slot;
+    const restIndex = this.restIndexOf(signature);
+    if (restIndex === -1 || index < restIndex || !(slot.flags & ts.TypeFlags.TypeParameter)) return slot;
+    const through = this.throughConstraint(slot);
+    if (through !== VARIADIC && this.checker.isArrayType(through)) {
+      return this.checker.getTypeArguments(through as ts.TypeReference)[0];
+    }
+    return slot;
+  }
+
+  /**
+   * A slot that takes one of `collections`, read as a mounted instance is
+   * (`fitsErased`, then assignability): an adapter's `runs` slot and a merge's
+   * rest slot (amendment 9). A slot typed `any`, `unknown`, `{}` or by an
+   * unconstrained type parameter says nothing (`<reason>_untyped`); one that
+   * takes none of them fails (`<reason>_not_collection`). Undefined when it
+   * holds.
+   */
+  private collectionSlotOutcome(
+    signature: ts.Signature,
+    declared: Slot | undefined,
+    collections: readonly ts.Type[],
+    reason: 'runs' | 'merges'
+  ): Outcome | undefined {
     if (declared === undefined) return failed('param_missing');
     const slot = this.throughConstraint(declared);
-    if (slot === VARIADIC) return unchecked('runs_untyped');
+    if (slot === VARIADIC) return unchecked(`${reason}_untyped`);
     const parts = this.parts(slot);
-    if (parts.length === 0) return failed('runs_not_collection');
+    if (parts.length === 0) return failed(`${reason}_not_collection`);
     if (parts.some(part => this.isOpenTop(part) || this.isUnconstrained(part) || this.isEmptyObject(part))) {
-      return unchecked('runs_untyped');
+      return unchecked(`${reason}_untyped`);
     }
     const own = signature.typeParameters ?? [];
     for (const collection of collections) {
@@ -2327,7 +3074,7 @@ class DeclarationReader {
       if (erased === true) return undefined;
       if (erased === undefined && this.checker.isTypeAssignableTo(collection, slot)) return undefined;
     }
-    return failed('runs_not_collection');
+    return failed(`${reason}_not_collection`);
   }
 
   /**
@@ -2435,8 +3182,31 @@ class DeclarationReader {
    * scope.
    */
   private judgeOp(receiver: MessageReceiver, claim: OpClaim, rules: RoleRules): Outcome {
-    const method = this.methodOutcome(claim, rules);
+    // Amendment 7, part 3 (carrick#3047): the form says how the service
+    // writes the op, and the op kinds a form belongs to. A `new` receive
+    // subscribes when the export is constructed (carrick-cloud#3139).
+    const form = claim.form ?? 'call';
+    if (form === 'new' && claim.op !== 'send' && claim.op !== 'request' && claim.op !== 'receive') {
+      return unchecked('claim_invalid');
+    }
+    if (form === 'decorate' && claim.op !== 'receive') return unchecked('claim_invalid');
+    // A name the decorated method gives (amendment 8) is read on a decorate receive only.
+    const decorated = claim.name !== undefined && ('first' in claim.name || ('bound' in claim.name && claim.name.bound === 'decorated'));
+    if (decorated && form !== 'decorate') return unchecked('claim_invalid');
+    // `returns` judges the handler a receive op registers.
+    if (claim.returns !== undefined && (claim.op !== 'receive' || claim.handler === undefined)) {
+      return unchecked('claim_invalid');
+    }
+    if (form === 'set') {
+      // Only the server's reply is read by assignment so far.
+      return rules.namelessSends === true ? this.setOutcome(receiver, claim) : unchecked('part_unbuilt');
+    }
+    const method = this.methodOutcome(claim, rules, receiver);
     if (method) return method;
+    // The routing name is the property path walked on a proxy (carrick#3048).
+    if (claim.name !== undefined && 'bound' in claim.name && claim.name.bound === 'path') {
+      return this.pathOutcome(receiver, claim);
+    }
     // What a handler is handed is read on a receive op's handler only.
     if (claim.yields !== undefined && (claim.op !== 'receive' || claim.handler === undefined)) {
       return unchecked('claim_invalid');
@@ -2444,6 +3214,10 @@ class DeclarationReader {
     // So is where the handler's request holds its path and method (#2474 R0).
     if (claim.request !== undefined && !requestAtValid(claim)) return unchecked('claim_invalid');
     const name = claim.name;
+    if (decorated && name !== undefined) {
+      if ('first' in name && (name.first.length < 2 || name.first.length > 4)) return unchecked('claim_invalid');
+      return this.decoratedNameOutcome(receiver, claim, 'first' in name ? name.first : [{ bound: 'decorated' }]);
+    }
     // A send carries a payload: a name alone on `send(data)` is the data. An
     // op that runs a function or client it is handed takes its name from
     // what it runs, and one that hands its handler a receiver (a server's
@@ -2455,20 +3229,48 @@ class DeclarationReader {
       return unchecked('claim_invalid');
     }
     let nameSlot: ClaimSlot | undefined;
+    let documentSlot: ClaimSlot | undefined;
+    let refSlot: ClaimSlot | undefined;
     if (name === undefined) {
       nameSlot = undefined;
+    } else if ('literal' in name) {
+      // A name the library fixes: nothing on the call to read.
+      if (typeof name.literal !== 'string' || name.literal.length === 0) return unchecked('claim_invalid');
     } else if ('bound' in name) {
-      const bound =
-        name.bound === 'maker' ? receiver.makerBindsName : name.bound === 'scope' ? receiver.scoped : receiver.keyBound === true;
-      if (!bound) return failed('name_unbound');
+      if (name.bound === 'export') {
+        // The export is the name (a decorator, a handler class): a receive op with a handler.
+        if (claim.op !== 'receive' || claim.handler === undefined) return unchecked('claim_invalid');
+      } else if (name.bound === 'maker' || name.bound === 'scope' || name.bound === 'key') {
+        const bound =
+          name.bound === 'maker' ? receiver.makerBindsName : name.bound === 'scope' ? receiver.scoped : receiver.keyBound === true;
+        if (!bound) return failed('name_unbound');
+      } else {
+        // `unbuiltPart` answers before this is reached.
+        return unchecked('part_unbuilt');
+      }
+    } else if ('arg' in name) {
+      const slot: ClaimSlot = { arg: name.arg, ...(name.key === undefined ? {} : { key: name.key }) };
+      if (name.document !== undefined && name.ref !== undefined) return unchecked('claim_invalid');
+      if (name.document !== undefined) {
+        if (name.document !== 'graphql') return unchecked('claim_invalid');
+        documentSlot = slot;
+      } else if (name.ref !== undefined) {
+        if (name.ref !== 'function' && name.ref !== 'class') return unchecked('claim_invalid');
+        refSlot = slot;
+      } else {
+        nameSlot = name;
+      }
     } else {
-      nameSlot = name;
+      // `unbuiltPart` answers before this is reached.
+      return unchecked('part_unbuilt');
     }
     const runs = claim.runs;
     const boundRuns = runs?.bound === 'maker' ? runs : undefined;
     if (boundRuns && !receiver.makerHolding) return failed('runs_unbound');
     const layout = this.layout({
       name: nameSlot,
+      document: documentSlot,
+      ref: refSlot,
       payload: claim.payload,
       handler: claim.handler,
       ack: claim.ack,
@@ -2477,7 +3279,7 @@ class DeclarationReader {
       runs: runs && !boundRuns ? { arg: runs.arg, ...(runs.key === undefined ? {} : { key: runs.key }) } : undefined,
     });
     if ('failure' in layout) return layout.failure;
-    const callee = this.ownCallee(receiver, claim.path ?? [], claim.member, 'call');
+    const callee = this.ownCallee(receiver, claim.path ?? [], claim.member, form === 'new' ? 'new' : 'call');
     if ('failure' in callee) return callee.failure;
     const labels = claim.key_labels ?? {};
     let best: RankedFailure | undefined;
@@ -2488,9 +3290,21 @@ class DeclarationReader {
     let requestDropped: string | undefined;
     const bodyMembers: ts.Declaration[] = [];
     for (const signature of callee.signatures) {
+      // A decorator is read before the slots: it takes the path, and has no handler.
+      if (form === 'decorate') {
+        const given = this.decoratorOutcome(signature, 'method');
+        if (given) {
+          best = furthest(best, 1, given);
+          continue;
+        }
+      }
       let result = this.messageSignatureOutcome(signature, layout.value, labels);
       if (result.rank === Infinity && claim.yields !== undefined) {
         const given = this.yieldsOutcome(signature, claim.handler!, claim.yields, receiver);
+        if (given) result = { rank: 5, outcome: given };
+      }
+      if (result.rank === Infinity && claim.returns !== undefined) {
+        const given = this.returnsOutcome(signature, claim.handler!, claim.returns);
         if (given) result = { rank: 5, outcome: given };
       }
       if (result.rank === Infinity && claim.request !== undefined) {
@@ -2513,6 +3327,11 @@ class DeclarationReader {
       const ran = this.boundRunsOutcome(receiver.makerHolding!, boundRuns);
       return ran.verdict === 'verified' && requestDropped !== undefined ? { ...ran, requestDropped } : ran;
     }
+    return this.opVerified(callee, bodyMembers, requestDropped);
+  }
+
+  /** A verified op: the callee's declarations and members, for `labelledMembers`. */
+  private opVerified(callee: Exclude<Callable, { failure: Outcome }>, bodyMembers: ts.Declaration[] = [], requestDropped?: string): Outcome {
     const declarations = this.declarationsOf(callee);
     const members = callee.named
       ? (callee.named.property.declarations ?? [])
@@ -2524,6 +3343,294 @@ class DeclarationReader {
       ...(bodyMembers.length > 0 ? { bodyMembers } : {}),
       ...(requestDropped === undefined ? {} : { requestDropped }),
     };
+  }
+
+  /**
+   * A name read from the first entry the call fills, in order, or from the
+   * decorated method alone (amendment 8 of carrick#2434): a GraphQL root field
+   * written as a method decorator. The op is a decorate receive whose
+   * decorated method is the handler, so it holds no other part. `first` has
+   * two to four entries, none twice, `{ bound: 'decorated' }` only last.
+   *
+   * Strict D2 holds on EVERY overload that returns a method decorator, never
+   * on one: a reader that falls back to the method on `@Query()` would also
+   * write the method's name on `@Query('x')` unless every overload taking a
+   * string there is a `first` entry. Per overload, D2 runs once for each
+   * entry that takes a string there, that entry as the name and the others
+   * accounted for; with none, it runs with no name, and any string slot
+   * competes. Each slot entry takes a string on at least one such overload,
+   * else the reason a name slot that takes none answers.
+   */
+  private decoratedNameOutcome(receiver: MessageReceiver, claim: OpClaim, entries: readonly NameEntry[]): Outcome {
+    if (claim.form !== 'decorate' || claim.op !== 'receive') return unchecked('claim_invalid');
+    const parts = [
+      claim.payload, claim.handler, claim.ack, claim.runs, claim.yields, claim.request, claim.returns,
+      claim.method_key, claim.method_default, claim.options, claim.base,
+    ];
+    if (parts.some(part => part !== undefined)) return unchecked('claim_invalid');
+    const slots: ClaimSlot[] = [];
+    const seen = new Set<string>();
+    for (const [index, entry] of entries.entries()) {
+      if ('bound' in entry) {
+        if (index !== entries.length - 1) return unchecked('claim_invalid');
+        continue;
+      }
+      const slot: ClaimSlot = { arg: entry.arg, ...(entry.key === undefined ? {} : { key: entry.key }) };
+      const id = `${slot.arg}.${slot.key ?? ''}`;
+      if (seen.has(id)) return unchecked('claim_invalid');
+      seen.add(id);
+      slots.push(slot);
+    }
+    const callee = this.ownCallee(receiver, claim.path ?? [], claim.member, 'call');
+    if ('failure' in callee) return callee.failure;
+    const labels = claim.key_labels ?? {};
+    let best: RankedFailure | undefined;
+    let decorators = 0;
+    // Per slot entry, why it takes no string on an overload, until one where it does.
+    const unread = new Map<ClaimSlot, RankedFailure | undefined>(slots.map(slot => [slot, undefined]));
+    const takes = new Set<ClaimSlot>();
+    for (const signature of callee.signatures) {
+      const given = this.decoratorOutcome(signature, 'method');
+      if (given) {
+        best = furthest(best, 1, given);
+        continue;
+      }
+      decorators += 1;
+      const here: ClaimSlot[] = [];
+      for (const slot of slots) {
+        const failure = this.nameEntryFailure(signature, slot);
+        if (failure === undefined) {
+          here.push(slot);
+          takes.add(slot);
+        } else {
+          unread.set(slot, furthest(unread.get(slot), failure.rank, failure.outcome));
+        }
+      }
+      if (here.length === 0) {
+        const ambiguity = this.nameSiblings(signature, { positional: new Map(), keyed: new Map() }, new Map(), labels, []);
+        if (ambiguity) return ambiguity;
+        continue;
+      }
+      for (const slot of here) {
+        const layout = this.layout({ name: slot });
+        if ('failure' in layout) return layout.failure;
+        const others = here.filter(other => other !== slot);
+        const result = this.messageSignatureOutcome(signature, layout.value, labels, undefined, others);
+        if (result.rank !== Infinity) return result.outcome;
+      }
+    }
+    if (decorators === 0) return best!.outcome;
+    for (const [slot, failure] of unread) {
+      if (!takes.has(slot)) return failure!.outcome;
+    }
+    return this.opVerified(callee);
+  }
+
+  /**
+   * Why a `first` slot takes no name string on one overload, or undefined
+   * when it does: as a name slot is read (`messageSignatureOutcome`, steps 1
+   * and 3).
+   */
+  private nameEntryFailure(signature: ts.Signature, slot: ClaimSlot): RankedFailure | undefined {
+    const declared = this.keyParameterAt(signature, slot.arg);
+    if (declared === undefined) return { rank: 1, outcome: failed('param_missing') };
+    if (slot.key === undefined) {
+      const read = this.throughDefault(this.throughConditional(declared));
+      return this.acceptsString(read) ? undefined : { rank: 1, outcome: this.slotFailure(read, 'name_not_string') };
+    }
+    const view = this.viewFor(declared, new Map([[slot.key, 'name']]), given => this.runsFailure(given));
+    return 'rank' in view ? view : undefined;
+  }
+
+  /**
+   * `form: set` on a send (amendment 7 part 3, carrick#3047): the service
+   * assigns the reply (`ctx.body = x`). `member` is a property that `path`
+   * reaches, settable by {@link settable}, and the assigned value is the
+   * call's only argument, `{ arg: 0 }`. It names nothing on the wire and takes
+   * no other part. Verified, it carries the property's declarations as the
+   * members `labelledMembers` keys its `sets` by.
+   */
+  private setOutcome(receiver: MessageReceiver, claim: OpClaim): Outcome {
+    const alone =
+      claim.name === undefined &&
+      claim.handler === undefined &&
+      claim.ack === undefined &&
+      claim.runs === undefined &&
+      claim.yields === undefined &&
+      claim.request === undefined &&
+      claim.returns === undefined &&
+      claim.options === undefined &&
+      claim.method === undefined &&
+      claim.method_key === undefined &&
+      claim.method_default === undefined &&
+      claim.base === undefined;
+    const payload = claim.payload;
+    if (!alone || claim.member === null || payload?.arg !== 0 || payload.key !== undefined) {
+      return unchecked('claim_invalid');
+    }
+    const walked = this.walkHops(receiver, claim.path ?? []);
+    if ('failure' in walked) return walked.failure;
+    const step = this.ownMember(walked.holder, claim.member);
+    if ('failure' in step) return step.failure;
+    const reason = this.settable(walked.holder, step.property);
+    if (reason !== 'ok') return failed(reason);
+    const declarations = this.declarationsOf({
+      signatures: [],
+      named: { property: step.property, holder: walked.holder.type },
+    });
+    const members = step.property.declarations ?? [];
+    return { verdict: 'verified', ...(declarations.length > 0 ? { declarations } : {}), members };
+  }
+
+  /**
+   * `form: decorate` (amendment 7 part 3): the call returns a decorator of
+   * the kind the claim needs, else `decorate_not_decorator`. A route's is a
+   * method decorator, a type that is called with the target, the key and a
+   * descriptor (`MethodDecorator`); a class decorator, which a scope's is,
+   * takes the class alone (`ClassDecorator`). A parameter or property
+   * decorator is neither: it takes a third argument that is not a
+   * descriptor, or none.
+   */
+  private decoratorOutcome(signature: ts.Signature, kind: 'method' | 'class'): Outcome | undefined {
+    const returned = this.checker.getReturnTypeOfSignature(signature);
+    const parts = this.parts(returned);
+    if (parts.some(part => this.isOpenTop(part))) return unchecked('decorate_untyped');
+    const decorates = (handed: ts.Signature): boolean => {
+      const parameters = handed.getParameters();
+      if (kind === 'class') {
+        const required = parameters.filter(
+          parameter =>
+            (parameter.flags & ts.SymbolFlags.Optional) === 0 &&
+            !(parameter.valueDeclaration !== undefined &&
+              ts.isParameter(parameter.valueDeclaration) &&
+              parameter.valueDeclaration.dotDotDotToken !== undefined)
+        );
+        return parameters.length >= 1 && required.length <= 1;
+      }
+      if (parameters.length < 3) return false;
+      const descriptor = this.checker.getTypeOfSymbol(parameters[2]);
+      return (descriptor.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection | ts.TypeFlags.Any)) !== 0;
+    };
+    return parts.some(part => part.getCallSignatures().some(decorates)) ? undefined : failed('decorate_not_decorator');
+  }
+
+  /**
+   * A scope with `form: decorate`: a class decorator whose `name` slot takes
+   * a string and whose call returns a class decorator; the names it is given
+   * prefix the ops of the class's methods. The call is the export's own when
+   * `member` is the export's name (a decorator is imported, not read off an
+   * object), else `member` of what `path` reaches. It builds no receiver, so
+   * the claim holds no overloads, as a scope that binds through a
+   * parameter does not.
+   */
+  private decorateScopeOutcome(receiver: MessageReceiver, claim: ScopeClaim): Outcome {
+    if (
+      claim.name === undefined ||
+      claim.collects !== undefined ||
+      claim.merges !== undefined ||
+      claim.runs !== undefined ||
+      claim.yields !== undefined ||
+      claim.mounts !== undefined
+    ) {
+      return unchecked('claim_invalid');
+    }
+    const layout = this.layout({ name: claim.name });
+    if ('failure' in layout) return layout.failure;
+    const own = (claim.path?.length ?? 0) === 0 && claim.member === receiver.exportName;
+    const callee = this.ownCallee(receiver, claim.path ?? [], own ? null : claim.member, 'call');
+    if ('failure' in callee) return callee.failure;
+    let best: RankedFailure | undefined;
+    for (const signature of callee.signatures) {
+      const given = this.decoratorOutcome(signature, 'class');
+      if (given) {
+        best = furthest(best, 1, given);
+        continue;
+      }
+      const result = this.messageSignatureOutcome(signature, layout.value, claim.key_labels ?? {});
+      if (result.rank === Infinity) {
+        const declarations = this.declarationsOf(callee);
+        return declarations.length > 0 ? { verdict: 'verified', declarations } : VERIFIED;
+      }
+      best = furthest(best, result.rank, result.outcome);
+    }
+    return best!.outcome;
+  }
+
+  /**
+   * `returns` on a receive op (amendment 7 part 3): what the handler at the
+   * `handler` slot returns is the reply. The function the signature takes
+   * there declares a return, awaited, with a part that is not `void`,
+   * `undefined` or `never` (`replyReturn`). Only void is `returns_void`
+   * (the framework drops it); `any` or `unknown` says nothing
+   * (`returns_untyped`). With `result`, the return holds that part of the
+   * reply as a `result` claim reads a call's return (`result_not_candidate`).
+   * Undefined when it holds.
+   */
+  private returnsOutcome(signature: ts.Signature, handler: ClaimSlot, returns: { result?: ResultShape }): Outcome | undefined {
+    let declared = this.keyParameterAt(signature, handler.arg);
+    if (declared !== undefined && handler.key !== undefined) {
+      const property = this.declaredProperty(declared, handler.key);
+      declared = property ? this.checker.getTypeOfSymbol(property) : undefined;
+    }
+    if (declared === undefined) return failed('param_missing');
+    const slot = this.throughConditional(this.throughConstraint(declared));
+    if (slot === VARIADIC) return unchecked('returns_untyped');
+    const own = signature.typeParameters ?? [];
+    let open = false;
+    let missed = false;
+    for (const part of this.parts(slot)) {
+      for (const handed of part.getCallSignatures()) {
+        const read = this.replyReturn(this.checker.getReturnTypeOfSignature(handed), own);
+        if (read === 'typed') {
+          if (returns.result === undefined) return undefined;
+          const candidates = resultCandidatesOfReturn(this.checker, this.checker.getReturnTypeOfSignature(handed), [
+            ...own,
+            ...(handed.getTypeParameters() ?? []),
+          ]);
+          if (candidates !== undefined && holdsResult(candidates, returns.result)) return undefined;
+          missed = true;
+        } else if (read === 'open') {
+          open = true;
+        }
+      }
+    }
+    if (missed) return failed('result_not_candidate');
+    return open ? unchecked('returns_untyped') : failed('returns_void');
+  }
+
+  /**
+   * What a handler's declared return says about the reply: `typed` when a part
+   * is not `void`, `undefined`, `null` or `never` (a concrete type, or one the
+   * route's own type parameters decide), `open` when the best part is `any`
+   * or `unknown`, `void` when none is. A promise is read through to what it
+   * resolves to.
+   */
+  private replyReturn(type: ts.Type, own: readonly ts.TypeParameter[], depth = 0): 'typed' | 'open' | 'void' {
+    if (depth > 4) return 'open';
+    const NOTHING = ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never | ts.TypeFlags.Null;
+    let open = false;
+    for (const part of type.isUnion() ? type.types : [type]) {
+      if (part.flags & NOTHING) continue;
+      if (part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
+        open = true;
+        continue;
+      }
+      const resolved = this.checker.getAwaitedType(part);
+      if (resolved !== undefined && resolved !== part) {
+        const read = this.replyReturn(resolved, own, depth + 1);
+        if (read === 'typed') return 'typed';
+        if (read === 'open') open = true;
+        continue;
+      }
+      // A return the route's own type parameters decide (`R`, `Reply[K]`) is typed per route.
+      if (part.flags & (ts.TypeFlags.Conditional | ts.TypeFlags.IndexedAccess | ts.TypeFlags.TypeParameter)) {
+        if (own.some(parameter => this.mentions(part, parameter))) return 'typed';
+        open = true;
+        continue;
+      }
+      return 'typed';
+    }
+    return open ? 'open' : 'void';
   }
 
   /**
@@ -2557,7 +3664,9 @@ class DeclarationReader {
    * carrying `method`, `method_key`, `options`, `method_default` or `base` is
    * `claim_invalid`, as before. With them:
    * - `method` is the member's own name, upper-cased (ASCII only), and a
-   *   method word: `get` registers or sends GET (`method_not_member_verb`);
+   *   method word: `get` registers or sends GET (`method_not_member_verb`).
+   *   A `decorate` op whose member is null (the export's own call) takes the
+   *   export's name: `Get` registers GET;
    * - `method_key` is where the method sits, a slot that accepts a string or
    *   a method literal (read with the call's other parts);
    * - `method_default` is a method word (`method_not_word`): beside
@@ -2568,18 +3677,29 @@ class DeclarationReader {
    * Undefined when the fields hold so far; their slots are read with the
    * call's other parts.
    */
-  private methodOutcome(claim: OpClaim, rules: RoleRules): Outcome | undefined {
-    const words = rules.methods;
-    // A procedure named by its key (#2474 R6a): a receive op with a handler
-    // whose label states its method, a route word. The member names the
-    // procedure kind (`query`), not a verb, so it need not equal the method.
+  private methodOutcome(claim: OpClaim, rules: RoleRules, receiver: MessageReceiver): Outcome | undefined {
+    // A GraphQL root field written as a decorator states its root word (amendment 8).
+    if (claim.protocol === 'graphql' && claim.form === 'decorate' && claim.method === undefined) {
+      return unchecked('claim_invalid');
+    }
+    const words = methodWords(claim, rules);
+    // A procedure named by its key (#2474 R6a): a receive op with a handler.
+    // On http the label states its method, a route word, and the member names
+    // the procedure kind (`query`), not a verb, so it need not equal the
+    // method. On rpc and graphql the kind is the method, so the label may
+    // leave it out, and states it as the member's own name (carrick#3048).
     if (claim.name !== undefined && 'bound' in claim.name && claim.name.bound === 'key') {
-      if (!words || claim.op !== 'receive' || claim.handler === undefined || claim.method === undefined) {
-        return unchecked('claim_invalid');
-      }
+      if (!words || claim.op !== 'receive' || claim.handler === undefined) return unchecked('claim_invalid');
       if (claim.method_key !== undefined || claim.method_default !== undefined || claim.options !== undefined) {
         return unchecked('claim_invalid');
       }
+      if (claim.protocol === 'rpc' || claim.protocol === 'graphql') {
+        if (claim.method === undefined) return undefined;
+        return claim.member !== null && claim.method === asciiUpperCase(claim.member) && words.has(claim.method)
+          ? undefined
+          : failed('method_not_member_verb');
+      }
+      if (claim.method === undefined) return unchecked('claim_invalid');
       return words.has(claim.method) ? undefined : failed('method_not_word');
     }
     if (!words) {
@@ -2596,12 +3716,105 @@ class DeclarationReader {
       return unchecked('claim_invalid');
     }
     if (claim.method !== undefined) {
-      if (claim.member === null || claim.method !== asciiUpperCase(claim.member) || !words.has(claim.method)) {
+      // A decorator export is its own verb (`@Get`): the export, when the call is the export's.
+      const verb = claim.member ?? (claim.form === 'decorate' ? (receiver.exportName ?? null) : null);
+      if (verb === null || claim.method !== asciiUpperCase(verb) || !words.has(claim.method)) {
         return failed('method_not_member_verb');
       }
     }
     if (claim.method_default !== undefined && !words.has(claim.method_default)) return failed('method_not_word');
     return undefined;
+  }
+
+  /**
+   * `name: { bound: 'path' }` (amendment 7, carrick#3048): the routing name is
+   * the property path the service walks on the receiver (`client.a.b.query(x)`),
+   * joined by the name's `join`. That is a recursive proxy of procedures, a
+   * mapped type or an index signature whose members the caller's type argument
+   * names, and not a plain object, whose members are all there is
+   * (`path_not_proxy`). The op's `member` is a callable property the home
+   * packages declare at a leaf (`member_missing`), and a `payload` slot is a
+   * parameter of one of its signatures. The op takes no handler, ack or other
+   * name part.
+   */
+  private pathOutcome(receiver: MessageReceiver, claim: OpClaim): Outcome {
+    if (
+      claim.member === null ||
+      (claim.path?.length ?? 0) > 0 ||
+      claim.handler !== undefined ||
+      claim.ack !== undefined ||
+      claim.runs !== undefined ||
+      claim.yields !== undefined
+    ) {
+      return unchecked('claim_invalid');
+    }
+    const apparent = this.checker.getApparentType(this.checker.getNonNullableType(receiver.type));
+    const proxied = this.parts(apparent).some(
+      part =>
+        (((part as ts.ObjectType).objectFlags ?? 0) & ts.ObjectFlags.Mapped) !== 0 ||
+        this.checker.getIndexInfosOfType(part).length > 0
+    );
+    if (!proxied) return failed('path_not_proxy');
+    const found: ts.Declaration[] = [];
+    for (const file of this.program.getSourceFiles()) {
+      if (!this.isOwnFile(file, receiver.home)) continue;
+      const visit = (node: ts.Node): void => {
+        if (
+          (ts.isPropertySignature(node) || ts.isMethodSignature(node)) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === claim.member &&
+          this.checker.getTypeAtLocation(node).getCallSignatures().length > 0
+        ) {
+          found.push(node);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(file);
+    }
+    if (found.length === 0) return failed('member_missing');
+    const payload = claim.payload;
+    if (
+      payload !== undefined &&
+      !found.some(declaration =>
+        this.checker
+          .getTypeAtLocation(declaration)
+          .getCallSignatures()
+          .some(signature => this.parameterAt(signature, payload.arg) !== undefined)
+      )
+    ) {
+      return failed('payload_missing');
+    }
+    return { verdict: 'verified', members: found };
+  }
+
+  /**
+   * A `document: 'graphql'` name slot: it accepts a string, or a document type
+   * by its name (`DOCUMENT_TYPES`), on some part of the declared type.
+   */
+  private documentFailure(declared: Slot): Outcome | undefined {
+    const slot = this.throughConditional(this.throughConstraint(declared));
+    if (this.acceptsString(slot)) return undefined;
+    if (slot !== VARIADIC) {
+      const parts = this.parts(slot).flatMap(part => (part.isIntersection() ? part.types : [part]));
+      const named = parts.some(part =>
+        typeSymbols(part).some(symbol => symbol !== undefined && DOCUMENT_TYPES.has(symbol.getName()))
+      );
+      if (named) return undefined;
+    }
+    return this.slotFailure(slot, 'name_not_document');
+  }
+
+  /** A `ref` name slot: a function or a class, so every part has a call or a construct signature. */
+  private refFailure(declared: Slot): Outcome | undefined {
+    const slot = this.throughConditional(this.throughConstraint(declared));
+    if (slot === VARIADIC) return unchecked('member_untyped');
+    const parts = this.parts(slot);
+    if (parts.length === 0 || parts.some(part => this.isOpenTop(part) || this.isUnconstrained(part))) {
+      return unchecked('member_untyped');
+    }
+    return parts.every(part => part.getCallSignatures().length > 0 || part.getConstructSignatures().length > 0)
+      ? undefined
+      : failed('ref_not_callable');
   }
 
   /**
@@ -2628,6 +3841,26 @@ class DeclarationReader {
     return best?.outcome ?? failed('param_missing');
   }
 
+  /**
+   * A `runs` slot on a `protocol: "graphql"` make (ruling G9): what the maker
+   * is given to run is a schema, which is an object, or a factory, which is a
+   * function. `any`, `unknown` and an unconstrained type parameter say
+   * nothing (`runs_untyped`); anything that is not an object type, a
+   * primitive for one, fails `runs_not_schema`. Names no library type.
+   */
+  private graphqlRunsFailure(declared: Slot | undefined): Outcome | undefined {
+    if (declared === undefined) return failed('param_missing');
+    const slot = this.throughConditional(this.throughConstraint(declared));
+    if (slot === VARIADIC) return unchecked('runs_untyped');
+    const parts = this.parts(slot);
+    if (parts.length === 0) return failed('runs_not_schema');
+    for (const part of parts) {
+      if (this.isOpenTop(part) || this.isUnconstrained(part)) return unchecked('runs_untyped');
+      if (!this.isObjectLike(part)) return failed('runs_not_schema');
+    }
+    return undefined;
+  }
+
   /** A `runs` slot: a function with a declared signature, as a handler is, under its own reasons. */
   private runsFailure(declared: Slot | undefined): Outcome | undefined {
     const failure = this.handlerFailure(declared);
@@ -2637,11 +3870,12 @@ class DeclarationReader {
   }
 
   /**
-   * `yields: { param, export, side }` on a receive op or a scope: some
+   * `yields: { param, export, side, package? }` on a receive op or a scope: some
    * signature of the function this overload takes declares a parameter at
    * `param` whose type is either
-   * - the package's own export named `export` (a class, or the interface an
-   *   instance has), declared in the receiver's home packages; or
+   * - the export named `export` (a class, or the interface an instance has),
+   *   declared in the receiver's home packages, or in `package` (and its
+   *   `@types` package) when the claim names one (carrick#3046); or
    * - when `export` is the maker whose own call made the instance the claim
    *   is read on (`madeBy`, carrick#2663): that instance, compared by
    *   declaration (`handsInstance`), since a factory's result has no export
@@ -2652,10 +3886,15 @@ class DeclarationReader {
   private yieldsOutcome(
     signature: ts.Signature,
     handler: ClaimSlot,
-    yields: { param: number; export: string; side: string },
+    yields: { param: number; export: string; side: string; package?: string },
     receiver: MessageReceiver
   ): Outcome | undefined {
     if (yields.side !== 'client' && yields.side !== 'server') return failed('yields_side_invalid');
+    // The handed type is declared in `yields.package` (and its `@types` package) when it names one.
+    const yieldsHome =
+      yields.package === undefined
+        ? receiver.home
+        : new Set([packageNameOf(yields.package), typesPackageOf(packageNameOf(yields.package))]);
     let declared = this.keyParameterAt(signature, handler.arg);
     if (declared !== undefined && handler.key !== undefined) {
       const property = this.declaredProperty(declared, handler.key);
@@ -2671,7 +3910,7 @@ class DeclarationReader {
         const named = typeSymbols(given).some(
           symbol =>
             symbol?.getName() === yields.export &&
-            (symbol.declarations ?? []).some(declaration => this.isOwnFile(declaration.getSourceFile(), receiver.home))
+            (symbol.declarations ?? []).some(declaration => this.isOwnFile(declaration.getSourceFile(), yieldsHome))
         );
         if (named) return undefined;
         if (yields.export === receiver.madeBy && this.handsInstance(given, receiver, signature.typeParameters ?? [])) {
@@ -2778,7 +4017,9 @@ class DeclarationReader {
    * overload whose parameter there is that literal, or a key of the map a
    * `keyof` constraint reads. The claim carries no slot, so every parameter
    * is read. A name the library emits itself only ever removes rows, so this
-   * verdict is for the record.
+   * verdict is for the record. The runtime's own emitter members also
+   * reserve the names the runtime gives every emitter, which no declaration
+   * states (`RUNTIME_EMITTER_EVENTS`, carrick#3032).
    */
   private judgeReserved(receiver: MessageReceiver, claim: ReservedClaim): Outcome {
     const callee = this.ownCallee(receiver, claim.path ?? [], claim.member, 'call');
@@ -2789,7 +4030,13 @@ class DeclarationReader {
         if (this.literalsAt(signature, { arg }, callee.holder).has(claim.name)) return VERIFIED;
       }
     }
+    if (RUNTIME_EMITTER_EVENTS.includes(claim.name) && this.isRuntimeEmitterProperty(callee.named?.property)) return VERIFIED;
     return failed('reserved_not_declared');
+  }
+
+  /** The property is a member of the runtime's own emitter (`isRuntimeEmitterMember`). */
+  private isRuntimeEmitterProperty(property: ts.Symbol | undefined): boolean {
+    return property !== undefined && isRuntimeEmitterMember(property, file => this.packageOf(file));
   }
 
   /**
@@ -2800,8 +4047,10 @@ class DeclarationReader {
   private layout(parts: Partial<Record<PartName, ClaimSlot | undefined>>): { value: ClaimLayout } | { failure: Outcome } {
     const positional = new Map<number, PartName>();
     const keyed = new Map<number, Map<string, PartName>>();
+    const orFile = new Set<string>();
     for (const [part, slot] of Object.entries(parts) as [PartName, ClaimSlot | undefined][]) {
       if (slot === undefined) continue;
+      if (part === 'handler' && slot.or_file === true) orFile.add(slotKey(slot.arg, slot.key));
       if (slot.key === undefined) {
         if (positional.has(slot.arg) || keyed.has(slot.arg)) return { failure: failed('slots_overlap') };
         positional.set(slot.arg, part);
@@ -2813,7 +4062,7 @@ class DeclarationReader {
       keys.set(slot.key, part);
       keyed.set(slot.arg, keys);
     }
-    return { value: { positional, keyed } };
+    return { value: orFile.size > 0 ? { positional, keyed, orFile } : { positional, keyed } };
   }
 
   /**
@@ -2830,13 +4079,15 @@ class DeclarationReader {
    *    (design D2, `nameSiblings`).
    *
    * `runsAs` replaces the `runs` predicate (an adapter's collection, #2474
-   * R6a); absent, a `runs` slot is a declared function.
+   * R6a); absent, a `runs` slot is a declared function. `others` are a
+   * `first` name's other entries (amendment 8), see `nameSiblings`.
    */
   private messageSignatureOutcome(
     signature: ts.Signature,
     layout: ClaimLayout,
     labels: KeyLabels,
-    runsAs?: RunsPredicate
+    runsAs?: RunsPredicate,
+    others?: readonly ClaimSlot[]
   ): RankedFailure {
     const runsFailure = runsAs ?? ((declared: Slot | undefined) => this.runsFailure(declared));
     for (const [arg, part] of layout.positional) {
@@ -2846,10 +4097,17 @@ class DeclarationReader {
         if (!this.acceptsMethod(declared)) return { rank: 1, outcome: this.slotFailure(declared, 'method_not_string') };
         continue;
       }
+      if (part === 'document' || part === 'ref') {
+        const declared = this.keyParameterAt(signature, arg);
+        if (declared === undefined) return { rank: 1, outcome: failed('param_missing') };
+        const bad = part === 'document' ? this.documentFailure(declared) : this.refFailure(declared);
+        if (bad) return { rank: 1, outcome: bad };
+        continue;
+      }
       if (part !== 'name' && part !== 'base' && part !== 'prefix') continue;
       const declared = this.keyParameterAt(signature, arg);
       if (declared === undefined) return { rank: 1, outcome: failed('param_missing') };
-      const slot = this.throughConditional(declared);
+      const slot = this.throughDefault(this.throughConditional(declared));
       if (!this.acceptsString(slot)) {
         return { rank: 1, outcome: this.slotFailure(slot, part === 'name' ? 'name_not_string' : 'slot_not_string') };
       }
@@ -2868,18 +4126,23 @@ class DeclarationReader {
     for (const [arg, part] of layout.positional) {
       if (part !== 'handler' && part !== 'ack' && part !== 'runs') continue;
       const declared = this.keyParameterAt(signature, arg);
-      const failure = part === 'runs' ? runsFailure(declared) : this.handlerFailure(declared);
+      const failure =
+        part === 'runs'
+          ? runsFailure(declared)
+          : part === 'handler' && layout.orFile?.has(slotKey(arg))
+            ? this.functionOrFileFailure(declared)
+            : this.handlerFailure(declared);
       if (failure) return { rank: 3, outcome: failure };
     }
     const views = new Map<number, ts.Type>();
     for (const [arg, keys] of layout.keyed) {
       const slot = this.keyParameterAt(signature, arg);
       if (slot === undefined) return { rank: 1, outcome: failed('param_missing') };
-      const view = this.viewFor(slot, keys, runsFailure);
+      const view = this.viewFor(slot, keys, runsFailure, key => layout.orFile?.has(slotKey(arg, key)) === true);
       if ('rank' in view) return view;
       views.set(arg, view.view);
     }
-    const ambiguity = this.nameSiblings(signature, layout, views, labels);
+    const ambiguity = this.nameSiblings(signature, layout, views, labels, others);
     if (ambiguity) return { rank: 4, outcome: ambiguity };
     return { rank: Infinity, outcome: VERIFIED };
   }
@@ -2889,7 +4152,12 @@ class DeclarationReader {
    * union member that is an object type and not a function type, declaring
    * every claimed key with the type its part needs.
    */
-  private viewFor(slot: Slot, keys: ReadonlyMap<string, PartName>, runsFailure: RunsPredicate): { view: ts.Type } | RankedFailure {
+  private viewFor(
+    slot: Slot,
+    keys: ReadonlyMap<string, PartName>,
+    runsFailure: RunsPredicate,
+    orFile: (key: string) => boolean = () => false
+  ): { view: ts.Type } | RankedFailure {
     if (slot === VARIADIC || !this.isObjectType(slot)) {
       return { rank: 1, outcome: this.slotFailure(slot, 'param_missing') };
     }
@@ -2905,6 +4173,14 @@ class DeclarationReader {
           break;
         }
         const type = this.checker.getTypeOfSymbol(property);
+        if (part === 'document' || part === 'ref') {
+          const bad = part === 'document' ? this.documentFailure(type) : this.refFailure(type);
+          if (bad) {
+            failure = { rank: 3, outcome: bad };
+            break;
+          }
+          continue;
+        }
         if ((part === 'name' || part === 'base' || part === 'prefix') && !this.acceptsString(this.throughConditional(type))) {
           failure = { rank: 3, outcome: this.slotFailure(this.throughConditional(type), 'key_not_string') };
           break;
@@ -2925,7 +4201,7 @@ class DeclarationReader {
           }
         }
         if (part === 'handler' || part === 'ack') {
-          const bad = this.handlerFailure(type);
+          const bad = part === 'handler' && orFile(key) ? this.functionOrFileFailure(type) : this.handlerFailure(type);
           if (bad) {
             failure = { rank: 3, outcome: bad };
             break;
@@ -2962,7 +4238,10 @@ class DeclarationReader {
    * The labels must agree with the claim: at most one key is labelled `name`,
    * and only the claim's own name key; that key is never labelled `not_name`.
    * A `not_name` label for a key an overload does not declare is ignored
-   * (one label map serves every overload). No name, no rule.
+   * (one label map serves every overload). No name, no rule, except for a
+   * `first` name (amendment 8): `others` are its other entries that take a
+   * string on this overload, accounted for as the name is, and the rule holds
+   * with no name in the run at all.
    *
    * Rest parameters: a rest the claim puts a payload or handler in belongs
    * wholly to that part; one that holds the name holds other names too; from
@@ -2976,36 +4255,51 @@ class DeclarationReader {
     signature: ts.Signature,
     layout: ClaimLayout,
     views: ReadonlyMap<number, ts.Type>,
-    labels: KeyLabels
+    labels: KeyLabels,
+    others?: readonly ClaimSlot[]
   ): Outcome | undefined {
     const namedAt = [...layout.positional].find(([, part]) => part === 'name')?.[0];
     let nameKey: string | undefined;
     for (const keys of layout.keyed.values()) {
       for (const [key, part] of keys) if (part === 'name') nameKey = key;
     }
-    if (namedAt === undefined && nameKey === undefined) return undefined;
+    // A `first` name (amendment 8) is judged with no name of its own too: a
+    // string slot there is one a fallback name would be written over.
+    if (namedAt === undefined && nameKey === undefined && others === undefined) return undefined;
     const ambiguous = failed('name_ambiguous');
+    // The `first` entries beside this run's name, which name the op on another
+    // call: a position, or a key of the object at one.
+    const otherAt = new Set((others ?? []).filter(slot => slot.key === undefined).map(slot => slot.arg));
+    const otherKeys = new Map<number, Set<string>>();
+    for (const slot of others ?? []) {
+      if (slot.key !== undefined) otherKeys.set(slot.arg, (otherKeys.get(slot.arg) ?? new Set()).add(slot.key));
+    }
+    const nameKeys = new Set([...otherKeys.values()].flatMap(keys => [...keys]));
+    if (nameKey !== undefined) nameKeys.add(nameKey);
 
     const nameLabels = Object.keys(labels).filter(key => labels[key] === 'name');
     if (nameLabels.length > 1) return ambiguous;
-    if (nameLabels.length === 1 && nameLabels[0] !== nameKey) return ambiguous;
-    if (nameKey !== undefined && labels[nameKey] === 'not_name') return ambiguous;
+    if (nameLabels.length === 1 && !nameKeys.has(nameLabels[0])) return ambiguous;
+    if ([...nameKeys].some(key => labels[key] === 'not_name')) return ambiguous;
 
     // A string key at the call the claim neither assigns nor labels.
-    const unaccountedKey = (keys: readonly string[], assigned: ReadonlyMap<string, PartName>) =>
+    const unaccountedKey = (keys: readonly string[], assigned: ReadonlyMap<string, PartName> | ReadonlySet<string>) =>
       keys.some(key => !assigned.has(key) && labels[key] !== 'not_name');
     const none = new Map<string, PartName>();
     const takesString = (slot: Slot | undefined) => slot !== undefined && this.siblingTakesString(slot);
     // An argument the claim gives no part: a string, an object with a string
     // key nobody accounts for, or a rest the verifier cannot read, which could
     // hold either and no label can account for (fail closed, carrick#1687).
-    const competes = (slot: Slot | undefined) =>
-      slot === VARIADIC || takesString(slot) || unaccountedKey(this.stringKeys(slot), none);
+    const competes = (slot: Slot | undefined, i?: number) =>
+      slot === VARIADIC ||
+      takesString(slot) ||
+      unaccountedKey(this.stringKeys(slot), (i === undefined ? undefined : otherKeys.get(i)) ?? none);
 
     // Every object the claim reads keys of: its other string keys.
     for (const [arg, keys] of layout.keyed) {
       const view = views.get(arg);
-      if (view && unaccountedKey(this.stringKeys(view), keys)) return ambiguous;
+      const accounted = new Set([...keys.keys(), ...(otherKeys.get(arg) ?? [])]);
+      if (view && unaccountedKey(this.stringKeys(view), accounted)) return ambiguous;
     }
 
     const parameters = signature.getParameters();
@@ -3014,11 +4308,13 @@ class DeclarationReader {
     const restIndex =
       lastDeclaration && ts.isParameter(lastDeclaration) && lastDeclaration.dotDotDotToken ? parameters.length - 1 : -1;
     const fixed = restIndex === -1 ? parameters.length : restIndex;
-    const assigned = (i: number) => layout.positional.has(i) || layout.keyed.has(i);
+    const assigned = (i: number) => layout.positional.has(i) || layout.keyed.has(i) || otherAt.has(i);
+    // A rest never holds a `first` position: it would hold other names too.
+    if (restIndex !== -1 && [...otherAt].some(arg => arg >= restIndex)) return ambiguous;
 
     for (let i = 0; i < fixed; i++) {
       if (assigned(i)) continue;
-      if (competes(this.keyParameterAt(signature, i))) return ambiguous;
+      if (competes(this.keyParameterAt(signature, i), i)) return ambiguous;
     }
     if (restIndex === -1) return undefined;
     const rest = this.checker.getTypeOfSymbol(last);
@@ -3029,7 +4325,7 @@ class DeclarationReader {
       const fixedLength = variable === -1 ? elements.length : variable;
       for (let i = restIndex; i < restIndex + fixedLength; i++) {
         if (assigned(i)) continue;
-        if (competes(this.keyParameterAt(signature, i))) return ambiguous;
+        if (competes(this.keyParameterAt(signature, i), i)) return ambiguous;
       }
       if (variable !== -1) {
         const unfixed = [...layout.positional].filter(([arg]) => arg >= restIndex + variable).map(([, part]) => part);
@@ -3169,6 +4465,51 @@ class DeclarationReader {
   }
 
   /**
+   * A `handler` slot flagged `or_file` (QW-1): the function that runs, or the
+   * path of a file that exports it. The slot is read as `handlerFailure`
+   * reads it; its file parts (`isFilePart`) are dropped and every other part
+   * besides null and undefined is judged by the handler rule. At least one
+   * part must remain: a slot of only paths runs no handler of its own.
+   */
+  private functionOrFileFailure(declared: Slot | undefined): Outcome | undefined {
+    if (declared === undefined) return failed('param_missing');
+    const slot = this.throughConditional(this.throughConstraint(declared));
+    if (slot === VARIADIC) return unchecked('handler_untyped');
+    const rest = this.parts(slot).filter(part => !this.isFilePart(part));
+    if (rest.length === 0) return failed('handler_not_function');
+    for (const part of rest) {
+      const failure = this.handlerFailure(part);
+      if (failure) return failure;
+    }
+    return undefined;
+  }
+
+  /**
+   * The lister's mark for an `or_file` slot: not a handler as it stands, but
+   * one once its file parts are dropped. An `opts | fn` union is not: an
+   * options object is no file part.
+   */
+  private isFunctionOrFile(slot: Slot | undefined): boolean {
+    return this.handlerFailure(slot) !== undefined && this.functionOrFileFailure(slot) === undefined;
+  }
+
+  /**
+   * A part that names a file rather than being the function: string-like, or
+   * the platform `URL` (declared in a default library file or in the
+   * runtime's own `url` types), never a package's own class of that name.
+   */
+  private isFilePart(part: ts.Type): boolean {
+    if (isStringLike(part)) return true;
+    const symbol = part.getSymbol();
+    if (symbol === undefined || symbol.getName() !== 'URL') return false;
+    return (symbol.getDeclarations() ?? []).some(declaration => {
+      const file = declaration.getSourceFile();
+      if (this.program.isSourceFileDefaultLibrary(file)) return true;
+      return this.packageOf(file) === '@types/node' && path.basename(file.fileName) === 'url.d.ts';
+    });
+  }
+
+  /**
    * A name typed by a conditional (`IdOf<T> = T extends Def<infer Id> ? Id
    * : never`) is read through what its branches allow. When a branch says
    * nothing (`... ? Id : any`), so does the slot: the checker's constraint of
@@ -3300,6 +4641,28 @@ class DeclarationReader {
   }
 
   /**
+   * The object a claim's member `path` reaches from the receiver, hop by hop,
+   * each a home member whose type says something; `named` is the last member
+   * the path reaches, with the type it is read on (carrick#2654).
+   */
+  private walkHops(
+    receiver: MessageReceiver,
+    hops: readonly string[]
+  ): { holder: Holder; named?: NamedMember } | { failure: Outcome } {
+    let holder: Holder = receiver;
+    let named: NamedMember | undefined;
+    for (const hop of hops) {
+      const step = this.ownMember(holder, hop);
+      if ('failure' in step) return step;
+      const type = step.type;
+      if (this.saysNothing(type)) return { failure: unchecked('member_untyped') };
+      named = { property: step.property, holder: holder.type };
+      holder = { type, home: this.homeOf(receiver.pkg, typeSymbols(type), holder.home) };
+    }
+    return { holder, named };
+  }
+
+  /**
    * The callee of a message claim: the claim's member `path` walked from the
    * receiver hop by hop (`client.tasks.trigger`), then `member` of the object
    * reached (or that object itself, when null), called (`call`) or
@@ -3317,18 +4680,10 @@ class DeclarationReader {
     member: string | null,
     form: 'call' | 'new'
   ): Callable {
-    let holder: Holder = receiver;
-    // The last member the path reaches, with the type it is read on: the
-    // symbol the call row names (carrick#2654).
-    let named: NamedMember | undefined;
-    for (const hop of hops) {
-      const step = this.ownMember(holder, hop);
-      if ('failure' in step) return step;
-      const type = step.type;
-      if (this.saysNothing(type)) return { failure: unchecked('member_untyped') };
-      named = { property: step.property, holder: holder.type };
-      holder = { type, home: this.homeOf(receiver.pkg, typeSymbols(type), holder.home) };
-    }
+    const walked = this.walkHops(receiver, hops);
+    if ('failure' in walked) return walked;
+    const holder = walked.holder;
+    let named = walked.named;
     let type = holder.type;
     // A member of a base the holder binds with its own type (see `isBoundByOwnType`).
     let boundBase = false;
@@ -3470,6 +4825,8 @@ class DeclarationReader {
     maxEntries: number,
     only: readonly string[] | undefined,
     options: SurfaceOptions,
+    typeExports: readonly BuiltType[],
+    gate: { gated: boolean; leftOut: number },
     built: (exportName: string, receiver: string) => ts.Signature | undefined
   ): LibrarySurface {
     this.setPackage(pkg);
@@ -3496,11 +4853,30 @@ class DeclarationReader {
     };
     // Handler-parameter members (carrick#2674) take nothing from the main cap,
     // so the listing, `truncated` and the hash are the ones the lister gave
-    // before handlers were listed; each parameter has a cap of its own
-    // (`HANDLER_MEMBER_CAP`, carrick#2966).
-    this.handlersDropped = 0;
+    // before handlers were listed; each parameter type has a cap of its own
+    // (`HANDLER_MEMBER_CAP`, carrick#2966), and is listed once per surface in
+    // `handler_types` (carrick#2977).
     this.listResultCandidates = options.resultCandidates === true;
     const withHandlers = options.handlers === true;
+    this.listTypes = options.types === true;
+    this.collectTypes = this.listTypes;
+    this.typeCandidates.clear();
+    this.typeIds.clear();
+    this.typesLeftOut = 0;
+    this.receiverSources = [];
+    this.typeContext = '';
+    this.specifierHome = this.homeOf(pkg, []);
+    this.exportTargets = new Map(exported.map(each => [each.target, each.name] as const).reverse());
+    if (withHandlers || this.listTypes) {
+      this.handlerTypes = [];
+      this.handlerTypeIds.clear();
+      this.handlerTypeByContent.clear();
+      this.handlerParamsLeftOut = 0;
+      this.typeExportNames = new Map();
+      for (const each of [...typeExports].sort((a, b) => byName(a.name, b.name))) {
+        if (!this.typeExportNames.has(each.symbol)) this.typeExportNames.set(each.symbol, each.name);
+      }
+    }
     // Four passes: every export and receiver, then every member name, then the
     // members of each handler's parameters (carrick#2674; only when asked,
     // carrick#2966), then signatures.
@@ -3521,6 +4897,9 @@ class DeclarationReader {
       const receiverOf = (receiverName: string, receiverType: ts.Type): void => {
         if (!take()) return;
         const home = this.homeOf(pkg, [target, ...typeSymbols(receiverType)]);
+        this.typeContext = name;
+        if (receiverName.startsWith('instance:')) this.noteType(receiverType);
+        this.receiverSources.push({ export: name, receiver: receiverName, type: receiverType });
         const receiver = this.outlineReceiver(pkg, receiverName, receiverType, home, take, names, handlers, fills);
         entry.receivers.push(receiver);
         if (receiverName.startsWith('instance:')) {
@@ -3528,18 +4907,13 @@ class DeclarationReader {
         }
       };
       receiverOf('export', type);
-      for (const maker of this.makers(pkg, target, type)) {
+      const all = this.makers(pkg, target, type);
+      const listed = gate.gated && this.typedByAnotherPackage(target, type) ? all.filter(maker => !maker.member) : all;
+      for (const maker of listed) {
         const made = this.madeBy(maker.signatures, built(name, maker.receiver), target === defaultTarget);
         if (!made) continue;
         // One level below the export, what the member builds must declare a callable member.
-        if (
-          maker.member &&
-          !this.namedProperties(made).some(
-            member => this.librarySignatures(this.checker.getTypeOfSymbol(member), 'call').length > 0
-          )
-        ) {
-          continue;
-        }
+        if (maker.member && !this.hasCallableMember(made)) continue;
         receiverOf(maker.receiver, made);
       }
     }
@@ -3548,8 +4922,279 @@ class DeclarationReader {
     for (const fill of fills) fill();
     this.listScopeReceivers(pkg, instances, maxEntries, withHandlers, built);
     surface.truncated = dropped;
-    if (withHandlers) surface.handlers_truncated = this.handlersDropped;
+    this.collectTypes = false;
+    const types = withHandlers || this.listTypes ? this.listTypeReceivers(pkg, typeExports, maxEntries) : undefined;
+    const receiverTypes = this.listTypes ? this.receiverTypes(types ?? []) : undefined;
+    const propertiesLeftOut = this.listReceiverProperties(pkg, instances, maxEntries, withHandlers);
+    if (withHandlers) surface.handler_types = this.handlerTypes;
+    if (types !== undefined) surface.types = types;
+    if (withHandlers) surface.handler_params_left_out = this.handlerParamsLeftOut;
+    if (this.listTypes) {
+      surface.types_left_out = this.typesLeftOut;
+      surface.receiver_types = receiverTypes;
+    }
+    if (propertiesLeftOut > 0) surface.properties_left_out = propertiesLeftOut;
+    if (gate.leftOut > 0) surface.makers_left_out = gate.leftOut;
     return surface;
+  }
+
+  /**
+   * The sixth pass (carrick#2977): each type export a `handler_types` entry
+   * names, sorted by name, as the one receiver `type`, built at its declared
+   * type-parameter defaults as the verifier builds it (`typeBuildLine`), and
+   * outlined as any receiver is, without handlers. Everything it lists draws
+   * on one budget of its own, so `truncated` and the hash are unchanged.
+   */
+  private listTypeReceivers(pkg: string, typeExports: readonly BuiltType[], maxEntries: number): SurfaceTypeExport[] {
+    if (this.listTypes) return this.listWidenedTypes(pkg, typeExports, maxEntries);
+    const named = [...new Set(this.handlerTypes.flatMap(entry => (entry.export === undefined ? [] : [entry.export])))].sort(
+      byName
+    );
+    let budget = maxEntries;
+    const take = (): boolean => budget > 0 && (budget--, true);
+    const names: Array<() => void> = [];
+    const fills: Array<() => void> = [];
+    const listed: SurfaceTypeExport[] = [];
+    for (const name of named) {
+      const built = typeExports.find(each => each.name === name);
+      if (built === undefined || !take()) continue;
+      const home = this.homeOf(pkg, [built.symbol, ...typeSymbols(built.type)]);
+      listed.push({
+        export: name,
+        receivers: [this.outlineReceiver(pkg, TYPE_RECEIVER, built.type, home, take, names, [], fills)],
+      });
+    }
+    for (const run of names) run();
+    for (const fill of fills) fill();
+    return listed;
+  }
+
+  /**
+   * `types[]` under `types: true` (carrick#3050): every exported class, and
+   * every type the surface's makers, members and handlers reach that has a
+   * receiver id (`idOfSymbol`), sorted by id, each outlined as any receiver
+   * is, with the properties a service may assign. A `type` id reads the type
+   * the probe built at its defaults; any other, the type as reached when
+   * that is its defaults (`atDefaults`). One budget of its own: an entry it
+   * leaves out is counted in `types_left_out`.
+   */
+  private listWidenedTypes(pkg: string, typeExports: readonly BuiltType[], maxEntries: number): SurfaceTypeExport[] {
+    const builtBySymbol = new Map(typeExports.map(each => [each.symbol, each] as const).reverse());
+    const entries = new Map<ts.Symbol, TypeCandidate>();
+    for (const built of typeExports) {
+      if ((built.symbol.flags & ts.SymbolFlags.Class) === 0 || entries.has(built.symbol)) continue;
+      entries.set(built.symbol, { id: TYPE_RECEIVER, export: built.name, symbol: built.symbol, type: built.type });
+    }
+    for (const candidate of this.typeCandidates.values()) {
+      if (entries.has(candidate.symbol)) continue;
+      if (candidate.id !== TYPE_RECEIVER) {
+        entries.set(candidate.symbol, candidate);
+        continue;
+      }
+      const built = builtBySymbol.get(candidate.symbol);
+      if (built !== undefined) entries.set(candidate.symbol, { ...candidate, type: built.type });
+    }
+    const ordered = [...entries.values()].sort((a, b) => byName(a.id, b.id) || byName(a.export, b.export));
+    let budget = maxEntries;
+    const take = (): boolean => budget > 0 && (budget--, true);
+    const names: Array<() => void> = [];
+    const fills: Array<() => void> = [];
+    const listed: SurfaceTypeExport[] = [];
+    for (const entry of ordered) {
+      if (!take()) {
+        this.typesLeftOut += 1;
+        continue;
+      }
+      const home = this.homeOf(pkg, [entry.symbol, ...typeSymbols(entry.type)]);
+      const receiver = this.outlineReceiver(pkg, entry.id, entry.type, home, take, names, [], fills);
+      const settable = this.settableOf(pkg, entry.type, home);
+      if (settable.length > 0) receiver.settable = settable;
+      listed.push({ export: entry.export, receivers: [receiver] });
+    }
+    for (const run of names) run();
+    for (const fill of fills) fill();
+    return listed;
+  }
+
+  /**
+   * `receiver_types` (carrick#3051): per export, per receiver the surface
+   * lists, the receiver ids of `types[]` that the receiver's built type and
+   * its base types are declared by, sorted. A receiver whose type has no
+   * listed id is left out, and so is one whose type is a class constructor
+   * (an export's own `export` receiver is the constructor, not an instance).
+   * `type` and `type:<Path>` are relative to an export: they are told of a
+   * receiver only on that export; a `type:<module>#<Path>` is the same on any.
+   */
+  private receiverTypes(types: readonly SurfaceTypeExport[]): Record<string, Record<string, string[]>> {
+    const keyOf = (id: string, exportName: string): string => (id.includes('#') ? id : `${exportName}\0${id}`);
+    const listed = new Set(types.flatMap(entry => entry.receivers.map(each => keyOf(each.receiver, entry.export))));
+    const map: Record<string, Record<string, string[]>> = {};
+    for (const source of this.receiverSources) {
+      const found = new Set<string>();
+      const visit = (type: ts.Type, depth: number): void => {
+        const symbol = type.aliasSymbol ?? type.getSymbol();
+        if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Class) !== 0 && type.getConstructSignatures().length > 0) return;
+        const id = symbol === undefined || type.isUnion() ? undefined : this.idOfSymbol(symbol);
+        if (id !== undefined && listed.has(keyOf(id.id, id.export ?? source.export)) && (id.id.includes('#') || id.export === source.export)) {
+          found.add(id.id);
+        }
+        const target = ((type as ts.ObjectType).objectFlags ?? 0) & ts.ObjectFlags.Reference ? (type as ts.TypeReference).target : type;
+        if (depth >= RECEIVER_BASE_DEPTH || !(((target as ts.ObjectType).objectFlags ?? 0) & ts.ObjectFlags.ClassOrInterface)) return;
+        for (const base of this.checker.getBaseTypes(target as ts.InterfaceType)) visit(base, depth + 1);
+      };
+      visit(source.type, 0);
+      if (found.size === 0) continue;
+      (map[source.export] ??= {})[source.receiver] = [...found].sort(byName);
+    }
+    return map;
+  }
+
+  /** The properties of a type a service may assign, depth 1, by name (`settable`). */
+  private settableOf(pkg: string, type: ts.Type, home: ReadonlySet<string>): SurfaceSettable[] {
+    const holder = this.surfaceHolder(pkg, type, home);
+    const listed: SurfaceSettable[] = [];
+    for (const property of sortedByName(this.namedProperties(type))) {
+      if (this.settable(holder, property) !== 'ok') continue;
+      listed.push({
+        name: property.getName(),
+        type: this.printed(this.checker.getTypeOfSymbol(property)),
+        own: !('failure' in this.ownMember(holder, property.getName())),
+      });
+    }
+    return listed;
+  }
+
+  /**
+   * Whether a service may assign `property` of `holder`, as a reply body is
+   * set (`ctx.body = x`): a property, not a method or a function-typed one
+   * (`set_not_property`); not readonly and not get-only (`set_readonly`); its
+   * declared type open, `unknown` or an unconstrained type parameter
+   * (`set_not_open`), which is what tells a body from a setter such as a
+   * status. No member name is read.
+   */
+  settable(holder: Holder, property: ts.Symbol): 'ok' | 'set_not_property' | 'set_readonly' | 'set_not_open' {
+    const read = this.declaredProperty(holder.type, property.getName()) ?? property;
+    const type = this.checker.getTypeOfSymbol(read);
+    if (
+      (read.flags & ts.SymbolFlags.Method) !== 0 ||
+      this.parts(type).some(part => part.getCallSignatures().length > 0 || part.getConstructSignatures().length > 0)
+    ) {
+      return 'set_not_property';
+    }
+    const declarations = read.declarations ?? [];
+    const getOnly = (read.flags & ts.SymbolFlags.GetAccessor) !== 0 && (read.flags & ts.SymbolFlags.SetAccessor) === 0;
+    if (
+      getOnly ||
+      (declarations.length > 0 &&
+        declarations.every(declaration => (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Readonly) !== 0))
+    ) {
+      return 'set_readonly';
+    }
+    return this.isOpenBody(type) ? 'ok' : 'set_not_open';
+  }
+
+  /**
+   * Note a type for `types[]` when it has a receiver id (carrick#3050), under
+   * the export being read. A type seen at other than its type-parameter
+   * defaults is not noted, unless its id says the probe builds it (`type`).
+   */
+  private noteType(type: ts.Type): void {
+    if (!this.listTypes || type.isUnion() || (type.flags & ts.TypeFlags.TypeParameter) !== 0) return;
+    const symbol = type.aliasSymbol ?? type.getSymbol();
+    if (symbol === undefined || this.typeCandidates.has(symbol)) return;
+    const id = this.idOfSymbol(symbol);
+    if (id === undefined || (id.id !== TYPE_RECEIVER && !this.atDefaults(type, symbol))) return;
+    this.typeCandidates.set(symbol, { id: id.id, export: id.export ?? this.typeContext, symbol, type });
+  }
+
+  /** A type a signature returns, awaited and without null, noted for `types[]`. */
+  private noteReturn(signature: ts.Signature): void {
+    const returned = this.checker.getNonNullableType(this.checker.getReturnTypeOfSignature(signature));
+    this.noteType(this.checker.getNonNullableType(this.checker.getAwaitedType(returned) ?? returned));
+  }
+
+  /** `type` is `symbol` read at its declared type-parameter defaults: it has none, or its arguments are exactly the defaults. */
+  private atDefaults(type: ts.Type, symbol: ts.Symbol): boolean {
+    const declaration = (symbol.declarations ?? []).find(
+      (each): each is ts.InterfaceDeclaration | ts.TypeAliasDeclaration | ts.ClassDeclaration =>
+        (ts.isInterfaceDeclaration(each) || ts.isTypeAliasDeclaration(each) || ts.isClassDeclaration(each)) &&
+        (each.typeParameters?.length ?? 0) > 0
+    );
+    if (declaration === undefined) return true;
+    const args = type.aliasSymbol === symbol
+      ? type.aliasTypeArguments ?? []
+      : ((type as ts.ObjectType).objectFlags ?? 0) & ts.ObjectFlags.Reference
+        ? this.checker.getTypeArguments(type as ts.TypeReference)
+        : [];
+    return declaration.typeParameters!.every((node, index) => {
+      const parameter = this.checker.getTypeAtLocation(node);
+      const fallback = this.checker.getDefaultFromTypeParameter(parameter);
+      return fallback !== undefined && fallback === args[index];
+    });
+  }
+
+  /**
+   * The receiver id of a class, interface or alias (amendment 7), or
+   * undefined when it has none. Declared in the specifier's own packages:
+   * `type` when the specifier exports it (the export), `type:<Path>` when an
+   * export's namespace declares it (that export). Declared in another
+   * installed package: `type:<module>#<Path>`, the module as a service
+   * imports it (`@types/x` is `x`; an ambient `declare module 'm'` is `m`),
+   * whichever specifier re-exports it. Anonymous types, the default
+   * library's and the runtime's types have none.
+   */
+  private idOfSymbol(symbol: ts.Symbol): TypeId | undefined {
+    const known = this.typeIds.get(symbol);
+    if (known !== undefined) return known ?? undefined;
+    const found = this.readIdOfSymbol(symbol);
+    this.typeIds.set(symbol, found ?? null);
+    return found;
+  }
+
+  private readIdOfSymbol(symbol: ts.Symbol): TypeId | undefined {
+    if ((symbol.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias)) === 0) return undefined;
+    const declarations = symbol.declarations ?? [];
+    if (declarations.length === 0 || !IDENTIFIER.test(symbol.getName())) return undefined;
+    if (declarations.some(declaration => this.program.isSourceFileDefaultLibrary(declaration.getSourceFile()))) return undefined;
+    const first = declarations[0];
+    // The namespaces around the declaration, outermost first.
+    const containers: ts.ModuleDeclaration[] = [];
+    for (let node: ts.Node | undefined = first.parent; node !== undefined; node = node.parent) {
+      if (ts.isModuleDeclaration(node)) containers.unshift(node);
+    }
+    if (declarations.some(declaration => this.isOwnFile(declaration.getSourceFile(), this.specifierHome))) {
+      const exported = this.typeExportNames.get(symbol);
+      if (exported !== undefined) return { id: TYPE_RECEIVER, export: exported };
+      const outer = containers[0] === undefined ? undefined : this.checker.getSymbolAtLocation(containers[0].name);
+      const owner = outer === undefined ? undefined : this.exportTargets.get(outer);
+      if (owner === undefined || !containers.every(each => ts.isIdentifier(each.name))) return undefined;
+      const names = [...containers.slice(1).map(each => (each.name as ts.Identifier).text), symbol.getName()];
+      return { id: `type:${names.join('.')}`, export: owner };
+    }
+    const owner = this.packageOf(first.getSourceFile());
+    if (owner === undefined || RUNTIME_TYPE_PACKAGES.has(owner)) return undefined;
+    let module = importedNameOf(owner);
+    let names = containers.filter(each => ts.isIdentifier(each.name)).map(each => (each.name as ts.Identifier).text);
+    const ambient = containers.findIndex(each => ts.isStringLiteral(each.name));
+    if (ambient >= 0) {
+      module = (containers[ambient].name as ts.StringLiteral).text;
+      names = containers.slice(ambient + 1).map(each => (each.name as ts.Identifier).text);
+    } else if (names.length > 0 && this.isExportEqualsTarget(first.getSourceFile(), names[0])) {
+      // The namespace a module exports whole is the module itself.
+      names = names.slice(1);
+    }
+    return { id: `type:${module}#${[...names, symbol.getName()].join('.')}` };
+  }
+
+  /** The file says `export = name`. */
+  private isExportEqualsTarget(file: ts.SourceFile, name: string): boolean {
+    return file.statements.some(
+      statement =>
+        ts.isExportAssignment(statement) &&
+        statement.isExportEquals === true &&
+        ts.isIdentifier(statement.expression) &&
+        statement.expression.text === name
+    );
   }
 
   /**
@@ -3583,6 +5228,9 @@ class DeclarationReader {
         const type = this.scopeTypeOf(callee.signatures, built(source.export, id), source.type, source.home);
         if (type === undefined || !take()) continue;
         const home = this.homeOf(pkg, [source.target, ...typeSymbols(type)]);
+        this.typeContext = source.export;
+        this.noteType(type);
+        this.receiverSources.push({ export: source.export, receiver: id, type });
         member.scope_receiver = this.outlineReceiver(pkg, id, type, home, take, names, handlers, fills);
       }
     }
@@ -3592,28 +5240,161 @@ class DeclarationReader {
   }
 
   /**
-   * The receivers each export of a specifier can make, by receiver id, for
-   * the probe statements that build them (see `LibraryClaimsVerifier.listSurface`).
+   * The seventh pass (carrick#3696): each own property of an instance
+   * receiver that has no call signature, and whose type has a callable
+   * member, is listed in the receiver's `properties` with those members,
+   * outlined as any receiver's are, from the home an op's `path: [name]`
+   * walks to (`walkHops`). Everything it lists draws on one budget of its
+   * own, spent after every other pass, so `truncated`, the hash, the handler
+   * type ids and `types` are the ones the lister gave before; it notes no
+   * type for `types[]`. Returns what that budget left out. One level: a
+   * property's members list no scope receiver and no properties.
    */
-  makersOf(
+  private listReceiverProperties(
     pkg: string,
-    probe: SurfaceProbe,
-    only: readonly string[] | undefined
-  ): { export: string; receivers: string[]; scopes: string[] }[] {
+    sources: readonly ScopeSource[],
+    maxEntries: number,
+    withHandlers: boolean
+  ): number {
+    let budget = maxEntries;
+    let leftOut = 0;
+    const take = (): boolean => {
+      if (budget > 0) {
+        budget -= 1;
+        return true;
+      }
+      leftOut += 1;
+      return false;
+    };
+    const names: Array<() => void> = [];
+    const handlers: Array<() => void> = [];
+    const fills: Array<() => void> = [];
+    for (const source of sources) {
+      if (this.isOpenTop(source.type)) continue;
+      const holder = this.surfaceHolder(pkg, source.type, source.home);
+      const listed: SurfaceProperty[] = [];
+      for (const property of sortedByName(this.namedProperties(source.type))) {
+        const name = property.getName();
+        const walked = this.walkHops(holder, [name]);
+        if ('failure' in walked) continue;
+        const type = walked.holder.type;
+        if (this.checker.getNonNullableType(type).getCallSignatures().length > 0) continue;
+        if (!this.hasCallableMember(type) || !take()) continue;
+        this.typeContext = source.export;
+        const outlined = this.outlineReceiver(pkg, source.receiver.receiver, type, walked.holder.home, take, names, handlers, fills);
+        listed.push({ name, own: true, type: this.printed(type), members: outlined.members });
+      }
+      if (listed.length > 0) source.receiver.properties = listed;
+    }
+    for (const run of names) run();
+    if (withHandlers) for (const run of handlers) run();
+    for (const fill of fills) fill();
+    return leftOut;
+  }
+
+  /** Some named property of `type` has a call signature an installed package or the default library declares. */
+  private hasCallableMember(type: ts.Type): boolean {
+    return this.namedProperties(type).some(
+      member => this.librarySignatures(this.checker.getTypeOfSymbol(member), 'call').length > 0
+    );
+  }
+
+  /**
+   * Every listed export of a specifier with the receivers it can make, and
+   * what the foreign ones (`typedByAnotherPackage`) are estimated to cost: their
+   * member makers times their member count (carrick#3745).
+   */
+  exportMakers(pkg: string, probe: SurfaceProbe, only: readonly string[] | undefined): ExportMakers {
     this.setPackage(pkg);
     const moduleRead = 'namespace' in probe ? this.readModule(pkg, probe.namespace, true) : undefined;
-    if (moduleRead?.reason) return [];
-    return (this.listedExports(probe, only, moduleRead?.globalFile) ?? [])
+    if (moduleRead?.reason) return { pkg, exports: [], types: [], classes: [], foreignMakerMembers: 0 };
+    const readable = 'namespace' in probe && !moduleRead?.globalFile;
+    const types = readable ? this.typeExportCandidates(probe.namespace, false) : [];
+    const classes = readable ? this.typeExportCandidates(probe.namespace, true) : [];
+    let foreignMakerMembers = 0;
+    const exports = (this.listedExports(probe, only, moduleRead?.globalFile) ?? [])
       .filter(({ type }) => !this.isOpenTop(type))
       .map(({ name, target, type }) => {
         const makers = this.makers(pkg, target, type);
+        const foreign = this.typedByAnotherPackage(target, type);
+        if (foreign) foreignMakerMembers += makers.filter(maker => maker.member).length * this.namedProperties(type).length;
+        return { name, target, foreign, makers };
+      });
+    return { pkg, exports, types, classes, foreignMakerMembers };
+  }
+
+  /**
+   * The receivers each export of a specifier can make, by receiver id, for
+   * the probe statements that build them (see `LibraryClaimsVerifier.listSurface`).
+   * `gated`: a foreign export makes no member receivers, and its scope
+   * candidates are not asked for (carrick#3745).
+   */
+  makersOf(
+    read: ExportMakers,
+    gated: boolean
+  ): {
+    makers: { export: string; receivers: string[]; scopes: string[] }[];
+    types: string[];
+    classes: string[];
+    gated: boolean;
+    makersLeftOut: number;
+  } {
+    this.setPackage(read.pkg);
+    let makersLeftOut = 0;
+    const makers = read.exports
+      .map(({ name, target, foreign, makers: all }) => {
+        const kept = gated && foreign ? all.filter(maker => !maker.member) : all;
+        makersLeftOut += all.length - kept.length;
         return {
           export: name,
-          receivers: makers.map(maker => maker.receiver),
-          scopes: this.scopeCandidates(pkg, target, makers),
+          receivers: kept.map(maker => maker.receiver),
+          scopes: this.scopeCandidates(read.pkg, target, kept),
         };
       })
       .filter(({ receivers }) => receivers.length > 0);
+    return { makers, types: read.types, classes: read.classes, gated, makersLeftOut };
+  }
+
+  /**
+   * A variable whose type's own declaration only other installed packages
+   * write. Re-exports are judged where they are declared; a value outside
+   * every installed package, or typed by the default library, never is.
+   */
+  private typedByAnotherPackage(target: ts.Symbol, type: ts.Type): boolean {
+    if ((target.flags & ts.SymbolFlags.Variable) === 0) return false;
+    const owners = (target.declarations ?? []).map(declaration => this.packageOf(declaration.getSourceFile()));
+    if (owners.length === 0 || owners.some(owner => owner === undefined)) return false;
+    const valueOwners = new Set(owners);
+    return this.isDeclaredOnlyIn(type.getSymbol() ?? type.aliasSymbol, file => {
+      const owner = this.packageOf(file);
+      return owner !== undefined && !valueOwners.has(owner);
+    });
+  }
+
+  /**
+   * The type-only exports of a specifier a handler's parameter may be
+   * (carrick#2977 decision 7), sorted by name: an interface or a type alias
+   * with no value meaning, every type parameter defaulted, so the probe can
+   * build it with no type argument. Every one, whatever `only` names: the
+   * value exports a caller wants hand these types to their handlers. A
+   * superset: the listing names one only when a parameter is that
+   * declaration and it is declared in the handing receiver's home.
+   */
+  private typeExportCandidates(namespace: ts.ImportDeclaration, classes: boolean): string[] {
+    const moduleSymbol = this.checker.getSymbolAtLocation(namespace.moduleSpecifier);
+    if (!moduleSymbol) return [];
+    const names: string[] = [];
+    for (const symbol of this.checker.getExportsOfModule(moduleSymbol)) {
+      const target = symbol.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(symbol) : symbol;
+      const wanted = classes
+        ? (target.flags & ts.SymbolFlags.Class) !== 0 && symbol.getName() !== 'default'
+        : (target.flags & ts.SymbolFlags.Value) === 0 &&
+          (target.flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias)) !== 0;
+      if (IDENTIFIER.test(symbol.getName()) && !this.checker.isUnknownSymbol(target) && wanted && typeParametersDefaulted(target)) {
+        names.push(symbol.getName());
+      }
+    }
+    return names.sort(byName);
   }
 
   /**
@@ -3907,6 +5688,7 @@ class DeclarationReader {
   ): SurfaceReceiver {
     const receiver: SurfaceReceiver = { receiver: receiverName, members: [] };
     const holder = this.surfaceHolder(pkg, type, home);
+    const context = this.typeContext;
     // The receiver's own call and construct signatures, as a claim with a
     // null member reads them.
     const call = this.ownCallee(holder, [], null, 'call');
@@ -3928,11 +5710,24 @@ class DeclarationReader {
         const own = 'signatures' in callee;
         const member: SurfaceMember = { name: property.getName(), own, signatures: [] };
         receiver.members.push(member);
+        if (this.collectTypes) {
+          this.typeContext = context;
+          for (const signature of own ? callee.signatures : library) this.noteReturn(signature);
+        }
         handlers.push(() => {
-          const listed = this.listHandlers(own ? callee.signatures : library);
+          this.typeContext = context;
+          const listed = this.listHandlers(own ? callee.signatures : library, home);
           if (listed.length > 0) member.handlers = listed;
         });
-        fills.push(() => (member.signatures = this.listSignatures(own ? callee.signatures : library, holder.type, take)));
+        fills.push(() => {
+          member.signatures = this.listSignatures(own ? callee.signatures : library, holder.type, take);
+          // The runtime's own emitter members take the names the runtime
+          // gives every emitter, besides the ones a signature spells.
+          if (!RUNTIME_MODULE.test(pkg) || !this.isRuntimeEmitterProperty(property)) return;
+          const spelled = new Set(member.signatures.flatMap(s => s.params.flatMap(p => p.literals ?? [])));
+          const events = RUNTIME_EMITTER_EVENTS.filter(name => !spelled.has(name));
+          if (events.length > 0) member.runtime_events = events;
+        });
       }
     });
     return receiver;
@@ -3945,13 +5740,13 @@ class DeclarationReader {
    * A parameter that declares no member lists nothing, and so does a handler
    * none of whose parameters do.
    */
-  private listHandlers(signatures: readonly ts.Signature[]): SurfaceHandler[] {
+  private listHandlers(signatures: readonly ts.Signature[], home: ReadonlySet<string>): SurfaceHandler[] {
     const listed: SurfaceHandler[] = [];
     const seen = new Set<string>();
     const add = (arg: number, key: string | undefined, slot: ts.Type): void => {
       const place = JSON.stringify([arg, key ?? null]);
       if (seen.has(place)) return;
-      const params = this.listHandlerParams(slot);
+      const params = this.listHandlerParams(slot, home);
       if (params.length === 0) return;
       seen.add(place);
       listed.push(key === undefined ? { arg, params } : { arg, key, params });
@@ -3979,8 +5774,13 @@ class DeclarationReader {
     return listed;
   }
 
-  /** The parameters of a function type's first signature that declare members, each with its members (`handlerMembersOf`). */
-  private listHandlerParams(handler: ts.Type): SurfaceHandlerParam[] {
+  /**
+   * The parameters of a function type's first signature that declare
+   * members, each by the id of its type's entry (`handlerTypeId`). A
+   * parameter whose new entry would pass the listing's budget is left out
+   * and counted (carrick#3016).
+   */
+  private listHandlerParams(handler: ts.Type, home: ReadonlySet<string>): SurfaceHandlerParam[] {
     const slot = this.throughConditional(this.throughConstraint(handler));
     if (slot === VARIADIC) return [];
     const signature = this.parts(slot)
@@ -3991,17 +5791,78 @@ class DeclarationReader {
     signature.getParameters().forEach((parameter, index) => {
       const type = this.checker.getTypeOfSymbol(parameter);
       if (this.namedProperties(type).length === 0) return;
-      const { members, dropped } = this.handlerMembersOf(type);
-      this.handlersDropped += dropped;
-      // Past the listing's budget a parameter is left out whole and counted (carrick#3016).
-      if (members.length > this.handlerBudget) {
-        this.handlersDropped += members.length;
+      const id = this.handlerTypeId(type, home);
+      if (id === 0) {
+        this.handlerParamsLeftOut += 1;
         return;
       }
-      this.handlerBudget -= members.length;
-      listed.push({ param: index, name: parameter.getName(), type: this.printed(type), members });
+      listed.push({ param: index, name: parameter.getName(), type_id: id });
     });
     return listed;
+  }
+
+  /**
+   * The id of a handler parameter's entry in the surface's `handler_types`
+   * (carrick#2977), 0 when the listing's budget leaves it out. One lookup per
+   * parameter by type object and export name; a type object seen for the
+   * first time is keyed by content (its printed type, members and export
+   * name), so equal contents share one entry and a resolved reference is
+   * byte for byte the inline parameter the lister wrote before. Only a new
+   * entry spends the budget: its members are written once.
+   */
+  private handlerTypeId(type: ts.Type, home: ReadonlySet<string>): number {
+    let exportName = this.nameableExport(type, home);
+    if (this.listTypes) {
+      // A handed type declared in another package carries its receiver id as
+      // its `export` (carrick#3050); the ones declared in the home are as
+      // they were.
+      this.noteType(type);
+      const symbol = type.aliasSymbol ?? type.getSymbol();
+      const id = symbol === undefined || type.isUnion() ? undefined : this.idOfSymbol(symbol);
+      if (id !== undefined && id.id.includes('#')) exportName = id.id;
+    }
+    let byExport = this.handlerTypeIds.get(type);
+    if (byExport === undefined) this.handlerTypeIds.set(type, (byExport = new Map()));
+    const known = byExport.get(exportName);
+    if (known !== undefined) return known;
+    const { members, dropped } = this.handlerMembersOf(type);
+    const printed = this.printed(type);
+    const content = JSON.stringify([printed, members, exportName]);
+    let id = this.handlerTypeByContent.get(content);
+    if (id === undefined) {
+      if (members.length > this.handlerBudget) {
+        id = 0;
+      } else {
+        this.handlerBudget -= members.length;
+        id = this.handlerTypes.length + 1;
+        const entry: SurfaceHandlerType = { id, type: printed, members, dropped };
+        if (exportName !== null) entry.export = exportName;
+        this.handlerTypes.push(entry);
+      }
+      this.handlerTypeByContent.set(content, id);
+    }
+    byExport.set(exportName, id);
+    return id;
+  }
+
+  /**
+   * The type export of the surface being listed that a handler parameter's
+   * type is (carrick#2977 decision 7): the same symbol (its alias's, then its
+   * own), never the same name, with a declaration in `home`, the packages of
+   * the receiver whose member hands it, as `yieldsOutcome` reads a `yields`.
+   */
+  private nameableExport(type: ts.Type, home: ReadonlySet<string>): string | null {
+    if (this.typeExportNames.size === 0) return null;
+    for (const symbol of [type.aliasSymbol, type.getSymbol()]) {
+      const name = symbol === undefined ? undefined : this.typeExportNames.get(symbol);
+      if (
+        name !== undefined &&
+        (symbol!.declarations ?? []).some(declaration => this.isOwnFile(declaration.getSourceFile(), home))
+      ) {
+        return name;
+      }
+    }
+    return null;
   }
 
   /**
@@ -4065,6 +5926,24 @@ class DeclarationReader {
     return listed;
   }
 
+  /**
+   * A construct signature of an abstract class: `new` on it is a type error.
+   * Read from the class declaration, which the written constructor sits in or
+   * the instance type names when the class writes none. A call signature, or
+   * a construct signature written in an interface, is never abstract.
+   */
+  private isAbstractConstruct(signature: ts.Signature): boolean {
+    const declaration = signature.getDeclaration();
+    const abstractClass = (node: ts.Node | undefined): boolean =>
+      node !== undefined &&
+      ts.isClassLike(node) &&
+      (ts.getCombinedModifierFlags(node as ts.Declaration) & ts.ModifierFlags.Abstract) !== 0;
+    if (declaration !== undefined && ts.isConstructorDeclaration(declaration)) return abstractClass(declaration.parent);
+    if (declaration !== undefined && ts.isClassLike(declaration)) return abstractClass(declaration);
+    if (declaration !== undefined) return false;
+    return (this.checker.getReturnTypeOfSignature(signature).symbol?.declarations ?? []).some(abstractClass);
+  }
+
   private listSignatures(signatures: readonly ts.Signature[], holder: ts.Type, take: () => boolean): SurfaceSignature[] {
     const listed: SurfaceSignature[] = [];
     for (const signature of signatures) {
@@ -4088,6 +5967,7 @@ class DeclarationReader {
           accepts_string: slot !== undefined && this.acceptsString(this.throughConditional(slot)),
           function: this.handlerFailure(slot) === undefined,
         };
+        if (this.isFunctionOrFile(slot)) param.function_or_file = true;
         if (slot !== undefined && slot !== VARIADIC && this.isObjectType(slot) && this.handlerFailure(slot) !== undefined) {
           const keys = this.listKeys(slot, take);
           if (keys.length > 0) param.keys = keys;
@@ -4099,6 +5979,7 @@ class DeclarationReader {
       const entry: SurfaceSignature = { params, returns: this.printed(this.checker.getReturnTypeOfSignature(signature)) };
       const candidates = this.listResultCandidates ? resultCandidatesOf(this.checker, signature) : undefined;
       if (candidates !== undefined) entry.result_candidates = candidates;
+      if (this.isAbstractConstruct(signature)) entry.abstract = true;
       listed.push(entry);
     }
     return listed;
@@ -4151,11 +6032,39 @@ class DeclarationReader {
     const known = this.printedTexts.get(type);
     if (known !== undefined) return known;
     surfaceReadCounts.typePrints += 1;
-    const node = this.checker.typeToTypeNode(type, undefined, PRINT_FLAGS);
-    const text = node === undefined ? this.checker.typeToString(type) : printTypeNode(this.orderUnions(node));
-    const listed = truncate(this.scrubbed(text));
+    const listed = this.printedWithinBudget(type);
     this.printedTexts.set(type, listed);
     return listed;
+  }
+
+  /**
+   * The print of `type`, or `NOT_PRINTED` when building it reaches more than
+   * `PRINT_SYMBOL_BUDGET` symbol references. TypeScript 6 reports each one to
+   * the tracker, so counting there stops the print wherever it is. The
+   * compiler layer's builder cannot be stopped part way: it is given no
+   * tracker, and a finished print over the guard is listed as not printed
+   * (carrick#5836).
+   */
+  private printedWithinBudget(type: ts.Type): string {
+    const stop = {};
+    let references = 0;
+    const tracker = ON_COMPILER_LAYER
+      ? undefined
+      : {
+          trackSymbol: () => {
+            if (++references > PRINT_SYMBOL_BUDGET) throw stop;
+            return false;
+          },
+        };
+    try {
+      const node = (this.checker as InternalTypeChecker).typeToTypeNode(type, undefined, PRINT_FLAGS, undefined, tracker);
+      const text = node === undefined ? this.checker.typeToString(type) : printTypeNode(this.orderUnions(node));
+      if (printOverGuard(text.length, ON_COMPILER_LAYER)) return NOT_PRINTED;
+      return truncate(this.scrubbed(text));
+    } catch (err) {
+      if (err === stop) return NOT_PRINTED;
+      throw err;
+    }
   }
 
   /** `text` with the service root written as `<root>`. */
@@ -4177,7 +6086,7 @@ class DeclarationReader {
         const visit = (child: ts.Node): ts.Node => {
           const next = ts.visitEachChild(child, visit, context);
           if (!ts.isUnionTypeNode(next)) return next;
-          const keyed = next.types.map(member => ({ member, key: this.scrubbed(printTypeNode(member)) }));
+          const keyed = next.types.map(member => ({ member, key: this.scrubbed(printTypeNode(member, ON_COMPILER_LAYER && UNION_MEMBER_IN_PARENTHESES.has(member.kind))) }));
           keyed.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
           return ts.factory.updateUnionTypeNode(next, ts.factory.createNodeArray(keyed.map(({ member }) => member)));
         };
@@ -4515,6 +6424,23 @@ class DeclarationReader {
     );
   }
 
+  /**
+   * A type parameter that `throughConstraint` left as it is (no constraint,
+   * or `any` or `unknown`) and whose default takes a string reads as that
+   * default.
+   * Only a name, base or prefix slot reads it (T2b): the default is what a
+   * call that infers nothing names, never a promise about a body or payload.
+   */
+  private throughDefault(slot: Slot): Slot {
+    const bare = this.throughConstraint(slot);
+    if (bare === VARIADIC) return slot;
+    const parts = this.parts(bare);
+    if (parts.length !== 1 || !(parts[0].flags & ts.TypeFlags.TypeParameter)) return slot;
+    const fallback = this.checker.getDefaultFromTypeParameter(parts[0]);
+    // A default that takes no string leaves the slot as it was: it says nothing.
+    return fallback !== undefined && this.acceptsString(fallback) ? fallback : slot;
+  }
+
   /** Accepts string, or names an HTTP method as a literal in either case. */
   private acceptsMethod(declared: Slot): boolean {
     const slot = this.throughConstraint(declared);
@@ -4554,7 +6480,47 @@ class DeclarationReader {
       const constraint = this.checker.getBaseConstraintOfType(type);
       return constraint !== undefined && constraint !== type && this.isObjectLike(constraint);
     }
+    if (type.flags & ts.TypeFlags.Conditional) return this.isObjectConditional(type as ts.ConditionalType);
     return false;
+  }
+
+  /**
+   * A conditional on a type parameter stays deferred inside a generic
+   * signature (an options intersection whose context key is optional only
+   * when the context is empty). It is an object when every part of its
+   * branches' constraint is one: the constraint reads both branches as
+   * instantiated, so `any` or `unknown` in either leaves no object. One that
+   * infers (`T extends Def<infer X> ? X : ...`) is read as a name's is
+   * (`throughConditional`), through its branches as declared, because its
+   * constraint drops the branch the inferred parameter stands in.
+   */
+  private isObjectConditional(type: ts.ConditionalType): boolean {
+    // A branch that names the conditional again (itself, or through a second
+    // alias) is a fresh instantiation each time round, so identity does not end
+    // the chain: a depth cap does. Past it, as for an unreadable branch, it is
+    // not an object.
+    if (this.conditionalDepth >= MAX_CONDITIONAL_DEPTH) return false;
+    this.conditionalDepth++;
+    try {
+      return this.readObjectConditional(type);
+    } finally {
+      this.conditionalDepth--;
+    }
+  }
+
+  private readObjectConditional(type: ts.ConditionalType): boolean {
+    if ((type.root.inferTypeParameters?.length ?? 0) > 0) {
+      const node = type.root.node;
+      const branchSaysNothing = [node.trueType, node.falseType].some(branch => {
+        const declared = this.checker.getTypeFromTypeNode(branch);
+        return (declared.flags & ts.TypeFlags.Never) === 0 && this.returnSaysNothing(declared);
+      });
+      if (branchSaysNothing) return false;
+    }
+    const constraint = this.checker.getBaseConstraintOfType(type);
+    if (constraint === undefined || constraint === type) return false;
+    const parts = this.parts(constraint);
+    return parts.length > 0 && parts.every(part => part !== type && this.isObjectLike(part));
   }
 
   /**
@@ -4623,6 +6589,13 @@ class DeclarationReader {
     return (type.isUnion() ? type.types : [type]).filter(part => !isNullish(part));
   }
 
+  /** The index of the signature's rest parameter, or -1 when it has none. */
+  private restIndexOf(signature: ts.Signature): number {
+    const parameters = signature.getParameters();
+    const declaration = parameters[parameters.length - 1]?.valueDeclaration;
+    return declaration && ts.isParameter(declaration) && declaration.dotDotDotToken ? parameters.length - 1 : -1;
+  }
+
   /**
    * What the signature has at parameter `index`, reading through a rest
    * parameter; `undefined` when it has none there. A rest typed by a type
@@ -4632,11 +6605,7 @@ class DeclarationReader {
   private parameterAt(signature: ts.Signature, index: number, readConstraint = false): Slot | undefined {
     const parameters = signature.getParameters();
     const last = parameters[parameters.length - 1];
-    const declaration = last?.valueDeclaration;
-    const restIndex =
-      declaration && ts.isParameter(declaration) && declaration.dotDotDotToken
-        ? parameters.length - 1
-        : -1;
+    const restIndex = this.restIndexOf(signature);
     if (restIndex === -1 || index < restIndex) {
       return index < parameters.length ? this.checker.getTypeOfSymbol(parameters[index]) : undefined;
     }
@@ -4678,14 +6647,40 @@ const HANDLER_MEMBER_CAP = 500;
  */
 const HANDLER_LISTING_BUDGET = 500_000;
 
+/**
+ * The most members the receivers a request's foreign values' members make may
+ * be estimated at before none of them is listed (carrick#3745). A value typed
+ * by another package's class (a package of schema values typed by a schema
+ * library) makes that class's whole fluent surface again at every value's
+ * type arguments: the checker keeps every instantiation, and a package of
+ * about 170 such values passes the builder's heap in pass 1. Measured at the
+ * builder's heap: an estimate of 144,016 listed in 63 s, 181,636 ran out of
+ * heap. Over it, the listing stays whole otherwise.
+ */
+const FOREIGN_MAKER_BUDGET = 160_000;
+
+/** One specifier's exports and the receivers each can make, read before the gate is decided (carrick#3745). */
+interface ExportMakers {
+  pkg: string;
+  exports: { name: string; target: ts.Symbol; foreign: boolean; makers: Maker[] }[];
+  types: string[];
+  classes: string[];
+  /** Member makers times member count, summed over the foreign exports. */
+  foreignMakerMembers: number;
+}
+
 /** What a surface listing adds beyond the hashed surface, each only when asked (carrick#2966). */
 export interface SurfaceOptions {
   /** Each member's `handlers` (carrick#2674 S3). */
   handlers?: boolean;
+  /** `types[]` widened, `settable`, `types_left_out` (carrick#3050). */
+  types?: boolean;
   /** Each signature's `result_candidates` (carrick#2817). */
   resultCandidates?: boolean;
   /** Handler-parameter members the whole call may list (default `HANDLER_LISTING_BUDGET`, carrick#3016). */
   maxHandlerMembers?: number;
+  /** Estimated member makers of foreign values past which they list none (default `FOREIGN_MAKER_BUDGET`, carrick#3745). */
+  foreignMakerBudget?: number;
 }
 
 const PRINT_FLAGS =
@@ -4694,6 +6689,36 @@ const PRINT_FLAGS =
   ts.NodeBuilderFlags.IgnoreErrors |
   ts.NodeBuilderFlags.NoTruncation;
 
+/**
+ * A deferred conditional with no alias, whose branches reach more such
+ * conditionals, doubles its print at every level and runs the lister out of
+ * heap. A print that reaches more symbol references than this stops and lists
+ * as `NOT_PRINTED`. Counted, never timed, so the same print stops at the same
+ * point on every run; no finished print in the packages measured came near it.
+ */
+const PRINT_SYMBOL_BUDGET = 100_000;
+/**
+ * Characters past which a finished print is listed as `NOT_PRINTED`. TypeScript
+ * 7 bounds an uncut print itself but writes a plain `any` for what it left out,
+ * so a long print can carry a silent `any`. Measured on the 390 packages of the
+ * stored library questions: the shortest uncut print carrying one is 743,428
+ * characters, so 700,000 catches each; the longest clean prints of 3 of the 390
+ * (743,873 to 1,221,713) also read "too large", a known cost.
+ */
+const PRINT_LENGTH_GUARD = 700_000;
+/** Whether `typescript` here is the compiler layer (src/ts7), the one that has native handles. */
+const ON_COMPILER_LAYER = 'NodeHandle' in ts;
+
+/**
+ * Whether a print of `length` characters is listed as not printed. Only on the
+ * compiler layer: TypeScript 6 stops a runaway print at its symbol budget, so
+ * the guard would only move what the lister (still on TypeScript 6) lists.
+ */
+export function printOverGuard(length: number, onLayer: boolean): boolean {
+  return onLayer && length > PRINT_LENGTH_GUARD;
+}
+const NOT_PRINTED = '<not printed: too large>';
+
 const TYPE_PRINTER = ts.createPrinter({ removeComments: true });
 
 /**
@@ -4701,11 +6726,45 @@ const TYPE_PRINTER = ts.createPrinter({ removeComments: true });
  * no source file, so a node the builder reused from a declaration prints its
  * own text.
  */
-function printTypeNode(node: ts.Node): string {
-  return TYPE_PRINTER.printNode(ts.EmitHint.Unspecified, node, undefined as unknown as ts.SourceFile);
+function printTypeNode(node: ts.Node, inParentheses = false): string {
+  const text = TYPE_PRINTER.printNode(ts.EmitHint.Unspecified, node, undefined as unknown as ts.SourceFile);
+  return inParentheses ? `(${text})` : text;
+}
+/**
+ * The members of a union TypeScript 6 builds in parentheses
+ * (`parenthesizeConstituentTypeOfUnionType`). The compiler layer leaves them
+ * bare and its printer adds the parentheses, so there a member's own print is
+ * written with them to sort as TypeScript 6 sorts it. TypeScript 6's own
+ * order is left as it is: a member it copied from a declaration can be bare.
+ */
+const UNION_MEMBER_IN_PARENTHESES = new Set([
+  ts.SyntaxKind.UnionType,
+  ts.SyntaxKind.IntersectionType,
+  ts.SyntaxKind.FunctionType,
+  ts.SyntaxKind.ConstructorType,
+  ts.SyntaxKind.ConditionalType,
+]);
+
+/** The type exports a listing builds with the probe: the type-only ones, and with `types: true` the exported classes (carrick#3050). */
+function typeNamesOf(read: { types: readonly string[]; classes: readonly string[] }, options: SurfaceOptions): string[] {
+  return options.types === true ? [...read.types, ...read.classes].sort(byName) : [...read.types];
 }
 
 /** Code-unit order on names. */
+/** Every type parameter of an interface, type alias or class has a default, in some declaration of it (carrick#2977). */
+function typeParametersDefaulted(symbol: ts.Symbol): boolean {
+  const declarations = (symbol.declarations ?? []).filter(
+    (declaration): declaration is ts.InterfaceDeclaration | ts.TypeAliasDeclaration | ts.ClassDeclaration =>
+      ts.isInterfaceDeclaration(declaration) || ts.isTypeAliasDeclaration(declaration) || ts.isClassDeclaration(declaration)
+  );
+  if (declarations.length === 0) return false;
+  const count = Math.max(...declarations.map(declaration => declaration.typeParameters?.length ?? 0));
+  for (let index = 0; index < count; index++) {
+    if (!declarations.some(declaration => declaration.typeParameters?.[index]?.default !== undefined)) return false;
+  }
+  return true;
+}
+
 function byName(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -4735,13 +6794,24 @@ function isNamedPackage(specifier: string, packageName: string | undefined): boo
   return packageName === named || packageName === typesPackageOf(named);
 }
 
+/** The name a service imports a package by: `@types/scope__name` is `@scope/name`, `@types/name` is `name`. */
+// Twin of publicNameOf in capture/; kept as a copy because capture-v2-seam.test.ts (carrick#3744) bars value imports from capture/, and capture-v2-units.test.ts holds both to one case table.
+export function importedNameOf(installed: string): string {
+  if (!installed.startsWith('@types/')) return installed;
+  const bare = installed.slice('@types/'.length);
+  const scoped = /^([^_]+)__(.+)$/.exec(bare);
+  return scoped ? `@${scoped[1]}/${scoped[2]}` : bare;
+}
+
 /** The `@types` package of a package name (`@types/scope__name` for a scoped one). */
+// Twin of typesPackageOf in capture/; kept as a copy because capture-v2-seam.test.ts (carrick#3744) bars value imports from capture/. This copy is private, so capture-v2-units.test.ts tests only the capture one.
 function typesPackageOf(named: string): string {
   return `@types/${named.startsWith('@') ? named.slice(1).replace('/', '__') : named}`;
 }
 
 /** The package a specifier names: `@scope/name` or `name`, without a subpath. */
-function packageNameOf(specifier: string): string {
+// Twin of packageNameOf in capture/; kept as a copy because capture-v2-seam.test.ts (carrick#3744) bars value imports from capture/, and capture-v2-units.test.ts holds both to one case table.
+export function packageNameOf(specifier: string): string {
   const segments = specifier.split('/');
   return specifier.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0];
 }

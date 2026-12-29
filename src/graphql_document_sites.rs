@@ -10,21 +10,28 @@
 //! GraphQL operation at best, and at worst claims an HTTP contract the site
 //! never states.
 //!
-//! This pass drops those rows, in two steps, both read off the AST:
+//! This pass drops those rows, in two steps. Which calls they apply to is
+//! read before the analysis, through the value resolver over the compiler's
+//! rows ([`read_document_sites`], carrick#3504 S9); a service with no rows
+//! has no document site.
 //!
-//! 1. **The argument is a document.** A call argument that is an identifier
-//!    bound, in this file or through the module graph, to a GraphQL document:
+//! 1. **The argument is a document.** A value a call's arguments may hold
+//!    (at any position, under any key of an object literal written there, a
+//!    binding's value, a wrapper's parameter through its callers) is a
+//!    declaration the compiler's row names, and it binds a GraphQL document:
 //!    - an object literal with `kind: "Document"` (the graphql-js AST node,
 //!      which is what generated typed documents are);
 //!    - a tagged template or a single-argument call whose text parses as an
 //!      executable GraphQL document (the parse decides, not the tag name);
+//!    - an object literal with one property whose text parses as one;
 //!    - the default import of a `.graphql` / `.gql` file.
 //! 2. **The callee executes documents.** Generated document modules are often
 //!    gitignored, so in a bare checkout the argument's import resolves to
-//!    nothing. When the SAME callee binding is seen executing a resolved
-//!    document elsewhere in the service, its sites whose argument import is
-//!    unresolvable are GraphQL executions too. A callee never seen with a
-//!    resolved document keeps its rows: there is no fallback.
+//!    nothing. When the SAME callee (the declaration its row names) is seen
+//!    executing a resolved document elsewhere in the service, its sites whose
+//!    argument import is unresolvable are GraphQL executions too. A callee
+//!    never seen with a resolved document keeps its rows: there is no
+//!    fallback.
 //!
 //! What a site is, is decided here from the argument alone. Whether a GraphQL
 //! row for the document survives (a vendor document, an unresolved schema) is
@@ -38,7 +45,7 @@
 //! (`export const OrdersDocument = {"kind":"Document",...}`), and the call that
 //! passes that declaration is where the operation is sent from. Before this,
 //! the index pointed at the line of the `.graphql` file, which no agent edits
-//! when it changes the call. [`collect_document_site_consumers`] reads each
+//! when it changes the call. [`read_document_sites`] reads each
 //! executed declaration's operations (kind, name, root fields) and places one
 //! consumer row per root field at the call. A document-file operation with
 //! the same kind, name and root fields is then the same operation seen from
@@ -53,7 +60,6 @@
 
 use crate::agents::file_analyzer_agent::FileAnalysisResult;
 use crate::graphql::{GraphqlExtraction, GraphqlOp};
-use crate::import_bindings::BindingResolver;
 use crate::operation::{GraphqlOperationKind, OperationKey};
 use crate::parser::parse_file;
 use crate::swc_scanner::SWC_SPAN_BASE;
@@ -66,11 +72,9 @@ use swc_common::{
     sync::Lrc,
 };
 use swc_ecma_ast::{
-    CallExpr, Callee, Decl, Expr, ImportDecl, ImportSpecifier, Lit, Module, ModuleDecl,
-    ModuleExportName, ModuleItem, ObjectLit, Pat, Prop, PropName, PropOrSpread, Stmt, TsEntityName,
-    TsPropertySignature, TsType, TsTypeElement, TsTypeRef, VarDeclarator,
+    Decl, Expr, Lit, Module, ModuleDecl, ModuleItem, ObjectLit, Pat, Prop, PropName, PropOrSpread,
+    Stmt, TsEntityName, TsPropertySignature, TsType, TsTypeElement, TsTypeRef, VarDeclarator,
 };
-use swc_ecma_visit::{Visit, VisitWith};
 use tracing::debug;
 
 /// How many rows the pass dropped, by the step that decided it.
@@ -89,23 +93,18 @@ impl DocumentSiteDrops {
     }
 }
 
-/// A callee binding, identified by the module it comes from and the name it
-/// is published under, so two files that import one hook under the same
-/// specifier (or two relative spellings of one module) agree on it.
-type CalleeKey = (String, String);
-
-/// What one call site in one file states about GraphQL.
-#[derive(Debug, Default)]
-struct FileSites {
-    /// Span starts (candidate units) of calls with a document argument.
-    document_sites: HashSet<u32>,
-    /// Callees of those calls.
-    executors: HashSet<CalleeKey>,
-    /// Calls with no document argument but an identifier argument whose
-    /// import resolves to nothing, with their callee.
-    unresolved_sites: Vec<(u32, CalleeKey)>,
-    /// Every document a call in this file executes, with the call's line.
-    executed: Vec<ExecutedDocument>,
+/// The calls of one service that execute a GraphQL document, read before
+/// its analysis ([`read_document_sites`]) and handed to the analysis, which
+/// drops their HTTP twins ([`suppress_document_site_http_rows`]).
+#[derive(Debug, Default, Clone)]
+pub struct DocumentSites {
+    /// File (as the service lists it) → span starts (candidate units) of
+    /// the calls whose arguments hold a document, or a parameter every
+    /// caller fills with one.
+    document_sites: HashMap<String, HashSet<u32>>,
+    /// File → span starts of the calls whose argument is an import no
+    /// declaration answers, through a callee seen executing a document.
+    executor_sites: HashMap<String, HashSet<u32>>,
 }
 
 /// One executable operation a document states.
@@ -120,6 +119,25 @@ pub struct DocumentOperation {
     /// The key each root field's value has in the result: its alias when it
     /// has one, else its name. Parallel to `fields`.
     pub response_keys: Vec<String>,
+    /// What each root field selects, fragment spreads read through to the
+    /// definitions the document holds. Parallel to `fields`. Read against the
+    /// schema the document is sent to ([`crate::graphql_selection`]).
+    pub selections: Vec<crate::graphql_selection::SelectionSet>,
+}
+
+impl DocumentOperation {
+    /// What every root field named `field` selects (one per occurrence: an
+    /// operation may select a field twice under two aliases).
+    pub fn selections_of<'s>(
+        &'s self,
+        field: &'s str,
+    ) -> impl Iterator<Item = &'s crate::graphql_selection::SelectionSet> {
+        self.fields
+            .iter()
+            .zip(&self.selections)
+            .filter(move |(name, _)| name.as_str() == field)
+            .map(|(_, selection)| selection)
+    }
 }
 
 /// A document bound to a name, or a document file imported whole.
@@ -168,53 +186,35 @@ struct ExecutedDocument {
     /// 1-based line of the call.
     line: u32,
     document: DeclaredDocument,
+    /// The document's generated module is not on the scanned tree: the
+    /// document was read from the service's own document file by the name the
+    /// import spells (carrick#4642). Scan-local; its rows say so
+    /// ([`GraphqlOp::absent_module_document`]).
+    module_absent: bool,
 }
 
 /// Drop HTTP data calls at GraphQL document sites across one service's file
-/// results. `workspace` resolves aliased and package specifiers; relative
-/// specifiers resolve without it.
+/// results, the sites read before the analysis ([`read_document_sites`]).
 pub fn suppress_document_site_http_rows(
     file_results: &mut HashMap<String, FileAnalysisResult>,
-    workspace: Option<&WorkspaceIndex>,
+    sites: &DocumentSites,
 ) -> DocumentSiteDrops {
-    let mut reader = DocumentReader::new(workspace);
-
-    // Only files with a candidate-backed HTTP row can lose one; nothing else
-    // is parsed.
-    let mut keys: Vec<String> = file_results
-        .iter()
-        .filter(|(_, result)| {
-            result
-                .data_calls
-                .iter()
-                .any(|call| call.call_expression_span_start.is_some())
-        })
-        .map(|(key, _)| key.clone())
+    let no_sites = HashSet::new();
+    let mut keys: Vec<&String> = sites
+        .document_sites
+        .keys()
+        .chain(sites.executor_sites.keys())
         .collect();
     keys.sort();
-
-    let mut sites: HashMap<String, FileSites> = HashMap::new();
-    let mut executors: HashSet<CalleeKey> = HashSet::new();
-    for key in &keys {
-        let file_sites = reader.file_sites(Path::new(key));
-        executors.extend(file_sites.executors.iter().cloned());
-        sites.insert(key.clone(), file_sites);
-    }
+    keys.dedup();
 
     let mut drops = DocumentSiteDrops::default();
-    for key in &keys {
-        let (Some(file_sites), Some(result)) = (sites.get(key), file_results.get_mut(key)) else {
+    for key in keys {
+        let Some(result) = file_results.get_mut(key) else {
             continue;
         };
-        let executor_sites: HashSet<u32> = file_sites
-            .unresolved_sites
-            .iter()
-            .filter(|(_, callee)| executors.contains(callee))
-            .map(|(span, _)| *span)
-            .collect();
-        if file_sites.document_sites.is_empty() && executor_sites.is_empty() {
-            continue;
-        }
+        let document_sites = sites.document_sites.get(key).unwrap_or(&no_sites);
+        let executor_sites = sites.executor_sites.get(key).unwrap_or(&no_sites);
         result.data_calls.retain(|call| {
             let Some(span) = call.call_expression_span_start else {
                 return true;
@@ -224,7 +224,7 @@ pub fn suppress_document_site_http_rows(
             if call.target.starts_with("graphql|") {
                 return true;
             }
-            let reason = if file_sites.document_sites.contains(&span) {
+            let reason = if document_sites.contains(&span) {
                 drops.document_argument += 1;
                 "its argument is a GraphQL document"
             } else if executor_sites.contains(&span) {
@@ -255,6 +255,9 @@ pub struct DocumentSiteConsumers {
     /// `(site file as the service lists it, executed document)`, in file
     /// order.
     sites: Vec<(PathBuf, ExecutedDocument)>,
+    /// Every operation (kind, name, root fields) a module of the service
+    /// declares as a compiled document, executed or not.
+    compiled: HashSet<(GraphqlOperationKind, String, Vec<String>)>,
 }
 
 /// What placing the call-site rows changed.
@@ -264,32 +267,203 @@ pub struct DocumentSiteSummary {
     pub site_rows: usize,
     /// Document-file rows removed because a call executes their operation.
     pub covered_rows: usize,
+    /// Document-file rows removed because the service also holds the
+    /// operation's compiled declaration: the calls that execute that
+    /// declaration are its consumers, and one nothing executes has none.
+    pub compiled_rows: usize,
     /// Calls whose document is already indexed where it is declared.
     pub declared_in_source: usize,
 }
 
-/// Read every call in `files` that passes a GraphQL document, with the
-/// operations that document states. `workspace` resolves aliased and package
-/// specifiers; relative specifiers resolve without it.
-pub fn collect_document_site_consumers(
-    files: &[PathBuf],
+/// Read every call of one service that passes a GraphQL document, through
+/// the value resolver over the compiler's rows
+/// ([`crate::request_summary::document_calls`]): the sites whose HTTP twins
+/// the analysis drops, and the documents each call executes, placed once the
+/// rows are built ([`DocumentSiteConsumers::apply`]). `siblings` are the
+/// run's other services, read as the resolver reads them. `workspace`
+/// resolves the specifier of a document file imported whole. `walk_roots`
+/// are the service's GraphQL walk roots; they are walked only when a call
+/// passes an import nothing resolves.
+pub fn read_document_sites(
+    inputs: &crate::request_summary::RequestSummaryInputs,
+    siblings: &[&crate::request_summary::RequestSummaryInputs],
     workspace: Option<&WorkspaceIndex>,
-) -> DocumentSiteConsumers {
+    walk_roots: &[crate::graphql::WalkRoot],
+) -> (DocumentSites, DocumentSiteConsumers) {
     let mut reader = DocumentReader::new(workspace);
-    let mut sites = Vec::new();
-    for file in files {
-        let is_script = file
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(crate::file_finder::is_source_extension);
-        if !is_script {
+    let calls = crate::request_summary::document_calls(inputs, siblings, &mut reader);
+    // A callee seen executing a document: its sites whose argument is an
+    // import no declaration answers execute documents too.
+    let executors: HashSet<&(String, String)> = calls
+        .iter()
+        .filter(|call| !call.documents.is_empty())
+        .filter_map(|call| call.callee.as_ref())
+        .collect();
+    let mut sites = DocumentSites::default();
+    let mut consumers = Vec::new();
+    // The document files the not-on-disk arm read a call's import as an
+    // operation of, and whether any call passes an unresolved import that
+    // arm could not read as exactly one operation.
+    let mut matched_files: HashSet<PathBuf> = HashSet::new();
+    let mut unmatched_import = false;
+    // The service's own document files, read only when a call passes an
+    // import nothing resolves.
+    let named_operations = calls
+        .iter()
+        .any(|call| call.documents.is_empty() && !call.unresolved_imports.is_empty())
+        .then(|| named_document_operations(&crate::graphql::service_document_files(walk_roots)));
+    for call in &calls {
+        let file = call.file.to_string_lossy().into_owned();
+        if let Some(named) = &named_operations {
+            unmatched_import |= call.unresolved_imports.iter().any(|name| {
+                !name
+                    .strip_suffix("Document")
+                    .and_then(|operation| named.get(operation))
+                    .is_some_and(|found| found.len() == 1)
+            });
+        } else {
+            unmatched_import |= !call.unresolved_imports.is_empty();
+        }
+        // A generated document module absent from the tree: `<Op>Document`
+        // is the document of the one operation `<Op>` the service's own
+        // document files hold (carrick#4642). The call is a document site
+        // like any other: it places the operation and drops its HTTP twin.
+        if call.documents.is_empty()
+            && let Some(named) = &named_operations
+            && let Some((path, operation)) = call
+                .unresolved_imports
+                .iter()
+                .filter_map(|name| named.get(name.strip_suffix("Document")?))
+                .find_map(|found| match found.as_slice() {
+                    [one] => Some(one),
+                    _ => None,
+                })
+        {
+            debug!(
+                "GraphQL document import not on disk at {}:{} read as the operation {} of {}",
+                file,
+                call.line,
+                operation.name.as_deref().unwrap_or("?"),
+                path.display()
+            );
+            sites
+                .document_sites
+                .entry(file)
+                .or_default()
+                .insert(call.span_start);
+            matched_files.insert(path.clone());
+            consumers.push((
+                call.file.clone(),
+                ExecutedDocument {
+                    line: call.line,
+                    document: DeclaredDocument {
+                        file: path.clone(),
+                        line: 1,
+                        operations: vec![operation.clone()],
+                        field_types: HashMap::new(),
+                    },
+                    module_absent: true,
+                },
+            ));
             continue;
         }
-        for executed in reader.file_sites(file).executed {
-            sites.push((file.clone(), executed));
+        if !call.documents.is_empty() || call.through_callers {
+            sites
+                .document_sites
+                .entry(file)
+                .or_default()
+                .insert(call.span_start);
+        } else if !call.unresolved_imports.is_empty()
+            && call
+                .callee
+                .as_ref()
+                .is_some_and(|callee| executors.contains(callee))
+        {
+            sites
+                .executor_sites
+                .entry(file)
+                .or_default()
+                .insert(call.span_start);
+        }
+        for end in &call.documents {
+            if let Some(document) = reader.document_at(end) {
+                consumers.push((
+                    call.file.clone(),
+                    ExecutedDocument {
+                        line: call.line,
+                        document,
+                        module_absent: false,
+                    },
+                ));
+            }
         }
     }
-    DocumentSiteConsumers { sites }
+    debug!(
+        "GraphQL document calls: {} call(s) read, {} module(s) parsed for their documents",
+        calls.len(),
+        reader.documents.len()
+    );
+    // The service's compiled declarations, whether or not a call executes them.
+    let mut compiled = HashSet::new();
+    for file in inputs.files.keys() {
+        for document in reader.module_documents(file).values() {
+            for operation in &document.operations {
+                if let Some(name) = &operation.name {
+                    compiled.insert((operation.kind, name.clone(), operation.fields.clone()));
+                }
+            }
+        }
+    }
+    // A document file a call's absent import was read from is that module's
+    // source: the service holds its operations as compiled declarations, so
+    // one no call executes has no consumer, as it has where the generated
+    // module is on disk. Only when every unresolved import a call passes was
+    // read: "no call executes it" cannot be told from "a call executes it
+    // under a name the arm could not read" otherwise.
+    if !unmatched_import && let Some(named) = &named_operations {
+        for (path, operation) in named.values().flatten() {
+            if matched_files.contains(path)
+                && let Some(name) = &operation.name
+            {
+                compiled.insert((operation.kind, name.clone(), operation.fields.clone()));
+            }
+        }
+    }
+    (
+        sites,
+        DocumentSiteConsumers {
+            sites: consumers,
+            compiled,
+        },
+    )
+}
+
+/// Name → every operation of that name the service's document files state,
+/// with the file each is written in. Read from the files' text, as the
+/// GraphQL extraction reads their rows ([`document_file_rows`]); an
+/// anonymous operation has no name to be asked for.
+fn named_document_operations(
+    document_files: &[PathBuf],
+) -> HashMap<String, Vec<(PathBuf, DocumentOperation)>> {
+    let mut named: HashMap<String, Vec<(PathBuf, DocumentOperation)>> = HashMap::new();
+    let mut seen = HashSet::new();
+    for file in document_files {
+        if !is_graphql_document_path(file) || !seen.insert(file) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        for (operation, _) in text_operations_with_lines(&text) {
+            if let Some(name) = operation.name.clone() {
+                named
+                    .entry(name)
+                    .or_default()
+                    .push((file.clone(), operation));
+            }
+        }
+    }
+    named
 }
 
 impl DocumentSiteConsumers {
@@ -338,6 +512,7 @@ impl DocumentSiteConsumers {
                         executed.line,
                         operation,
                         document.field_types.get(field).cloned(),
+                        executed.module_absent.then(|| document.file.clone()),
                     ));
                 }
             }
@@ -367,6 +542,16 @@ impl DocumentSiteConsumers {
             )) {
                 summary.covered_rows += 1;
                 false
+            } else if self.compiled.contains(&(
+                operation.kind,
+                name.clone(),
+                operation.fields.clone(),
+            )) {
+                // The service holds this operation's compiled declaration:
+                // its consumers are the calls that execute that, wherever
+                // they are, and one nothing executes has none.
+                summary.compiled_rows += 1;
+                false
             } else {
                 true
             }
@@ -378,6 +563,7 @@ impl DocumentSiteConsumers {
             debug!(
                 site_rows = summary.site_rows,
                 covered_rows = summary.covered_rows,
+                compiled_rows = summary.compiled_rows,
                 declared_in_source = summary.declared_in_source,
                 "GraphQL consumer rows placed at the calls that execute their documents"
             );
@@ -396,17 +582,20 @@ fn site_consumer(
     line: u32,
     operation: &DocumentOperation,
     declared: Option<DeclaredFieldType>,
+    absent_module_document: Option<PathBuf>,
 ) -> GraphqlOp {
     GraphqlOp {
         key,
         file_path: file.to_path_buf(),
         line,
         document_line: line,
+        name_offset: 0,
         primary_type_symbol: None,
         payload_type_symbol: None,
         payload_type_source: None,
         resolver_file: None,
         resolver_line: None,
+        schema_keyed_place: None,
         response_type_symbol: None,
         response_type_source: None,
         consumer_located_type_symbol: None,
@@ -417,7 +606,11 @@ fn site_consumer(
         located_field_type: None,
         // Set by attribution, which runs after these rows are placed.
         schema_binding: None,
+        undeclared_selection: None,
         arguments: None,
+        sdl_root_type: None,
+        absent_module_document,
+        schema_result_type: None,
     }
 }
 
@@ -437,15 +630,15 @@ fn document_file_rows(file: &Path) -> HashMap<(u32, String), DocumentOperation> 
     rows
 }
 
-/// Reads call sites and document declarations, caching every module it
+/// Reads document declarations for the value resolver's pass
+/// ([`crate::request_summary::DocumentLookup`]), caching every module it
 /// parses: one generated document module is read once however many files
 /// import it.
 struct DocumentReader<'a> {
     source_map: Lrc<SourceMap>,
     handler: Handler,
-    resolver: BindingResolver,
     workspace: Option<&'a WorkspaceIndex>,
-    /// Module → the documents it binds to a name at module scope.
+    /// Module (canonical) → the documents it binds to a name at module scope.
     documents: HashMap<PathBuf, HashMap<String, DeclaredDocument>>,
 }
 
@@ -454,27 +647,55 @@ impl<'a> DocumentReader<'a> {
         let source_map: Lrc<SourceMap> = Default::default();
         let handler =
             Handler::with_tty_emitter(ColorConfig::Never, false, false, Some(source_map.clone()));
-        let resolver = match workspace {
-            Some(workspace) => BindingResolver::with_workspace(workspace.clone()),
-            None => BindingResolver::new(),
-        };
         Self {
             source_map,
             handler,
-            resolver,
             workspace,
             documents: HashMap::new(),
         }
     }
 
     fn module_documents(&mut self, file: &Path) -> &HashMap<String, DeclaredDocument> {
-        if !self.documents.contains_key(file) {
-            let documents = parse_file(file, &self.source_map, &self.handler)
-                .map(|module| document_declarations(&module, &self.source_map, file))
+        let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        if !self.documents.contains_key(&file) {
+            // A declaration file binds no value, so it holds no document.
+            let declares_values = !file.to_string_lossy().ends_with(".d.ts");
+            let documents = declares_values
+                .then(|| parse_file(&file, &self.source_map, &self.handler))
+                .flatten()
+                .map(|module| document_declarations(&module, &self.source_map, &file))
                 .unwrap_or_default();
-            self.documents.insert(file.to_path_buf(), documents);
+            self.documents.insert(file.clone(), documents);
         }
-        &self.documents[file]
+        &self.documents[&file]
+    }
+
+    /// What the document a call's argument names states, when it can be
+    /// read: a declaration's documents, or a document file's text.
+    fn document_at(
+        &mut self,
+        end: &crate::request_summary::DocumentEnd,
+    ) -> Option<DeclaredDocument> {
+        use crate::request_summary::DocumentEnd;
+        match end {
+            DocumentEnd::Declared { file, symbol, .. } => {
+                self.module_documents(file).get(symbol).cloned()
+            }
+            DocumentEnd::File(path) => {
+                let path = path.as_ref()?;
+                let text = std::fs::read_to_string(path).ok()?;
+                Some(DeclaredDocument {
+                    file: path.canonicalize().unwrap_or_else(|_| path.clone()),
+                    line: 1,
+                    operations: text_operations_with_lines(&text)
+                        .into_iter()
+                        .map(|(operation, _)| operation)
+                        .collect(),
+                    // A document file states no TypeScript type.
+                    field_types: HashMap::new(),
+                })
+            }
+        }
     }
 
     /// The module a specifier names from `importer`, when it is on disk.
@@ -486,229 +707,18 @@ impl<'a> DocumentReader<'a> {
             ),
         }
     }
-
-    /// The module key a specifier names from `importer`: the resolved file
-    /// when there is one, else the specifier as written (a package name reads
-    /// the same from every file).
-    fn module_key(&self, importer: &Path, specifier: &str) -> String {
-        match self.resolve_module(importer, specifier) {
-            Some(path) => path.to_string_lossy().into_owned(),
-            None => specifier.to_string(),
-        }
-    }
-
-    fn file_sites(&mut self, file: &Path) -> FileSites {
-        let cm: Lrc<SourceMap> = Default::default();
-        let handler = Handler::with_tty_emitter(ColorConfig::Never, false, false, Some(cm.clone()));
-        let Some(module) = parse_file(file, &cm, &handler) else {
-            return FileSites::default();
-        };
-        let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-        let local_documents = document_declarations(&module, &cm, &canonical);
-        let local_declarations = module_declarations(&module);
-        let imports = import_table(&module);
-
-        let mut calls = CallCollector::default();
-        module.visit_with(&mut calls);
-
-        let mut sites = FileSites::default();
-        for call in calls.calls {
-            let Some(span) = cm
-                .lookup_byte_offset(call.span_lo)
-                .pos
-                .0
-                .checked_add(SWC_SPAN_BASE)
-            else {
-                continue;
-            };
-            let line = cm.lookup_char_pos(call.span_lo).line as u32;
-            let mut has_document = false;
-            let mut has_unresolved = false;
-            for name in &call.ident_args {
-                match self.classify_argument(file, name, &local_documents, &imports) {
-                    Argument::Document(document) => {
-                        has_document = true;
-                        if let Some(document) = document {
-                            sites.executed.push(ExecutedDocument { line, document });
-                        }
-                    }
-                    Argument::Unresolved => has_unresolved = true,
-                    Argument::Other => {}
-                }
-            }
-            let callee = call
-                .callee
-                .as_ref()
-                .and_then(|callee| self.callee_key(file, callee, &local_declarations, &imports));
-            if has_document {
-                sites.document_sites.insert(span);
-                if let Some(callee) = callee {
-                    sites.executors.insert(callee);
-                }
-            } else if has_unresolved && let Some(callee) = callee {
-                sites.unresolved_sites.push((span, callee));
-            }
-        }
-        sites
-    }
-
-    fn classify_argument(
-        &mut self,
-        file: &Path,
-        name: &str,
-        local_documents: &HashMap<String, DeclaredDocument>,
-        imports: &HashMap<String, Import>,
-    ) -> Argument {
-        if let Some(document) = local_documents.get(name) {
-            return Argument::Document(Some(document.clone()));
-        }
-        let Some(import) = imports.get(name) else {
-            return Argument::Other;
-        };
-        if import.imported == "default" && is_graphql_document_file(&import.specifier) {
-            // The file is the document. One that is not on disk still makes
-            // this call a GraphQL execution; it just states no operation.
-            let document = self
-                .resolve_module(file, &import.specifier)
-                .and_then(|path| {
-                    let text = std::fs::read_to_string(&path).ok()?;
-                    Some(DeclaredDocument {
-                        file: path,
-                        line: 1,
-                        operations: text_operations_with_lines(&text)
-                            .into_iter()
-                            .map(|(operation, _)| operation)
-                            .collect(),
-                        // A document file states no TypeScript type.
-                        field_types: HashMap::new(),
-                    })
-                });
-            return Argument::Document(document);
-        }
-        let Some(binding) = self
-            .resolver
-            .resolve(file, &import.specifier, &import.imported)
-        else {
-            return Argument::Unresolved;
-        };
-        let Some(local_name) = binding.local_name else {
-            return Argument::Other;
-        };
-        match self.module_documents(&binding.file).get(&local_name) {
-            Some(document) => Argument::Document(Some(document.clone())),
-            None => Argument::Other,
-        }
-    }
-
-    fn callee_key(
-        &self,
-        file: &Path,
-        callee: &CalleeName,
-        local_declarations: &HashSet<String>,
-        imports: &HashMap<String, Import>,
-    ) -> Option<CalleeKey> {
-        let (root, member) = match callee {
-            CalleeName::Ident(root) => (root, None),
-            CalleeName::Member(root, member) => (root, Some(member)),
-        };
-        let (module, published) = if let Some(import) = imports.get(root) {
-            (
-                self.module_key(file, &import.specifier),
-                import.imported.clone(),
-            )
-        } else if local_declarations.contains(root) {
-            // The same spelling an importer's resolved specifier has, so a
-            // binding declared here and imported elsewhere is one callee.
-            let module = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-            (module.to_string_lossy().into_owned(), root.clone())
-        } else {
-            return None;
-        };
-        let name = match member {
-            Some(member) => format!("{published}.{member}"),
-            None => published,
-        };
-        Some((module, name))
-    }
 }
 
-enum Argument {
-    /// A GraphQL document, with what it states when it can be read.
-    Document(Option<DeclaredDocument>),
-    /// An import whose declaration the module graph cannot reach.
-    Unresolved,
-    Other,
-}
-
-/// One name an importing file binds, and where the module graph reads it from.
-#[derive(Debug, Clone)]
-pub(crate) struct Import {
-    pub(crate) specifier: String,
-    /// The name the module publishes (`default` for a default import).
-    pub(crate) imported: String,
-}
-
-/// Local name → where it was imported from. Namespace imports are left out:
-/// a `ns.Member` argument is not an identifier argument.
-pub(crate) fn import_table(module: &Module) -> HashMap<String, Import> {
-    let mut table = HashMap::new();
-    for item in &module.body {
-        let ModuleItem::ModuleDecl(ModuleDecl::Import(ImportDecl {
-            specifiers, src, ..
-        })) = item
-        else {
-            continue;
-        };
-        let specifier = src.value.to_string_lossy().into_owned();
-        for spec in specifiers {
-            let (local, imported) = match spec {
-                ImportSpecifier::Named(named) => {
-                    let imported = match &named.imported {
-                        Some(ModuleExportName::Ident(ident)) => ident.sym.to_string(),
-                        Some(ModuleExportName::Str(s)) => s.value.to_string_lossy().into_owned(),
-                        None => named.local.sym.to_string(),
-                    };
-                    (named.local.sym.to_string(), imported)
-                }
-                ImportSpecifier::Default(default) => {
-                    (default.local.sym.to_string(), "default".to_string())
-                }
-                ImportSpecifier::Namespace(_) => continue,
-            };
-            table.insert(
-                local,
-                Import {
-                    specifier: specifier.clone(),
-                    imported,
-                },
-            );
-        }
+impl crate::request_summary::DocumentLookup for DocumentReader<'_> {
+    fn is_document(&mut self, file: &Path, _line: u32, symbol: &str) -> bool {
+        // Keyed by the name: the row's line is where the name is declared,
+        // and a document's text may start on a later one.
+        self.module_documents(file).contains_key(symbol)
     }
-    table
-}
 
-/// Names declared at module scope: variables, functions and classes.
-fn module_declarations(module: &Module) -> HashSet<String> {
-    let mut names = HashSet::new();
-    for decl in module_scope_decls(module) {
-        match decl {
-            Decl::Var(var) => {
-                for declarator in &var.decls {
-                    if let Pat::Ident(ident) = &declarator.name {
-                        names.insert(ident.id.sym.to_string());
-                    }
-                }
-            }
-            Decl::Fn(function) => {
-                names.insert(function.ident.sym.to_string());
-            }
-            Decl::Class(class) => {
-                names.insert(class.ident.sym.to_string());
-            }
-            _ => {}
-        }
+    fn document_file(&mut self, importer: &Path, specifier: &str) -> Option<PathBuf> {
+        self.resolve_module(importer, specifier)
     }
-    names
 }
 
 fn module_scope_decls(module: &Module) -> impl Iterator<Item = &Decl> {
@@ -1063,7 +1073,10 @@ fn property_key(member: &TsTypeElement) -> Option<(String, &TsPropertySignature)
 /// object literal, or parsed from the text of a template or string.
 fn expression_operations(expr: &Expr) -> Vec<DocumentOperation> {
     match unwrap_expression(expr) {
-        Expr::Object(object) => object_operations(object),
+        Expr::Object(object) => match document_text_property(object) {
+            Some(text) => text_operations(&text),
+            None => object_operations(object),
+        },
         Expr::TaggedTpl(tagged) => text_operations(&template_text(&tagged.tpl)),
         Expr::Call(call) if call.args.len() == 1 && call.args[0].spread.is_none() => {
             match unwrap_expression(&call.args[0].expr) {
@@ -1130,8 +1143,15 @@ fn object_elements<'e>(object: &'e ObjectLit, key: &str) -> Vec<&'e ObjectLit> {
 /// A root fragment spread states no field and is left out, as it is when the
 /// same document is parsed from text.
 fn object_operations(document: &ObjectLit) -> Vec<DocumentOperation> {
-    object_elements(document, "definitions")
-        .into_iter()
+    let definitions = object_elements(document, "definitions");
+    // A compiled document carries the fragments its operations spread.
+    let fragments: HashMap<&str, &ObjectLit> = definitions
+        .iter()
+        .filter(|definition| string_property(definition, "kind") == Some("FragmentDefinition"))
+        .filter_map(|definition| Some((name_value(definition, "name")?, *definition)))
+        .collect();
+    definitions
+        .iter()
         .filter(|definition| string_property(definition, "kind") == Some("OperationDefinition"))
         .filter_map(|definition| {
             let kind = match string_property(definition, "operation")? {
@@ -1140,27 +1160,106 @@ fn object_operations(document: &ObjectLit) -> Vec<DocumentOperation> {
                 "subscription" => GraphqlOperationKind::Subscription,
                 _ => return None,
             };
-            let (fields, response_keys) = match property(definition, "selectionSet") {
-                Some(Expr::Object(selection_set)) => object_elements(selection_set, "selections")
-                    .into_iter()
-                    .filter(|selection| string_property(selection, "kind") == Some("Field"))
-                    .filter_map(|selection| {
-                        let name = name_value(selection, "name")?;
-                        let key = name_value(selection, "alias").unwrap_or(name);
-                        Some((name.to_string(), key.to_string()))
-                    })
-                    .filter(|(name, _)| !name.starts_with("__"))
-                    .unzip(),
-                _ => (Vec::new(), Vec::new()),
-            };
+            let mut fields = Vec::new();
+            let mut response_keys = Vec::new();
+            let mut selections = Vec::new();
+            if let Some(Expr::Object(selection_set)) = property(definition, "selectionSet") {
+                for selection in object_elements(selection_set, "selections") {
+                    if string_property(selection, "kind") != Some("Field") {
+                        continue;
+                    }
+                    let Some(name) = name_value(selection, "name") else {
+                        continue;
+                    };
+                    if name.starts_with("__") {
+                        continue;
+                    }
+                    fields.push(name.to_string());
+                    response_keys.push(name_value(selection, "alias").unwrap_or(name).to_string());
+                    let mut set = object_selection_set(selection, &fragments, &mut Vec::new());
+                    set.directives |= has_directives(selection);
+                    selections.push(set);
+                }
+            }
             Some(DocumentOperation {
                 kind,
                 name: name_value(definition, "name").map(str::to_string),
                 fields,
                 response_keys,
+                selections,
             })
         })
         .collect()
+}
+
+/// What the graphql-js node `node` (a field, an inline fragment or a fragment
+/// definition) selects under its `selectionSet`, written as an object
+/// literal: the compiled form of [`crate::graphql_selection::read_selection_set`].
+/// A spread of a fragment the document does not carry is not read, and a
+/// fragment that spreads itself is read once.
+fn object_selection_set<'o>(
+    node: &'o ObjectLit,
+    fragments: &HashMap<&'o str, &'o ObjectLit>,
+    expanding: &mut Vec<&'o str>,
+) -> crate::graphql_selection::SelectionSet {
+    use crate::graphql_selection::{SelectedField, SelectionSet};
+    let mut out = SelectionSet::default();
+    let Some(Expr::Object(selection_set)) = property(node, "selectionSet") else {
+        return out;
+    };
+    let condition = |node: &'o ObjectLit| match property(node, "typeCondition") {
+        Some(Expr::Object(named)) => name_value(named, "name").map(str::to_string),
+        _ => None,
+    };
+    for selection in object_elements(selection_set, "selections") {
+        match string_property(selection, "kind") {
+            Some("Field") => {
+                let Some(name) = name_value(selection, "name") else {
+                    continue;
+                };
+                out.directives |= has_directives(selection);
+                out.fields.push(SelectedField {
+                    name: name.to_string(),
+                    alias: name_value(selection, "alias").map(str::to_string),
+                    selection: object_selection_set(selection, fragments, expanding),
+                });
+            }
+            Some("InlineFragment") => {
+                out.directives |= has_directives(selection);
+                out.on_types.push((
+                    condition(selection),
+                    object_selection_set(selection, fragments, expanding),
+                ))
+            }
+            Some("FragmentSpread") => {
+                let Some(name) = name_value(selection, "name") else {
+                    continue;
+                };
+                out.directives |= has_directives(selection);
+                let Some(fragment) = fragments.get(name) else {
+                    out.unread_spreads.push(name.to_string());
+                    continue;
+                };
+                if expanding.contains(&name) {
+                    out.unread_spreads.push(name.to_string());
+                    continue;
+                }
+                expanding.push(name);
+                let mut nested = object_selection_set(fragment, fragments, expanding);
+                nested.spread = Some(name.to_string());
+                nested.directives |= has_directives(fragment);
+                expanding.pop();
+                out.on_types.push((condition(fragment), nested));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether the graphql-js node `node` carries a directive.
+fn has_directives(node: &ObjectLit) -> bool {
+    !object_elements(node, "directives").is_empty()
 }
 
 fn text_operations(text: &str) -> Vec<DocumentOperation> {
@@ -1180,12 +1279,13 @@ fn text_operations_with_lines(text: &str) -> Vec<(DocumentOperation, Vec<u32>)> 
     let Ok(document) = graphql_parser::parse_query::<String>(text) else {
         return Vec::new();
     };
+    let fragments = crate::graphql_selection::fragments_of(&document);
     let mut operations = Vec::new();
     for definition in &document.definitions {
         let Definition::Operation(operation) = definition else {
             continue;
         };
-        let (operation, roots) = parsed_operation(operation);
+        let (operation, roots) = parsed_operation(operation, &fragments);
         let lines = roots
             .iter()
             .map(|field| field.position.line as u32)
@@ -1198,9 +1298,12 @@ fn text_operations_with_lines(text: &str) -> Vec<(DocumentOperation, Vec<u32>)> 
 /// The operation a parsed operation definition states, with the node of
 /// each of its root fields in the order of `fields`. An anonymous selection
 /// set is a query; fragment spreads and introspection fields at the root are
-/// left out, because they name no root field a row can be keyed by.
+/// left out, because they name no root field a row can be keyed by. Each root
+/// field's selection reads its spreads through `fragments`, the document's
+/// own fragment definitions.
 pub(crate) fn parsed_operation<'a, 'd>(
     definition: &'d graphql_parser::query::OperationDefinition<'a, String>,
+    fragments: &crate::graphql_selection::Fragments<'_>,
 ) -> (
     DocumentOperation,
     Vec<&'d graphql_parser::query::Field<'a, String>>,
@@ -1240,6 +1343,15 @@ pub(crate) fn parsed_operation<'a, 'd>(
             .iter()
             .map(|field| field.alias.clone().unwrap_or_else(|| field.name.clone()))
             .collect(),
+        selections: roots
+            .iter()
+            .map(|field| {
+                let mut set =
+                    crate::graphql_selection::read_selection_set(&field.selection_set, fragments);
+                set.directives |= !field.directives.is_empty();
+                set
+            })
+            .collect(),
     };
     (operation, roots)
 }
@@ -1248,27 +1360,33 @@ pub(crate) fn parsed_operation<'a, 'd>(
 ///
 /// - an object literal whose `kind` is the string `"Document"`, the graphql-js
 ///   AST node every generated typed document is written as;
+/// - an object literal with exactly one property holding a string or template
+///   whose text parses as an executable document (a generated module's
+///   `{ id, op, query: \`query x { ... }\` }`; the property's name is not read);
 /// - a tagged template, or a call with one template or string argument, whose
 ///   text parses as an executable document (an operation or a fragment).
 ///
 /// Type assertions and parentheses around either are looked through.
 pub fn is_document_expression(expr: &Expr) -> bool {
     match unwrap_expression(expr) {
-        Expr::Object(object) => object.props.iter().any(|prop| {
-            let PropOrSpread::Prop(prop) = prop else {
-                return false;
-            };
-            let Prop::KeyValue(pair) = &**prop else {
-                return false;
-            };
-            let key_is_kind = match &pair.key {
-                PropName::Ident(ident) => ident.sym == *"kind",
-                PropName::Str(s) => s.value == *"kind",
-                _ => false,
-            };
-            key_is_kind
-                && matches!(unwrap_expression(&pair.value), Expr::Lit(swc_ecma_ast::Lit::Str(s)) if s.value == *"Document")
-        }),
+        Expr::Object(object) => {
+            document_text_property(object).is_some()
+                || object.props.iter().any(|prop| {
+                    let PropOrSpread::Prop(prop) = prop else {
+                        return false;
+                    };
+                    let Prop::KeyValue(pair) = &**prop else {
+                        return false;
+                    };
+                    let key_is_kind = match &pair.key {
+                        PropName::Ident(ident) => ident.sym == *"kind",
+                        PropName::Str(s) => s.value == *"kind",
+                        _ => false,
+                    };
+                    key_is_kind
+                        && matches!(unwrap_expression(&pair.value), Expr::Lit(swc_ecma_ast::Lit::Str(s)) if s.value == *"Document")
+                })
+        }
         Expr::TaggedTpl(tagged) => is_executable_document(&template_text(&tagged.tpl)),
         Expr::Call(call) if call.args.len() == 1 && call.args[0].spread.is_none() => {
             match unwrap_expression(&call.args[0].expr) {
@@ -1281,6 +1399,28 @@ pub fn is_document_expression(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// The document text an object literal carries in a property: the one
+/// string or template property whose text parses as an executable document.
+/// Two such properties are ambiguous, so neither is read.
+fn document_text_property(object: &ObjectLit) -> Option<String> {
+    let mut found = object.props.iter().filter_map(|prop| {
+        let PropOrSpread::Prop(prop) = prop else {
+            return None;
+        };
+        let Prop::KeyValue(pair) = &**prop else {
+            return None;
+        };
+        let text = match unwrap_expression(&pair.value) {
+            Expr::Tpl(tpl) => template_text(tpl),
+            Expr::Lit(swc_ecma_ast::Lit::Str(s)) => s.value.to_string_lossy().into_owned(),
+            _ => return None,
+        };
+        is_executable_document(&text).then_some(text)
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 pub(crate) fn unwrap_expression(expr: &Expr) -> &Expr {
@@ -1314,7 +1454,7 @@ fn template_text(tpl: &swc_ecma_ast::Tpl) -> String {
 /// Does `text` parse as an executable GraphQL document with at least one
 /// named operation keyword or fragment? The bare `{ ... }` shorthand is not
 /// enough on its own: plenty of non-GraphQL text parses as one.
-fn is_executable_document(text: &str) -> bool {
+pub(crate) fn is_executable_document(text: &str) -> bool {
     use graphql_parser::query::{Definition, OperationDefinition};
     let Ok(document) = graphql_parser::parse_query::<String>(text) else {
         return false;
@@ -1330,7 +1470,7 @@ fn is_executable_document(text: &str) -> bool {
 }
 
 /// A module that IS a GraphQL document, imported whole.
-fn is_graphql_document_file(specifier: &str) -> bool {
+pub(crate) fn is_graphql_document_file(specifier: &str) -> bool {
     specifier.ends_with(".graphql") || specifier.ends_with(".gql")
 }
 
@@ -1340,64 +1480,11 @@ fn is_graphql_document_path(path: &Path) -> bool {
         .is_some_and(|ext| ext == "graphql" || ext == "gql")
 }
 
-enum CalleeName {
-    Ident(String),
-    /// `root.member(...)` with an identifier root.
-    Member(String, String),
-}
-
-struct CallSite {
-    span_lo: swc_common::BytePos,
-    callee: Option<CalleeName>,
-    /// Identifier arguments, in order.
-    ident_args: Vec<String>,
-}
-
-#[derive(Default)]
-struct CallCollector {
-    calls: Vec<CallSite>,
-}
-
-impl Visit for CallCollector {
-    fn visit_call_expr(&mut self, node: &CallExpr) {
-        let ident_args: Vec<String> = node
-            .args
-            .iter()
-            .filter(|arg| arg.spread.is_none())
-            .filter_map(|arg| match unwrap_expression(&arg.expr) {
-                Expr::Ident(ident) => Some(ident.sym.to_string()),
-                _ => None,
-            })
-            .collect();
-        if !ident_args.is_empty() {
-            let callee = match &node.callee {
-                Callee::Expr(expr) => match unwrap_expression(expr) {
-                    Expr::Ident(ident) => Some(CalleeName::Ident(ident.sym.to_string())),
-                    Expr::Member(member) => match (&*member.obj, member.prop.as_ident()) {
-                        (Expr::Ident(root), Some(prop)) => Some(CalleeName::Member(
-                            root.sym.to_string(),
-                            prop.sym.to_string(),
-                        )),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            };
-            self.calls.push(CallSite {
-                span_lo: node.span.lo,
-                callee,
-                ident_args,
-            });
-        }
-        node.visit_children_with(self);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agents::file_analyzer_agent::DataCallResult;
+    use crate::request_summary::fixture_walk::{self, Walked};
     use std::collections::BTreeMap;
 
     /// A generated typed-document module: the graphql-js AST node as an
@@ -1459,6 +1546,32 @@ export function InvoicesPage() {
         }
     }
 
+    /// `tests/fixtures/graphql-document-reader` with `files` written in it,
+    /// read by discovery with the compiler's rows (carrick#3504 S9: the
+    /// pass reads no name without them). `None` without node or the built
+    /// sidecar, outside CI.
+    fn walk(files: &[(&str, &str)]) -> Option<Walked> {
+        fixture_walk::walked("graphql-document-reader", ".", "web", files, true)
+    }
+
+    /// The key the service lists `rel` under.
+    fn key(walked: &Walked, rel: &str) -> String {
+        walked.path(rel).to_string_lossy().into_owned()
+    }
+
+    fn suppress(
+        file_results: &mut HashMap<String, FileAnalysisResult>,
+        walked: &Walked,
+        workspace: Option<&WorkspaceIndex>,
+    ) -> DocumentSiteDrops {
+        let (sites, _) = read_document_sites(&walked.inputs, &[], workspace, &[]);
+        suppress_document_site_http_rows(file_results, &sites)
+    }
+
+    fn consumers(walked: &Walked) -> DocumentSiteConsumers {
+        read_document_sites(&walked.inputs, &[], None, &[]).1
+    }
+
     fn targets(results: &HashMap<String, FileAnalysisResult>, key: &str) -> Vec<String> {
         results[key]
             .data_calls
@@ -1469,10 +1582,13 @@ export function InvoicesPage() {
 
     #[test]
     fn a_row_at_a_call_passing_a_generated_document_is_dropped() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        write(root, "src/generated/documents.ts", GENERATED_DOCUMENTS);
-        let page = write(root, "src/pages/OrdersPage.tsx", ORDERS_PAGE);
+        let Some(walked) = walk(&[
+            ("src/generated/documents.ts", GENERATED_DOCUMENTS),
+            ("src/pages/OrdersPage.tsx", ORDERS_PAGE),
+        ]) else {
+            return;
+        };
+        let page = key(&walked, "src/pages/OrdersPage.tsx");
 
         let mut results = HashMap::from([(
             page.clone(),
@@ -1481,7 +1597,7 @@ export function InvoicesPage() {
                 row_at(ORDERS_PAGE, "fetch(", "GET", "/api/orders/export"),
             ]),
         )]);
-        let drops = suppress_document_site_http_rows(&mut results, None);
+        let drops = suppress(&mut results, &walked, None);
 
         assert_eq!(targets(&results, &page), vec!["GET /api/orders/export"]);
         assert_eq!(
@@ -1494,17 +1610,81 @@ export function InvoicesPage() {
     }
 
     #[test]
+    fn a_row_at_a_call_passing_a_document_under_an_object_key_is_dropped() {
+        // carrick#3504 S9: the argument's keys are read as the value
+        // resolver lowers them.
+        let page = r#"import { useQuery } from "@example/gql-client";
+import { OrdersDocument } from "../generated/documents";
+export function OrdersPage() {
+  return useQuery({ query: OrdersDocument, variables: { first: 10 } });
+}
+"#;
+        let Some(walked) = walk(&[
+            ("src/generated/documents.ts", GENERATED_DOCUMENTS),
+            ("src/pages/OrdersPage.tsx", page),
+        ]) else {
+            return;
+        };
+        let path = key(&walked, "src/pages/OrdersPage.tsx");
+
+        let mut results = HashMap::from([(
+            path.clone(),
+            result_with(vec![row_at(page, "useQuery(", "POST", "/graphql")]),
+        )]);
+        let drops = suppress(&mut results, &walked, None);
+
+        assert!(targets(&results, &path).is_empty());
+        assert_eq!(drops.document_argument, 1);
+    }
+
+    #[test]
+    fn a_row_inside_a_wrapper_every_caller_hands_a_document_is_dropped() {
+        // The wrapper's call holds its parameter; its one caller hands it a
+        // document, so both calls execute it (carrick#3504 S9).
+        let source = r#"import { request } from "@example/gql-client";
+import { OrdersDocument } from "./generated/documents";
+function run(doc: unknown) {
+  return request({ query: doc });
+}
+export const loadOrders = () => run(OrdersDocument);
+"#;
+        let Some(walked) = walk(&[
+            ("src/generated/documents.ts", GENERATED_DOCUMENTS),
+            ("src/orders.ts", source),
+        ]) else {
+            return;
+        };
+        let path = key(&walked, "src/orders.ts");
+
+        let mut results = HashMap::from([(
+            path.clone(),
+            result_with(vec![
+                row_at(source, "request({", "POST", "/graphql"),
+                row_at(source, "run(OrdersDocument", "POST", "/graphql"),
+            ]),
+        )]);
+        let drops = suppress(&mut results, &walked, None);
+
+        assert!(targets(&results, &path).is_empty());
+        assert_eq!(drops.document_argument, 2);
+    }
+
+    #[test]
     fn a_document_import_missing_from_disk_is_dropped_when_its_callee_executes_documents() {
         // The generated module behind the second page is gitignored. The same
         // hook passes a resolved document on the first page, so its sites are
         // GraphQL executions. No GraphQL row for the missing document is
         // consulted: an external or unresolved document keeps its twin
         // suppressed all the same.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        write(root, "src/generated/documents.ts", GENERATED_DOCUMENTS);
-        let orders = write(root, "src/pages/OrdersPage.tsx", ORDERS_PAGE);
-        let invoices = write(root, "src/pages/InvoicesPage.tsx", INVOICES_PAGE);
+        let Some(walked) = walk(&[
+            ("src/generated/documents.ts", GENERATED_DOCUMENTS),
+            ("src/pages/OrdersPage.tsx", ORDERS_PAGE),
+            ("src/pages/InvoicesPage.tsx", INVOICES_PAGE),
+        ]) else {
+            return;
+        };
+        let orders = key(&walked, "src/pages/OrdersPage.tsx");
+        let invoices = key(&walked, "src/pages/InvoicesPage.tsx");
 
         let mut results = HashMap::from([
             (
@@ -1526,7 +1706,7 @@ export function InvoicesPage() {
                 )]),
             ),
         ]);
-        let drops = suppress_document_site_http_rows(&mut results, None);
+        let drops = suppress(&mut results, &walked, None);
 
         assert!(targets(&results, &orders).is_empty());
         assert!(targets(&results, &invoices).is_empty());
@@ -1541,8 +1721,10 @@ export function InvoicesPage() {
 
     #[test]
     fn a_missing_import_keeps_its_row_when_no_site_shows_the_callee_executes_documents() {
-        let tmp = tempfile::tempdir().unwrap();
-        let invoices = write(tmp.path(), "src/pages/InvoicesPage.tsx", INVOICES_PAGE);
+        let Some(walked) = walk(&[("src/pages/InvoicesPage.tsx", INVOICES_PAGE)]) else {
+            return;
+        };
+        let invoices = key(&walked, "src/pages/InvoicesPage.tsx");
 
         let mut results = HashMap::from([(
             invoices.clone(),
@@ -1553,7 +1735,7 @@ export function InvoicesPage() {
                 "/graphql",
             )]),
         )]);
-        let drops = suppress_document_site_http_rows(&mut results, None);
+        let drops = suppress(&mut results, &walked, None);
 
         assert_eq!(targets(&results, &invoices), vec!["POST /graphql"]);
         assert_eq!(drops.total(), 0);
@@ -1561,10 +1743,6 @@ export function InvoicesPage() {
 
     #[test]
     fn a_known_executor_passed_a_non_document_keeps_its_row() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        write(root, "src/generated/documents.ts", GENERATED_DOCUMENTS);
-        let orders = write(root, "src/pages/OrdersPage.tsx", ORDERS_PAGE);
         let reports = r#"import { useQuery } from "@example/gql-client";
 import { pageSize } from "../generated/documents";
 const reportOptions = { url: "/api/reports", size: pageSize };
@@ -1572,7 +1750,15 @@ export function ReportsPage() {
   return useQuery(reportOptions, pageSize);
 }
 "#;
-        let reports_path = write(root, "src/pages/ReportsPage.tsx", reports);
+        let Some(walked) = walk(&[
+            ("src/generated/documents.ts", GENERATED_DOCUMENTS),
+            ("src/pages/OrdersPage.tsx", ORDERS_PAGE),
+            ("src/pages/ReportsPage.tsx", reports),
+        ]) else {
+            return;
+        };
+        let orders = key(&walked, "src/pages/OrdersPage.tsx");
+        let reports_path = key(&walked, "src/pages/ReportsPage.tsx");
 
         let mut results = HashMap::from([
             (
@@ -1594,7 +1780,7 @@ export function ReportsPage() {
                 )]),
             ),
         ]);
-        suppress_document_site_http_rows(&mut results, None);
+        suppress(&mut results, &walked, None);
 
         assert_eq!(targets(&results, &reports_path), vec!["GET /api/reports"]);
     }
@@ -1605,22 +1791,26 @@ export function ReportsPage() {
         // imported where it is handed one whose module is not on disk. Both
         // sites must name the same callee, however the scan spelled the path
         // (a temp dir is behind a symlink on some systems).
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        write(root, "src/generated/documents.ts", GENERATED_DOCUMENTS);
         let client = r#"import { createClient } from "@example/gql-client";
 import { OrdersDocument } from "./generated/documents";
 export const api = createClient();
 // Requête initiale — commandes
 export const loadOrders = () => api.query(OrdersDocument);
 "#;
-        let client_path = write(root, "src/client.ts", client);
         let invoices = r#"import { api } from "./client";
 import { InvoicesDocument } from "./generated/vendor";
 // Factures — chargement
 export const loadInvoices = () => api.query(InvoicesDocument);
 "#;
-        let invoices_path = write(root, "src/invoices.ts", invoices);
+        let Some(walked) = walk(&[
+            ("src/generated/documents.ts", GENERATED_DOCUMENTS),
+            ("src/client.ts", client),
+            ("src/invoices.ts", invoices),
+        ]) else {
+            return;
+        };
+        let client_path = key(&walked, "src/client.ts");
+        let invoices_path = key(&walked, "src/invoices.ts");
 
         let mut results = HashMap::from([
             (
@@ -1642,7 +1832,7 @@ export const loadInvoices = () => api.query(InvoicesDocument);
                 )]),
             ),
         ]);
-        let drops = suppress_document_site_http_rows(&mut results, None);
+        let drops = suppress(&mut results, &walked, None);
 
         assert!(targets(&results, &invoices_path).is_empty());
         assert_eq!(drops.document_executor, 1);
@@ -1650,7 +1840,6 @@ export const loadInvoices = () => api.query(InvoicesDocument);
 
     #[test]
     fn a_same_file_document_template_is_recognised_by_its_parse_not_its_tag() {
-        let tmp = tempfile::tempdir().unwrap();
         let source = r#"import { client, doc } from "./client";
 const ORDER_QUERY = doc`
   query Order($id: ID!) { order(id: $id) { id total } }
@@ -1662,7 +1851,10 @@ export async function loadOrder(id: string) {
   return client.request(ORDER_QUERY, { id });
 }
 "#;
-        let file = write(tmp.path(), "src/order.ts", source);
+        let Some(walked) = walk(&[("src/order.ts", source)]) else {
+            return;
+        };
+        let file = key(&walked, "src/order.ts");
 
         let mut results = HashMap::from([(
             file.clone(),
@@ -1671,23 +1863,26 @@ export async function loadOrder(id: string) {
                 row_at(source, "client.request(ORDER_QUERY", "POST", "/graphql"),
             ]),
         )]);
-        suppress_document_site_http_rows(&mut results, None);
+        suppress(&mut results, &walked, None);
 
         assert_eq!(targets(&results, &file), vec!["POST /styles"]);
     }
 
     #[test]
     fn an_aliased_document_import_resolves_through_the_repo_config() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        write(
-            root,
-            "tsconfig.json",
-            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
-        );
-        write(root, "src/generated/documents.ts", GENERATED_DOCUMENTS);
         let source = ORDERS_PAGE.replace("../generated/documents", "@/generated/documents");
-        let page = write(root, "src/pages/OrdersPage.tsx", &source);
+        let Some(walked) = walk(&[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+            ),
+            ("src/generated/documents.ts", GENERATED_DOCUMENTS),
+            ("src/pages/OrdersPage.tsx", &source),
+        ]) else {
+            return;
+        };
+        let root = walked.repo.as_path();
+        let page = key(&walked, "src/pages/OrdersPage.tsx");
 
         let mut results = HashMap::from([(
             page.clone(),
@@ -1699,7 +1894,7 @@ export async function loadOrder(id: string) {
             )]),
         )]);
         let workspace = WorkspaceIndex::build_with_aliases(root, None);
-        let drops = suppress_document_site_http_rows(&mut results, Some(&workspace));
+        let drops = suppress(&mut results, &walked, Some(&workspace));
 
         assert!(targets(&results, &page).is_empty());
         assert_eq!(drops.document_argument, 1);
@@ -1707,10 +1902,13 @@ export async function loadOrder(id: string) {
 
     #[test]
     fn a_row_already_keyed_to_its_operation_is_not_a_twin() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        write(root, "src/generated/documents.ts", GENERATED_DOCUMENTS);
-        let page = write(root, "src/pages/OrdersPage.tsx", ORDERS_PAGE);
+        let Some(walked) = walk(&[
+            ("src/generated/documents.ts", GENERATED_DOCUMENTS),
+            ("src/pages/OrdersPage.tsx", ORDERS_PAGE),
+        ]) else {
+            return;
+        };
+        let page = key(&walked, "src/pages/OrdersPage.tsx");
 
         let mut results = HashMap::from([(
             page.clone(),
@@ -1721,7 +1919,7 @@ export async function loadOrder(id: string) {
                 "graphql|query|orders",
             )]),
         )]);
-        let drops = suppress_document_site_http_rows(&mut results, None);
+        let drops = suppress(&mut results, &walked, None);
 
         assert_eq!(targets(&results, &page), vec!["POST graphql|query|orders"]);
         assert_eq!(drops.total(), 0);
@@ -1779,15 +1977,225 @@ export function RetryButton() {
         (key.to_string(), file.to_string(), line)
     }
 
+    /// One document file with two operations: the second, `Pay`, is not at line 1.
+    const SHOP_DOCUMENTS: &str = "query Orders {\n  orders { id }\n}\n\nmutation Pay($id: ID!) {\n  pay(id: $id) { ok }\n}\n";
+
+    /// The documents of these pages come from a generated module the clean
+    /// tree does not hold.
+    const SHOP_ORDERS_PAGE: &str = r#"import { useQuery } from "@example/gql-client";
+import { OrdersDocument } from "../generated/shop";
+// Commandes — liste
+export function OrdersPage() {
+  const [orders] = useQuery(OrdersDocument);
+  return orders;
+}
+"#;
+    const SHOP_PAY_BUTTON: &str = r#"import { useMutation } from "@example/gql-client";
+import { PayDocument } from "../generated/shop";
+export function PayButton() {
+  const [pay] = useMutation(PayDocument);
+  return pay;
+}
+"#;
+    const SHOP_MISSING_PAGE: &str = r#"import { useQuery } from "@example/gql-client";
+import { MissingDocument } from "../generated/shop";
+export function MissingPage() {
+  const [missing] = useQuery(MissingDocument);
+  return missing;
+}
+"#;
+
+    #[test]
+    fn an_unresolved_document_import_named_for_a_gql_operation_is_placed_at_its_call() {
+        // carrick#4642: the generated module is gitignored and absent. The
+        // import is named for an operation the service's own document files
+        // hold, so the call is that operation's site, and the call is a
+        // document site: it has no HTTP twin either.
+        let Some(walked) = walk(&[
+            ("src/graphql/shop.gql", SHOP_DOCUMENTS),
+            ("src/pages/OrdersPage.tsx", SHOP_ORDERS_PAGE),
+            ("src/pages/PayButton.tsx", SHOP_PAY_BUTTON),
+            ("src/pages/MissingPage.tsx", SHOP_MISSING_PAGE),
+        ]) else {
+            return;
+        };
+        let root = walked.repo.clone();
+        let orders = key(&walked, "src/pages/OrdersPage.tsx");
+        let pay = key(&walked, "src/pages/PayButton.tsx");
+        let missing = key(&walked, "src/pages/MissingPage.tsx");
+        let walk_roots = vec![crate::graphql::WalkRoot::from(root.clone())];
+        let mut files = vec![root.join("src/graphql/shop.gql")];
+        files.extend([&orders, &pay, &missing].map(PathBuf::from));
+
+        let (sites, consumers) = read_document_sites(&walked.inputs, &[], None, &walk_roots);
+        let mut results = HashMap::from([
+            (
+                orders.clone(),
+                result_with(vec![row_at(
+                    SHOP_ORDERS_PAGE,
+                    "useQuery(OrdersDocument",
+                    "POST",
+                    "/graphql",
+                )]),
+            ),
+            (
+                pay.clone(),
+                result_with(vec![row_at(
+                    SHOP_PAY_BUTTON,
+                    "useMutation(PayDocument",
+                    "ALL",
+                    "/graphql",
+                )]),
+            ),
+            (
+                missing.clone(),
+                result_with(vec![row_at(
+                    SHOP_MISSING_PAGE,
+                    "useQuery(MissingDocument",
+                    "POST",
+                    "/graphql",
+                )]),
+            ),
+        ]);
+        let drops = suppress_document_site_http_rows(&mut results, &sites);
+        assert!(targets(&results, &orders).is_empty(), "no HTTP twin");
+        assert!(targets(&results, &pay).is_empty(), "no HTTP twin");
+        assert_eq!(targets(&results, &missing), vec!["POST /graphql"]);
+        assert_eq!(drops.total(), 2);
+
+        let mut extraction = crate::graphql::scan_repo(&[root.join("src")], &[], &files);
+        assert_eq!(
+            rows(&extraction, &root),
+            vec![
+                row("graphql|mutation|pay", "src/graphql/shop.gql", 6),
+                row("graphql|query|orders", "src/graphql/shop.gql", 2),
+            ],
+            "the document files' rows before the calls are read"
+        );
+        let summary = consumers.apply(&mut extraction);
+
+        assert_eq!(
+            rows(&extraction, &root),
+            vec![
+                row("graphql|mutation|pay", "src/pages/PayButton.tsx", 4),
+                row("graphql|query|orders", "src/pages/OrdersPage.tsx", 5),
+            ],
+            "the two named calls state the operations; the unmatched call states none"
+        );
+        assert_eq!(summary.site_rows, 2);
+        assert_eq!(summary.covered_rows, 2);
+        assert!(
+            extraction
+                .consumers
+                .iter()
+                .all(|op| op.declared_result_type.is_none()),
+            "untyped until the generated type can be read"
+        );
+        assert!(
+            extraction
+                .consumers
+                .iter()
+                .all(|op| op.absent_module_document.is_some()),
+            "each row placed by the not-on-disk arm says its module is absent"
+        );
+    }
+
+    /// A document file with a third operation no page imports.
+    const SHOP_DOCUMENTS_WITH_UNUSED: &str = "query Orders {\n  orders { id }\n}\n\nmutation Pay($id: ID!) {\n  pay(id: $id) { ok }\n}\n\nquery Unused {\n  unusedField { id }\n}\n";
+    const ELSEWHERE_DOCUMENTS: &str = "query Elsewhere {\n  elsewhere { id }\n}\n";
+
+    /// The consumer rows the `src/graphql` document files and the pages leave
+    /// on a tree whose generated module is absent, with each page given.
+    fn clean_tree_rows(pages: &[(&str, &str)]) -> Option<Vec<(String, String, u32)>> {
+        let mut layout = vec![
+            ("src/graphql/shop.gql", SHOP_DOCUMENTS_WITH_UNUSED),
+            ("src/graphql/elsewhere.gql", ELSEWHERE_DOCUMENTS),
+        ];
+        layout.extend_from_slice(pages);
+        let walked = walk(&layout)?;
+        let root = walked.repo.clone();
+        let walk_roots = vec![crate::graphql::WalkRoot::from(root.clone())];
+        let mut files = vec![
+            root.join("src/graphql/shop.gql"),
+            root.join("src/graphql/elsewhere.gql"),
+        ];
+        files.extend(
+            pages
+                .iter()
+                .map(|(path, _)| PathBuf::from(key(&walked, path))),
+        );
+        let (_, consumers) = read_document_sites(&walked.inputs, &[], None, &walk_roots);
+        let mut extraction = crate::graphql::scan_repo(&[root.join("src")], &[], &files);
+        consumers.apply(&mut extraction);
+        assert!(
+            extraction
+                .consumers
+                .iter()
+                .filter(|op| !is_graphql_document_path(&op.file_path))
+                .all(|op| op.absent_module_document.is_some()),
+            "every row placed at a call whose module is absent says so"
+        );
+        Some(rows(&extraction, &root))
+    }
+
+    #[test]
+    fn an_operation_no_call_runs_has_no_row_on_a_tree_without_the_generated_module() {
+        // The pages import the module's `Orders` and `Pay`; nothing runs
+        // `Unused`. Where the module is on disk the service holds `Unused` as
+        // a compiled declaration and its row is dropped; on this tree the
+        // document file that named the calls is read as that module's source.
+        let Some(rows) = clean_tree_rows(&[
+            ("src/pages/OrdersPage.tsx", SHOP_ORDERS_PAGE),
+            ("src/pages/PayButton.tsx", SHOP_PAY_BUTTON),
+        ]) else {
+            return;
+        };
+        assert_eq!(
+            rows,
+            vec![
+                row("graphql|mutation|pay", "src/pages/PayButton.tsx", 4),
+                row("graphql|query|elsewhere", "src/graphql/elsewhere.gql", 2),
+                row("graphql|query|orders", "src/pages/OrdersPage.tsx", 5),
+            ],
+            "`unusedField` has no consumer; a document file no call read keeps its rows"
+        );
+    }
+
+    #[test]
+    fn an_import_no_operation_answers_keeps_every_row_of_the_document_files() {
+        // `MissingDocument` names no operation: a call may run `Unused` under
+        // a name the arm cannot read, so no row is dropped.
+        let Some(rows) = clean_tree_rows(&[
+            ("src/pages/OrdersPage.tsx", SHOP_ORDERS_PAGE),
+            ("src/pages/PayButton.tsx", SHOP_PAY_BUTTON),
+            ("src/pages/MissingPage.tsx", SHOP_MISSING_PAGE),
+        ]) else {
+            return;
+        };
+        assert!(
+            rows.contains(&row(
+                "graphql|query|unusedField",
+                "src/graphql/shop.gql",
+                10
+            )),
+            "{rows:?}"
+        );
+    }
+
     #[test]
     fn operations_are_placed_at_the_calls_that_execute_their_compiled_documents() {
-        let tmp = tempfile::tempdir().unwrap();
+        let Some(walked) = walk(&[
+            ("src/graphql/orders.graphql", ORDER_DOCUMENTS),
+            ("src/generated/documents.ts", COMPILED_DOCUMENTS),
+            ("src/pages/CheckoutPage.tsx", CHECKOUT_PAGE),
+            ("src/pages/RetryButton.tsx", RETRY_PAGE),
+        ]) else {
+            return;
+        };
         // Canonical, as the service walk lists files on a real checkout.
-        let root = tmp.path().canonicalize().unwrap();
-        write(&root, "src/graphql/orders.graphql", ORDER_DOCUMENTS);
-        write(&root, "src/generated/documents.ts", COMPILED_DOCUMENTS);
-        let checkout = write(&root, "src/pages/CheckoutPage.tsx", CHECKOUT_PAGE);
-        let retry = write(&root, "src/pages/RetryButton.tsx", RETRY_PAGE);
+        let root = walked.repo.clone();
+        let checkout = key(&walked, "src/pages/CheckoutPage.tsx");
+        let retry = key(&walked, "src/pages/RetryButton.tsx");
         let files: Vec<PathBuf> = [
             root.join("src/graphql/orders.graphql")
                 .display()
@@ -1822,7 +2230,7 @@ export function RetryButton() {
             "the document file's rows before the calls are read"
         );
 
-        let summary = collect_document_site_consumers(&files, None).apply(&mut extraction);
+        let summary = consumers(&walked).apply(&mut extraction);
 
         assert_eq!(
             rows(&extraction, &root),
@@ -1837,7 +2245,6 @@ export function RetryButton() {
                     "src/pages/RetryButton.tsx",
                     4
                 ),
-                row("graphql|query|carriers", "src/graphql/orders.graphql", 11),
                 row("graphql|query|orders", "src/pages/CheckoutPage.tsx", 5),
                 row(
                     "graphql|query|shippingZones",
@@ -1845,13 +2252,14 @@ export function RetryButton() {
                     5
                 ),
             ],
-            "executed operations move to their calls; the one no call executes stays"
+            "executed operations move to their calls; the one no call executes is dropped with its compiled declaration held"
         );
         assert_eq!(
             summary,
             DocumentSiteSummary {
                 site_rows: 4,
                 covered_rows: 3,
+                compiled_rows: 1,
                 declared_in_source: 0,
             }
         );
@@ -1863,22 +2271,26 @@ export function RetryButton() {
         // compiled literal does not have. The call still sends what the
         // literal states, and the document file's rows are not the same
         // operation, so both stay.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
         let edited = ORDER_DOCUMENTS.replace(
             "  orders { id }\n",
             "  orders { id }\n  taxRates { code }\n",
         );
-        write(&root, "src/graphql/orders.graphql", &edited);
-        write(&root, "src/generated/documents.ts", COMPILED_DOCUMENTS);
-        let checkout = write(&root, "src/pages/CheckoutPage.tsx", CHECKOUT_PAGE);
+        let Some(walked) = walk(&[
+            ("src/graphql/orders.graphql", &edited),
+            ("src/generated/documents.ts", COMPILED_DOCUMENTS),
+            ("src/pages/CheckoutPage.tsx", CHECKOUT_PAGE),
+        ]) else {
+            return;
+        };
+        let root = walked.repo.clone();
+        let checkout = key(&walked, "src/pages/CheckoutPage.tsx");
         let files = vec![
             root.join("src/graphql/orders.graphql"),
             PathBuf::from(checkout),
         ];
 
         let mut extraction = crate::graphql::scan_repo(&[root.join("src")], &[], &files);
-        collect_document_site_consumers(&files, None).apply(&mut extraction);
+        consumers(&walked).apply(&mut extraction);
         let kept: Vec<(String, String, u32)> = rows(&extraction, &root)
             .into_iter()
             .filter(|(_, file, _)| file.ends_with(".graphql"))
@@ -1888,7 +2300,6 @@ export function RetryButton() {
         assert_eq!(
             kept,
             vec![
-                row("graphql|query|carriers", "src/graphql/orders.graphql", 12),
                 row("graphql|query|orders", "src/graphql/orders.graphql", 2),
                 row(
                     "graphql|query|shippingZones",
@@ -1902,19 +2313,21 @@ export function RetryButton() {
 
     #[test]
     fn a_template_document_indexed_where_it_is_written_keeps_its_row_there() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
         let source = r#"import { gql, request } from "graphql-request";
 const ORDER = gql`
   query Order($id: ID!) { order(id: $id) { id } }
 `;
 export const loadOrder = (id: string) => request("/graphql", ORDER, { id });
 "#;
-        let file = PathBuf::from(write(&root, "src/order.ts", source));
+        let Some(walked) = walk(&[("src/order.ts", source)]) else {
+            return;
+        };
+        let root = walked.repo.clone();
+        let file = walked.path("src/order.ts");
         let files = vec![file];
 
         let mut extraction = crate::graphql::scan_repo(&[root.join("src")], &[], &files);
-        let summary = collect_document_site_consumers(&files, None).apply(&mut extraction);
+        let summary = consumers(&walked).apply(&mut extraction);
 
         assert_eq!(
             rows(&extraction, &root),
@@ -1926,24 +2339,27 @@ export const loadOrder = (id: string) => request("/graphql", ORDER, { id });
 
     #[test]
     fn a_document_file_imported_whole_is_placed_at_its_call() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        write(
-            &root,
-            "src/graphql/carriers.graphql",
-            "query Carriers {\n  carriers { name }\n}\n",
-        );
         let source = r#"import { useQuery } from "@example/gql-client";
 import CarriersQuery from "../graphql/carriers.graphql";
 export function CarrierList() {
   return useQuery(CarriersQuery);
 }
 "#;
-        let page = PathBuf::from(write(&root, "src/pages/CarrierList.tsx", source));
+        let Some(walked) = walk(&[
+            (
+                "src/graphql/carriers.graphql",
+                "query Carriers {\n  carriers { name }\n}\n",
+            ),
+            ("src/pages/CarrierList.tsx", source),
+        ]) else {
+            return;
+        };
+        let root = walked.repo.clone();
+        let page = walked.path("src/pages/CarrierList.tsx");
         let files = vec![root.join("src/graphql/carriers.graphql"), page];
 
         let mut extraction = crate::graphql::scan_repo(&[root.join("src")], &[], &files);
-        collect_document_site_consumers(&files, None).apply(&mut extraction);
+        consumers(&walked).apply(&mut extraction);
 
         assert_eq!(
             rows(&extraction, &root),
@@ -1978,6 +2394,44 @@ export function CarrierList() {
             .iter()
             .map(|(field, text)| (field.to_string(), text.to_string()))
             .collect()
+    }
+
+    /// The operations `document_declarations` reads for `name` in `source`.
+    fn declared_operations(source: &str, name: &str) -> Option<Vec<(String, Vec<String>)>> {
+        let file = Path::new("documents.ts");
+        let (source_map, module) =
+            crate::swc_scanner::parse_standalone_module(file, source).expect("module parses");
+        let documents = document_declarations(&module, &source_map, file);
+        documents.get(name).map(|document| {
+            document
+                .operations
+                .iter()
+                .map(|operation| {
+                    (
+                        operation.name.clone().unwrap_or_default(),
+                        operation.fields.clone(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_declaration_holding_document_text_in_a_property_is_a_document() {
+        let source = r#"
+export const currentUserQuery = { id: "a1", op: "query", query: `query currentUser { currentUser { id } }` };
+export const plain = { id: "a2", note: "not a document", query: "select 1" };
+export const twice = { first: "query one { a }", second: "query two { b }" };
+"#;
+        let operations = declared_operations(source, "currentUserQuery")
+            .expect("the property text makes the declaration a document");
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].1, vec!["currentUser".to_string()]);
+        assert!(declared_operations(source, "plain").is_none());
+        assert!(
+            declared_operations(source, "twice").is_none(),
+            "two document properties are ambiguous"
+        );
     }
 
     #[test]
@@ -2101,6 +2555,52 @@ export type PairQuery = { first?: { id: string } | null, second?: { id: string }
         Some(LOCATED_TYPES[lo..hi].to_string())
     }
 
+    /// A compiled document's operations state what each root field selects,
+    /// inline fragments and the fragments it carries read on their type
+    /// condition, exactly as the same document's text does
+    /// ([`crate::graphql_selection`]).
+    #[test]
+    fn a_compiled_document_states_its_selection_as_its_text_does() {
+        let text = "query Depot { depot { code ... on Depot { city } ...Place grams: weightGrams \
+                    city @include(if: true) ...Gone } } fragment Place on Depot { city zone }";
+        let compiled = r#"export const DepotDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"Depot"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"depot"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"code"}},{"kind":"InlineFragment","typeCondition":{"kind":"NamedType","name":{"kind":"Name","value":"Depot"}},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"city"}}]}},{"kind":"FragmentSpread","name":{"kind":"Name","value":"Place"}},{"kind":"Field","alias":{"kind":"Name","value":"grams"},"name":{"kind":"Name","value":"weightGrams"}},{"kind":"Field","name":{"kind":"Name","value":"city"},"directives":[{"kind":"Directive","name":{"kind":"Name","value":"include"}}]},{"kind":"FragmentSpread","name":{"kind":"Name","value":"Gone"}}]}}]}},{"kind":"FragmentDefinition","name":{"kind":"Name","value":"Place"},"typeCondition":{"kind":"NamedType","name":{"kind":"Name","value":"Depot"}},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"city"}},{"kind":"Field","name":{"kind":"Name","value":"zone"}}]}}]} as unknown as DocumentNode;"#;
+        let (_, module) =
+            crate::swc_scanner::parse_standalone_module(Path::new("graphql.ts"), compiled)
+                .expect("parses");
+        let object = module
+            .body
+            .iter()
+            .find_map(|item| match item {
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => match &export.decl {
+                    Decl::Var(var) => match var.decls[0].init.as_deref().map(unwrap_expression) {
+                        Some(Expr::Object(object)) => Some(object),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the document object");
+        let operations = object_operations(object);
+        assert_eq!(operations, text_operations(text));
+        let [depot] = operations[0].selections.as_slice() else {
+            panic!("one root field: {operations:?}");
+        };
+        assert_eq!(depot.fields.len(), 3, "{depot:?}");
+        assert_eq!(depot.fields[1].alias.as_deref(), Some("grams"));
+        assert!(depot.directives, "a directive on a field is marked");
+        assert_eq!(depot.unread_spreads, ["Gone"]);
+        assert_eq!(depot.on_types[1].1.spread.as_deref(), Some("Place"));
+        assert_eq!(
+            depot
+                .on_types
+                .iter()
+                .map(|(on, set)| (on.as_deref(), set.fields.len()))
+                .collect::<Vec<_>>(),
+            vec![(Some("Depot"), 1), (Some("Depot"), 2)]
+        );
+    }
+
     /// A located type that is the result of the row's whole operation, one
     /// property per root field, is read at the row's field: the property under
     /// its response key, the field's alias when it has one. A type alias and an
@@ -2207,6 +2707,7 @@ export type PairQuery = { first?: { id: string } | null, second?: { id: string }
                 Path::new(&page),
                 3,
                 &operation(document.unwrap_or("query { unused }")),
+                None,
                 None,
             );
             op.operation = document.map(operation);

@@ -14,7 +14,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { SidecarClient } from './helpers.js';
+import { SidecarClient, onCompilerLayer } from './helpers.js';
 
 const TSCONFIG = JSON.stringify({
   compilerOptions: {
@@ -813,7 +813,12 @@ describe('list_library_surface (carrick#1660)', () => {
   });
 
   it('lists no default where a default import does not compile, as the verifier answers there', async () => {
-    // Without esModuleInterop, \`import x from "node:events"\` is an error.
+    // Without esModuleInterop, \`import x from "node:events"\` is an error on
+    // TypeScript 6. TypeScript 7 removed \`esModuleInterop: false\` (TS5108), so on
+    // the compiler layer the default import of a CommonJS \`export =\` module
+    // always resolves and the module lists \`default\` (carrick L-11: TypeScript 7's
+    // own rule, accepted). The expectation is keyed by the compiler under test
+    // because the lister's lanes still run this file on TypeScript 6.
     const noInterop = JSON.stringify({
       compilerOptions: { target: 'es2020', module: 'commonjs', moduleResolution: 'node', strict: true, skipLibCheck: true },
       include: ['src/**/*.ts'],
@@ -825,7 +830,10 @@ describe('list_library_surface (carrick#1660)', () => {
     });
     const events = (await lister(bare.client, bare.root)(['node:events'])).surfaces[0];
     assert.strictEqual(events.reason, undefined, JSON.stringify(events));
-    assert.deepStrictEqual(events.exports.map(e => e.export), ['EventEmitter', 'from']);
+    assert.deepStrictEqual(
+      events.exports.map(e => e.export),
+      onCompilerLayer ? ['EventEmitter', 'default', 'from'] : ['EventEmitter', 'from']
+    );
     const verdicts = await bare.client.send<VerdictResponse>(
       {
         request_id: `claims-${requestId++}`,
@@ -837,7 +845,7 @@ describe('list_library_surface (carrick#1660)', () => {
       },
       60_000
     );
-    assert.deepStrictEqual(verdicts.verdicts.map(v => [v.verdict, v.reason]), [['unchecked', 'export_missing']]);
+    assert.deepStrictEqual(verdicts.verdicts.map(v => [v.verdict, v.reason]), onCompilerLayer ? [['verified', undefined]] : [['unchecked', 'export_missing']]);
   });
 
   it('lists no member or key keyed by a symbol, and such a key never blocks a name', async () => {
@@ -1118,6 +1126,96 @@ export declare function job(): Job;
     const then = a.surfaces[0].exports[0].receivers.find(r => r.receiver === 'instance:()')!.members.find(m => m.name === 'then')!;
     assert.strictEqual(then.signatures[0].params[0].type, '((reason: "closed" | "timeout") => void) | null | undefined');
     assert.strictEqual(b.surface_sha256, a.surface_sha256);
+  });
+
+  it('orders a union by the print of each member as a union writes it, parenthesized', async () => {
+    // TypeScript 6 builds a union's intersection, function and constructor
+    // members in parentheses; the compiler layer leaves them bare and its
+    // printer adds them. The order is the one TypeScript 6 listed (carrick#5836).
+    const installed = await sidecarOn({
+      'tsconfig.json': TSCONFIG,
+      'node_modules/fixture-union-order/package.json': packageJson('fixture-union-order', '1.0.0'),
+      'node_modules/fixture-union-order/index.d.ts': `export type ErrorCode = 'expired' | 'missing';
+export interface Failure {
+  code(): (string & {}) | ErrorCode | undefined;
+  maker(): (new () => object) | Function;
+}
+export declare function failure(): Failure;
+`,
+    });
+    const listed = await lister(installed.client, installed.root)(['fixture-union-order']);
+    const members = listed.surfaces[0].exports[0].receivers.find(r => r.receiver === 'instance:()')!.members;
+    const returns = (name: string) => members.find(m => m.name === name)!.signatures[0].returns;
+    assert.strictEqual(returns('code'), '(string & {}) | ErrorCode | undefined');
+    assert.strictEqual(returns('maker'), '(new () => object) | Function');
+  });
+
+  it('lists a print whose names the compiler layer cannot tell apart, as TypeScript 6 lists it', async () => {
+    // Two interfaces of one name from two files, in one union: the print
+    // writes each as `Options`. The lister counts no symbol on the compiler
+    // layer (its print cannot be stopped part way), so it never asks which
+    // `Options` each is; it used to, and the listing was refused (carrick#5836).
+    const installed = await sidecarOn({
+      'tsconfig.json': TSCONFIG,
+      'node_modules/fixture-two-options/package.json': packageJson('fixture-two-options', '1.0.0'),
+      'node_modules/fixture-two-options/a.d.ts': 'export interface Options { conf?: string; a: 1 }\n',
+      'node_modules/fixture-two-options/b.d.ts': 'export interface Options { conf?: string; b: 2 }\n',
+      'node_modules/fixture-two-options/index.d.ts': `import { Options as A } from './a';
+import { Options as B } from './b';
+export declare function configure(options: Omit<A | B, 'conf'>): void;
+`,
+    });
+    const listed = await lister(installed.client, installed.root)(['fixture-two-options']);
+    const configure = listed.surfaces[0].exports.find(e => e.export === 'configure')!;
+    assert.strictEqual(configure.receivers[0].call![0].params[0].type, 'Omit<Options | Options, "conf">');
+  });
+
+  it('lists a destructured parameter with the comma its declaration ends its names with', async () => {
+    // A parameter written as a pattern prints as written, a comma after its
+    // last name included, as TypeScript 6 and 7 both print it (carrick#5836).
+    const installed = await sidecarOn({
+      'tsconfig.json': TSCONFIG,
+      'node_modules/fixture-pattern-comma/package.json': packageJson('fixture-pattern-comma', '1.0.0'),
+      'node_modules/fixture-pattern-comma/index.d.ts': `export interface Size { w: number }
+export interface Sizes {
+  onChange(
+    handler: ({
+      inner,
+      outer,
+    }: {
+      inner: Size;
+      outer: Size;
+    }) => void,
+  ): void;
+  onResize(handler: ({ inner, outer }: { inner: Size; outer: Size }, [first, rest,]: Size[]) => void): void;
+}
+export declare const sizes: Sizes;
+`,
+    });
+    const listed = await lister(installed.client, installed.root)(['fixture-pattern-comma']);
+    const sizes = listed.surfaces[0].exports.find(e => e.export === 'sizes')!;
+    const handler = (name: string) => sizes.receivers.find(r => r.receiver === 'export')!.members.find(m => m.name === name)!.signatures[0].params[0].type;
+    assert.strictEqual(handler('onChange'), '({ inner, outer, }: { inner: Size; outer: Size; }) => void');
+    // Written with no comma after its names, a pattern prints with none.
+    assert.strictEqual(handler('onResize'), '({ inner, outer }: { inner: Size; outer: Size; }, [first, rest,]: Size[]) => void');
+  });
+
+  it('lists no prototype key for a parameter typed by a class instantiated as an expression', async () => {
+    // \`typeof Base<E>\` has the \`prototype\` every class has, which no
+    // declaration in the package writes (carrick#5836).
+    const installed = await sidecarOn({
+      'tsconfig.json': TSCONFIG,
+      'node_modules/fixture-class-expression/package.json': packageJson('fixture-class-expression', '1.0.0'),
+      'node_modules/fixture-class-expression/index.d.ts': `export declare class Base<E extends object = {}> {
+  events?: E;
+  static create(): Base;
+}
+export declare function register<E extends object, M extends typeof Base<E>>(implementation: M, name: string): M;
+`,
+    });
+    const listed = await lister(installed.client, installed.root)(['fixture-class-expression']);
+    const register = listed.surfaces[0].exports.find(e => e.export === 'register')!;
+    assert.deepStrictEqual(register.receivers[0].call![0].params[0].keys?.map(k => k.name), ['create']);
   });
 
   it('lists members and keys by name, so a mapped type lists the same in any declaration order', async () => {

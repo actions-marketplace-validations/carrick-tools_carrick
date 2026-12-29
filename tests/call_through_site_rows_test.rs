@@ -12,7 +12,9 @@
 //! local analyzer read a graph that did not hold what `calls` states.
 //!
 //! The pinned literals at the end are what the scan states today and must
-//! keep stating: mirroring the facts moves no `calls` row and no type.
+//! keep stating: mirroring the facts moves no `calls` row and no type. The
+//! CLI's six calls into the client's wrappers are the fact layer's rows: a
+//! fact replaces the imported-member row of its own request (carrick#4372).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -84,13 +86,8 @@ fn scan_command(repo: &Path, storage: &Path, home: &Path, cache: &Path) -> Comma
         .env("CARRICK_NO_UPDATE_CHECK", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
-        )
-        .env("CARRICK_SITE_QUESTIONS", "1")
-        .env("CARRICK_POSITION_ROWS", "1")
-        .env("CARRICK_FACT_FILES", "1")
-        .env("CARRICK_RECEIVER_TRACE", "1")
-        .env("CARRICK_SITE_PAYLOADS", "1");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
+        );
     for var in [
         "GITHUB_REPOSITORY",
         "GITHUB_REF",
@@ -133,8 +130,10 @@ fn read_blobs(storage: &Path) -> Blobs {
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .filter_map(|path| {
-            let blob: serde_json::Value =
+            let mut blob: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            // Peaks are measured, so they differ run to run (carrick#3083).
+            blob.as_object_mut()?.remove("memory_peaks");
             Some((blob["service_name"].as_str()?.to_string(), blob))
         })
         .collect();
@@ -293,6 +292,22 @@ fn the_graph_holds_the_fact_rows_the_site_fold_stated() {
     the_graph_holds_what_calls_states(&scanned().0, "a full scan");
 }
 
+/// No HTTP row of `calls` is on no list: each has a graph row at its
+/// `file:line` (carrick-cloud#3018). The cloud reads the graph.
+#[test]
+fn every_http_call_has_a_graph_row_at_its_line() {
+    for (service, blob) in &scanned().0 {
+        let graph_places: BTreeSet<String> =
+            graph_rows(blob).into_iter().map(|row| row.0).collect();
+        for (place, method, path) in http_calls(blob) {
+            assert!(
+                graph_places.contains(&place),
+                "{service}: {method} {path} at {place} has no graph row"
+            );
+        }
+    }
+}
+
 /// The model's four rows at the CLI's calls were replaced by facts, so the
 /// cross-service pass skips and counts them instead of reading them as calls
 /// that reach no request.
@@ -321,7 +336,7 @@ fn call_through_counts_the_rows_a_fact_replaced() {
 #[test]
 fn the_calls_and_the_types_do_not_move() {
     let cli = &scanned().0["cli"];
-    let calls: Vec<(String, String, String, String)> = cli["calls"]
+    let mut calls: Vec<(String, String, String, String)> = cli["calls"]
         .as_array()
         .unwrap()
         .iter()
@@ -334,13 +349,13 @@ fn the_calls_and_the_types_do_not_move() {
             )
         })
         .collect();
-    let expected: Vec<(String, String, String, String)> = [
-        (17, "GET", "/users/:id", "imported_member"),
-        (29, "GET", "/users/:id/status", "imported_member"),
-        (41, "GET", "/users/:id/page", "imported_member"),
-        (47, "GET", "/users/:id/model", "imported_member"),
-        (59, "GET", "/users/:id/then", "imported_member"),
-        (74, "GET", "/users/:id", "imported_member"),
+    let mut expected: Vec<(String, String, String, String)> = [
+        (17, "GET", "/users/:id", "request_summary"),
+        (29, "GET", "/users/:id/status", "request_summary"),
+        (41, "GET", "/users/:id/page", "request_summary"),
+        (47, "GET", "/users/:id/model", "request_summary"),
+        (59, "GET", "/users/:id/then", "request_summary"),
+        (74, "GET", "/users/:id", "request_summary"),
         (23, "POST", "/users", "request_summary"),
         (35, "GET", "/ping", "request_summary"),
         (53, "POST", "/users/:id/frozen", "request_summary"),
@@ -356,6 +371,10 @@ fn the_calls_and_the_types_do_not_move() {
         )
     })
     .collect();
+    // The fold appends the fact rows it states: the rows are the claim,
+    // not their order.
+    calls.sort();
+    expected.sort();
     assert_eq!(calls, expected);
 
     let mut responses: Vec<(u64, String)> = cli["type_manifest"]

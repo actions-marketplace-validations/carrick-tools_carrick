@@ -1,5 +1,3315 @@
 # Changelog
 
+## [0.3.237](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.236...carrick-v0.3.237) (2026-12-22)
+
+
+### Features
+
+* **compiler engine:** empty the compiler layer's failing list (L9 P2) ([#5819](https://github.com/carrick-tools/carrick/issues/5819)) ([9dde86c](https://github.com/carrick-tools/carrick/commit/9dde86c29900cd2ce28a5f3b7787e327aa28305b))
+* **compiler engine:** one laying function for both compilers, and the walk-version guard on tsrs ([#5813](https://github.com/carrick-tools/carrick/issues/5813)) ([c2e0449](https://github.com/carrick-tools/carrick/commit/c2e0449f103988c29295e0e85bd67afb4d07b37f))
+* **compiler engine:** the layer reads the engine's own library files, and no package lays a compiler ([#5820](https://github.com/carrick-tools/carrick/issues/5820)) ([83fe82c](https://github.com/carrick-tools/carrick/commit/83fe82c141763c897f332d13153d975f09e22c5d))
+* **npm:** customer packages ship without the tsrs addon ([#5701](https://github.com/carrick-tools/carrick/issues/5701)) ([#5705](https://github.com/carrick-tools/carrick/issues/5705)) ([3b66cda](https://github.com/carrick-tools/carrick/commit/3b66cda53ed63f2fb21bfc2874a0fbb65ae99949))
+* **skills:** each audit fix item says its next edit, change, what must stay the same and its check ([#5812](https://github.com/carrick-tools/carrick/issues/5812)) ([4af68f7](https://github.com/carrick-tools/carrick/commit/4af68f768c603d19dcfadef816be9fa4970796f2))
+
+
+### Bug Fixes
+
+* **compiler engine:** a JavaScript let without an initialiser is typed from its assignments on the layer ([#5804](https://github.com/carrick-tools/carrick/issues/5804)) ([9cb0648](https://github.com/carrick-tools/carrick/commit/9cb064806ce3ff8b4ce9bd748cb51bbd518853c8))
+* **compiler engine:** a receiving type that requires a method is built from the body, not judged against it ([#5801](https://github.com/carrick-tools/carrick/issues/5801)) ([#5805](https://github.com/carrick-tools/carrick/issues/5805)) ([7f9ea0c](https://github.com/carrick-tools/carrick/commit/7f9ea0c9799b09d8771eec8d8f6f5ae3ced9ae00))
+* **compiler engine:** read a member the compiler copied from its declaration ([#5800](https://github.com/carrick-tools/carrick/issues/5800)) ([#5806](https://github.com/carrick-tools/carrick/issues/5806)) ([73ff6fb](https://github.com/carrick-tools/carrick/commit/73ff6fb428633d236b89fe3cfe67759d91e6f81c))
+* **compiler engine:** the layer writes a split file's declaration where its importers name it ([#5808](https://github.com/carrick-tools/carrick/issues/5808)) ([ec83f5f](https://github.com/carrick-tools/carrick/commit/ec83f5ff0137450f827901a3c2d8e7c714f969c0))
+* **scanner:** an untyped-key element access reads as an untyped receiver on the layer ([#5815](https://github.com/carrick-tools/carrick/issues/5815)) ([#5817](https://github.com/carrick-tools/carrick/issues/5817)) ([892553a](https://github.com/carrick-tools/carrick/commit/892553af0373de9c5cc34b6a02c98584b59b119e))
+* **skills:** the audit sets calls only a model states apart from proved ones, and counts them ([#5809](https://github.com/carrick-tools/carrick/issues/5809)) ([d0e154d](https://github.com/carrick-tools/carrick/commit/d0e154d4359c0023d944d8c45bff5fbbef0084cc))
+
+## [0.3.236](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.235...carrick-v0.3.236) (2026-12-21)
+
+
+### Features
+
+* **refresh:** refresh downloads the position rows this build can use ([#3245](https://github.com/carrick-tools/carrick/issues/3245)) ([#5790](https://github.com/carrick-tools/carrick/issues/5790)) ([0ed1d6e](https://github.com/carrick-tools/carrick/commit/0ed1d6e015e813addaf9eed981cc2e14b94de430))
+
+
+### Bug Fixes
+
+* **scanner:** a stopped body ask keeps its row; a PR judges again a pair main lost for a passing reason ([#5788](https://github.com/carrick-tools/carrick/issues/5788)) ([7b49a36](https://github.com/carrick-tools/carrick/commit/7b49a36ed085a07ab6f3cf1915806a6a9d61ba50))
+
+
+### Documentation
+
+* refresh downloads the cloud's position rows ([#3245](https://github.com/carrick-tools/carrick/issues/3245)) ([#5796](https://github.com/carrick-tools/carrick/issues/5796)) ([96bfaa3](https://github.com/carrick-tools/carrick/commit/96bfaa391ecbf9d0bafbacc5f19ed8a6ae0abe88))
+
+## [0.3.235](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.234...carrick-v0.3.235) (2026-12-21)
+
+
+### Features
+
+* **compiler engine:** position rows come from the compiler layer (L6) ([#5753](https://github.com/carrick-tools/carrick/issues/5753)) ([74db787](https://github.com/carrick-tools/carrick/commit/74db787c54b1739c341b9de54a42433d4c285905))
+* **pair judge:** a stored answer's read span can name a sibling repo ([#5795](https://github.com/carrick-tools/carrick/issues/5795)) ([8a7a5cb](https://github.com/carrick-tools/carrick/commit/8a7a5cbe94b6bf300f9199610a4a01323fb768dc))
+
+
+### Bug Fixes
+
+* **compiler engine:** the compiler layer reads a Windows file name as one form, and CI runs it on Windows ([#5780](https://github.com/carrick-tools/carrick/issues/5780)) ([0344f64](https://github.com/carrick-tools/carrick/commit/0344f64a8720f3edcd45831c9e2fc202cd152806))
+* **scanner:** a compiler stop is shown where it happened and never carried ([#5781](https://github.com/carrick-tools/carrick/issues/5781)) ([b3fddc8](https://github.com/carrick-tools/carrick/commit/b3fddc8f04ce646423a7eccd56acffad37d812b4))
+* **scanner:** save sites unread as compiler_stopped when the compiler stops twice ([#5769](https://github.com/carrick-tools/carrick/issues/5769)) ([031ac6f](https://github.com/carrick-tools/carrick/commit/031ac6f92bc9b1d5f56380f8b763d02c99ae2553))
+
+
+### Performance
+
+* **compiler engine:** read SyntaxKind once and keep printed-text names per process ([#5776](https://github.com/carrick-tools/carrick/issues/5776)) ([6ad6aca](https://github.com/carrick-tools/carrick/commit/6ad6acabe53d6ec367aba3620f75a41f61a03d86))
+
+## [0.3.234](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.233...carrick-v0.3.234) (2026-12-20)
+
+
+### Features
+
+* **compiler engine:** the TypeScript 7 layer keeps one program through a service's edits ([#5759](https://github.com/carrick-tools/carrick/issues/5759)) ([95ee1c2](https://github.com/carrick-tools/carrick/commit/95ee1c27e403bfbefcdde78ce04df6fb510d63a0))
+
+
+### Bug Fixes
+
+* **compiler engine:** a type place on a framework response type reads the body type inside it ([#5761](https://github.com/carrick-tools/carrick/issues/5761)) ([61ea5e4](https://github.com/carrick-tools/carrick/commit/61ea5e4a31fe97d7225828c5ca8987a513d29dea))
+* **compiler engine:** list a carried service's pair parts when its stored copy is this tree's code ([#5764](https://github.com/carrick-tools/carrick/issues/5764)) ([03bc480](https://github.com/carrick-tools/carrick/commit/03bc480e6b419df5923727c300e77da42e4e6c92))
+* **engine:** the type queue asks only sides a place can fill ([#5763](https://github.com/carrick-tools/carrick/issues/5763)) ([8979ad1](https://github.com/carrick-tools/carrick/commit/8979ad11fa66ed290b7ab38e092537eb07613ebd)), closes [#5739](https://github.com/carrick-tools/carrick/issues/5739)
+
+## [0.3.233](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.232...carrick-v0.3.233) (2026-12-20)
+
+
+### Features
+
+* **compiler engine:** a layer that answers TypeScript's API from TypeScript 7 ([#5748](https://github.com/carrick-tools/carrick/issues/5748)) ([5a3de5e](https://github.com/carrick-tools/carrick/commit/5a3de5e898953b90d78a689c7a7bee2aff40466e))
+
+
+### Bug Fixes
+
+* **compiler engine:** a signature-tail annotation place counts only the outermost type node ([#5740](https://github.com/carrick-tools/carrick/issues/5740)) ([68f3851](https://github.com/carrick-tools/carrick/commit/68f3851a769bc679b1a34660de4d768a7cc84761))
+* **compiler engine:** lift two model type-place refusals (projected member, unresolved import) ([#5742](https://github.com/carrick-tools/carrick/issues/5742)) ([f481b76](https://github.com/carrick-tools/carrick/commit/f481b76cc59c30f23c29636247eaec3b8dca0b17))
+* **held:** the package parses through TypeScript 7 and a deleted file is closed ([#5751](https://github.com/carrick-tools/carrick/issues/5751)) ([d0cd3c5](https://github.com/carrick-tools/carrick/commit/d0cd3c5d2df425487aeb8b6ff48cebc49a823716))
+
+
+### Refactoring
+
+* **compiler engine:** one common-folder function, and TypeScript reads bun's lockfile ([#5754](https://github.com/carrick-tools/carrick/issues/5754)) ([99be3d0](https://github.com/carrick-tools/carrick/commit/99be3d01fbb7f76742d623daf293b892246545d7))
+
+## [0.3.232](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.231...carrick-v0.3.232) (2026-12-20)
+
+
+### Features
+
+* **compiler engine:** the cloud package's compat judge runs on tsrs 7.1.0 ([#5726](https://github.com/carrick-tools/carrick/issues/5726)) ([8281e8b](https://github.com/carrick-tools/carrick/commit/8281e8b693ba7ff6142878eb0f8a904fa263b928))
+
+## [0.3.231](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.230...carrick-v0.3.231) (2026-12-20)
+
+
+### Features
+
+* **compiler engine:** the compat judge's type walk runs on TypeScript 7 ([#5717](https://github.com/carrick-tools/carrick/issues/5717)) ([fd88558](https://github.com/carrick-tools/carrick/commit/fd88558e8473626437fb51ff5678f503ce356dbd))
+
+
+### CI/CD
+
+* **npm:** name the platform packages in the package only when it is packed ([#5116](https://github.com/carrick-tools/carrick/issues/5116)) ([#5716](https://github.com/carrick-tools/carrick/issues/5716)) ([44a9976](https://github.com/carrick-tools/carrick/commit/44a997677b5c2171f15fa1db240b2d954901f8f6))
+
+## [0.3.230](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.229...carrick-v0.3.230) (2026-12-19)
+
+
+### Features
+
+* **compiler engine:** tsrs answers implementations under the tsrs engine ([#5703](https://github.com/carrick-tools/carrick/issues/5703)) ([9994609](https://github.com/carrick-tools/carrick/commit/99946096bca6a5be12c62420c7969b121f0e98ac))
+* **npm:** each release also publishes a package for the cloud runner ([#5701](https://github.com/carrick-tools/carrick/issues/5701)) ([#5704](https://github.com/carrick-tools/carrick/issues/5704)) ([ec6b917](https://github.com/carrick-tools/carrick/commit/ec6b91776d994412ef51b05b6923f94e7976dffe))
+
+## [0.3.229](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.228...carrick-v0.3.229) (2026-12-19)
+
+No code changes since the release before it.
+
+## [0.3.228](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.227...carrick-v0.3.228) (2026-12-19)
+
+
+### Features
+
+* **pair-judge:** stored pair answer records what it read outside its packet (PR A of [#4737](https://github.com/carrick-tools/carrick/issues/4737)) ([#5702](https://github.com/carrick-tools/carrick/issues/5702)) ([3626dae](https://github.com/carrick-tools/carrick/commit/3626dae97224accfdfe61df80fd560294cec2e6a))
+
+
+### Bug Fixes
+
+* **scanner:** a call that writes its dispatch case as a literal keeps it ([#5161](https://github.com/carrick-tools/carrick/issues/5161)) ([#5698](https://github.com/carrick-tools/carrick/issues/5698)) ([13aa4a0](https://github.com/carrick-tools/carrick/commit/13aa4a093872f7d8c38d2da3fa0e6a7edc02bf83))
+
+## [0.3.227](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.226...carrick-v0.3.227) (2026-12-19)
+
+No code changes since the release before it.
+
+## [0.3.226](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.225...carrick-v0.3.226) (2026-12-19)
+
+No code changes since the release before it.
+
+## [0.3.225](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.224...carrick-v0.3.225) (2026-12-18)
+
+
+### Bug Fixes
+
+* **compiler engine:** a request place is a value the call sends, never the call ([#5607](https://github.com/carrick-tools/carrick/issues/5607)) ([e05fb88](https://github.com/carrick-tools/carrick/commit/e05fb88c09643918eada9b8e64a2cea6cd359b54))
+* **compiler engine:** read a request apart from a continuation that reshapes it ([#5608](https://github.com/carrick-tools/carrick/issues/5608)) ([bfc5c13](https://github.com/carrick-tools/carrick/commit/bfc5c13e2c9749d6c109bfeb953e743d4facbadc))
+
+## [0.3.224](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.223...carrick-v0.3.224) (2026-12-18)
+
+
+### Bug Fixes
+
+* **sidecar:** take the tsrs checker inside a region each build frees ([#5448](https://github.com/carrick-tools/carrick/issues/5448)) ([#5689](https://github.com/carrick-tools/carrick/issues/5689)) ([0973046](https://github.com/carrick-tools/carrick/commit/09730469cf46dd468fac38f06dc3b86c8014346a))
+
+
+### Refactoring
+
+* **cli:** remove the laptop scan (carrick[#5324](https://github.com/carrick-tools/carrick/issues/5324)) ([#5683](https://github.com/carrick-tools/carrick/issues/5683)) ([4574aac](https://github.com/carrick-tools/carrick/commit/4574aac52da13e731b4fe506aed298cf5331c5db))
+
+
+### Documentation
+
+* **agents:** align AGENTS.md with current release, build and protocol rules ([#5671](https://github.com/carrick-tools/carrick/issues/5671)) ([d8a282f](https://github.com/carrick-tools/carrick/commit/d8a282f7bddf65219b61625d0af3b6602bf36802))
+
+## [0.3.223](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.222...carrick-v0.3.223) (2026-12-18)
+
+
+### Bug Fixes
+
+* **types:** type and pair a call keyed with a host another repo declares internal ([#5663](https://github.com/carrick-tools/carrick/issues/5663)) ([9356563](https://github.com/carrick-tools/carrick/commit/93565637d849d5336ccfca884e54ca1b35dff3d7))
+
+## [0.3.222](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.221...carrick-v0.3.222) (2026-12-17)
+
+
+### Features
+
+* **compiler engine:** the pair queue reads a route in a sibling checkout ([#5640](https://github.com/carrick-tools/carrick/issues/5640)) ([0b26b4a](https://github.com/carrick-tools/carrick/commit/0b26b4a85bd7c8c6854a9cbc090c3853a7c9e264))
+
+## [0.3.221](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.220...carrick-v0.3.221) (2026-12-17)
+
+
+### CI/CD
+
+* **release:** start auto-release after the inherit workflow; hold when the release PR's checks still run ([#5660](https://github.com/carrick-tools/carrick/issues/5660)) ([5fba6e5](https://github.com/carrick-tools/carrick/commit/5fba6e5577d4e47728bc10adf6d3b688471efc07))
+
+## [0.3.220](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.219...carrick-v0.3.220) (2026-12-17)
+
+
+### Bug Fixes
+
+* **release:** auto-release checks the PR's own diff and moves the release branch ([#5656](https://github.com/carrick-tools/carrick/issues/5656)) ([e6ed370](https://github.com/carrick-tools/carrick/commit/e6ed370a454f66a04c9309e7927dacc13eb0b92c))
+
+## [0.3.219](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.218...carrick-v0.3.219) (2026-12-17)
+
+
+### Bug Fixes
+
+* **pr:** a removal an unread registration may serve is not marked as the PR's ([#3224](https://github.com/carrick-tools/carrick/issues/3224)) ([#5643](https://github.com/carrick-tools/carrick/issues/5643)) ([ee18e54](https://github.com/carrick-tools/carrick/commit/ee18e54cf8ccbaecd543fc317f92ca5cc5efb810))
+
+## [0.3.218](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.217...carrick-v0.3.218) (2026-12-17)
+
+
+### Features
+
+* **compiler engine:** apply kept pair-judge answers after the judge (PJ-S2) ([#5625](https://github.com/carrick-tools/carrick/issues/5625)) ([4c521cb](https://github.com/carrick-tools/carrick/commit/4c521cbdd76f34b7f5e3b4d2852f445d9ba3eddd))
+* **compiler engine:** the pair queue lists every protocol's other end ([#5638](https://github.com/carrick-tools/carrick/issues/5638)) ([57e9955](https://github.com/carrick-tools/carrick/commit/57e995592a2a351358cec59ba1729935482f62f4))
+* **pair judge:** the pair queue and the one packet-span function (PJ-S1) ([#5624](https://github.com/carrick-tools/carrick/issues/5624)) ([73f72d3](https://github.com/carrick-tools/carrick/commit/73f72d38bdd67d19379819a3598254446b4061f1))
+
+
+### Bug Fixes
+
+* **check:** an unsure stored mismatch no longer dates a proven edit-time break ([#5627](https://github.com/carrick-tools/carrick/issues/5627)) ([#5632](https://github.com/carrick-tools/carrick/issues/5632)) ([701e783](https://github.com/carrick-tools/carrick/commit/701e783089299a075e3680edde3afb2687ce984b))
+* **compiler engine:** a model-decided verdict never hides or passes as a proof (PJ-S3) ([#5626](https://github.com/carrick-tools/carrick/issues/5626)) ([27cc773](https://github.com/carrick-tools/carrick/commit/27cc773fe69324e604d97658ed0c74668b4f3d48))
+* **compiler engine:** pair-judge reason sentences after the wording pass ([#5636](https://github.com/carrick-tools/carrick/issues/5636)) ([465c8b1](https://github.com/carrick-tools/carrick/commit/465c8b1e115e1406f7ece74f2fa0a3053fe06d93))
+* **report:** list model-judged and unproven mismatches apart from contract risks ([#5633](https://github.com/carrick-tools/carrick/issues/5633)) ([8b5c4b9](https://github.com/carrick-tools/carrick/commit/8b5c4b906600d441b620f91a50a07a5d9e4ee496))
+
+## [0.3.217](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.216...carrick-v0.3.217) (2026-12-16)
+
+
+### Features
+
+* **sidecar:** write the wire queue of typed calling sides to the question-queue file ([#5618](https://github.com/carrick-tools/carrick/issues/5618)) ([30c72bb](https://github.com/carrick-tools/carrick/commit/30c72bbb795887910e19182773820666f810f64c))
+
+
+### Bug Fixes
+
+* **compiler engine:** type a sibling-package file under the project that imports it ([#5611](https://github.com/carrick-tools/carrick/issues/5611)) ([d095e3e](https://github.com/carrick-tools/carrick/commit/d095e3ef660c04d2b2376a00691afaea40150b9a))
+
+## [0.3.216](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.215...carrick-v0.3.216) (2026-12-16)
+
+
+### Bug Fixes
+
+* **compiler engine:** a request body written as JSON text is read as the value it holds ([#5603](https://github.com/carrick-tools/carrick/issues/5603)) ([0c23a92](https://github.com/carrick-tools/carrick/commit/0c23a92f89c5b0aaf32688181e1540aff524f463))
+
+## [0.3.215](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.214...carrick-v0.3.215) (2026-12-16)
+
+
+### Features
+
+* **boundary:** save an unparsed declaration text on the service boundary ([#4226](https://github.com/carrick-tools/carrick/issues/4226)) ([#4650](https://github.com/carrick-tools/carrick/issues/4650)) ([d6a4653](https://github.com/carrick-tools/carrick/commit/d6a46532bff8f90f3ed41bf2411c292e078ad6dd))
+* **check:** print possible pairs a model found for the changed files ([#4982](https://github.com/carrick-tools/carrick/issues/4982)) ([48181fb](https://github.com/carrick-tools/carrick/commit/48181fb7e04c5ffbab1caea0f83e191595b348b6))
+* **cli:** stop offering the old way to build an index ([#5088](https://github.com/carrick-tools/carrick/issues/5088)) ([261960c](https://github.com/carrick-tools/carrick/commit/261960cd16b3fdf132530005f5924a858e782cab))
+* **compiler engine:** a schema-validated request names its schema's declaration ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H3) ([#4417](https://github.com/carrick-tools/carrick/issues/4417)) ([2b3d12a](https://github.com/carrick-tools/carrick/commit/2b3d12ae3b7f840d40c9279fbabf4b5f2411fced))
+* **compiler engine:** a tsrs print in TypeScript 6's form (tsrs T4) ([#5437](https://github.com/carrick-tools/carrick/issues/5437)) ([2858eeb](https://github.com/carrick-tools/carrick/commit/2858eeb18b24feafb77366c5b84b8da5c41fb2db))
+* **compiler engine:** answer infer on tsrs through a checker facade (tsrs T3) ([#5434](https://github.com/carrick-tools/carrick/issues/5434)) ([05ba94c](https://github.com/carrick-tools/carrick/commit/05ba94c10280dd9d48224ca8f20a6259639afec1))
+* **compiler engine:** count the tsrs bridge's calls and re-anchorings, keep a fall-back's response ([#5440](https://github.com/carrick-tools/carrick/issues/5440)) ([73591d9](https://github.com/carrick-tools/carrick/commit/73591d93d37cc94abdd1b698bd4e1f7950df272f))
+* **compiler engine:** go-to-definition on tsrs without the language service (T6) ([#5445](https://github.com/carrick-tools/carrick/issues/5445)) ([ec28999](https://github.com/carrick-tools/carrick/commit/ec289993c5126b9d89a04723c80bff91982ee2fa))
+* **compiler engine:** judge a procedure call by the consumer's own code in the retype ([#937](https://github.com/carrick-tools/carrick/issues/937) T-A) ([#4578](https://github.com/carrick-tools/carrick/issues/4578)) ([f49ba0c](https://github.com/carrick-tools/carrick/commit/f49ba0cc04a473d78326ad699aa2a570880e0695))
+* **compiler engine:** pin and build the tsrs crates in crates/tsrs-bridge ([#5428](https://github.com/carrick-tools/carrick/issues/5428)) ([6212b7c](https://github.com/carrick-tools/carrick/commit/6212b7c44bba65ac2d6694939fed2365db34cb6e))
+* **compiler engine:** ship carrick-tsrs.node beside the binary ([#5430](https://github.com/carrick-tools/carrick/issues/5430)) ([34f190e](https://github.com/carrick-tools/carrick/commit/34f190ed4a8497153a49c1915d31d703e1f9274b))
+* **compiler engine:** split the prescreen log line into add time, answer time, reached and carried calls ([#5458](https://github.com/carrick-tools/carrick/issues/5458)) ([0be9505](https://github.com/carrick-tools/carrick/commit/0be9505541b3abdb86179799f115f887e84c66bc))
+* **compiler engine:** the unwidened pass on the tsrs bridge builds no TypeScript 6 program (tsrs T5) ([#5444](https://github.com/carrick-tools/carrick/issues/5444)) ([4f28fc7](https://github.com/carrick-tools/carrick/commit/4f28fc718110f51797f613252e2ac316fa1444a9))
+* **compiler-engine:** log program build time and file count at info (A1 F-time) ([#5365](https://github.com/carrick-tools/carrick/issues/5365)) ([b3faf78](https://github.com/carrick-tools/carrick/commit/b3faf78abe524eae40e23833ead91953cc777748))
+* **compiler-engine:** write_shadow action for a held-open compiler ([#4491](https://github.com/carrick-tools/carrick/issues/4491)) ([bc12519](https://github.com/carrick-tools/carrick/commit/bc125191a516322efe3cc1db29c07da697fb3cb6))
+* **doctor:** tell why the compiler check holds nothing ([#5133](https://github.com/carrick-tools/carrick/issues/5133) T1) ([#5138](https://github.com/carrick-tools/carrick/issues/5138)) ([705d525](https://github.com/carrick-tools/carrick/commit/705d52531f8a7ca060f3dcd642c666e95fcc0696))
+* **editor:** break on save marks the line that caused the break ([#5254](https://github.com/carrick-tools/carrick/issues/5254)) ([2e60bee](https://github.com/carrick-tools/carrick/commit/2e60beea02521a8bc5701d718e9e11ba07f5ec4a))
+* **editor:** carrick.findSimilar, an on-demand find similar functions command ([#5274](https://github.com/carrick-tools/carrick/issues/5274)) ([f19171b](https://github.com/carrick-tools/carrick/commit/f19171b51c3e4aca4a4da241f1c01eab3354f287))
+* **editor:** the status bar says what the last check covered ([#5256](https://github.com/carrick-tools/carrick/issues/5256)) ([773cad1](https://github.com/carrick-tools/carrick/commit/773cad199b08d57cba19482a6c586a2504d338a4))
+* **engine:** a push run says what reusing stored answers would take (log only) ([#5464](https://github.com/carrick-tools/carrick/issues/5464)) ([28e190a](https://github.com/carrick-tools/carrick/commit/28e190a98fb62008fdc74995f861f10212233d9f))
+* **engine:** export the judge's GraphQL rules for the held check (S-G1) ([#4679](https://github.com/carrick-tools/carrick/issues/4679)) ([6e00de1](https://github.com/carrick-tools/carrick/commit/6e00de19bd6072afa592f2f7fca709562bf4c0f8))
+* **engine:** one wire rule and the judge's tolerances for the held check; site finder action (S1) ([#4527](https://github.com/carrick-tools/carrick/issues/4527)) ([116e0e3](https://github.com/carrick-tools/carrick/commit/116e0e31c78588ff53066d2a37b17ff95d7a2f0f))
+* **facts:** a fn or op line names the callers proven on disk and counts the rest ([#5185](https://github.com/carrick-tools/carrick/issues/5185)) ([25222d1](https://github.com/carrick-tools/carrick/commit/25222d150aad97afd20bfd83e7f53dae3c929a8b))
+* **facts:** contract line and chain line on by default; off with "0" ([#4664](https://github.com/carrick-tools/carrick/issues/4664)) ([24d1508](https://github.com/carrick-tools/carrick/commit/24d1508f41e5080b92727b430ee45c194e1ba6ba))
+* **facts:** name a changed file's caller at its moved line ([#5195](https://github.com/carrick-tools/carrick/issues/5195)) ([2e0d903](https://github.com/carrick-tools/carrick/commit/2e0d90301733d612288fe7432af31f553db3c7aa))
+* **facts:** name the caller files when no caller can be proven ([#5199](https://github.com/carrick-tools/carrick/issues/5199)) ([f2a8089](https://github.com/carrick-tools/carrick/commit/f2a80890e89f11775ea0928149fb7362f8da224e))
+* **facts:** say what a route in another repo accepts when its client file is read ([#5210](https://github.com/carrick-tools/carrick/issues/5210)) ([568730d](https://github.com/carrick-tools/carrick/commit/568730d0ff58a0e65f9152e17a31162a6897a9fd))
+* **facts:** say when an edit leaves a stored route or call site unwritten ([#5238](https://github.com/carrick-tools/carrick/issues/5238)) ([d6002b7](https://github.com/carrick-tools/carrick/commit/d6002b74b45452816b556f67c780ca215dd9037f))
+* **facts:** the laptop hook prints request-direction contract lines (A6-L) ([#4646](https://github.com/carrick-tools/carrick/issues/4646)) ([09ffad0](https://github.com/carrick-tools/carrick/commit/09ffad0d0dd04f565834c4cf850e757717052567))
+* **facts:** the request line follows its own response line, and new code that calls the sender reaches it ([#5212](https://github.com/carrick-tools/carrick/issues/5212)) ([ae70b82](https://github.com/carrick-tools/carrick/commit/ae70b821742e388231fcebabe808979319d31ed8))
+* **held:** an early break's sentence is true for the edited side ([#4767](https://github.com/carrick-tools/carrick/issues/4767)) ([a5c9d40](https://github.com/carrick-tools/carrick/commit/a5c9d4040359e527d36eab5a9b636523744201cf))
+* **held:** cap live worktree slots, add an off switch (T3) ([#5117](https://github.com/carrick-tools/carrick/issues/5117)) ([d5192fa](https://github.com/carrick-tools/carrick/commit/d5192fa9082d47284cfd77ed993854dabdc5aad7))
+* **held:** check a route whose reply already differs from its caller's type, leaving out the properties that differ ([#5277](https://github.com/carrick-tools/carrick/issues/5277)) ([d5b9558](https://github.com/carrick-tools/carrick/commit/d5b95587d6521c6f75604f468d616f30713b4646))
+* **held:** check what a route accepts, from its callers' sent types ([#5287](https://github.com/carrick-tools/carrick/issues/5287)) ([06ad66f](https://github.com/carrick-tools/carrick/commit/06ad66f9dc73dfe4150580150bc0cdb636125655))
+* **held:** clone main's shadow for a worktree ([#5114](https://github.com/carrick-tools/carrick/issues/5114)) ([21ebeef](https://github.com/carrick-tools/carrick/commit/21ebeefd02680a84cf41c0df76e31be916c9df31))
+* **held:** fact store and check overlay for GraphQL send-form rows (L-G1a) ([#4681](https://github.com/carrick-tools/carrick/issues/4681)) ([3eed7dd](https://github.com/carrick-tools/carrick/commit/3eed7dd67d7949d6d578a069cc4950d6746d92cf))
+* **held:** one LSP framer and the Engine interface (part 3 T3) ([#4492](https://github.com/carrick-tools/carrick/issues/4492)) ([af9fa95](https://github.com/carrick-tools/carrick/commit/af9fa95f1c4b42b30f44032a8e52791e2b40996c))
+* **held:** place checks at the producer's send positions and read them in the runtime (part 3 L1 + L2) ([#4528](https://github.com/carrick-tools/carrick/issues/4528)) ([ad399c2](https://github.com/carrick-tools/carrick/commit/ad399c2eed31b02ef88bb1ca91f2b354229422eb))
+* **held:** place, arm and attribute route checks (part 3 T4) ([#4489](https://github.com/carrick-tools/carrick/issues/4489)) ([df86d80](https://github.com/carrick-tools/carrick/commit/df86d80be0e6bb20867153e9d51578cd08e8318a))
+* **held:** serve a worktree edit from a clone of main's shadow ([#5038](https://github.com/carrick-tools/carrick/issues/5038) T2) ([#5115](https://github.com/carrick-tools/carrick/issues/5115)) ([0a854d9](https://github.com/carrick-tools/carrick/commit/0a854d9bccb1bf297d048505c3b1e9baf8ba2ade))
+* **held:** show what the compiler check does not check ([#4897](https://github.com/carrick-tools/carrick/issues/4897)) ([ccc346f](https://github.com/carrick-tools/carrick/commit/ccc346f88bb6a21af2e34a04f834750f45ae2243))
+* **held:** the compiler check is on by default ([#4910](https://github.com/carrick-tools/carrick/issues/4910)) ([49fde03](https://github.com/carrick-tools/carrick/commit/49fde0343c1a602da53371ed831363b9003f3b5b))
+* **held:** the daemon knows its build; a daemon of another build is replaced ([#4629](https://github.com/carrick-tools/carrick/issues/4629)) ([9109967](https://github.com/carrick-tools/carrick/commit/9109967cc95800f126c13a3f645edcc7c46aaaee))
+* **held:** the daemon's request log names where each answer's time went ([#4563](https://github.com/carrick-tools/carrick/issues/4563)) ([2f69eac](https://github.com/carrick-tools/carrick/commit/2f69eac8aa2a7d3018be1aa47b90d3cca117adf8))
+* **held:** the early answer states a socket emit break and the re-check confirms it ([#4777](https://github.com/carrick-tools/carrick/issues/4777)) ([24d9e0d](https://github.com/carrick-tools/carrick/commit/24d9e0daaff25f0327177126b7cc7ff97ca2d600))
+* **held:** the early check reads a socket emit against the listener's type ([#4766](https://github.com/carrick-tools/carrick/issues/4766)) ([e880455](https://github.com/carrick-tools/carrick/commit/e88045546f0ff70c0597e69063675701f5b0d628))
+* **held:** the held compiler arms GraphQL resolver rows; early answer joins part 2 by label (L-G1b) ([#4684](https://github.com/carrick-tools/carrick/issues/4684)) ([b941486](https://github.com/carrick-tools/carrick/commit/b941486a022b696743152f4b0bc49cc37f38e0ac))
+* **held:** the store query and join a socket early check will read (unwired) ([#4758](https://github.com/carrick-tools/carrick/issues/4758)) ([2fcff1e](https://github.com/carrick-tools/carrick/commit/2fcff1ece66b53ba13c62d838f6d57068d6e0423))
+* **hook:** a dropped fact-line candidate saves its stop word ([#4607](https://github.com/carrick-tools/carrick/issues/4607)) ([67e3c51](https://github.com/carrick-tools/carrick/commit/67e3c513e038bc8428fb6bdbb6288cfb5612ddf1))
+* **hook:** a similar row says which repo it is in and whether this machine has it ([#4549](https://github.com/carrick-tools/carrick/issues/4549)) ([fa0e0be](https://github.com/carrick-tools/carrick/commit/fa0e0be189ee06e2be9d05d14428de04407b7eee))
+* **hook:** name the line that caused a break when it is in another file ([#5283](https://github.com/carrick-tools/carrick/issues/5283)) ([fa82c16](https://github.com/carrick-tools/carrick/commit/fa82c160e45983ae8b8dbab184feb04c4fefa60f))
+* **hooks:** one entry with an early answer; the held lane deleted (B1) ([#4623](https://github.com/carrick-tools/carrick/issues/4623)) ([a98fc96](https://github.com/carrick-tools/carrick/commit/a98fc96cacc2301d0205b2cf576abeefe8b98a91))
+* **hooks:** state which index each part reads, and start the move on a new fact file (Refs [#3434](https://github.com/carrick-tools/carrick/issues/3434)) ([#4596](https://github.com/carrick-tools/carrick/issues/4596)) ([0b1db2c](https://github.com/carrick-tools/carrick/commit/0b1db2c562e96a7404397f8395691e27d364fa3f))
+* **hooks:** the compiler engine's verdict rides part 2's late carrier (part 3 T9) ([#4564](https://github.com/carrick-tools/carrick/issues/4564)) ([6b888cd](https://github.com/carrick-tools/carrick/commit/6b888cda44975a7e0940dba3e173db3e1d2fc29d))
+* **hook:** tell an agent in a linked worktree where the rules file is ([#5134](https://github.com/carrick-tools/carrick/issues/5134)) ([#5136](https://github.com/carrick-tools/carrick/issues/5136)) ([24deb4d](https://github.com/carrick-tools/carrick/commit/24deb4d20d1d5413ffd90d74d96329df9ea4b8ab))
+* **hook:** the re-check confirms an early call item by its place ([#4769](https://github.com/carrick-tools/carrick/issues/4769)) ([d3af5f0](https://github.com/carrick-tools/carrick/commit/d3af5f021a5b3a964f013e32cb965eb8fc5d7719))
+* **init:** a task skill new in a release reaches an existing install ([#4893](https://github.com/carrick-tools/carrick/issues/4893)) ([4e187ed](https://github.com/carrick-tools/carrick/commit/4e187edb487b372f0dad7e22197ad523bb044223))
+* **init:** allow Carrick's MCP tools in the settings file that holds its hooks ([#4899](https://github.com/carrick-tools/carrick/issues/4899)) ([b9a5521](https://github.com/carrick-tools/carrick/commit/b9a5521db9f51b72d6c9e956e93fb30fe48f74ff))
+* **init:** connect Codex to Carrick's MCP server with its own command ([#4901](https://github.com/carrick-tools/carrick/issues/4901)) ([cab49c8](https://github.com/carrick-tools/carrick/commit/cab49c8c9e96b6e24ce672e16e44fb97999b7bbc))
+* **init:** connect Devin Desktop and Antigravity to the MCP server ([#5258](https://github.com/carrick-tools/carrick/issues/5258)) ([a246c26](https://github.com/carrick-tools/carrick/commit/a246c263a7417221dfd75c564486a06f8bad4332))
+* **init:** keep init's own files out of git in a single repo ([#4888](https://github.com/carrick-tools/carrick/issues/4888)) ([b78881e](https://github.com/carrick-tools/carrick/commit/b78881e43b5864c3453e9f313d668d42cc240716))
+* **init:** one line in AGENTS.md and CLAUDE.md, the rules in .carrick/RULES.md ([#5064](https://github.com/carrick-tools/carrick/issues/5064)) ([7200b40](https://github.com/carrick-tools/carrick/commit/7200b4016f913e63b0adbd79f79d52507e5ff948))
+* **init:** set up only the coding agent this developer uses, and say what init writes, hides and allows ([#4984](https://github.com/carrick-tools/carrick/issues/4984)) ([e3da910](https://github.com/carrick-tools/carrick/commit/e3da91037efbaf96c249fe55ca8e8941c00b880d))
+* **lister:** mark abstract construct signatures ([#4626](https://github.com/carrick-tools/carrick/issues/4626)) ([d1e7160](https://github.com/carrick-tools/carrick/commit/d1e71604e66641a006f27f9b075103ca7c6fd27a))
+* **local-mode:** carrick held-programs prints each service's program init ([#4494](https://github.com/carrick-tools/carrick/issues/4494)) ([68ac82e](https://github.com/carrick-tools/carrick/commit/68ac82e4008de02549d0e08a144799c323fd8b65))
+* **local-mode:** held-compiler daemon lifecycle (part 3 T5a) ([#4508](https://github.com/carrick-tools/carrick/issues/4508)) ([b4494e8](https://github.com/carrick-tools/carrick/commit/b4494e8b28f67f9d57ea6f4a6c080dc5267eec5b))
+* **local-mode:** held-compiler request path (part 3 T5b) ([#4518](https://github.com/carrick-tools/carrick/issues/4518)) ([bd6f420](https://github.com/carrick-tools/carrick/commit/bd6f42083a86d0d40f2a59556d93233d1ab70b1f))
+* **local-mode:** part 2 does not repeat a part-3 line (part 3 T7) ([#4557](https://github.com/carrick-tools/carrick/issues/4557)) ([6f026bc](https://github.com/carrick-tools/carrick/commit/6f026bc64033220335577663d6d3f092bab0cbe3))
+* **local-mode:** the held compiler's line in the post-edit hook (part 3 T6) ([#4522](https://github.com/carrick-tools/carrick/issues/4522)) ([bde9f21](https://github.com/carrick-tools/carrick/commit/bde9f2115e08664a24f58230a7dad99b1522e99b))
+* **local:** a hosted move rebuilds the local read model in the same run ([#4649](https://github.com/carrick-tools/carrick/issues/4649)) ([0ff143b](https://github.com/carrick-tools/carrick/commit/0ff143b226e269b3e973f4306f57d27f89b1a3a9))
+* **lsp:** callers lens for functions and types used from other services ([#5226](https://github.com/carrick-tools/carrick/issues/5226)) ([1b635b0](https://github.com/carrick-tools/carrick/commit/1b635b040d45e7b2a39fc1cca3233216e266032f))
+* **lsp:** the editor shows the compiler engine's break on save ([#878](https://github.com/carrick-tools/carrick/issues/878)) ([#5232](https://github.com/carrick-tools/carrick/issues/5232)) ([b107d69](https://github.com/carrick-tools/carrick/commit/b107d69ee77004416a1687fe3e408b65db505b4f))
+* **matched-pass:** keep a type the change cannot reach ([#5358](https://github.com/carrick-tools/carrick/issues/5358)) ([daba813](https://github.com/carrick-tools/carrick/commit/daba81303a800830ec586fea54c2d6871e801abe))
+* **matched-pass:** type each end of a carrick.matched/2 record (T-S1) ([#5057](https://github.com/carrick-tools/carrick/issues/5057)) ([54027a6](https://github.com/carrick-tools/carrick/commit/54027a6b2d0212a057c1eb678f262bd728525c1d))
+* **matched:** the type stage and judge read a GraphQL field pair (SB4-1a) ([#5007](https://github.com/carrick-tools/carrick/issues/5007)) ([1589689](https://github.com/carrick-tools/carrick/commit/15896898c758443875d4b543da55324b8bddea04))
+* **model_carry:** carry an edited file's GraphQL, pub/sub and dispatch rows ([#4713](https://github.com/carrick-tools/carrick/issues/4713)) ([af33a43](https://github.com/carrick-tools/carrick/commit/af33a43eca3c1b6849136aa73a976cb3fae1b1b6))
+* **npm:** chain line (Edit and Read) names every other-service caller with its expected type ([#5044](https://github.com/carrick-tools/carrick/issues/5044)) ([a03c20c](https://github.com/carrick-tools/carrick/commit/a03c20c1e58aff8e2d0af69c7efb3ea6fe0f9484))
+* **npm:** edit-time fact lines show possible pairs a model found ([#4990](https://github.com/carrick-tools/carrick/issues/4990)) ([c496f79](https://github.com/carrick-tools/carrick/commit/c496f7968c2dd539c92c0b31947e897bc82e25de))
+* **npm:** send daily hook usage counts after a one-time notice ([#5084](https://github.com/carrick-tools/carrick/issues/5084)) ([63fea6f](https://github.com/carrick-tools/carrick/commit/63fea6f79f0a4b924d2e949da3bce3dcfccae003))
+* **pr-check:** a PR run takes main's saved implementations answers for calls its change cannot move ([#5417](https://github.com/carrick-tools/carrick/issues/5417)) ([f6b3948](https://github.com/carrick-tools/carrick/commit/f6b3948cb1f48b1b45e2b8d5db83f218ff991cba))
+* **pr-check:** a PR run takes main's saved library verdicts and asks no definitions for carried aliases ([#5426](https://github.com/carrick-tools/carrick/issues/5426)) ([e808fc5](https://github.com/carrick-tools/carrick/commit/e808fc521498fa5a22f9c8e7afc891ea64f9ed94))
+* **pr-result:** count edited-file rows a no-model carry did not carry (carrick[#4768](https://github.com/carrick-tools/carrick/issues/4768)) ([#4787](https://github.com/carrick-tools/carrick/issues/4787)) ([a41d0d6](https://github.com/carrick-tools/carrick/commit/a41d0d6ed433fc15966a8e52f616e44e26b5c8a9))
+* **reach:** a changed JSON module reaches its importers instead of going whole ([#5377](https://github.com/carrick-tools/carrick/issues/5377)) ([1d6ded4](https://github.com/carrick-tools/carrick/commit/1d6ded4a2992ee8184027d047e81541f9b15db62))
+* **reach:** write the per-service reach line at info, with where a repo input moved ([#5400](https://github.com/carrick-tools/carrick/issues/5400)) ([e470d7d](https://github.com/carrick-tools/carrick/commit/e470d7d0a4eb01716b77b9d0e52a9b602c46539f))
+* **recheck:** one "this service's copy is current" rule for both checks ([#4634](https://github.com/carrick-tools/carrick/issues/4634)) ([02ae5c2](https://github.com/carrick-tools/carrick/commit/02ae5c2050c93566ae8616f4d96875dd0d3de0ae))
+* **release:** ship the type reasons list with the pinned matcher ([#4231](https://github.com/carrick-tools/carrick/issues/4231) T2b) ([#4317](https://github.com/carrick-tools/carrick/issues/4317)) ([e72406c](https://github.com/carrick-tools/carrick/commit/e72406c9353e8485a8ebe95ebd6deff892fc0f0f))
+* **request_summary:** a callback an in-repo runner runs is named at the run or the handing call ([#5317](https://github.com/carrick-tools/carrick/issues/5317)) ([b74c794](https://github.com/carrick-tools/carrick/commit/b74c794e05f40d5e5dee2e29d2c7323ec0d464ae))
+* **request-summary:** the instance walk keeps own-factory calls (QW-2a) ([#4579](https://github.com/carrick-tools/carrick/issues/4579)) ([6e31c24](https://github.com/carrick-tools/carrick/commit/6e31c24dd20d3020aa0b4cde364dfcfe56c2d684))
+* save non-budget unchecked library checks as label_unchecked ([#4162](https://github.com/carrick-tools/carrick/issues/4162)) ([#4169](https://github.com/carrick-tools/carrick/issues/4169)) ([4934ee9](https://github.com/carrick-tools/carrick/commit/4934ee93d926e0084a61af26d79e15eea165b12a))
+* **scan:** a client made on an env base the repo serves makes that base internal ([#4846](https://github.com/carrick-tools/carrick/issues/4846)) ([8ad1135](https://github.com/carrick-tools/carrick/commit/8ad113523d938afb6661f7e167a6f3742f9f6d5f))
+* **scan:** count rows an edited file did not carry, per reason ([#4749](https://github.com/carrick-tools/carrick/issues/4749)) ([#4765](https://github.com/carrick-tools/carrick/issues/4765)) ([2364e48](https://github.com/carrick-tools/carrick/commit/2364e48610a991da3e5fbb5ddf3c19d3ae1ef51b))
+* **scan:** fill a carried service from its stored walk rows (K-S2, stacked on [#5382](https://github.com/carrick-tools/carrick/issues/5382)) ([#5427](https://github.com/carrick-tools/carrick/issues/5427)) ([1b045a0](https://github.com/carrick-tools/carrick/commit/1b045a03b83994bc7607677e12bf420e7c573554))
+* **scanner:** a claim row reads injected, caller parameters render, quotes tolerate whitespace (R11a) ([#5544](https://github.com/carrick-tools/carrick/issues/5544)) ([e34a0c7](https://github.com/carrick-tools/carrick/commit/e34a0c795eb2ce89642e71bd61ab4cacd192044c))
+* **scanner:** a key read off a loop head over a stated list of objects is each element's ([#4266](https://github.com/carrick-tools/carrick/issues/4266)) ([#4323](https://github.com/carrick-tools/carrick/issues/4323)) ([a298624](https://github.com/carrick-tools/carrick/commit/a29862466a4433d57486111a948f95d1664bd3e3))
+* **scanner:** an unresolved claim row pairs with nothing (W3) ([#5535](https://github.com/carrick-tools/carrick/issues/5535)) ([7ab0c2e](https://github.com/carrick-tools/carrick/commit/7ab0c2e6ba44a97024f018e3aa236d14b193caf7))
+* **scanner:** decide which files a change reaches once per re-read service, on push runs too ([#5353](https://github.com/carrick-tools/carrick/issues/5353)) ([4eb7fbb](https://github.com/carrick-tools/carrick/commit/4eb7fbb794516d5c5a832e0add5a47cc1960869f))
+* **scanner:** empty similar list when the best row scores under 0.30 ([#4551](https://github.com/carrick-tools/carrick/issues/4551)) ([f2f1b26](https://github.com/carrick-tools/carrick/commit/f2f1b26c1034ae3cce883801d6a166037d79859b))
+* **scanner:** keep position rows for the cloud runner when it asks (L8) ([#5004](https://github.com/carrick-tools/carrick/issues/5004)) ([ec5c9e5](https://github.com/carrick-tools/carrick/commit/ec5c9e5eebfd6dfeb51a3f9059f39b50314ab067))
+* **scanner:** list the helpers waiting call sites stop on (claim_queue) ([#5525](https://github.com/carrick-tools/carrick/issues/5525)) ([dbe151f](https://github.com/carrick-tools/carrick/commit/dbe151f70a749979e5b4994243d9b87f996f1783))
+* **scanner:** question statuses as stop words on waiting sites; message and socket claim cases ([#5532](https://github.com/carrick-tools/carrick/issues/5532)) ([#5543](https://github.com/carrick-tools/carrick/issues/5543)) ([fbb7700](https://github.com/carrick-tools/carrick/commit/fbb770089de1717e0aabb68e964f763bb2acedb5))
+* **scanner:** read a wrapper of another package where it stands, so its call sites join the queue ([#5540](https://github.com/carrick-tools/carrick/issues/5540)) ([a82b814](https://github.com/carrick-tools/carrick/commit/a82b814770345d9e61019ac5bbf2ec6a7dee5e8b))
+* **scanner:** read kept wrapper answers on every run; hold back a changed wrapper's rows from the PR delta; reader-off switch ([#5541](https://github.com/carrick-tools/carrick/issues/5541)) ([8fcfd5b](https://github.com/carrick-tools/carrick/commit/8fcfd5b8adc7152f38222d686580a7b0ff0a3c51))
+* **scanner:** save a call made through a listed client into a never-asked package as package_unmatched ([#4839](https://github.com/carrick-tools/carrick/issues/4839)) ([ab0cfc6](https://github.com/carrick-tools/carrick/commit/ab0cfc6e7e8a1f8edc3a9c2ea4b846266badbd27))
+* **scanner:** save handler_not_located on a GraphQL root field no reader places ([#3989](https://github.com/carrick-tools/carrick/issues/3989)) ([#4168](https://github.com/carrick-tools/carrick/issues/4168)) ([b5de43a](https://github.com/carrick-tools/carrick/commit/b5de43a1499b140e79767d56f26c2e103ffcb899))
+* **scanner:** say where a re-read service's time goes ([#5371](https://github.com/carrick-tools/carrick/issues/5371)) ([3eff706](https://github.com/carrick-tools/carrick/commit/3eff706ddbb0044ec77be6fd8f68c0ef3a880352))
+* **scanner:** skip minified files before the scan reads them ([#5178](https://github.com/carrick-tools/carrick/issues/5178)) ([c840050](https://github.com/carrick-tools/carrick/commit/c840050994af865e5841cb19c76a0b8a61ba80b2))
+* **scanner:** state functions served one per folder as fact rows (named-function P1) ([#4829](https://github.com/carrick-tools/carrick/issues/4829)) ([cf6c332](https://github.com/carrick-tools/carrick/commit/cf6c33273c3cce103ff3f77acb6df3f34142c8c6))
+* **scanner:** state rows from kept house claims at the sites that wait on their wrapper (W2, first half) ([#5533](https://github.com/carrick-tools/carrick/issues/5533)) ([eb0b5b3](https://github.com/carrick-tools/carrick/commit/eb0b5b3efb9634aa120718880169f8e1d9a895d1))
+* **scanner:** the engine pass over a model's pairs (__matched-pass) ([#4986](https://github.com/carrick-tools/carrick/issues/4986)) ([d46b627](https://github.com/carrick-tools/carrick/commit/d46b627557a4abd5a82c51c9d75045c85b7318a4))
+* **scanner:** the text reader reads block and nested locals ([#3794](https://github.com/carrick-tools/carrick/issues/3794) T2) ([#3835](https://github.com/carrick-tools/carrick/issues/3835)) ([aa6f3df](https://github.com/carrick-tools/carrick/commit/aa6f3df10bb08afc547350d44642f000c59624a9))
+* **scanner:** the value readers read block entries and functions declared in a body ([#3794](https://github.com/carrick-tools/carrick/issues/3794) T3) ([#3837](https://github.com/carrick-tools/carrick/issues/3837)) ([6061b1f](https://github.com/carrick-tools/carrick/commit/6061b1f08640a4e8de68c5d0b90322766c4b75df))
+* **sidecar:** capture emits, writes and self-checks only what the surface reaches ([#5499](https://github.com/carrick-tools/carrick/issues/5499)) ([768a1d7](https://github.com/carrick-tools/carrick/commit/768a1d7edbb65f8009708a58d89b4f93def9503e))
+* **sidecar:** carrick __tsq compiler tools from the engine's loader ([#5522](https://github.com/carrick-tools/carrick/issues/5522)) ([f99c002](https://github.com/carrick-tools/carrick/commit/f99c002b3750209e740d3bbd9e9cc57ae32a95f6))
+* **sidecar:** CARRICK_TYPE_ENGINE=tsrs-all lets the tsrs engine answer projects that are not Deno ([#5567](https://github.com/carrick-tools/carrick/issues/5567)) ([#5569](https://github.com/carrick-tools/carrick/issues/5569)) ([cecc995](https://github.com/carrick-tools/carrick/commit/cecc9954e1a01f404aff94e035b53644c63c2cc9))
+* **sidecar:** compiler engine takes a diff's changed files on a built program ([#5420](https://github.com/carrick-tools/carrick/issues/5420)) ([842771d](https://github.com/carrick-tools/carrick/commit/842771dac58f28981398adbce2d7a6aeaa21f4f5))
+* **sidecar:** list the type sides matched pairs wait on in the blob (type_queue) ([#5523](https://github.com/carrick-tools/carrick/issues/5523)) ([03eac02](https://github.com/carrick-tools/carrick/commit/03eac02f2f093c9aa8da14592bbecd1630bbd3bf))
+* **sidecar:** log capture stages and the type stage's split at info level ([#5351](https://github.com/carrick-tools/carrick/issues/5351)) ([46e9781](https://github.com/carrick-tools/carrick/commit/46e9781edfffa091536fff213acd03405941a7b1))
+* **sidecar:** one list of type reasons, read by the engine and Rust (carrick[#4231](https://github.com/carrick-tools/carrick/issues/4231)) ([#4313](https://github.com/carrick-tools/carrick/issues/4313)) ([6a24210](https://github.com/carrick-tools/carrick/commit/6a24210f74fda3da45c0c819886e6dd0058948a3))
+* **sidecar:** position_rows program_files (walk P4 part 1) ([#5449](https://github.com/carrick-tools/carrick/issues/5449)) ([d886802](https://github.com/carrick-tools/carrick/commit/d886802a5ff8146e2ab16c2231fd44e208dbe73e))
+* **sidecar:** publish the request rules as declarations beside the message rules ([#5286](https://github.com/carrick-tools/carrick/issues/5286)) ([6d0e13b](https://github.com/carrick-tools/carrick/commit/6d0e13bcc0d1f18ff70f40db770ba6ab2bc46595)), closes [#5284](https://github.com/carrick-tools/carrick/issues/5284)
+* **sidecar:** read a queued side's type at the place a model found, as a stated type (T3) ([#5528](https://github.com/carrick-tools/carrick/issues/5528)) ([5196b6b](https://github.com/carrick-tools/carrick/commit/5196b6b37216668c64985fe99228e21761faa93f))
+* **sidecar:** the capture stage line says how much of the stub the surface reaches ([#5480](https://github.com/carrick-tools/carrick/issues/5480)) ([e85862b](https://github.com/carrick-tools/carrick/commit/e85862b7b2467eab333b6db9920332d76ec0e683))
+* **sidecar:** type stage and judge over a given list of call-to-server pairs ([#4977](https://github.com/carrick-tools/carrick/issues/4977)) ([129157b](https://github.com/carrick-tools/carrick/commit/129157be66f735605066ad5ac17bead4c9931596))
+* **sidecar:** word a sent type wider than the expected one (open leaf note) ([#4685](https://github.com/carrick-tools/carrick/issues/4685)) ([#4692](https://github.com/carrick-tools/carrick/issues/4692)) ([3e7e2dd](https://github.com/carrick-tools/carrick/commit/3e7e2dd1718975205a4dc065383aa2a47805577f))
+* **sidecar:** write the shadow in process under CARRICK_TYPE_ENGINE=tsrs ([#5429](https://github.com/carrick-tools/carrick/issues/5429)) ([2ae45c1](https://github.com/carrick-tools/carrick/commit/2ae45c15daf698ca778fc7ae469f59befba2785e))
+* **skills:** census v2 and the carrick-audit task skill ([#4822](https://github.com/carrick-tools/carrick/issues/4822)) ([41774f7](https://github.com/carrick-tools/carrick/commit/41774f74a042014091d26eca1c4cc60bcff7f180))
+* **skills:** drift proves in source whether a difference can break; census looks up every endpoint's callers ([#5130](https://github.com/carrick-tools/carrick/issues/5130)) ([23a31c5](https://github.com/carrick-tools/carrick/commit/23a31c580959b04620d3fe418a0bf48f453fac6d))
+* **skills:** make carrick-audit a full audit that states its cost first ([#5127](https://github.com/carrick-tools/carrick/issues/5127)) ([c72d3b9](https://github.com/carrick-tools/carrick/commit/c72d3b95e88c8cf6f05c4bef9c3d9cc50e51498c))
+* **skills:** the audit says who each fix item reaches, maps what leaves the system, and groups its fix list ([#5478](https://github.com/carrick-tools/carrick/issues/5478)) ([ccd21cf](https://github.com/carrick-tools/carrick/commit/ccd21cf06d15e094fe3a800b86ac9d2be6d52baf))
+* **skills:** the whole-project duplicate ask loads carrick-audit; reuse keeps the targeted check ([#5132](https://github.com/carrick-tools/carrick/issues/5132)) ([7f1f801](https://github.com/carrick-tools/carrick/commit/7f1f801d1da1e247a7af014cf35f52730f3d517e))
+* type a GraphQL call from the served schema when its generated module is absent ([#5500](https://github.com/carrick-tools/carrick/issues/5500)) ([#5508](https://github.com/carrick-tools/carrick/issues/5508)) ([0cfc510](https://github.com/carrick-tools/carrick/commit/0cfc51060d79670d0bba446c05ffd62c53203752))
+* **walk:** say in one info line why a pull request run walks a service whole ([#5489](https://github.com/carrick-tools/carrick/issues/5489)) ([499551a](https://github.com/carrick-tools/carrick/commit/499551a07bb6a0178a215d65c272ae242471b19a))
+
+
+### Bug Fixes
+
+* "called from N other files" counts calls written at the top of a file or in a callback ([#5050](https://github.com/carrick-tools/carrick/issues/5050)) ([988391b](https://github.com/carrick-tools/carrick/commit/988391b7843ffdeccbc36a316e9b8cbcb3c2c6eb)), closes [#5041](https://github.com/carrick-tools/carrick/issues/5041)
+* a .carrick folder with no index is not a workspace, and the Deno read writes nothing into a service folder ([#5028](https://github.com/carrick-tools/carrick/issues/5028)) ([ef06eb8](https://github.com/carrick-tools/carrick/commit/ef06eb89bfb64e62113da666662a3102d16a1c9b))
+* a checkout whose folder name differs from the repo's gets its compiler engine and fact lines (origin match) ([#5027](https://github.com/carrick-tools/carrick/issues/5027)) ([f1ed11d](https://github.com/carrick-tools/carrick/commit/f1ed11de3be2872bbf9bf0d4690a0ab945149293))
+* a file in a git worktree is never judged by the main checkout's compiler engine, and the session is told once ([#5040](https://github.com/carrick-tools/carrick/issues/5040)) ([b28495b](https://github.com/carrick-tools/carrick/commit/b28495b40035d280e15299b2d014443926b8d537))
+* a re-check names a stale service only when it pairs with or reads the edited file ([#5061](https://github.com/carrick-tools/carrick/issues/5061)) ([775f80b](https://github.com/carrick-tools/carrick/commit/775f80bc8475be05f6056da9b51f20dbfa5f8964))
+* a re-check started in a git worktree records its budget miss under that worktree, not the main checkout ([#5049](https://github.com/carrick-tools/carrick/issues/5049)) ([1401c88](https://github.com/carrick-tools/carrick/commit/1401c88a04c410402982d1b06de734b88e9389e0))
+* an edit made while the compiler engine starts is checked once it is ready ([#5031](https://github.com/carrick-tools/carrick/issues/5031)) ([a503a1d](https://github.com/carrick-tools/carrick/commit/a503a1d498520fe8f61380fd6a778cb0c61acbdd))
+* boundary unread and model lines say what the count is ([#5025](https://github.com/carrick-tools/carrick/issues/5025)) ([01bfb9c](https://github.com/carrick-tools/carrick/commit/01bfb9cd1b71aec86d6f5f73040af3b45f94baa6))
+* **call-graph:** a call through an unproven value is a possible caller ([#5372](https://github.com/carrick-tools/carrick/issues/5372)) ([96f2f63](https://github.com/carrick-tools/carrick/commit/96f2f639620884ed42bb84ebde516a08981e3c0c))
+* **call-through:** settle the fact through-row with the call-through walk ([#4078](https://github.com/carrick-tools/carrick/issues/4078)) ([#4087](https://github.com/carrick-tools/carrick/issues/4087)) ([d19beef](https://github.com/carrick-tools/carrick/commit/d19beefc30fc4bb625eb83c365549687ee80a772))
+* **capture:** import a printed package type from its bare specifier ([#1855](https://github.com/carrick-tools/carrick/issues/1855)) ([#4666](https://github.com/carrick-tools/carrick/issues/4666)) ([856e4bb](https://github.com/carrick-tools/carrick/commit/856e4bb59cedddff01f404bc75e48b98cf560376))
+* carrick init downloads the fact file, and a file read before it lands gets its fact lines at the next hook ([#5058](https://github.com/carrick-tools/carrick/issues/5058)) ([a9c1300](https://github.com/carrick-tools/carrick/commit/a9c1300610066efffba45cee00895f123d618882))
+* **change_scope:** a carried service takes HEAD's manifest projection ([#5335](https://github.com/carrick-tools/carrick/issues/5335)) ([ece0a91](https://github.com/carrick-tools/carrick/commit/ece0a91286ff55fb3d25067e0545c220f125fdfa))
+* **change_scope:** an uploading run writes every carried service at HEAD ([#5338](https://github.com/carrick-tools/carrick/issues/5338)) ([5b2c745](https://github.com/carrick-tools/carrick/commit/5b2c7452a49cd4c6842b4b47ba5c4f36f8f28399))
+* **change-scope:** a missing alias target names only the paths its mapping probed ([#5346](https://github.com/carrick-tools/carrick/issues/5346)) ([d74231b](https://github.com/carrick-tools/carrick/commit/d74231b4e167f974f537680f931dc9a1688b7a07))
+* **change-scope:** the root path resolves to the empty relative path ([#4569](https://github.com/carrick-tools/carrick/issues/4569)) ([#4577](https://github.com/carrick-tools/carrick/issues/4577)) ([4099bfe](https://github.com/carrick-tools/carrick/commit/4099bfea3170a634711a0ea64e6adf256f2fcb47))
+* **check:** a library mark on a carried service no longer refuses the re-check ([#4811](https://github.com/carrick-tools/carrick/issues/4811)) ([04935be](https://github.com/carrick-tools/carrick/commit/04935becb556bdb96643f22f02808cefd39a0a13))
+* **check:** an edited file in no service's directory is re-checked for the services that read it ([#4412](https://github.com/carrick-tools/carrick/issues/4412)) ([#4432](https://github.com/carrick-tools/carrick/issues/4432)) ([aeec991](https://github.com/carrick-tools/carrick/commit/aeec99127ed57b6f8c9ec7f49adeb7f1009d533b))
+* **check:** check --changed checks a changed file in no service's roots that a service imports ([#4412](https://github.com/carrick-tools/carrick/issues/4412) T2) ([#4448](https://github.com/carrick-tools/carrick/issues/4448)) ([4f69af2](https://github.com/carrick-tools/carrick/commit/4f69af2a40be88cfcc1f791e1642f2bc92fcdc2f))
+* **check:** name the calls an edit strands when a served operation changes name ([#5374](https://github.com/carrick-tools/carrick/issues/5374)) ([66e16db](https://github.com/carrick-tools/carrick/commit/66e16db1ee964419405fd8989a3057a57a6dee0b))
+* **check:** read the matched answer's repo as the index's bare name ([#5005](https://github.com/carrick-tools/carrick/issues/5005)) ([605e228](https://github.com/carrick-tools/carrick/commit/605e2283404851ac3c139edc1cecadd3966dd65d))
+* **claim_queue:** queue a site only where its labelled member holds an operation claim ([#5585](https://github.com/carrick-tools/carrick/issues/5585)) ([5f894d5](https://github.com/carrick-tools/carrick/commit/5f894d5b00401d36f819d344e1e77cf09ffb9196)), closes [#5583](https://github.com/carrick-tools/carrick/issues/5583)
+* **cli:** a finished index run no longer points at a command the CLI does not offer ([#5095](https://github.com/carrick-tools/carrick/issues/5095)) ([168f010](https://github.com/carrick-tools/carrick/commit/168f0107aebd4c385931ee036771197de0e847bb))
+* **compiler engine:** a held tsrs engine frees its recipes and facade objects and restarts at its build cap ([#5443](https://github.com/carrick-tools/carrick/issues/5443)) ([fa2905d](https://github.com/carrick-tools/carrick/commit/fa2905d2475510a22924e62fc4f2f31966de4be7))
+* **compiler engine:** a warmed capture's process answers the definitions that read its stub ([#5422](https://github.com/carrick-tools/carrick/issues/5422)) ([#5432](https://github.com/carrick-tools/carrick/issues/5432)) ([7d00e8b](https://github.com/carrick-tools/carrick/commit/7d00e8b839f4c2ea059fa6234e1f5d0871aa3642))
+* **compiler engine:** an RPC procedure's wire form is unknown until its transformer is ([#4402](https://github.com/carrick-tools/carrick/issues/4402)) ([#4487](https://github.com/carrick-tools/carrick/issues/4487)) ([6a6c8b8](https://github.com/carrick-tools/carrick/commit/6a6c8b8b28e5008e81ad446c1b4a3c8384a86838))
+* **compiler engine:** tsrs lists inherited members and reads DOM text as TypeScript 6 does ([#5436](https://github.com/carrick-tools/carrick/issues/5436)) ([#5450](https://github.com/carrick-tools/carrick/issues/5450)) ([dbff7ea](https://github.com/carrick-tools/carrick/commit/dbff7ea73fc4dc3cfe096b67047326eb94629329))
+* **compiler engine:** verify an of-make on its instance receiver (T1, [#3534](https://github.com/carrick-tools/carrick/issues/3534)) ([#4512](https://github.com/carrick-tools/carrick/issues/4512)) ([9de3a79](https://github.com/carrick-tools/carrick/commit/9de3a79d840fc86f256a9ade44830735c840690f))
+* **decided-sites:** a socket receive whose label states no handler reads it from the call ([#4740](https://github.com/carrick-tools/carrick/issues/4740)) ([4dec240](https://github.com/carrick-tools/carrick/commit/4dec2409fb0aee3a95a3a941c274820b4f926fbc))
+* **decided-sites:** maker-bound names read through the resolver's caller chain (B10-2c1) ([#4571](https://github.com/carrick-tools/carrick/issues/4571)) ([4d8e709](https://github.com/carrick-tools/carrick/commit/4d8e709999315cd5eb1072f870c6ce57855e7ab1))
+* **decided-sites:** the site path's name walk reads the resolver's pieces (B10-2b) ([#4582](https://github.com/carrick-tools/carrick/issues/4582)) ([2105c57](https://github.com/carrick-tools/carrick/commit/2105c57b245f93870ef70ef2782fed4a2ff2eba5))
+* **derive:** a workspace nested below the repo root adds its members as services ([#4967](https://github.com/carrick-tools/carrick/issues/4967)) ([2defa96](https://github.com/carrick-tools/carrick/commit/2defa9673bfd2f51806a0965d08f49f86cec1572))
+* **discovery:** a call whose op check came back unchecked says unanswered ([#4473](https://github.com/carrick-tools/carrick/issues/4473)) ([#4490](https://github.com/carrick-tools/carrick/issues/4490)) ([e736781](https://github.com/carrick-tools/carrick/commit/e736781ce05b149f01d4158ed2f946efc986dc70))
+* **discovery:** a stop in a sibling's function beside an end is saved at the call ([#4474](https://github.com/carrick-tools/carrick/issues/4474)) ([#4504](https://github.com/carrick-tools/carrick/issues/4504)) ([34db18f](https://github.com/carrick-tools/carrick/commit/34db18f4cb7365559fdc1ced7460ab141c32dcb7))
+* **discovery:** ask the verifier about a labelled member a re-exported class lands in ([#4882](https://github.com/carrick-tools/carrick/issues/4882)) ([66c768d](https://github.com/carrick-tools/carrick/commit/66c768da3aa8ebcb101f1b0a91932f4f801003b6))
+* **discovery:** bound one top-level builder read at 50,000 steps ([#3766](https://github.com/carrick-tools/carrick/issues/3766)) ([#4813](https://github.com/carrick-tools/carrick/issues/4813)) ([a0008ef](https://github.com/carrick-tools/carrick/commit/a0008efb69bd89beeba49b53f334a169525894ff))
+* **editor:** last-check list marks broken routes, reason on its own line, repeats counted ([#5296](https://github.com/carrick-tools/carrick/issues/5296)) ([56caca8](https://github.com/carrick-tools/carrick/commit/56caca828a5cee0f0ed811113fde676bb7701125))
+* **editor:** no index row outside the workspace; picker placeholder is the lens title ([#5244](https://github.com/carrick-tools/carrick/issues/5244)) ([2f5bb2d](https://github.com/carrick-tools/carrick/commit/2f5bb2df9a8b64102d9545a5659dae9cfac5216c))
+* **editor:** one diagnostics channel per client; relative paths in the callers picker ([#5269](https://github.com/carrick-tools/carrick/issues/5269)) ([82e09b5](https://github.com/carrick-tools/carrick/commit/82e09b548871a0c0b9c46b37faea1bd420ad425e))
+* **engine:** a death at the capture keeps a typed stored index too ([#4145](https://github.com/carrick-tools/carrick/issues/4145)) ([#4817](https://github.com/carrick-tools/carrick/issues/4817)) ([2993c0d](https://github.com/carrick-tools/carrick/commit/2993c0dc4aaeac45607d19d77ad26d12222dfcbe))
+* **engine:** a root abstain reason makes a manifest entry unknown ([#4307](https://github.com/carrick-tools/carrick/issues/4307)) ([83c9e57](https://github.com/carrick-tools/carrick/commit/83c9e57439c6e98eb4bf75dbc52b9c17369830fb))
+* **engine:** exit only after stdout has drained ([#4683](https://github.com/carrick-tools/carrick/issues/4683)) ([d4c0261](https://github.com/carrick-tools/carrick/commit/d4c026107b92e7bf6cc2e840e5304d9045088702))
+* **engine:** never retry a service that owes only limit-refused descriptions ([#5383](https://github.com/carrick-tools/carrick/issues/5383)) ([db38a10](https://github.com/carrick-tools/carrick/commit/db38a107a076169b56af8d465efdb0dbad8e9045)), closes [#2558](https://github.com/carrick-tools/carrick/issues/2558)
+* **engine:** rewrite module paths before the 320-character cut in row type text ([#5467](https://github.com/carrick-tools/carrick/issues/5467)) ([#5468](https://github.com/carrick-tools/carrick/issues/5468)) ([90506c9](https://github.com/carrick-tools/carrick/commit/90506c9336d3a3cf510ca4c1ffbaea2e47105f23))
+* **engine:** stamp the compiler engine build and refuse a stale one in a checkout ([#4141](https://github.com/carrick-tools/carrick/issues/4141)) ([0c529be](https://github.com/carrick-tools/carrick/commit/0c529befe4f273dae2bf6cc8179d46052e59d3cf))
+* **engine:** the analysis's own library store ask runs on a task of its own ([#4810](https://github.com/carrick-tools/carrick/issues/4810)) ([#4815](https://github.com/carrick-tools/carrick/issues/4815)) ([118b752](https://github.com/carrick-tools/carrick/commit/118b752b16bc77fbd7beb5516fe035136383fbd4))
+* **engine:** time the whole program build in the program built in line ([#5378](https://github.com/carrick-tools/carrick/issues/5378)) ([585f7c5](https://github.com/carrick-tools/carrick/commit/585f7c583000fce018996e23de3ed46d7c209147))
+* **event-bus:** a pub/sub site the bus pass and the model both report is a stated row ([#4754](https://github.com/carrick-tools/carrick/issues/4754)) ([0b576df](https://github.com/carrick-tools/carrick/commit/0b576df3a739e2274b8cd7578cec0199b8cbce33))
+* **facts:** a folder with repos in two projects keeps the fact lines of its main project ([#5182](https://github.com/carrick-tools/carrick/issues/5182)) ([1157db8](https://github.com/carrick-tools/carrick/commit/1157db8ebd8b981967d6e9fd9d981c31a76cd7a1))
+* **facts:** a repo of several services is mapped by the refresh ([#4455](https://github.com/carrick-tools/carrick/issues/4455)) ([#4457](https://github.com/carrick-tools/carrick/issues/4457)) ([56b459d](https://github.com/carrick-tools/carrick/commit/56b459d67f5cbe3e9e03f39a86d577bad19f9d42))
+* **facts:** an edit that changes only comment or blank lines touches nothing ([#5177](https://github.com/carrick-tools/carrick/issues/5177)) ([689c176](https://github.com/carrick-tools/carrick/commit/689c176c80b8bec71690db7a6f1e619648c5ed1a)), closes [#5173](https://github.com/carrick-tools/carrick/issues/5173)
+* **graphql:** a break the PR's own schema diff proves is introduced, not main_types_unjudged ([#4682](https://github.com/carrick-tools/carrick/issues/4682)) ([97c50bb](https://github.com/carrick-tools/carrick/commit/97c50bbd5896b920e3ab1e9e8ce82fdf5ccb93f0)), closes [#4670](https://github.com/carrick-tools/carrick/issues/4670)
+* **graphql:** a clean tree states unresolved_import and drops operations no call runs (R1, P1) ([#4738](https://github.com/carrick-tools/carrick/issues/4738)) ([fba6022](https://github.com/carrick-tools/carrick/commit/fba6022b1ff19e3c116575fe7da14f434e7413b0))
+* **graphql:** an enum read as a type that cannot hold a string is a break ([#4747](https://github.com/carrick-tools/carrick/issues/4747)) ([#4784](https://github.com/carrick-tools/carrick/issues/4784)) ([2e1f17b](https://github.com/carrick-tools/carrick/commit/2e1f17bf4868f87900f6cb8fe768c99dfbf31ef0))
+* **graphql:** anchor a placed root field's type at its schema-keyed place ([#4733](https://github.com/carrick-tools/carrick/issues/4733)) ([0933f93](https://github.com/carrick-tools/carrick/commit/0933f93fb762948a1368d68056ccfda65adbc6e8))
+* **graphql:** one GraphQL type table per service, read from the producer's root ([#4403](https://github.com/carrick-tools/carrick/issues/4403) T-B1) ([#4447](https://github.com/carrick-tools/carrick/issues/4447)) ([3f66716](https://github.com/carrick-tools/carrick/commit/3f6671690e7fcaf3e6df593de2414e19e8c3463f))
+* **graphql:** place a call whose generated document import is absent at the operation its name states ([#4652](https://github.com/carrick-tools/carrick/issues/4652)) ([cfac480](https://github.com/carrick-tools/carrick/commit/cfac480e29cdafe507e8b17155fa788aaa5c99b4))
+* **graphql:** serve a committed printed schema the server's code defines ([#5307](https://github.com/carrick-tools/carrick/issues/5307)) ([#5316](https://github.com/carrick-tools/carrick/issues/5316)) ([a8bee78](https://github.com/carrick-tools/carrick/commit/a8bee786b077e6d63a4c026a94b8a3fc1dcae4e2))
+* **held:** a break row follows its route when lines are added or removed above it ([#5304](https://github.com/carrick-tools/carrick/issues/5304)) ([1660bbb](https://github.com/carrick-tools/carrick/commit/1660bbb3bc6ad80db7e0800edbd6f56710fc113a))
+* **held:** a caller type declared in a file the producer compiles is unarmed shared_home ([#4658](https://github.com/carrick-tools/carrick/issues/4658)) ([#4902](https://github.com/carrick-tools/carrick/issues/4902)) ([36ecfb4](https://github.com/carrick-tools/carrick/commit/36ecfb4bb99590f047d40f882b339111fdf5df50))
+* **held:** a check keeps its place and verdict when an edit rewrites the value a route sends ([#5267](https://github.com/carrick-tools/carrick/issues/5267)) ([ee90ea5](https://github.com/carrick-tools/carrick/commit/ee90ea5710f1eff9221e89370091604f81a46085))
+* **held:** a compiler break is said once, as the edit's that caused it ([#4728](https://github.com/carrick-tools/carrick/issues/4728)) ([#4895](https://github.com/carrick-tools/carrick/issues/4895)) ([a884b84](https://github.com/carrick-tools/carrick/commit/a884b846bbdbdd6dc6ff70ba491a910c1b109cef)), closes [#4742](https://github.com/carrick-tools/carrick/issues/4742)
+* **held:** a service with no compiler gives back its memory slot ([#4889](https://github.com/carrick-tools/carrick/issues/4889)) ([717664c](https://github.com/carrick-tools/carrick/commit/717664c8cb056a1b38f0b1ea45feeb3d070b3c0d))
+* **held:** a worktree edit made while its slot waits for main is still checked ([#5137](https://github.com/carrick-tools/carrick/issues/5137)) ([a55f664](https://github.com/carrick-tools/carrick/commit/a55f66425b71ac71c42002adf8264a2f84b8dc69))
+* **held:** an ask that finds no daemon starts one and says the check is starting ([#4939](https://github.com/carrick-tools/carrick/issues/4939)) ([#4942](https://github.com/carrick-tools/carrick/issues/4942)) ([d2db6c4](https://github.com/carrick-tools/carrick/commit/d2db6c47d79a68118734d21c5c3cd83c36ef971c))
+* **held:** an early break names what this code sends and what the caller expects ([#4688](https://github.com/carrick-tools/carrick/issues/4688)) ([#4725](https://github.com/carrick-tools/carrick/issues/4725)) ([fa26145](https://github.com/carrick-tools/carrick/commit/fa2614527c2317815a3724e6feea4117c502bbd3))
+* **held:** an early compiler line says which copy of the other side it read ([#4906](https://github.com/carrick-tools/carrick/issues/4906)) ([b2d2f82](https://github.com/carrick-tools/carrick/commit/b2d2f820a3d9597f510a2602432dee84c45c2fc6))
+* **held:** an edit above and below a reply no longer moves its check onto another node ([#5099](https://github.com/carrick-tools/carrick/issues/5099)) ([b1a7071](https://github.com/carrick-tools/carrick/commit/b1a70719704ad959dff66298b1fdf7d5a9120666))
+* **held:** arm the early check only under the judge's fit options; no absent-body drop on a response ([#4640](https://github.com/carrick-tools/carrick/issues/4640)) ([40a3ef5](https://github.com/carrick-tools/carrick/commit/40a3ef57d1216ad2fba17e7f9edfd9cc054e5e77))
+* **held:** compiler memory rule (D8): budget a quarter of RAM, close above 1.5x settled size ([#4903](https://github.com/carrick-tools/carrick/issues/4903)) ([81ce7ce](https://github.com/carrick-tools/carrick/commit/81ce7ce23ad8307cf34aa606ba6bd446810cb87b))
+* **held:** count a GraphQL row kept silent only by the declared fill as not checked ([#4940](https://github.com/carrick-tools/carrick/issues/4940) S1, S2) ([#4955](https://github.com/carrick-tools/carrick/issues/4955)) ([372b156](https://github.com/carrick-tools/carrick/commit/372b156fc4d438ff14e22c2945fe0f6d3ca323df))
+* **held:** find_site places a value by its parent slot, not its old text ([#4556](https://github.com/carrick-tools/carrick/issues/4556)) ([#4558](https://github.com/carrick-tools/carrick/issues/4558)) ([fc37ebf](https://github.com/carrick-tools/carrick/commit/fc37ebf07aab3a114fdd8a6c458f9ae4abd30f68))
+* **held:** index commit not fetched is said plainly and re-tried without a restart ([#5276](https://github.com/carrick-tools/carrick/issues/5276)) ([ad563df](https://github.com/carrick-tools/carrick/commit/ad563df07889add9340fdb61628228f3fe458d6d))
+* **held:** look up the cause of a break for every edit ask ([#5282](https://github.com/carrick-tools/carrick/issues/5282)) ([ca23912](https://github.com/carrick-tools/carrick/commit/ca23912ce2fceb37b40b900d0882c2db0c73180b))
+* **held:** no held ask is lost while the daemon is busy ([#5119](https://github.com/carrick-tools/carrick/issues/5119)) ([267ba69](https://github.com/carrick-tools/carrick/commit/267ba6982b4087dba0ac3a643125be7a4039ae94))
+* **held:** start the engine on the next turn so the cold answer returns first ([#5014](https://github.com/carrick-tools/carrick/issues/5014)) ([#5015](https://github.com/carrick-tools/carrick/issues/5015)) ([113e57b](https://github.com/carrick-tools/carrick/commit/113e57b8ac7bec7356e0b3a714c0dc87c657d549))
+* **held:** the daemon and detached hook children never keep the hook's directory ([#5123](https://github.com/carrick-tools/carrick/issues/5123)) ([991c120](https://github.com/carrick-tools/carrick/commit/991c1206e05365fe3c7474a3fb3dacda9e9d2f8c))
+* **held:** the first gate of a main-checkout engine started by an edit reads the index commit's text ([#5052](https://github.com/carrick-tools/carrick/issues/5052)) ([#5233](https://github.com/carrick-tools/carrick/issues/5233)) ([5a54921](https://github.com/carrick-tools/carrick/commit/5a549219b4ffd4a3df7805de4948c4b740d363c1))
+* **held:** use a held pull only when it answers the text just sent ([#4890](https://github.com/carrick-tools/carrick/issues/4890)) ([8c3b04e](https://github.com/carrick-tools/carrick/commit/8c3b04e2ffb96c06142374bfe65b836ca5599b5a)), closes [#4884](https://github.com/carrick-tools/carrick/issues/4884)
+* **held:** worktree dependency guard ignores main's untracked build output ([#5038](https://github.com/carrick-tools/carrick/issues/5038)) ([#5122](https://github.com/carrick-tools/carrick/issues/5122)) ([4ef3695](https://github.com/carrick-tools/carrick/commit/4ef3695753318b84ee0a19f22c0a2b9e0c23a61f))
+* **hook:** a counterpart edited in the session's own worktree holds the stale-copy break ([#5124](https://github.com/carrick-tools/carrick/issues/5124)) ([b0a0518](https://github.com/carrick-tools/carrick/commit/b0a05181d9d2f0c0b20537dda029e872ddeb52ed))
+* **hook:** a full re-check that ran nothing never retracts an early break ([#4678](https://github.com/carrick-tools/carrick/issues/4678)) ([607037c](https://github.com/carrick-tools/carrick/commit/607037c9411558251f89bdab6a26692d6e966e2a))
+* **hook:** no service re-read or whole-change check from a linked worktree ([#5038](https://github.com/carrick-tools/carrick/issues/5038) T4) ([#5118](https://github.com/carrick-tools/carrick/issues/5118)) ([0c3339c](https://github.com/carrick-tools/carrick/commit/0c3339c01ccd354e170c16c1a77a2363da9112f8))
+* **hook:** one hook result never exceeds what the harness passes whole ([#5183](https://github.com/carrick-tools/carrick/issues/5183)) ([199fdee](https://github.com/carrick-tools/carrick/commit/199fdee02879b7cef87bc0cc628c5665cc352f3b))
+* **hook:** reuse block speaks only for a function the edit added ([#5125](https://github.com/carrick-tools/carrick/issues/5125)) ([323f06f](https://github.com/carrick-tools/carrick/commit/323f06f6964738806ede315e066fc821080b9c80))
+* **hooks:** a change to both sides of a contract is judged by the whole-change check, not against a stale copy ([#5107](https://github.com/carrick-tools/carrick/issues/5107)) ([3e4b522](https://github.com/carrick-tools/carrick/commit/3e4b5225b3b4dc467747509860fe54cffe812684))
+* **hooks:** a sub-agent's edit takes the fact-file path like the main session's ([#4615](https://github.com/carrick-tools/carrick/issues/4615)) ([#4615](https://github.com/carrick-tools/carrick/issues/4615)) ([722f065](https://github.com/carrick-tools/carrick/commit/722f06523963659516f02b862db36dab30a16121))
+* **hooks:** agent hooks find Carrick after a Node switch ([#4762](https://github.com/carrick-tools/carrick/issues/4762)) ([76581ff](https://github.com/carrick-tools/carrick/commit/76581ffd1b89c1389e18777968d3875464a3ac8a))
+* **hook:** say fact lines again after a context compaction ([#5175](https://github.com/carrick-tools/carrick/issues/5175)) ([0800035](https://github.com/carrick-tools/carrick/commit/080003575392aa8d332d1b2d3970cb2d681862b3))
+* **hook:** say the same-name line only when the similar answer judges the same job ([#5368](https://github.com/carrick-tools/carrick/issues/5368)) ([5fff084](https://github.com/carrick-tools/carrick/commit/5fff084e781bc37e04f5ebfdfbf24d72c3f058b8))
+* **hook:** say when a folder's fact lines are off or partial ([#5184](https://github.com/carrick-tools/carrick/issues/5184)) ([ccb4f6c](https://github.com/carrick-tools/carrick/commit/ccb4f6c5e0dc643e1523e5ecc46368390bc6cd94))
+* **hooks:** fact lines for a file in a subfolder on Windows ([#5219](https://github.com/carrick-tools/carrick/issues/5219)) ([6438d0b](https://github.com/carrick-tools/carrick/commit/6438d0bb0db2a66f18836391bfb99f6c46fe03f4))
+* **hooks:** match Devin tool names so its edits, reads and commands get answers ([#5257](https://github.com/carrick-tools/carrick/issues/5257)) ([a1b878a](https://github.com/carrick-tools/carrick/commit/a1b878ab646aa8e13df56e1c4345105fe2f38635))
+* **hooks:** print the similar-function block in a fact-file edit's own result ([#4633](https://github.com/carrick-tools/carrick/issues/4633)) ([1c6accd](https://github.com/carrick-tools/carrick/commit/1c6accde7d5d18ae70380b17e90d85112c86ddbf)), closes [#4632](https://github.com/carrick-tools/carrick/issues/4632)
+* **hooks:** Stop says nothing when a change was not fully checked ([#5093](https://github.com/carrick-tools/carrick/issues/5093)) ([daba867](https://github.com/carrick-tools/carrick/commit/daba86714493b166495c7cd3f67bf60050d5529d))
+* **hooks:** the clean line names the files edited, not operations "changed" ([#5106](https://github.com/carrick-tools/carrick/issues/5106)) ([9df56c1](https://github.com/carrick-tools/carrick/commit/9df56c130caab16a9297083fca6c7d3b1697face))
+* **hook:** Stop counts a stated early break once and never contradicts it ([#4904](https://github.com/carrick-tools/carrick/issues/4904)) ([d072186](https://github.com/carrick-tools/carrick/commit/d072186a549b88de9e34c699c72b7850c7024d4d))
+* **hook:** the Bash hook writes a post-bash timing row through timed ([#4415](https://github.com/carrick-tools/carrick/issues/4415)) ([#4435](https://github.com/carrick-tools/carrick/issues/4435)) ([3ddaa91](https://github.com/carrick-tools/carrick/commit/3ddaa917eef527fda96ff7dc33270f60ea09bb85))
+* **init:** a change in the index's counts alone never rewrites the rules section ([#4999](https://github.com/carrick-tools/carrick/issues/4999)) ([344d211](https://github.com/carrick-tools/carrick/commit/344d211a5a45cd078b9021aa600aab1f19831e66))
+* **init:** a second init re-reads the index when its project moved, and the fact file follows the project ([#5098](https://github.com/carrick-tools/carrick/issues/5098)) ([5e38bda](https://github.com/carrick-tools/carrick/commit/5e38bdaf89b503106ec5e566e9e0970978a8f1f8))
+* **init:** help text no longer says four task skills (five ship) ([#5169](https://github.com/carrick-tools/carrick/issues/5169)) ([dd0e957](https://github.com/carrick-tools/carrick/commit/dd0e95778c0734bb46a6843fb8cf5618f35cf2b0))
+* **init:** hooks in settings.local.json run from a subfolder or linked worktree ([#5245](https://github.com/carrick-tools/carrick/issues/5245)) ([cbbeebd](https://github.com/carrick-tools/carrick/commit/cbbeebd4a0d318214b18f4909787091da73aea7a)), closes [#5035](https://github.com/carrick-tools/carrick/issues/5035)
+* **init:** init updates the Carrick files a team committed, so the commit it asks for exists ([#4979](https://github.com/carrick-tools/carrick/issues/4979)) ([5f72b63](https://github.com/carrick-tools/carrick/commit/5f72b63f19bbad39d47c6aa3c4d7ab8ceeb50346))
+* **init:** refuse below the git root instead of setting up the folder as its own project ([#5261](https://github.com/carrick-tools/carrick/issues/5261)) ([0a18a54](https://github.com/carrick-tools/carrick/commit/0a18a54d0f4ed3429c4df6303ea4b667bf04bff3)), closes [#5035](https://github.com/carrick-tools/carrick/issues/5035)
+* **init:** rule 5 tells the agent each edit is checked in the background ([#5079](https://github.com/carrick-tools/carrick/issues/5079)) ([9722dab](https://github.com/carrick-tools/carrick/commit/9722dab6e0233ecc0cb431f7665cd2d6681684a6)), closes [#5076](https://github.com/carrick-tools/carrick/issues/5076)
+* **init:** say less at setup ([#5092](https://github.com/carrick-tools/carrick/issues/5092)) ([a5049dd](https://github.com/carrick-tools/carrick/commit/a5049ddc01957720b9c0c6c88c5739db149aa522))
+* **init:** the exclude block keeps a running check's temporary files out of git status ([#4983](https://github.com/carrick-tools/carrick/issues/4983)) ([f85acde](https://github.com/carrick-tools/carrick/commit/f85acde9f3d0e7354cfa9b7aacb809fb8e44a9b5))
+* **install:** a Deno repo with no lockfile still gets its dependencies ([#5097](https://github.com/carrick-tools/carrick/issues/5097)) ([c30de5d](https://github.com/carrick-tools/carrick/commit/c30de5dfac0d6ae26b3863a39236e9e4bae7ca39))
+* **intents:** reuse a previous sentence only for the same function ([#5067](https://github.com/carrick-tools/carrick/issues/5067)) ([9ba3048](https://github.com/carrick-tools/carrick/commit/9ba30484ddb6fadeee0432cc328c498940e41611))
+* **judge:** a field the served GraphQL schema declares and the record lacks reads unverifiable ([#4669](https://github.com/carrick-tools/carrick/issues/4669)) ([866a7e2](https://github.com/carrick-tools/carrick/commit/866a7e2e1d82c5ed5ff6bb9ec0da6bad4cd14e47))
+* let Deno fetch modules from non-default hosts in install and type capture ([#5303](https://github.com/carrick-tools/carrick/issues/5303)) ([046b4d4](https://github.com/carrick-tools/carrick/commit/046b4d477c59e6f53a4c297d9ef5ec74c73de44b))
+* **library:** save a decorated method no claim reads as no_op_claim ([#4821](https://github.com/carrick-tools/carrick/issues/4821)) ([c5cb722](https://github.com/carrick-tools/carrick/commit/c5cb722c3a137c80084133ffd3d48ccdda021dc3))
+* **local-mode:** a re-check marks a verdict against a changed service in another repository ([#4837](https://github.com/carrick-tools/carrick/issues/4837)) ([731d4e5](https://github.com/carrick-tools/carrick/commit/731d4e5973ec258b5cbb58fbd53a6080f4add3a7)), closes [#4819](https://github.com/carrick-tools/carrick/issues/4819)
+* **local-mode:** carrick refresh reads the hosted index only and the hook starts no scan ([#5326](https://github.com/carrick-tools/carrick/issues/5326)) ([a03d413](https://github.com/carrick-tools/carrick/commit/a03d413e195a2b5020750da6720bc802030d0afb))
+* **local-mode:** the edit hook states only what the re-check's judge stated ([#4716](https://github.com/carrick-tools/carrick/issues/4716)) ([c13c271](https://github.com/carrick-tools/carrick/commit/c13c2713a7465ce9e1083be4ec0227d07ab30617))
+* **local-mode:** the re-check lists each operation once ([#4714](https://github.com/carrick-tools/carrick/issues/4714)) ([5bbecb3](https://github.com/carrick-tools/carrick/commit/5bbecb397b378bb9e73c65799e3c275b13bb8233))
+* **local-mode:** withhold line numbers about files that differ from the index ([#4842](https://github.com/carrick-tools/carrick/issues/4842)) ([f148401](https://github.com/carrick-tools/carrick/commit/f14840139378339fb34343998ea9962a9eaa9e27))
+* **local:** a re-scan with no compiler engine says the check did not run ([#4875](https://github.com/carrick-tools/carrick/issues/4875)) ([9de530b](https://github.com/carrick-tools/carrick/commit/9de530ba1cee9f474b4fbfb93d324cb677a42678))
+* **local:** a rescan at the held commit replaces the local copy ([#4853](https://github.com/carrick-tools/carrick/issues/4853)) ([37e49e2](https://github.com/carrick-tools/carrick/commit/37e49e2eddbb34aafabf49ee92b564278931cf80))
+* **local:** each repo's hosted copy moves on its own ([#4838](https://github.com/carrick-tools/carrick/issues/4838)) ([f1d2e72](https://github.com/carrick-tools/carrick/commit/f1d2e72d1523e2ebd079abe50cde0969edb162f5))
+* **local:** say it when a repo's local copy is kept back, in one sentence (T2) ([#4845](https://github.com/carrick-tools/carrick/issues/4845)) ([957ca7e](https://github.com/carrick-tools/carrick/commit/957ca7eae585dacd3ecef35e8a3c49090df77bd4))
+* **lsp:** counterpart paths in the client's spelling; lens and definition span the line ([#5223](https://github.com/carrick-tools/carrick/issues/5223)) ([a9a1b82](https://github.com/carrick-tools/carrick/commit/a9a1b820d117b46663d56150b97579c48a86d221))
+* **lsp:** the status bar names the workspace's services ([#911](https://github.com/carrick-tools/carrick/issues/911)) ([#5231](https://github.com/carrick-tools/carrick/issues/5231)) ([bbed4c9](https://github.com/carrick-tools/carrick/commit/bbed4c9b6e3525cb3ff035d273d8926ad424e695))
+* **manifest:** a queue send with no stated scope types its payload at its request slot (T6b) ([#4625](https://github.com/carrick-tools/carrick/issues/4625)) ([f8becbc](https://github.com/carrick-tools/carrick/commit/f8becbca0a2ec76caf7a6be3f200121f265c3868))
+* **manifest:** every socket emit site gets its own type entry and verdict ([#4780](https://github.com/carrick-tools/carrick/issues/4780)) ([1250d11](https://github.com/carrick-tools/carrick/commit/1250d11de3390a933967928637b4b8957999e535)), closes [#4779](https://github.com/carrick-tools/carrick/issues/4779)
+* **match:** a same-name row is moved first only if it is in the score top six ([#4548](https://github.com/carrick-tools/carrick/issues/4548)) ([e54fcee](https://github.com/carrick-tools/carrick/commit/e54fcee9a022567b7573a13da20b93cfd1b5aa6a))
+* **matched-pass:** own the deadline, stop the running service at the ceiling ([#5350](https://github.com/carrick-tools/carrick/issues/5350)) ([13a1556](https://github.com/carrick-tools/carrick/commit/13a15568c209bb513565623b1be8d98fc814556f))
+* **npm:** a service with no rows asks for no engine admission and leaves no note ([#5008](https://github.com/carrick-tools/carrick/issues/5008)) ([#5009](https://github.com/carrick-tools/carrick/issues/5009)) ([1575896](https://github.com/carrick-tools/carrick/commit/1575896a5f403d760d3b2e4cd96d4fe91a96dbd6))
+* **npm:** depend on @ts-morph/common with ts-morph's own range so yarn installs one copy ([#4719](https://github.com/carrick-tools/carrick/issues/4719)) ([#4722](https://github.com/carrick-tools/carrick/issues/4722)) ([30a952c](https://github.com/carrick-tools/carrick/commit/30a952c9527c7782e358216be8acd3cc4e3f0cf4))
+* **npm:** editor rows name the dispatch case and drop the raw result code ([#5248](https://github.com/carrick-tools/carrick/issues/5248)) ([#5270](https://github.com/carrick-tools/carrick/issues/5270)) ([483444e](https://github.com/carrick-tools/carrick/commit/483444eef21d39edaac7a0a031d970ed1c1744cb))
+* **npm:** go-to-definition gives no location when the counterpart line is unknown ([#5260](https://github.com/carrick-tools/carrick/issues/5260)) ([84dbded](https://github.com/carrick-tools/carrick/commit/84dbded31ff0c11be3ed99f1cc64304911076ea3))
+* **npm:** never end a busy daemon of this build for a late hello ([#4991](https://github.com/carrick-tools/carrick/issues/4991)) ([#5006](https://github.com/carrick-tools/carrick/issues/5006)) ([a651f4e](https://github.com/carrick-tools/carrick/commit/a651f4eb2d0fcc9ba4b2ef4abb1e722773281b87))
+* **npm:** the hook's root is the one .carrick folder a check reads (carrick[#1534](https://github.com/carrick-tools/carrick/issues/1534)) ([#4593](https://github.com/carrick-tools/carrick/issues/4593)) ([af07dd7](https://github.com/carrick-tools/carrick/commit/af07dd7db525da343a8d0991a0972c5fa0667935))
+* **npm:** the platform package builder's addon is optional in its types ([#5452](https://github.com/carrick-tools/carrick/issues/5452)) ([5216081](https://github.com/carrick-tools/carrick/commit/5216081be744e512cb6af10a5ab20718c94abe7f))
+* **pr-check:** a removal main's own commits placed is main's (F1 T3, [#5393](https://github.com/carrick-tools/carrick/issues/5393)) ([#5396](https://github.com/carrick-tools/carrick/issues/5396)) ([a9e2d26](https://github.com/carrick-tools/carrick/commit/a9e2d266dcbbc6c2ba6f566fb9ef271522851db6))
+* **pr-check:** carry a service the PR leaves alone when only main changed it (F1-T2) ([#5407](https://github.com/carrick-tools/carrick/issues/5407)) ([a60d170](https://github.com/carrick-tools/carrick/commit/a60d17063857ff37fef4897c65ab06ce5781a222))
+* **pr-check:** judge main's index per service when main moved since it (F1-T1) ([#5397](https://github.com/carrick-tools/carrick/issues/5397)) ([dfa77e7](https://github.com/carrick-tools/carrick/commit/dfa77e7f3e0f5d6bd7b2fb570ab8bfe6d8900cea))
+* **pr-check:** replay main's setup when the PR leaves the manifests alone (E4) ([#5412](https://github.com/carrick-tools/carrick/issues/5412)) ([805a548](https://github.com/carrick-tools/carrick/commit/805a5488cccee632a018c31c421c26e9b5972737))
+* **pr:** a removed HTTP route or procedure served by an unread registration the PR wrote is a candidate break row ([#3225](https://github.com/carrick-tools/carrick/issues/3225)) ([#4801](https://github.com/carrick-tools/carrick/issues/4801)) ([8bc98c9](https://github.com/carrick-tools/carrick/commit/8bc98c93f1a8c2b13773b0c1ad017b47a9a33fca))
+* **pr:** a removed socket or pub/sub row served by an unread registration the PR wrote is a candidate ([#4756](https://github.com/carrick-tools/carrick/issues/4756)) ([aa8af6b](https://github.com/carrick-tools/carrick/commit/aa8af6bdb50e23a22e3b8505fcd16c78ed2eb827))
+* **reach:** a changed schema file no longer makes the type reach whole ([#5404](https://github.com/carrick-tools/carrick/issues/5404)) ([d013c41](https://github.com/carrick-tools/carrick/commit/d013c4182150afa71b79e0d2933df641e1a5fc82))
+* **read-place:** a listener or subscriber entry stores the position of its message parameter ([#4751](https://github.com/carrick-tools/carrick/issues/4751)) ([d228d14](https://github.com/carrick-tools/carrick/commit/d228d1418c28e9bb9eb6c750d11291b03a99148d)), closes [#4677](https://github.com/carrick-tools/carrick/issues/4677)
+* **recheck:** a socket or pub/sub mismatch states the sender's type as sent and the listener's as expected ([#4772](https://github.com/carrick-tools/carrick/issues/4772)) ([5e92394](https://github.com/carrick-tools/carrick/commit/5e923942397b30c7e13fc1ba1eb53a26d50f1b95))
+* **recheck:** keep the walks of carried services the re-check's scan also writes ([#4620](https://github.com/carrick-tools/carrick/issues/4620)) ([c5a9f0d](https://github.com/carrick-tools/carrick/commit/c5a9f0d61ec2622de01f6baa4862113d096086fb))
+* **recheck:** verdict against a changed, un-reread service says so ([#4773](https://github.com/carrick-tools/carrick/issues/4773)) ([#4818](https://github.com/carrick-tools/carrick/issues/4818)) ([7e43b6d](https://github.com/carrick-tools/carrick/commit/7e43b6d68c7ace9b6c5b7024bf9a4540c151bf6b))
+* **repo:** untrack src/sidecar/node_modules and fail CI when one is tracked outside fixtures ([#5165](https://github.com/carrick-tools/carrick/issues/5165)) ([b587726](https://github.com/carrick-tools/carrick/commit/b587726b44289672a0ba684fa6edd91039fa87d3))
+* **request_summary:** a function handed to a runner is named only by the call that handed it ([#5302](https://github.com/carrick-tools/carrick/issues/5302)) ([b37af43](https://github.com/carrick-tools/carrick/commit/b37af439ef4de6c1495c3388617a35bba85c8270))
+* **request_summary:** a name slot over a lost walk says walk_lost ([#4452](https://github.com/carrick-tools/carrick/issues/4452)) ([#4488](https://github.com/carrick-tools/carrick/issues/4488)) ([53dc916](https://github.com/carrick-tools/carrick/commit/53dc916b1831632b46d85353768e133a05b3d9c4))
+* **request_summary:** one answerer for a body function's value ([#4613](https://github.com/carrick-tools/carrick/issues/4613)) ([d33763a](https://github.com/carrick-tools/carrick/commit/d33763af3514a94e418b22a4586622757e2d2add))
+* **request-summary:** a base-path row at a line its callers state goes (carrick[#4531](https://github.com/carrick-tools/carrick/issues/4531)) ([#4589](https://github.com/carrick-tools/carrick/issues/4589)) ([bf7d5bf](https://github.com/carrick-tools/carrick/commit/bf7d5bf867d31358d2913a89d12bc4c0f6328630))
+* **request-summary:** a maker-bound name decided in a sibling file is read there ([#4471](https://github.com/carrick-tools/carrick/issues/4471)) ([07fb340](https://github.com/carrick-tools/carrick/commit/07fb34047e58661ca4625f4735cc141b9464199a))
+* **request-summary:** a two-row caller states its own request (carrick[#4532](https://github.com/carrick-tools/carrick/issues/4532)) ([#4606](https://github.com/carrick-tools/carrick/issues/4606)) ([9fd01e1](https://github.com/carrick-tools/carrick/commit/9fd01e14a43523dcad2ddade1f30cf0accfb0ec0))
+* **request-summary:** each spelling of a package asks its own maker (carrick[#4562](https://github.com/carrick-tools/carrick/issues/4562)) ([#4575](https://github.com/carrick-tools/carrick/issues/4575)) ([65a5fa7](https://github.com/carrick-tools/carrick/commit/65a5fa71b4b63a6a4f993c7c6bef9704ed140f26))
+* **request-summary:** pooled maker values at two calls state the resolver's reason ([#4450](https://github.com/carrick-tools/carrick/issues/4450)) ([e4ffe0c](https://github.com/carrick-tools/carrick/commit/e4ffe0c022c635591a653fd07d9f354e1cff5982))
+* **request-summary:** the declaration ask covers the siblings' members (carrick[#4445](https://github.com/carrick-tools/carrick/issues/4445) T1) ([#4481](https://github.com/carrick-tools/carrick/issues/4481)) ([3c7e45e](https://github.com/carrick-tools/carrick/commit/3c7e45e91c812ca177ab49cea0f149ac5aacfcc0))
+* **scan:** a dependency-only manifest change keeps per-service reach beside a schema file or a scripts edit (E3, [#3115](https://github.com/carrick-tools/carrick/issues/3115)) ([#5411](https://github.com/carrick-tools/carrick/issues/5411)) ([9c9491f](https://github.com/carrick-tools/carrick/commit/9c9491fa0cca01edc471538d9397786c669f3c77))
+* **scan:** name the file a slow discovery step is on, at info ([#3766](https://github.com/carrick-tools/carrick/issues/3766)) ([#4812](https://github.com/carrick-tools/carrick/issues/4812)) ([7cc23bc](https://github.com/carrick-tools/carrick/commit/7cc23bc8e361282d3585d8c1b0166c675c9491fc))
+* **scanner:** a --no-upload run that writes a question queue leaves its scan row open ([#5529](https://github.com/carrick-tools/carrick/issues/5529)) ([64fe2e8](https://github.com/carrick-tools/carrick/commit/64fe2e8213411d7344728bf34394469a3b1c9457))
+* **scanner:** a body written in a helper's request options is the call's request ([#5495](https://github.com/carrick-tools/carrick/issues/5495)) ([#5502](https://github.com/carrick-tools/carrick/issues/5502)) ([2ca476b](https://github.com/carrick-tools/carrick/commit/2ca476bf4f476b4fb430e52ba7edb198be85034b))
+* **scanner:** a call through a computed key on a library receiver is saved with its key's reason ([#4327](https://github.com/carrick-tools/carrick/issues/4327) T0) ([#4363](https://github.com/carrick-tools/carrick/issues/4363)) ([0bdc84d](https://github.com/carrick-tools/carrick/commit/0bdc84d8365d69d51f96a7ceb9a5fe44d73f3c4d))
+* **scanner:** a file route built by a helper call reads its handler at the callback ([#5501](https://github.com/carrick-tools/carrick/issues/5501)) ([1a6d49c](https://github.com/carrick-tools/carrick/commit/1a6d49c16c8678ce5fd6efdeb86d7014f7966ea0))
+* **scanner:** a guard in a loop body drops the element it skips ([#4265](https://github.com/carrick-tools/carrick/issues/4265)) ([#4322](https://github.com/carrick-tools/carrick/issues/4322)) ([6d7b836](https://github.com/carrick-tools/carrick/commit/6d7b836b09599f05a38374f131a9fd8b54719105))
+* **scanner:** a lead whose name is unread says why ([#4500](https://github.com/carrick-tools/carrick/issues/4500)) ([#4550](https://github.com/carrick-tools/carrick/issues/4550)) ([250738c](https://github.com/carrick-tools/carrick/commit/250738c6277439b27e9492e4a38ae84e050c95d4))
+* **scanner:** a lost walk's sites say walk_lost ([#4437](https://github.com/carrick-tools/carrick/issues/4437)) ([bb73df9](https://github.com/carrick-tools/carrick/commit/bb73df9bb73151e64b16376868d314a3ec230114))
+* **scanner:** a maker-decided site reads its response at the labelled call ([#4319](https://github.com/carrick-tools/carrick/issues/4319) T1) ([#4384](https://github.com/carrick-tools/carrick/issues/4384)) ([237a051](https://github.com/carrick-tools/carrick/commit/237a0518ce42a03ac37ee0a7b49923bee7058502))
+* **scanner:** a send a sibling makes on a maker's value is saved as missed_inside ([#4445](https://github.com/carrick-tools/carrick/issues/4445) T2) ([#4476](https://github.com/carrick-tools/carrick/issues/4476)) ([a5a9c9a](https://github.com/carrick-tools/carrick/commit/a5a9c9a223e2398f614c4cfe19222f4d925e5da2))
+* **scanner:** a summary row of a labelled send states the label's method ([#4373](https://github.com/carrick-tools/carrick/issues/4373) T1) ([#4408](https://github.com/carrick-tools/carrick/issues/4408)) ([7c4b817](https://github.com/carrick-tools/carrick/commit/7c4b817546afdfb7ab03e588f8dc27de95d349c2))
+* **scanner:** an unfollowable import that names only a package contests no exported object ([#4831](https://github.com/carrick-tools/carrick/issues/4831)) ([fbe5cf2](https://github.com/carrick-tools/carrick/commit/fbe5cf2bd46a46bd2a6619defa22b462bc273f2f))
+* **scanner:** an unread procedure site makes its removed rows candidates ([#4554](https://github.com/carrick-tools/carrick/issues/4554)) ([0500517](https://github.com/carrick-tools/carrick/commit/0500517acae94f853b45db26bfbe5602a17fa53e))
+* **scanner:** ask a hand-back caller only where its wrapper holds the transport ([#4270](https://github.com/carrick-tools/carrick/issues/4270)) ([#4301](https://github.com/carrick-tools/carrick/issues/4301)) ([d171470](https://github.com/carrick-tools/carrick/commit/d171470d7e465c9e0ac7541fdd40db53a2484f87))
+* **scanner:** key an import's uses by its binding, not its name ([#4590](https://github.com/carrick-tools/carrick/issues/4590)) ([#4832](https://github.com/carrick-tools/carrick/issues/4832)) ([54c388d](https://github.com/carrick-tools/carrick/commit/54c388d97be20ca11c74869f4e566c5524a1a39e))
+* **scanner:** read a conditional query tail as a query ([#5563](https://github.com/carrick-tools/carrick/issues/5563)) ([#5582](https://github.com/carrick-tools/carrick/issues/5582)) ([060faa8](https://github.com/carrick-tools/carrick/commit/060faa806a2ff99e441523f6491b3de3fb6b9fca))
+* **scanner:** the held-open fold step says why it keeps a request line ([#4374](https://github.com/carrick-tools/carrick/issues/4374)) ([#4533](https://github.com/carrick-tools/carrick/issues/4533)) ([bc39ccf](https://github.com/carrick-tools/carrick/commit/bc39ccf1a3a8485be7356022891f2e11fd4ff1bf))
+* **scanner:** the model row at a maker site's labelled call goes ([#4319](https://github.com/carrick-tools/carrick/issues/4319) T2) ([#4505](https://github.com/carrick-tools/carrick/issues/4505)) ([71cd8b4](https://github.com/carrick-tools/carrick/commit/71cd8b4939ec2a69ebb810c50d6a05d582cfb8ec))
+* **scope:** a changed schema file re-analyses only the services that read it ([#5424](https://github.com/carrick-tools/carrick/issues/5424)) ([af621dd](https://github.com/carrick-tools/carrick/commit/af621dd7a6a5c00d5588bed2d059adc0f9afac57))
+* **scope:** name the refusing rule in the unread dependency move line ([#5471](https://github.com/carrick-tools/carrick/issues/5471)) ([5161ab9](https://github.com/carrick-tools/carrick/commit/5161ab970ed203a82bba939ac48421aaf271689c))
+* **sidecar:** a consumer call result that is a bare type parameter or a generic library class states no type ([#4513](https://github.com/carrick-tools/carrick/issues/4513) P1) ([#4791](https://github.com/carrick-tools/carrick/issues/4791)) ([a5eae5e](https://github.com/carrick-tools/carrick/commit/a5eae5eaec741f6cf2282be142de6efca185508c))
+* **sidecar:** a declared handler with no success reply body decides no_success_payload (T2a) ([#4795](https://github.com/carrick-tools/carrick/issues/4795)) ([74d38b4](https://github.com/carrick-tools/carrick/commit/74d38b4a6b24606f89b0715b6b49f53e22ce96f7))
+* **sidecar:** a GraphQL leaf is compared and stored in its scalar's sent type ([#4403](https://github.com/carrick-tools/carrick/issues/4403) T-B2) ([#4459](https://github.com/carrick-tools/carrick/issues/4459)) ([ac525a9](https://github.com/carrick-tools/carrick/commit/ac525a9824e5115bed0f5b94ec4b9c058d9a1777))
+* **sidecar:** a member read follows its declaration, and a cut value trace is never declared at a member ([#5557](https://github.com/carrick-tools/carrick/issues/5557)) ([#5594](https://github.com/carrick-tools/carrick/issues/5594)) ([a7973e5](https://github.com/carrick-tools/carrick/commit/a7973e51b7f9443d4510431ceb2fde574f6d9d37))
+* **sidecar:** a model-found place reads a built schema, a declaration, and another package's file ([#5542](https://github.com/carrick-tools/carrick/issues/5542)) ([444d85b](https://github.com/carrick-tools/carrick/commit/444d85b7e37a7525c1903985d31c9dfd561349d2))
+* **sidecar:** a request read never takes an unrelated cast or a line's first expression ([#4709](https://github.com/carrick-tools/carrick/issues/4709)) ([#4711](https://github.com/carrick-tools/carrick/issues/4711)) ([51c4540](https://github.com/carrick-tools/carrick/commit/51c454066567e5d3ed1062918b97e9f6d7ef7efc))
+* **sidecar:** a request read off the reply object answers reply_state ([#4700](https://github.com/carrick-tools/carrick/issues/4700)) ([746e390](https://github.com/carrick-tools/carrick/commit/746e3906c4d6f6e188bd937949a9319875926e70))
+* **sidecar:** a request schema place reads the schema's input; a missing function counts occurrences over the file ([#5545](https://github.com/carrick-tools/carrick/issues/5545)) ([32af289](https://github.com/carrick-tools/carrick/commit/32af289e31df3b69a08963fbf9aea915465063ab))
+* **sidecar:** a root GraphQL scalar the server's serializer rejects is not read as compatible ([#4940](https://github.com/carrick-tools/carrick/issues/4940) B1) ([#4954](https://github.com/carrick-tools/carrick/issues/4954)) ([05bc32e](https://github.com/carrick-tools/carrick/commit/05bc32eeb692153f8a2bcd947abe580e0facb70a))
+* **sidecar:** a service under a hoisted root install is not a bare checkout ([#4820](https://github.com/carrick-tools/carrick/issues/4820)) ([ff25b23](https://github.com/carrick-tools/carrick/commit/ff25b23429b5fb01191a6dcf4ad7f182867ea178))
+* **sidecar:** a status read off an Error object is an error status ([#5511](https://github.com/carrick-tools/carrick/issues/5511)) ([#5514](https://github.com/carrick-tools/carrick/issues/5514)) ([e69971b](https://github.com/carrick-tools/carrick/commit/e69971bb538c28cd7e546de1e63196a32fe04100))
+* **sidecar:** a text or line anchor outside the row's own handler gives unknown (T2) ([#4727](https://github.com/carrick-tools/carrick/issues/4727)) ([6ebcd44](https://github.com/carrick-tools/carrick/commit/6ebcd448a9c0084d4e48d535cabc875a8444b6a8))
+* **sidecar:** an any left by an unresolved import never reads as declared ([#5557](https://github.com/carrick-tools/carrick/issues/5557)) ([#5570](https://github.com/carrick-tools/carrick/issues/5570)) ([868afa7](https://github.com/carrick-tools/carrick/commit/868afa701ddffea089d2db5d741d1c927284989d))
+* **sidecar:** an open wrapper generic is not replaced by the next argument ([#4689](https://github.com/carrick-tools/carrick/issues/4689)) ([#4699](https://github.com/carrick-tools/carrick/issues/4699)) ([7354f2d](https://github.com/carrick-tools/carrick/commit/7354f2d5e97df67a0cdeab2b35d0bc6174945052))
+* **sidecar:** an unread serialised-body handler keeps the sends it found ([#5139](https://github.com/carrick-tools/carrick/issues/5139)) ([8e36961](https://github.com/carrick-tools/carrick/commit/8e36961e0ed9d820e990fe1d60721d00c59b9348)), closes [#5133](https://github.com/carrick-tools/carrick/issues/5133)
+* **sidecar:** compare GraphQL fields the root record lacks or converts in the type the served schema declares ([#4732](https://github.com/carrick-tools/carrick/issues/4732)) ([229e25e](https://github.com/carrick-tools/carrick/commit/229e25e455d088e2aa8350223052edfacbc85bbb))
+* **sidecar:** compiler engine reads an unbuilt bundled workspace package from its source ([#5554](https://github.com/carrick-tools/carrick/issues/5554)) ([#5562](https://github.com/carrick-tools/carrick/issues/5562)) ([753fc65](https://github.com/carrick-tools/carrick/commit/753fc65e618c555038738e7a46859d204d3c9bbf))
+* **sidecar:** compiler engine reads Promise subclasses, event-map entries and unwrapped result wrappers as their payload ([#5524](https://github.com/carrick-tools/carrick/issues/5524)) ([6e2935f](https://github.com/carrick-tools/carrick/commit/6e2935f6adb51282d56667f5edce943f67923357))
+* **sidecar:** give each Deno project read its own graph root and replace shared cache files whole ([#5447](https://github.com/carrick-tools/carrick/issues/5447)) ([ff1129d](https://github.com/carrick-tools/carrick/commit/ff1129d6d1b79264bc164db1a98843ae48e433c3))
+* **sidecar:** GraphQL producer responses are compared and stored in wire form ([#4275](https://github.com/carrick-tools/carrick/issues/4275) T1) ([#4399](https://github.com/carrick-tools/carrick/issues/4399)) ([e4410da](https://github.com/carrick-tools/carrick/commit/e4410da81fbbd6db5bee53d0d1030cb224530345))
+* **sidecar:** held request rules apply below the top level; a zod 4 catch reads silent ([#5291](https://github.com/carrick-tools/carrick/issues/5291)) ([ba2068f](https://github.com/carrick-tools/carrick/commit/ba2068f0ad9b1fc44220597bf93f45aa0e6dbdb8)), closes [#5284](https://github.com/carrick-tools/carrick/issues/5284)
+* **sidecar:** keep ambient-module imports and drop types names in the shadow ([#5431](https://github.com/carrick-tools/carrick/issues/5431)) ([#5435](https://github.com/carrick-tools/carrick/issues/5435)) ([459a2f8](https://github.com/carrick-tools/carrick/commit/459a2f8e691ea13d6675f73225dae15741340a3a))
+* **sidecar:** read a client method's result as the body it parsed, without members its callback adds ([#5515](https://github.com/carrick-tools/carrick/issues/5515)) ([41a6406](https://github.com/carrick-tools/carrick/commit/41a64069f9877dc139f99c7bdbd2c817e5be6605))
+* **sidecar:** read a kept or returned client promise as the body it parsed ([#5518](https://github.com/carrick-tools/carrick/issues/5518)) ([66ad6f6](https://github.com/carrick-tools/carrick/commit/66ad6f6996147f06fa23507183727108f01fd473))
+* **sidecar:** stop() kills a sidecar that ignores SIGTERM ([#4781](https://github.com/carrick-tools/carrick/issues/4781)) ([#4785](https://github.com/carrick-tools/carrick/issues/4785)) ([f5e4222](https://github.com/carrick-tools/carrick/commit/f5e422204002c707c8c68d73e808a467c965bd23))
+* **sidecar:** the compiler engine's matched pass sets a service up as the scan does ([#5001](https://github.com/carrick-tools/carrick/issues/5001)) ([f71bf8e](https://github.com/carrick-tools/carrick/commit/f71bf8e6e681078bc9c375f2e15f90cdb91d9d04))
+* **sidecar:** trace an unresolved value through ??, ||, ?:, array literals and in-tree calls ([#5557](https://github.com/carrick-tools/carrick/issues/5557)) ([#5588](https://github.com/carrick-tools/carrick/issues/5588)) ([18bdcf2](https://github.com/carrick-tools/carrick/commit/18bdcf2bca9502014c41a097a42858ec574055a0))
+* **sidecar:** type places read the node a quote means, and the body of a reply ([#5550](https://github.com/carrick-tools/carrick/issues/5550), [#5551](https://github.com/carrick-tools/carrick/issues/5551)) ([#5553](https://github.com/carrick-tools/carrick/issues/5553)) ([5c72531](https://github.com/carrick-tools/carrick/commit/5c72531f7d493b2450207ed95a16d9998290a9b2))
+* **site_rows:** a fact replaces a same-key base-path row at its call ([#4434](https://github.com/carrick-tools/carrick/issues/4434)) ([#4465](https://github.com/carrick-tools/carrick/issues/4465)) ([84e4a13](https://github.com/carrick-tools/carrick/commit/84e4a137d5db6e1cfe429a0d5516a214e301e3f7))
+* **site_rows:** a fact replaces the old-path rows of its own request ([#4436](https://github.com/carrick-tools/carrick/issues/4436)) ([b106961](https://github.com/carrick-tools/carrick/commit/b106961442b6e1083355242c2b5fdbe8cfbc1640))
+* **site_rows:** a fact that restates an old-path row keeps its graph role (0.3.157 lost rows) ([#4509](https://github.com/carrick-tools/carrick/issues/4509)) ([36a32a7](https://github.com/carrick-tools/carrick/commit/36a32a791092f43da8cf32c972225ea4ee519e4a))
+* **site_rows:** a row keyed as another site row at the same call is that row's ([#4470](https://github.com/carrick-tools/carrick/issues/4470)) ([a1e4ad2](https://github.com/carrick-tools/carrick/commit/a1e4ad2bf5c4df8f009046439f27f1b51fe2be13))
+* **skills:** the audit sets copies aside by whole words of the path, and sizes who-is-hit sub-agents by calls ([#5484](https://github.com/carrick-tools/carrick/issues/5484)) ([b796e4d](https://github.com/carrick-tools/carrick/commit/b796e4d2e4d4ed2d025d110d6f206dca61013775))
+* **skills:** the audit skill classes similar functions by what they read, signature and a quoted difference ([#4896](https://github.com/carrick-tools/carrick/issues/4896)) ([caf0ba5](https://github.com/carrick-tools/carrick/commit/caf0ba5492b32669b74bf784e90e5029ad7c57b5))
+* **skills:** the audit skill states its index, stops on an empty list and prices itself from a run ([#4887](https://github.com/carrick-tools/carrick/issues/4887)) ([8961910](https://github.com/carrick-tools/carrick/commit/8961910160054ed76aa57ab1a0941fc731c73755))
+* **skills:** the audit's estimate is honest, every group is read once, and section D is one unit ([#5158](https://github.com/carrick-tools/carrick/issues/5158)) ([c58736f](https://github.com/carrick-tools/carrick/commit/c58736f24d20e16dd2dee4092506b56f55722284))
+* Stop names a re-check that ran past its budget when an earlier Stop saw it running ([#5030](https://github.com/carrick-tools/carrick/issues/5030)) ([051d208](https://github.com/carrick-tools/carrick/commit/051d208224f2ec0a6594a5ddc82b1469ce3561ea))
+* Stop names files that share a reason in one clause, not one sentence per file ([#5059](https://github.com/carrick-tools/carrick/issues/5059)) ([59b310a](https://github.com/carrick-tools/carrick/commit/59b310a6ea86c1a370784a21db6e1e149fbeda89))
+* **trace:** a mount helper serves each caller's router under that caller's path ([#5320](https://github.com/carrick-tools/carrick/issues/5320)) ([a40fa2f](https://github.com/carrick-tools/carrick/commit/a40fa2fc613f58794cd66be0184fbae025588789))
+* **trpc:** a removed procedure a client still calls states a break row ([#4559](https://github.com/carrick-tools/carrick/issues/4559)) ([a1027f8](https://github.com/carrick-tools/carrick/commit/a1027f8e4a98dce5452b5d55e0c1dfb423c409d1))
+* **trpc:** judge a procedure pair from the consumer's own code ([#937](https://github.com/carrick-tools/carrick/issues/937) T-B) ([#4591](https://github.com/carrick-tools/carrick/issues/4591)) ([5016ae6](https://github.com/carrick-tools/carrick/commit/5016ae6e50c94a8a743ea5717da0628a39e6b1d6))
+* **type-queue:** ask the side a failing stub waits on ([#5534](https://github.com/carrick-tools/carrick/issues/5534) item 2) ([#5561](https://github.com/carrick-tools/carrick/issues/5561)) ([f75e608](https://github.com/carrick-tools/carrick/commit/f75e60807d1854e098b02e68275935d6721b1c11))
+* **upload:** every presigned S3 PUT names its Content-Length, zero included ([#4809](https://github.com/carrick-tools/carrick/issues/4809)) ([6ea2fc2](https://github.com/carrick-tools/carrick/commit/6ea2fc2faebdd05ee59d3afa147f4eff85ef1a49))
+* **url-normalizer:** an expression path segment keeps its true row ([#4514](https://github.com/carrick-tools/carrick/issues/4514) T1) ([#4523](https://github.com/carrick-tools/carrick/issues/4523)) ([96a4308](https://github.com/carrick-tools/carrick/commit/96a4308c7ca0a9cd7cccd9cdfcb6a941775a1a67))
+* **url:** a declared variable read as import.meta.env.X strips from a template base ([#4844](https://github.com/carrick-tools/carrick/issues/4844)) ([9867ea7](https://github.com/carrick-tools/carrick/commit/9867ea702251f9537b306e3c288853146e3d4346))
+* **usage:** count a busy day from a per-day tally the timings trim does not drop ([#5366](https://github.com/carrick-tools/carrick/issues/5366)) ([917f829](https://github.com/carrick-tools/carrick/commit/917f829d822ea9a28aa42b0729ae2c3fbb55555d))
+* **visitor:** name a wrapped callback on an exported object for its member ([#4957](https://github.com/carrick-tools/carrick/issues/4957)) ([df177cb](https://github.com/carrick-tools/carrick/commit/df177cbe25a96038a91b7d52be24676cf550a266))
+
+
+### Refactoring
+
+* **check-probe:** the judge's message rules are exported for the early check (no behaviour change) ([#4760](https://github.com/carrick-tools/carrick/issues/4760)) ([5e74ae2](https://github.com/carrick-tools/carrick/commit/5e74ae27312a789fa5aaa79bf5a40bee5d2567d3))
+* **check:** the similar-function ranker can be written and read back ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-2) ([#4438](https://github.com/carrick-tools/carrick/issues/4438)) ([3f883ca](https://github.com/carrick-tools/carrick/commit/3f883ca363e9afed7a5889b4ea8cdbafa61e89a3))
+* **npm:** one readTextOrNull in fs-util instead of two private copies ([#5492](https://github.com/carrick-tools/carrick/issues/5492)) ([0e2ae78](https://github.com/carrick-tools/carrick/commit/0e2ae780c6b0ac84ae2bd1b63fcd9d00d9aefc63))
+* **sidecar:** one declaration-walk helper; package-name copies held to one case table ([#5491](https://github.com/carrick-tools/carrick/issues/5491)) ([8b0b903](https://github.com/carrick-tools/carrick/commit/8b0b903da763cc94fd5f0c71785a3bc9076b200c))
+* **sidecar:** one raw-TypeScript reader of a reply's HTTP status (T1) ([#4790](https://github.com/carrick-tools/carrick/issues/4790)) ([8f88238](https://github.com/carrick-tools/carrick/commit/8f88238b1979718c23262082ca7409faf115a637))
+
+
+### Performance
+
+* **compiler engine:** a PR run walks only the reverse import closure of its change (walk P4 part 2) ([#5459](https://github.com/carrick-tools/carrick/issues/5459)) ([92fc0ff](https://github.com/carrick-tools/carrick/commit/92fc0ff86c95f9fc3af58a5eaf2f6ba67d3ccd26))
+* **compiler engine:** a tsrs signal hands back one question, not the whole infer request ([#5463](https://github.com/carrick-tools/carrick/issues/5463)) ([d4d5649](https://github.com/carrick-tools/carrick/commit/d4d5649bb4e65f917a19f7e43252d24a67be9be0))
+* **compiler engine:** PR runs type only the aliases their change reaches ([#3105](https://github.com/carrick-tools/carrick/issues/3105)) ([#5413](https://github.com/carrick-tools/carrick/issues/5413)) ([61a59bd](https://github.com/carrick-tools/carrick/commit/61a59bdfdf0d4c5d9713d8eab83405f1d2ca556b))
+* **compiler engine:** read the capture's files while types resolve ([#5423](https://github.com/carrick-tools/carrick/issues/5423)) ([2cfe4fe](https://github.com/carrick-tools/carrick/commit/2cfe4fe70a12667d9c9be6cebee00e507bb05e07))
+* **compiler engine:** stop the implementations walk at the cap and search each node once per ask (carrick[#3374](https://github.com/carrick-tools/carrick/issues/3374)) ([#5457](https://github.com/carrick-tools/carrick/issues/5457)) ([cbd32cb](https://github.com/carrick-tools/carrick/commit/cbd32cb01e5415ee474019d77dc45577b0a3e051))
+* **engine:** retype each consumer service at once, not one after another ([#5376](https://github.com/carrick-tools/carrick/issues/5376)) ([8a03d17](https://github.com/carrick-tools/carrick/commit/8a03d17d1f0deccaae7f4b6adcee3ac1d847913e))
+* **held:** no twin pass after a request that changed no text ([#4567](https://github.com/carrick-tools/carrick/issues/4567)) ([604e236](https://github.com/carrick-tools/carrick/commit/604e2366ebf8f361924483201f872e44b2310367))
+* **held:** the twin pass asks the compiler for all armed files at once ([#4568](https://github.com/carrick-tools/carrick/issues/4568)) ([1180f44](https://github.com/carrick-tools/carrick/commit/1180f44ee306111e51f32cb5c229a0c94e951038))
+* **hook:** run the post-edit probe beside the fact lines ([#4594](https://github.com/carrick-tools/carrick/issues/4594)) ([1ca6194](https://github.com/carrick-tools/carrick/commit/1ca61948b3ab9a43bc0f0dac74eb5a140daa8e68))
+* **local-mode:** one --each probe reads once ([#4389](https://github.com/carrick-tools/carrick/issues/4389)) ([#4507](https://github.com/carrick-tools/carrick/issues/4507)) ([3606814](https://github.com/carrick-tools/carrick/commit/3606814ceef21eeb3ceb3a013974d2f60ae5d643))
+* **local-mode:** the probe reads a kept file, not every blob ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-3) ([#4469](https://github.com/carrick-tools/carrick/issues/4469)) ([ecf8c8a](https://github.com/carrick-tools/carrick/commit/ecf8c8acc5451fa1e0edf47e5df3d26f15dc62a0))
+* **npm:** keep the snapshot's repos array in a small file (carrick[#5196](https://github.com/carrick-tools/carrick/issues/5196)) ([#5198](https://github.com/carrick-tools/carrick/issues/5198)) ([9edffef](https://github.com/carrick-tools/carrick/commit/9edffefad676df5a498554713057277300c5818d))
+* **scan:** split and cut the file reader's answers wait ([#5419](https://github.com/carrick-tools/carrick/issues/5419)) ([d26c196](https://github.com/carrick-tools/carrick/commit/d26c1963b1092c33b2fee10840eb94aa7151a589))
+* **sidecar:** capture self-check reads diagnostics for the stub's own files only ([#5386](https://github.com/carrick-tools/carrick/issues/5386)) ([#5387](https://github.com/carrick-tools/carrick/issues/5387)) ([49db20d](https://github.com/carrick-tools/carrick/commit/49db20deffe5ca1c2e01bdb597b6b9017019f007))
+* **sidecar:** index the Deno resolver's package table once per project ([#5388](https://github.com/carrick-tools/carrick/issues/5388)) ([#5390](https://github.com/carrick-tools/carrick/issues/5390)) ([16a334c](https://github.com/carrick-tools/carrick/commit/16a334c46ee09e02510fb288be235ba8b68bb31a))
+* **sidecar:** keep the Deno resolver's answers across program rebuilds ([#5389](https://github.com/carrick-tools/carrick/issues/5389)) ([#5391](https://github.com/carrick-tools/carrick/issues/5391)) ([ec8739d](https://github.com/carrick-tools/carrick/commit/ec8739d978e59aa278fafd4af74b9260e95b7170))
+* **sidecar:** name implementations without TypeScript's display mapping (R2-3) ([#5403](https://github.com/carrick-tools/carrick/issues/5403)) ([d2b2131](https://github.com/carrick-tools/carrick/commit/d2b2131f7a2d56f204b34c1b1be48ffa54242d49))
+
+
+### Documentation
+
+* add carrick-audit to the task skills reference ([#5147](https://github.com/carrick-tools/carrick/issues/5147)) ([1a290e1](https://github.com/carrick-tools/carrick/commit/1a290e1dc046e145715c09aaaed56b0429356f2a))
+* **check:** .carrick/probe/, the kept reads --no-rescan answers from ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-docs) ([#4506](https://github.com/carrick-tools/carrick/issues/4506)) ([26e522c](https://github.com/carrick-tools/carrick/commit/26e522c16d25e8de4011624b86630186c8f4454b))
+* **init:** what init hides from git, what it leaves to the team, and how new skills arrive ([#4905](https://github.com/carrick-tools/carrick/issues/4905)) ([ef54ee4](https://github.com/carrick-tools/carrick/commit/ef54ee44b34aa101fb1bf8b47daeb2003d302c3a))
+* **local-mode:** a changed operation name lists the calls it strands ([#5375](https://github.com/carrick-tools/carrick/issues/5375)) ([92c6af9](https://github.com/carrick-tools/carrick/commit/92c6af9c95343b229d87759c9c735ae9068a2bbb))
+* **local-mode:** a shared file's re-check reads its readers ([#4412](https://github.com/carrick-tools/carrick/issues/4412)) ([#4475](https://github.com/carrick-tools/carrick/issues/4475)) ([4bd8145](https://github.com/carrick-tools/carrick/commit/4bd8145168357600b8e850e071cd038cc16920ee))
+* **readme:** GitHub App first, five skills, get_findings, no Action workflow ([#5188](https://github.com/carrick-tools/carrick/issues/5188)) ([83e4ce3](https://github.com/carrick-tools/carrick/commit/83e4ce3bf4f8ff90d919910090e5e8a46a15877c))
+* **readme:** the census row and the pull request line match the product ([#5189](https://github.com/carrick-tools/carrick/issues/5189)) ([#5239](https://github.com/carrick-tools/carrick/issues/5239)) ([026668b](https://github.com/carrick-tools/carrick/commit/026668b7aee16da48ca2213170dd3911762baef9))
+* **task-skills:** carrick-drift reads its pairs from get_project_map ([#5131](https://github.com/carrick-tools/carrick/issues/5131)) ([251d725](https://github.com/carrick-tools/carrick/commit/251d7250e4cf58c8bc0d89a92e82d33476cc9cdf))
+* **task-skills:** carrick-reuse is the targeted check only ([#5135](https://github.com/carrick-tools/carrick/issues/5135)) ([7d28038](https://github.com/carrick-tools/carrick/commit/7d280381c65c9a888725cf2ec9ce1ac42b64725c))
+* **task-skills:** which agent's files init writes, the temp-file exclude line, and a team's committed files ([#4992](https://github.com/carrick-tools/carrick/issues/4992)) ([7367114](https://github.com/carrick-tools/carrick/commit/73671141a5b751030ba2de168b4e6765ff27a35d))
+* the audit covers the whole project and waits for a go-ahead ([#5150](https://github.com/carrick-tools/carrick/issues/5150)) ([35fae19](https://github.com/carrick-tools/carrick/commit/35fae19e3670db9db0998d2d87b3c31c12b5c57a))
+* the Carrick section in AGENTS.md is one line, and the rules are in .carrick/RULES.md ([#5066](https://github.com/carrick-tools/carrick/issues/5066)) ([b90c155](https://github.com/carrick-tools/carrick/commit/b90c155c7dc60aff02f54ee9540bf65e9024f7bc))
+* the census row of the skills reference matches the skill ([#5255](https://github.com/carrick-tools/carrick/issues/5255)) ([6d9c3b6](https://github.com/carrick-tools/carrick/commit/6d9c3b65fac23e073df1bc07742099bef36ca8d1))
+* **update-check:** hook entries call the launcher, not a bare carrick ([#4763](https://github.com/carrick-tools/carrick/issues/4763)) ([c821e03](https://github.com/carrick-tools/carrick/commit/c821e0351c439280409576aa2ddf6fa97aac4118))
+
+
+### CI/CD
+
+* **plugin:** install the packed package on Node 26, the newest current line ([#4761](https://github.com/carrick-tools/carrick/issues/4761)) ([2e736e8](https://github.com/carrick-tools/carrick/commit/2e736e8d5dccd82767b549739989b4e9a4d02fc5))
+* rebalance Rust test shards and install nextest from a pinned binary ([#4566](https://github.com/carrick-tools/carrick/issues/4566)) ([2c6230d](https://github.com/carrick-tools/carrick/commit/2c6230dc0d87c4d66d972f3e60de0e1f9a0bacc1))
+* resolve "latest" to the newest release that carries the Linux asset ([#4454](https://github.com/carrick-tools/carrick/issues/4454)) ([563e9bd](https://github.com/carrick-tools/carrick/commit/563e9bd7c0084f3c597bed90e228b69d0bd93e97)), closes [#4451](https://github.com/carrick-tools/carrick/issues/4451)
+* shed the slowest Rust test shards onto the lightest ([#4580](https://github.com/carrick-tools/carrick/issues/4580)) ([0e447de](https://github.com/carrick-tools/carrick/commit/0e447dec489aac1375f4d70c3c41f4123d9b2474))
+* **sidecar:** the shard runner kills and names a hung test file ([#4752](https://github.com/carrick-tools/carrick/issues/4752)) ([#4757](https://github.com/carrick-tools/carrick/issues/4757)) ([da23e6a](https://github.com/carrick-tools/carrick/commit/da23e6a580cdf583f3500193630f70cd4b63c9c6))
+
+## [0.3.214](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.213...carrick-v0.3.214) (2026-12-15)
+
+
+### Bug Fixes
+
+* **sidecar:** trace an unresolved value through ??, ||, ?:, array literals and in-tree calls ([#5557](https://github.com/carrick-tools/carrick/issues/5557)) ([#5588](https://github.com/carrick-tools/carrick/issues/5588)) ([18bdcf2](https://github.com/carrick-tools/carrick/commit/18bdcf2bca9502014c41a097a42858ec574055a0))
+
+## [0.3.213](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.212...carrick-v0.3.213) (2026-12-15)
+
+
+### Bug Fixes
+
+* **claim_queue:** queue a site only where its labelled member holds an operation claim ([#5585](https://github.com/carrick-tools/carrick/issues/5585)) ([5f894d5](https://github.com/carrick-tools/carrick/commit/5f894d5b00401d36f819d344e1e77cf09ffb9196)), closes [#5583](https://github.com/carrick-tools/carrick/issues/5583)
+* **scanner:** read a conditional query tail as a query ([#5563](https://github.com/carrick-tools/carrick/issues/5563)) ([#5582](https://github.com/carrick-tools/carrick/issues/5582)) ([060faa8](https://github.com/carrick-tools/carrick/commit/060faa806a2ff99e441523f6491b3de3fb6b9fca))
+
+## [0.3.212](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.211...carrick-v0.3.212) (2026-12-15)
+
+
+### Features
+
+* **sidecar:** CARRICK_TYPE_ENGINE=tsrs-all lets the tsrs engine answer projects that are not Deno ([#5567](https://github.com/carrick-tools/carrick/issues/5567)) ([#5569](https://github.com/carrick-tools/carrick/issues/5569)) ([cecc995](https://github.com/carrick-tools/carrick/commit/cecc9954e1a01f404aff94e035b53644c63c2cc9))
+
+
+### Bug Fixes
+
+* **sidecar:** an any left by an unresolved import never reads as declared ([#5557](https://github.com/carrick-tools/carrick/issues/5557)) ([#5570](https://github.com/carrick-tools/carrick/issues/5570)) ([868afa7](https://github.com/carrick-tools/carrick/commit/868afa701ddffea089d2db5d741d1c927284989d))
+
+## [0.3.211](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.210...carrick-v0.3.211) (2026-12-15)
+
+
+### Bug Fixes
+
+* **sidecar:** compiler engine reads an unbuilt bundled workspace package from its source ([#5554](https://github.com/carrick-tools/carrick/issues/5554)) ([#5562](https://github.com/carrick-tools/carrick/issues/5562)) ([753fc65](https://github.com/carrick-tools/carrick/commit/753fc65e618c555038738e7a46859d204d3c9bbf))
+* **sidecar:** type places read the node a quote means, and the body of a reply ([#5550](https://github.com/carrick-tools/carrick/issues/5550), [#5551](https://github.com/carrick-tools/carrick/issues/5551)) ([#5553](https://github.com/carrick-tools/carrick/issues/5553)) ([5c72531](https://github.com/carrick-tools/carrick/commit/5c72531f7d493b2450207ed95a16d9998290a9b2))
+* **type-queue:** ask the side a failing stub waits on ([#5534](https://github.com/carrick-tools/carrick/issues/5534) item 2) ([#5561](https://github.com/carrick-tools/carrick/issues/5561)) ([f75e608](https://github.com/carrick-tools/carrick/commit/f75e60807d1854e098b02e68275935d6721b1c11))
+
+## [0.3.210](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.209...carrick-v0.3.210) (2026-12-15)
+
+
+### Features
+
+* **scanner:** a claim row reads injected, caller parameters render, quotes tolerate whitespace (R11a) ([#5544](https://github.com/carrick-tools/carrick/issues/5544)) ([e34a0c7](https://github.com/carrick-tools/carrick/commit/e34a0c795eb2ce89642e71bd61ab4cacd192044c))
+* **scanner:** an unresolved claim row pairs with nothing (W3) ([#5535](https://github.com/carrick-tools/carrick/issues/5535)) ([7ab0c2e](https://github.com/carrick-tools/carrick/commit/7ab0c2e6ba44a97024f018e3aa236d14b193caf7))
+* **scanner:** list the helpers waiting call sites stop on (claim_queue) ([#5525](https://github.com/carrick-tools/carrick/issues/5525)) ([dbe151f](https://github.com/carrick-tools/carrick/commit/dbe151f70a749979e5b4994243d9b87f996f1783))
+* **scanner:** question statuses as stop words on waiting sites; message and socket claim cases ([#5532](https://github.com/carrick-tools/carrick/issues/5532)) ([#5543](https://github.com/carrick-tools/carrick/issues/5543)) ([fbb7700](https://github.com/carrick-tools/carrick/commit/fbb770089de1717e0aabb68e964f763bb2acedb5))
+* **scanner:** read a wrapper of another package where it stands, so its call sites join the queue ([#5540](https://github.com/carrick-tools/carrick/issues/5540)) ([a82b814](https://github.com/carrick-tools/carrick/commit/a82b814770345d9e61019ac5bbf2ec6a7dee5e8b))
+* **scanner:** read kept wrapper answers on every run; hold back a changed wrapper's rows from the PR delta; reader-off switch ([#5541](https://github.com/carrick-tools/carrick/issues/5541)) ([8fcfd5b](https://github.com/carrick-tools/carrick/commit/8fcfd5b8adc7152f38222d686580a7b0ff0a3c51))
+* **scanner:** state rows from kept house claims at the sites that wait on their wrapper (W2, first half) ([#5533](https://github.com/carrick-tools/carrick/issues/5533)) ([eb0b5b3](https://github.com/carrick-tools/carrick/commit/eb0b5b3efb9634aa120718880169f8e1d9a895d1))
+* **sidecar:** list the type sides matched pairs wait on in the blob (type_queue) ([#5523](https://github.com/carrick-tools/carrick/issues/5523)) ([03eac02](https://github.com/carrick-tools/carrick/commit/03eac02f2f093c9aa8da14592bbecd1630bbd3bf))
+* **sidecar:** read a queued side's type at the place a model found, as a stated type (T3) ([#5528](https://github.com/carrick-tools/carrick/issues/5528)) ([5196b6b](https://github.com/carrick-tools/carrick/commit/5196b6b37216668c64985fe99228e21761faa93f))
+
+
+### Bug Fixes
+
+* **scanner:** a --no-upload run that writes a question queue leaves its scan row open ([#5529](https://github.com/carrick-tools/carrick/issues/5529)) ([64fe2e8](https://github.com/carrick-tools/carrick/commit/64fe2e8213411d7344728bf34394469a3b1c9457))
+* **sidecar:** a model-found place reads a built schema, a declaration, and another package's file ([#5542](https://github.com/carrick-tools/carrick/issues/5542)) ([444d85b](https://github.com/carrick-tools/carrick/commit/444d85b7e37a7525c1903985d31c9dfd561349d2))
+* **sidecar:** a request schema place reads the schema's input; a missing function counts occurrences over the file ([#5545](https://github.com/carrick-tools/carrick/issues/5545)) ([32af289](https://github.com/carrick-tools/carrick/commit/32af289e31df3b69a08963fbf9aea915465063ab))
+
+## [0.3.209](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.208...carrick-v0.3.209) (2026-12-14)
+
+
+### Bug Fixes
+
+* **scanner:** a body written in a helper's request options is the call's request ([#5495](https://github.com/carrick-tools/carrick/issues/5495)) ([#5502](https://github.com/carrick-tools/carrick/issues/5502)) ([2ca476b](https://github.com/carrick-tools/carrick/commit/2ca476bf4f476b4fb430e52ba7edb198be85034b))
+* **scanner:** a file route built by a helper call reads its handler at the callback ([#5501](https://github.com/carrick-tools/carrick/issues/5501)) ([1a6d49c](https://github.com/carrick-tools/carrick/commit/1a6d49c16c8678ce5fd6efdeb86d7014f7966ea0))
+
+## [0.3.208](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.207...carrick-v0.3.208) (2026-12-14)
+
+
+### Features
+
+* **sidecar:** capture emits, writes and self-checks only what the surface reaches ([#5499](https://github.com/carrick-tools/carrick/issues/5499)) ([768a1d7](https://github.com/carrick-tools/carrick/commit/768a1d7edbb65f8009708a58d89b4f93def9503e))
+* **sidecar:** carrick __tsq compiler tools from the engine's loader ([#5522](https://github.com/carrick-tools/carrick/issues/5522)) ([f99c002](https://github.com/carrick-tools/carrick/commit/f99c002b3750209e740d3bbd9e9cc57ae32a95f6))
+* type a GraphQL call from the served schema when its generated module is absent ([#5500](https://github.com/carrick-tools/carrick/issues/5500)) ([#5508](https://github.com/carrick-tools/carrick/issues/5508)) ([0cfc510](https://github.com/carrick-tools/carrick/commit/0cfc51060d79670d0bba446c05ffd62c53203752))
+* **walk:** say in one info line why a pull request run walks a service whole ([#5489](https://github.com/carrick-tools/carrick/issues/5489)) ([499551a](https://github.com/carrick-tools/carrick/commit/499551a07bb6a0178a215d65c272ae242471b19a))
+
+
+### Bug Fixes
+
+* **sidecar:** a status read off an Error object is an error status ([#5511](https://github.com/carrick-tools/carrick/issues/5511)) ([#5514](https://github.com/carrick-tools/carrick/issues/5514)) ([e69971b](https://github.com/carrick-tools/carrick/commit/e69971bb538c28cd7e546de1e63196a32fe04100))
+* **sidecar:** read a client method's result as the body it parsed, without members its callback adds ([#5515](https://github.com/carrick-tools/carrick/issues/5515)) ([41a6406](https://github.com/carrick-tools/carrick/commit/41a64069f9877dc139f99c7bdbd2c817e5be6605))
+* **sidecar:** read a kept or returned client promise as the body it parsed ([#5518](https://github.com/carrick-tools/carrick/issues/5518)) ([66ad6f6](https://github.com/carrick-tools/carrick/commit/66ad6f6996147f06fa23507183727108f01fd473))
+
+
+### Refactoring
+
+* **npm:** one readTextOrNull in fs-util instead of two private copies ([#5492](https://github.com/carrick-tools/carrick/issues/5492)) ([0e2ae78](https://github.com/carrick-tools/carrick/commit/0e2ae780c6b0ac84ae2bd1b63fcd9d00d9aefc63))
+* **sidecar:** one declaration-walk helper; package-name copies held to one case table ([#5491](https://github.com/carrick-tools/carrick/issues/5491)) ([8b0b903](https://github.com/carrick-tools/carrick/commit/8b0b903da763cc94fd5f0c71785a3bc9076b200c))
+
+## [0.3.207](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.206...carrick-v0.3.207) (2026-12-13)
+
+
+### Performance
+
+* **compiler engine:** a PR run walks only the reverse import closure of its change (walk P4 part 2) ([#5459](https://github.com/carrick-tools/carrick/issues/5459)) ([92fc0ff](https://github.com/carrick-tools/carrick/commit/92fc0ff86c95f9fc3af58a5eaf2f6ba67d3ccd26))
+
+## [0.3.206](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.205...carrick-v0.3.206) (2026-12-12)
+
+
+### Features
+
+* **sidecar:** the capture stage line says how much of the stub the surface reaches ([#5480](https://github.com/carrick-tools/carrick/issues/5480)) ([e85862b](https://github.com/carrick-tools/carrick/commit/e85862b7b2467eab333b6db9920332d76ec0e683))
+* **skills:** the audit says who each fix item reaches, maps what leaves the system, and groups its fix list ([#5478](https://github.com/carrick-tools/carrick/issues/5478)) ([ccd21cf](https://github.com/carrick-tools/carrick/commit/ccd21cf06d15e094fe3a800b86ac9d2be6d52baf))
+
+
+### Bug Fixes
+
+* **skills:** the audit sets copies aside by whole words of the path, and sizes who-is-hit sub-agents by calls ([#5484](https://github.com/carrick-tools/carrick/issues/5484)) ([b796e4d](https://github.com/carrick-tools/carrick/commit/b796e4d2e4d4ed2d025d110d6f206dca61013775))
+
+## [0.3.205](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.204...carrick-v0.3.205) (2026-12-12)
+
+
+### Features
+
+* **boundary:** save an unparsed declaration text on the service boundary ([#4226](https://github.com/carrick-tools/carrick/issues/4226)) ([#4650](https://github.com/carrick-tools/carrick/issues/4650)) ([d6a4653](https://github.com/carrick-tools/carrick/commit/d6a46532bff8f90f3ed41bf2411c292e078ad6dd))
+* **check:** PR run lists what each added function may already exist as (cloud[#3490](https://github.com/carrick-tools/carrick/issues/3490) T3a) ([#4409](https://github.com/carrick-tools/carrick/issues/4409)) ([ed34d46](https://github.com/carrick-tools/carrick/commit/ed34d46d3c5a0446474b8c4e942d4f8fb42541cb))
+* **check:** print possible pairs a model found for the changed files ([#4982](https://github.com/carrick-tools/carrick/issues/4982)) ([48181fb](https://github.com/carrick-tools/carrick/commit/48181fb7e04c5ffbab1caea0f83e191595b348b6))
+* **cli:** stop offering the old way to build an index ([#5088](https://github.com/carrick-tools/carrick/issues/5088)) ([261960c](https://github.com/carrick-tools/carrick/commit/261960cd16b3fdf132530005f5924a858e782cab))
+* **compiler engine:** a schema-validated request names its schema's declaration ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H3) ([#4417](https://github.com/carrick-tools/carrick/issues/4417)) ([2b3d12a](https://github.com/carrick-tools/carrick/commit/2b3d12ae3b7f840d40c9279fbabf4b5f2411fced))
+* **compiler engine:** a tsrs print in TypeScript 6's form (tsrs T4) ([#5437](https://github.com/carrick-tools/carrick/issues/5437)) ([2858eeb](https://github.com/carrick-tools/carrick/commit/2858eeb18b24feafb77366c5b84b8da5c41fb2db))
+* **compiler engine:** answer infer on tsrs through a checker facade (tsrs T3) ([#5434](https://github.com/carrick-tools/carrick/issues/5434)) ([05ba94c](https://github.com/carrick-tools/carrick/commit/05ba94c10280dd9d48224ca8f20a6259639afec1))
+* **compiler engine:** count the tsrs bridge's calls and re-anchorings, keep a fall-back's response ([#5440](https://github.com/carrick-tools/carrick/issues/5440)) ([73591d9](https://github.com/carrick-tools/carrick/commit/73591d93d37cc94abdd1b698bd4e1f7950df272f))
+* **compiler engine:** every answer names the declared home of the type it printed ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H1) ([#4338](https://github.com/carrick-tools/carrick/issues/4338)) ([8cd419e](https://github.com/carrick-tools/carrick/commit/8cd419ea8a5f4017af5df83ba4f1eef21e4c8106))
+* **compiler engine:** go-to-definition on tsrs without the language service (T6) ([#5445](https://github.com/carrick-tools/carrick/issues/5445)) ([ec28999](https://github.com/carrick-tools/carrick/commit/ec289993c5126b9d89a04723c80bff91982ee2fa))
+* **compiler engine:** judge a procedure call by the consumer's own code in the retype ([#937](https://github.com/carrick-tools/carrick/issues/937) T-A) ([#4578](https://github.com/carrick-tools/carrick/issues/4578)) ([f49ba0c](https://github.com/carrick-tools/carrick/commit/f49ba0cc04a473d78326ad699aa2a570880e0695))
+* **compiler engine:** pin and build the tsrs crates in crates/tsrs-bridge ([#5428](https://github.com/carrick-tools/carrick/issues/5428)) ([6212b7c](https://github.com/carrick-tools/carrick/commit/6212b7c44bba65ac2d6694939fed2365db34cb6e))
+* **compiler engine:** ship carrick-tsrs.node beside the binary ([#5430](https://github.com/carrick-tools/carrick/issues/5430)) ([34f190e](https://github.com/carrick-tools/carrick/commit/34f190ed4a8497153a49c1915d31d703e1f9274b))
+* **compiler engine:** split the prescreen log line into add time, answer time, reached and carried calls ([#5458](https://github.com/carrick-tools/carrick/issues/5458)) ([0be9505](https://github.com/carrick-tools/carrick/commit/0be9505541b3abdb86179799f115f887e84c66bc))
+* **compiler engine:** the unwidened pass on the tsrs bridge builds no TypeScript 6 program (tsrs T5) ([#5444](https://github.com/carrick-tools/carrick/issues/5444)) ([4f28fc7](https://github.com/carrick-tools/carrick/commit/4f28fc718110f51797f613252e2ac316fa1444a9))
+* **compiler-engine:** log program build time and file count at info (A1 F-time) ([#5365](https://github.com/carrick-tools/carrick/issues/5365)) ([b3faf78](https://github.com/carrick-tools/carrick/commit/b3faf78abe524eae40e23833ead91953cc777748))
+* **compiler-engine:** write_shadow action for a held-open compiler ([#4491](https://github.com/carrick-tools/carrick/issues/4491)) ([bc12519](https://github.com/carrick-tools/carrick/commit/bc125191a516322efe3cc1db29c07da697fb3cb6))
+* **doctor:** tell why the compiler check holds nothing ([#5133](https://github.com/carrick-tools/carrick/issues/5133) T1) ([#5138](https://github.com/carrick-tools/carrick/issues/5138)) ([705d525](https://github.com/carrick-tools/carrick/commit/705d52531f8a7ca060f3dcd642c666e95fcc0696))
+* **editor:** break on save marks the line that caused the break ([#5254](https://github.com/carrick-tools/carrick/issues/5254)) ([2e60bee](https://github.com/carrick-tools/carrick/commit/2e60beea02521a8bc5701d718e9e11ba07f5ec4a))
+* **editor:** carrick.findSimilar, an on-demand find similar functions command ([#5274](https://github.com/carrick-tools/carrick/issues/5274)) ([f19171b](https://github.com/carrick-tools/carrick/commit/f19171b51c3e4aca4a4da241f1c01eab3354f287))
+* **editor:** the status bar says what the last check covered ([#5256](https://github.com/carrick-tools/carrick/issues/5256)) ([773cad1](https://github.com/carrick-tools/carrick/commit/773cad199b08d57cba19482a6c586a2504d338a4))
+* **engine:** a push run says what reusing stored answers would take (log only) ([#5464](https://github.com/carrick-tools/carrick/issues/5464)) ([28e190a](https://github.com/carrick-tools/carrick/commit/28e190a98fb62008fdc74995f861f10212233d9f))
+* **engine:** export the judge's GraphQL rules for the held check (S-G1) ([#4679](https://github.com/carrick-tools/carrick/issues/4679)) ([6e00de1](https://github.com/carrick-tools/carrick/commit/6e00de19bd6072afa592f2f7fca709562bf4c0f8))
+* **engine:** one wire rule and the judge's tolerances for the held check; site finder action (S1) ([#4527](https://github.com/carrick-tools/carrick/issues/4527)) ([116e0e3](https://github.com/carrick-tools/carrick/commit/116e0e31c78588ff53066d2a37b17ff95d7a2f0f))
+* **facts:** a fn or op line names the callers proven on disk and counts the rest ([#5185](https://github.com/carrick-tools/carrick/issues/5185)) ([25222d1](https://github.com/carrick-tools/carrick/commit/25222d150aad97afd20bfd83e7f53dae3c929a8b))
+* **facts:** contract line and chain line on by default; off with "0" ([#4664](https://github.com/carrick-tools/carrick/issues/4664)) ([24d1508](https://github.com/carrick-tools/carrick/commit/24d1508f41e5080b92727b430ee45c194e1ba6ba))
+* **facts:** name a changed file's caller at its moved line ([#5195](https://github.com/carrick-tools/carrick/issues/5195)) ([2e0d903](https://github.com/carrick-tools/carrick/commit/2e0d90301733d612288fe7432af31f553db3c7aa))
+* **facts:** name the caller files when no caller can be proven ([#5199](https://github.com/carrick-tools/carrick/issues/5199)) ([f2a8089](https://github.com/carrick-tools/carrick/commit/f2a80890e89f11775ea0928149fb7362f8da224e))
+* **facts:** say what a route in another repo accepts when its client file is read ([#5210](https://github.com/carrick-tools/carrick/issues/5210)) ([568730d](https://github.com/carrick-tools/carrick/commit/568730d0ff58a0e65f9152e17a31162a6897a9fd))
+* **facts:** say when an edit leaves a stored route or call site unwritten ([#5238](https://github.com/carrick-tools/carrick/issues/5238)) ([d6002b7](https://github.com/carrick-tools/carrick/commit/d6002b74b45452816b556f67c780ca215dd9037f))
+* **facts:** the laptop hook prints request-direction contract lines (A6-L) ([#4646](https://github.com/carrick-tools/carrick/issues/4646)) ([09ffad0](https://github.com/carrick-tools/carrick/commit/09ffad0d0dd04f565834c4cf850e757717052567))
+* **facts:** the request line follows its own response line, and new code that calls the sender reaches it ([#5212](https://github.com/carrick-tools/carrick/issues/5212)) ([ae70b82](https://github.com/carrick-tools/carrick/commit/ae70b821742e388231fcebabe808979319d31ed8))
+* **held:** an early break's sentence is true for the edited side ([#4767](https://github.com/carrick-tools/carrick/issues/4767)) ([a5c9d40](https://github.com/carrick-tools/carrick/commit/a5c9d4040359e527d36eab5a9b636523744201cf))
+* **held:** cap live worktree slots, add an off switch (T3) ([#5117](https://github.com/carrick-tools/carrick/issues/5117)) ([d5192fa](https://github.com/carrick-tools/carrick/commit/d5192fa9082d47284cfd77ed993854dabdc5aad7))
+* **held:** check a route whose reply already differs from its caller's type, leaving out the properties that differ ([#5277](https://github.com/carrick-tools/carrick/issues/5277)) ([d5b9558](https://github.com/carrick-tools/carrick/commit/d5b95587d6521c6f75604f468d616f30713b4646))
+* **held:** check what a route accepts, from its callers' sent types ([#5287](https://github.com/carrick-tools/carrick/issues/5287)) ([06ad66f](https://github.com/carrick-tools/carrick/commit/06ad66f9dc73dfe4150580150bc0cdb636125655))
+* **held:** clone main's shadow for a worktree ([#5114](https://github.com/carrick-tools/carrick/issues/5114)) ([21ebeef](https://github.com/carrick-tools/carrick/commit/21ebeefd02680a84cf41c0df76e31be916c9df31))
+* **held:** fact store and check overlay for GraphQL send-form rows (L-G1a) ([#4681](https://github.com/carrick-tools/carrick/issues/4681)) ([3eed7dd](https://github.com/carrick-tools/carrick/commit/3eed7dd67d7949d6d578a069cc4950d6746d92cf))
+* **held:** one LSP framer and the Engine interface (part 3 T3) ([#4492](https://github.com/carrick-tools/carrick/issues/4492)) ([af9fa95](https://github.com/carrick-tools/carrick/commit/af9fa95f1c4b42b30f44032a8e52791e2b40996c))
+* **held:** place checks at the producer's send positions and read them in the runtime (part 3 L1 + L2) ([#4528](https://github.com/carrick-tools/carrick/issues/4528)) ([ad399c2](https://github.com/carrick-tools/carrick/commit/ad399c2eed31b02ef88bb1ca91f2b354229422eb))
+* **held:** place, arm and attribute route checks (part 3 T4) ([#4489](https://github.com/carrick-tools/carrick/issues/4489)) ([df86d80](https://github.com/carrick-tools/carrick/commit/df86d80be0e6bb20867153e9d51578cd08e8318a))
+* **held:** serve a worktree edit from a clone of main's shadow ([#5038](https://github.com/carrick-tools/carrick/issues/5038) T2) ([#5115](https://github.com/carrick-tools/carrick/issues/5115)) ([0a854d9](https://github.com/carrick-tools/carrick/commit/0a854d9bccb1bf297d048505c3b1e9baf8ba2ade))
+* **held:** show what the compiler check does not check ([#4897](https://github.com/carrick-tools/carrick/issues/4897)) ([ccc346f](https://github.com/carrick-tools/carrick/commit/ccc346f88bb6a21af2e34a04f834750f45ae2243))
+* **held:** the compiler check is on by default ([#4910](https://github.com/carrick-tools/carrick/issues/4910)) ([49fde03](https://github.com/carrick-tools/carrick/commit/49fde0343c1a602da53371ed831363b9003f3b5b))
+* **held:** the daemon knows its build; a daemon of another build is replaced ([#4629](https://github.com/carrick-tools/carrick/issues/4629)) ([9109967](https://github.com/carrick-tools/carrick/commit/9109967cc95800f126c13a3f645edcc7c46aaaee))
+* **held:** the daemon's request log names where each answer's time went ([#4563](https://github.com/carrick-tools/carrick/issues/4563)) ([2f69eac](https://github.com/carrick-tools/carrick/commit/2f69eac8aa2a7d3018be1aa47b90d3cca117adf8))
+* **held:** the early answer states a socket emit break and the re-check confirms it ([#4777](https://github.com/carrick-tools/carrick/issues/4777)) ([24d9e0d](https://github.com/carrick-tools/carrick/commit/24d9e0daaff25f0327177126b7cc7ff97ca2d600))
+* **held:** the early check reads a socket emit against the listener's type ([#4766](https://github.com/carrick-tools/carrick/issues/4766)) ([e880455](https://github.com/carrick-tools/carrick/commit/e88045546f0ff70c0597e69063675701f5b0d628))
+* **held:** the held compiler arms GraphQL resolver rows; early answer joins part 2 by label (L-G1b) ([#4684](https://github.com/carrick-tools/carrick/issues/4684)) ([b941486](https://github.com/carrick-tools/carrick/commit/b941486a022b696743152f4b0bc49cc37f38e0ac))
+* **held:** the store query and join a socket early check will read (unwired) ([#4758](https://github.com/carrick-tools/carrick/issues/4758)) ([2fcff1e](https://github.com/carrick-tools/carrick/commit/2fcff1ece66b53ba13c62d838f6d57068d6e0423))
+* **hook:** a dropped fact-line candidate saves its stop word ([#4607](https://github.com/carrick-tools/carrick/issues/4607)) ([67e3c51](https://github.com/carrick-tools/carrick/commit/67e3c513e038bc8428fb6bdbb6288cfb5612ddf1))
+* **hook:** a similar row says which repo it is in and whether this machine has it ([#4549](https://github.com/carrick-tools/carrick/issues/4549)) ([fa0e0be](https://github.com/carrick-tools/carrick/commit/fa0e0be189ee06e2be9d05d14428de04407b7eee))
+* **hook:** name the line that caused a break when it is in another file ([#5283](https://github.com/carrick-tools/carrick/issues/5283)) ([fa82c16](https://github.com/carrick-tools/carrick/commit/fa82c160e45983ae8b8dbab184feb04c4fefa60f))
+* **hooks:** one entry with an early answer; the held lane deleted (B1) ([#4623](https://github.com/carrick-tools/carrick/issues/4623)) ([a98fc96](https://github.com/carrick-tools/carrick/commit/a98fc96cacc2301d0205b2cf576abeefe8b98a91))
+* **hooks:** state which index each part reads, and start the move on a new fact file (Refs [#3434](https://github.com/carrick-tools/carrick/issues/3434)) ([#4596](https://github.com/carrick-tools/carrick/issues/4596)) ([0b1db2c](https://github.com/carrick-tools/carrick/commit/0b1db2c562e96a7404397f8395691e27d364fa3f))
+* **hooks:** the compiler engine's verdict rides part 2's late carrier (part 3 T9) ([#4564](https://github.com/carrick-tools/carrick/issues/4564)) ([6b888cd](https://github.com/carrick-tools/carrick/commit/6b888cda44975a7e0940dba3e173db3e1d2fc29d))
+* **hook:** tell an agent in a linked worktree where the rules file is ([#5134](https://github.com/carrick-tools/carrick/issues/5134)) ([#5136](https://github.com/carrick-tools/carrick/issues/5136)) ([24deb4d](https://github.com/carrick-tools/carrick/commit/24deb4d20d1d5413ffd90d74d96329df9ea4b8ab))
+* **hook:** the edit lists the indexed functions a new function may already exist as ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T2) ([#4364](https://github.com/carrick-tools/carrick/issues/4364)) ([d46726a](https://github.com/carrick-tools/carrick/commit/d46726a323b333a659ef232412eb04e294df7589))
+* **hook:** the re-check confirms an early call item by its place ([#4769](https://github.com/carrick-tools/carrick/issues/4769)) ([d3af5f0](https://github.com/carrick-tools/carrick/commit/d3af5f021a5b3a964f013e32cb965eb8fc5d7719))
+* **init:** a task skill new in a release reaches an existing install ([#4893](https://github.com/carrick-tools/carrick/issues/4893)) ([4e187ed](https://github.com/carrick-tools/carrick/commit/4e187edb487b372f0dad7e22197ad523bb044223))
+* **init:** allow Carrick's MCP tools in the settings file that holds its hooks ([#4899](https://github.com/carrick-tools/carrick/issues/4899)) ([b9a5521](https://github.com/carrick-tools/carrick/commit/b9a5521db9f51b72d6c9e956e93fb30fe48f74ff))
+* **init:** connect Codex to Carrick's MCP server with its own command ([#4901](https://github.com/carrick-tools/carrick/issues/4901)) ([cab49c8](https://github.com/carrick-tools/carrick/commit/cab49c8c9e96b6e24ce672e16e44fb97999b7bbc))
+* **init:** connect Devin Desktop and Antigravity to the MCP server ([#5258](https://github.com/carrick-tools/carrick/issues/5258)) ([a246c26](https://github.com/carrick-tools/carrick/commit/a246c263a7417221dfd75c564486a06f8bad4332))
+* **init:** keep init's own files out of git in a single repo ([#4888](https://github.com/carrick-tools/carrick/issues/4888)) ([b78881e](https://github.com/carrick-tools/carrick/commit/b78881e43b5864c3453e9f313d668d42cc240716))
+* **init:** one line in AGENTS.md and CLAUDE.md, the rules in .carrick/RULES.md ([#5064](https://github.com/carrick-tools/carrick/issues/5064)) ([7200b40](https://github.com/carrick-tools/carrick/commit/7200b4016f913e63b0adbd79f79d52507e5ff948))
+* **init:** set up only the coding agent this developer uses, and say what init writes, hides and allows ([#4984](https://github.com/carrick-tools/carrick/issues/4984)) ([e3da910](https://github.com/carrick-tools/carrick/commit/e3da91037efbaf96c249fe55ca8e8941c00b880d))
+* **lister:** mark abstract construct signatures ([#4626](https://github.com/carrick-tools/carrick/issues/4626)) ([d1e7160](https://github.com/carrick-tools/carrick/commit/d1e71604e66641a006f27f9b075103ca7c6fd27a))
+* **local-mode:** carrick held-programs prints each service's program init ([#4494](https://github.com/carrick-tools/carrick/issues/4494)) ([68ac82e](https://github.com/carrick-tools/carrick/commit/68ac82e4008de02549d0e08a144799c323fd8b65))
+* **local-mode:** held-compiler daemon lifecycle (part 3 T5a) ([#4508](https://github.com/carrick-tools/carrick/issues/4508)) ([b4494e8](https://github.com/carrick-tools/carrick/commit/b4494e8b28f67f9d57ea6f4a6c080dc5267eec5b))
+* **local-mode:** held-compiler request path (part 3 T5b) ([#4518](https://github.com/carrick-tools/carrick/issues/4518)) ([bd6f420](https://github.com/carrick-tools/carrick/commit/bd6f42083a86d0d40f2a59556d93233d1ab70b1f))
+* **local-mode:** part 2 does not repeat a part-3 line (part 3 T7) ([#4557](https://github.com/carrick-tools/carrick/issues/4557)) ([6f026bc](https://github.com/carrick-tools/carrick/commit/6f026bc64033220335577663d6d3f092bab0cbe3))
+* **local-mode:** the held compiler's line in the post-edit hook (part 3 T6) ([#4522](https://github.com/carrick-tools/carrick/issues/4522)) ([bde9f21](https://github.com/carrick-tools/carrick/commit/bde9f2115e08664a24f58230a7dad99b1522e99b))
+* **local:** a hosted move rebuilds the local read model in the same run ([#4649](https://github.com/carrick-tools/carrick/issues/4649)) ([0ff143b](https://github.com/carrick-tools/carrick/commit/0ff143b226e269b3e973f4306f57d27f89b1a3a9))
+* **lsp:** callers lens for functions and types used from other services ([#5226](https://github.com/carrick-tools/carrick/issues/5226)) ([1b635b0](https://github.com/carrick-tools/carrick/commit/1b635b040d45e7b2a39fc1cca3233216e266032f))
+* **lsp:** the editor shows the compiler engine's break on save ([#878](https://github.com/carrick-tools/carrick/issues/878)) ([#5232](https://github.com/carrick-tools/carrick/issues/5232)) ([b107d69](https://github.com/carrick-tools/carrick/commit/b107d69ee77004416a1687fe3e408b65db505b4f))
+* **matched-pass:** keep a type the change cannot reach ([#5358](https://github.com/carrick-tools/carrick/issues/5358)) ([daba813](https://github.com/carrick-tools/carrick/commit/daba81303a800830ec586fea54c2d6871e801abe))
+* **matched-pass:** type each end of a carrick.matched/2 record (T-S1) ([#5057](https://github.com/carrick-tools/carrick/issues/5057)) ([54027a6](https://github.com/carrick-tools/carrick/commit/54027a6b2d0212a057c1eb678f262bd728525c1d))
+* **matched:** the type stage and judge read a GraphQL field pair (SB4-1a) ([#5007](https://github.com/carrick-tools/carrick/issues/5007)) ([1589689](https://github.com/carrick-tools/carrick/commit/15896898c758443875d4b543da55324b8bddea04))
+* **match:** one ranker for which indexed function a new function looks like ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T1) ([#4351](https://github.com/carrick-tools/carrick/issues/4351)) ([d9f10e9](https://github.com/carrick-tools/carrick/commit/d9f10e955fb60b37e3dda6c2bb9060046869e09f))
+* **match:** wasm SimilarRanker for find_similar ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T5) ([#4424](https://github.com/carrick-tools/carrick/issues/4424)) ([cc6b809](https://github.com/carrick-tools/carrick/commit/cc6b809f5d97d7aad0182f38deff9f84c5c9aa50))
+* **model_carry:** carry an edited file's GraphQL, pub/sub and dispatch rows ([#4713](https://github.com/carrick-tools/carrick/issues/4713)) ([af33a43](https://github.com/carrick-tools/carrick/commit/af33a43eca3c1b6849136aa73a976cb3fae1b1b6))
+* **npm:** chain line (Edit and Read) names every other-service caller with its expected type ([#5044](https://github.com/carrick-tools/carrick/issues/5044)) ([a03c20c](https://github.com/carrick-tools/carrick/commit/a03c20c1e58aff8e2d0af69c7efb3ea6fe0f9484))
+* **npm:** edit-time fact lines show possible pairs a model found ([#4990](https://github.com/carrick-tools/carrick/issues/4990)) ([c496f79](https://github.com/carrick-tools/carrick/commit/c496f7968c2dd539c92c0b31947e897bc82e25de))
+* **npm:** send daily hook usage counts after a one-time notice ([#5084](https://github.com/carrick-tools/carrick/issues/5084)) ([63fea6f](https://github.com/carrick-tools/carrick/commit/63fea6f79f0a4b924d2e949da3bce3dcfccae003))
+* **pr-check:** a PR run takes main's saved implementations answers for calls its change cannot move ([#5417](https://github.com/carrick-tools/carrick/issues/5417)) ([f6b3948](https://github.com/carrick-tools/carrick/commit/f6b3948cb1f48b1b45e2b8d5db83f218ff991cba))
+* **pr-check:** a PR run takes main's saved library verdicts and asks no definitions for carried aliases ([#5426](https://github.com/carrick-tools/carrick/issues/5426)) ([e808fc5](https://github.com/carrick-tools/carrick/commit/e808fc521498fa5a22f9c8e7afc891ea64f9ed94))
+* **pr-result:** count edited-file rows a no-model carry did not carry (carrick[#4768](https://github.com/carrick-tools/carrick/issues/4768)) ([#4787](https://github.com/carrick-tools/carrick/issues/4787)) ([a41d0d6](https://github.com/carrick-tools/carrick/commit/a41d0d6ed433fc15966a8e52f616e44e26b5c8a9))
+* **reach:** a changed JSON module reaches its importers instead of going whole ([#5377](https://github.com/carrick-tools/carrick/issues/5377)) ([1d6ded4](https://github.com/carrick-tools/carrick/commit/1d6ded4a2992ee8184027d047e81541f9b15db62))
+* **reach:** write the per-service reach line at info, with where a repo input moved ([#5400](https://github.com/carrick-tools/carrick/issues/5400)) ([e470d7d](https://github.com/carrick-tools/carrick/commit/e470d7d0a4eb01716b77b9d0e52a9b602c46539f))
+* **recheck:** one "this service's copy is current" rule for both checks ([#4634](https://github.com/carrick-tools/carrick/issues/4634)) ([02ae5c2](https://github.com/carrick-tools/carrick/commit/02ae5c2050c93566ae8616f4d96875dd0d3de0ae))
+* **release:** ship the type reasons list with the pinned matcher ([#4231](https://github.com/carrick-tools/carrick/issues/4231) T2b) ([#4317](https://github.com/carrick-tools/carrick/issues/4317)) ([e72406c](https://github.com/carrick-tools/carrick/commit/e72406c9353e8485a8ebe95ebd6deff892fc0f0f))
+* **request_summary:** a callback an in-repo runner runs is named at the run or the handing call ([#5317](https://github.com/carrick-tools/carrick/issues/5317)) ([b74c794](https://github.com/carrick-tools/carrick/commit/b74c794e05f40d5e5dee2e29d2c7323ec0d464ae))
+* **request-summary:** the instance walk keeps own-factory calls (QW-2a) ([#4579](https://github.com/carrick-tools/carrick/issues/4579)) ([6e31c24](https://github.com/carrick-tools/carrick/commit/6e31c24dd20d3020aa0b4cde364dfcfe56c2d684))
+* save non-budget unchecked library checks as label_unchecked ([#4162](https://github.com/carrick-tools/carrick/issues/4162)) ([#4169](https://github.com/carrick-tools/carrick/issues/4169)) ([4934ee9](https://github.com/carrick-tools/carrick/commit/4934ee93d926e0084a61af26d79e15eea165b12a))
+* **scan:** a client made on an env base the repo serves makes that base internal ([#4846](https://github.com/carrick-tools/carrick/issues/4846)) ([8ad1135](https://github.com/carrick-tools/carrick/commit/8ad113523d938afb6661f7e167a6f3742f9f6d5f))
+* **scan:** count rows an edited file did not carry, per reason ([#4749](https://github.com/carrick-tools/carrick/issues/4749)) ([#4765](https://github.com/carrick-tools/carrick/issues/4765)) ([2364e48](https://github.com/carrick-tools/carrick/commit/2364e48610a991da3e5fbb5ddf3c19d3ae1ef51b))
+* **scan:** fill a carried service from its stored walk rows (K-S2, stacked on [#5382](https://github.com/carrick-tools/carrick/issues/5382)) ([#5427](https://github.com/carrick-tools/carrick/issues/5427)) ([1b045a0](https://github.com/carrick-tools/carrick/commit/1b045a03b83994bc7607677e12bf420e7c573554))
+* **scanner:** a key read off a loop head over a stated list of objects is each element's ([#4266](https://github.com/carrick-tools/carrick/issues/4266)) ([#4323](https://github.com/carrick-tools/carrick/issues/4323)) ([a298624](https://github.com/carrick-tools/carrick/commit/a29862466a4433d57486111a948f95d1664bd3e3))
+* **scanner:** a producer entry stores each value its answer read ([#4244](https://github.com/carrick-tools/carrick/issues/4244) T3b) ([#4342](https://github.com/carrick-tools/carrick/issues/4342)) ([571177c](https://github.com/carrick-tools/carrick/commit/571177c22bae86611454f78d6df6e137f32a6a2d))
+* **scanner:** a route registered in a loop over a stated list is one route per element ([#2093](https://github.com/carrick-tools/carrick/issues/2093) T1) ([#4251](https://github.com/carrick-tools/carrick/issues/4251)) ([acb866d](https://github.com/carrick-tools/carrick/commit/acb866d838e7d05a5a3f67cac3aa6555fad3ae1f))
+* **scanner:** a socket event in a loop over a stated list is one row per element ([#4245](https://github.com/carrick-tools/carrick/issues/4245), socket half) ([#4326](https://github.com/carrick-tools/carrick/issues/4326)) ([b3d0183](https://github.com/carrick-tools/carrick/commit/b3d0183e51075fa6b5dd68a3b5fd84a0ce7d64c6))
+* **scanner:** decide which files a change reaches once per re-read service, on push runs too ([#5353](https://github.com/carrick-tools/carrick/issues/5353)) ([4eb7fbb](https://github.com/carrick-tools/carrick/commit/4eb7fbb794516d5c5a832e0add5a47cc1960869f))
+* **scanner:** empty similar list when the best row scores under 0.30 ([#4551](https://github.com/carrick-tools/carrick/issues/4551)) ([f2f1b26](https://github.com/carrick-tools/carrick/commit/f2f1b26c1034ae3cce883801d6a166037d79859b))
+* **scanner:** keep position rows for the cloud runner when it asks (L8) ([#5004](https://github.com/carrick-tools/carrick/issues/5004)) ([ec5c9e5](https://github.com/carrick-tools/carrick/commit/ec5c9e5eebfd6dfeb51a3f9059f39b50314ab067))
+* **scanner:** one pass stores the declared home of every type entry ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H2) ([#4385](https://github.com/carrick-tools/carrick/issues/4385)) ([cf60ac2](https://github.com/carrick-tools/carrick/commit/cf60ac22a7ad29cc3ae041bab8737c97145c377d))
+* **scanner:** save a call made through a listed client into a never-asked package as package_unmatched ([#4839](https://github.com/carrick-tools/carrick/issues/4839)) ([ab0cfc6](https://github.com/carrick-tools/carrick/commit/ab0cfc6e7e8a1f8edc3a9c2ea4b846266badbd27))
+* **scanner:** save handler_not_located on a GraphQL root field no reader places ([#3989](https://github.com/carrick-tools/carrick/issues/3989)) ([#4168](https://github.com/carrick-tools/carrick/issues/4168)) ([b5de43a](https://github.com/carrick-tools/carrick/commit/b5de43a1499b140e79767d56f26c2e103ffcb899))
+* **scanner:** say where a re-read service's time goes ([#5371](https://github.com/carrick-tools/carrick/issues/5371)) ([3eff706](https://github.com/carrick-tools/carrick/commit/3eff706ddbb0044ec77be6fd8f68c0ef3a880352))
+* **scanner:** skip minified files before the scan reads them ([#5178](https://github.com/carrick-tools/carrick/issues/5178)) ([c840050](https://github.com/carrick-tools/carrick/commit/c840050994af865e5841cb19c76a0b8a61ba80b2))
+* **scanner:** state functions served one per folder as fact rows (named-function P1) ([#4829](https://github.com/carrick-tools/carrick/issues/4829)) ([cf6c332](https://github.com/carrick-tools/carrick/commit/cf6c33273c3cce103ff3f77acb6df3f34142c8c6))
+* **scanner:** the engine pass over a model's pairs (__matched-pass) ([#4986](https://github.com/carrick-tools/carrick/issues/4986)) ([d46b627](https://github.com/carrick-tools/carrick/commit/d46b627557a4abd5a82c51c9d75045c85b7318a4))
+* **scanner:** the text reader reads block and nested locals ([#3794](https://github.com/carrick-tools/carrick/issues/3794) T2) ([#3835](https://github.com/carrick-tools/carrick/issues/3835)) ([aa6f3df](https://github.com/carrick-tools/carrick/commit/aa6f3df10bb08afc547350d44642f000c59624a9))
+* **scanner:** the value readers read block entries and functions declared in a body ([#3794](https://github.com/carrick-tools/carrick/issues/3794) T3) ([#3837](https://github.com/carrick-tools/carrick/issues/3837)) ([6061b1f](https://github.com/carrick-tools/carrick/commit/6061b1f08640a4e8de68c5d0b90322766c4b75df))
+* **sidecar:** compiler engine takes a diff's changed files on a built program ([#5420](https://github.com/carrick-tools/carrick/issues/5420)) ([842771d](https://github.com/carrick-tools/carrick/commit/842771dac58f28981398adbce2d7a6aeaa21f4f5))
+* **sidecar:** log capture stages and the type stage's split at info level ([#5351](https://github.com/carrick-tools/carrick/issues/5351)) ([46e9781](https://github.com/carrick-tools/carrick/commit/46e9781edfffa091536fff213acd03405941a7b1))
+* **sidecar:** one list of type reasons, read by the engine and Rust (carrick[#4231](https://github.com/carrick-tools/carrick/issues/4231)) ([#4313](https://github.com/carrick-tools/carrick/issues/4313)) ([6a24210](https://github.com/carrick-tools/carrick/commit/6a24210f74fda3da45c0c819886e6dd0058948a3))
+* **sidecar:** position_rows program_files (walk P4 part 1) ([#5449](https://github.com/carrick-tools/carrick/issues/5449)) ([d886802](https://github.com/carrick-tools/carrick/commit/d886802a5ff8146e2ab16c2231fd44e208dbe73e))
+* **sidecar:** publish the request rules as declarations beside the message rules ([#5286](https://github.com/carrick-tools/carrick/issues/5286)) ([6d0e13b](https://github.com/carrick-tools/carrick/commit/6d0e13bcc0d1f18ff70f40db770ba6ab2bc46595)), closes [#5284](https://github.com/carrick-tools/carrick/issues/5284)
+* **sidecar:** type stage and judge over a given list of call-to-server pairs ([#4977](https://github.com/carrick-tools/carrick/issues/4977)) ([129157b](https://github.com/carrick-tools/carrick/commit/129157be66f735605066ad5ac17bead4c9931596))
+* **sidecar:** word a sent type wider than the expected one (open leaf note) ([#4685](https://github.com/carrick-tools/carrick/issues/4685)) ([#4692](https://github.com/carrick-tools/carrick/issues/4692)) ([3e7e2dd](https://github.com/carrick-tools/carrick/commit/3e7e2dd1718975205a4dc065383aa2a47805577f))
+* **sidecar:** write the shadow in process under CARRICK_TYPE_ENGINE=tsrs ([#5429](https://github.com/carrick-tools/carrick/issues/5429)) ([2ae45c1](https://github.com/carrick-tools/carrick/commit/2ae45c15daf698ca778fc7ae469f59befba2785e))
+* **skills:** census v2 and the carrick-audit task skill ([#4822](https://github.com/carrick-tools/carrick/issues/4822)) ([41774f7](https://github.com/carrick-tools/carrick/commit/41774f74a042014091d26eca1c4cc60bcff7f180))
+* **skills:** drift proves in source whether a difference can break; census looks up every endpoint's callers ([#5130](https://github.com/carrick-tools/carrick/issues/5130)) ([23a31c5](https://github.com/carrick-tools/carrick/commit/23a31c580959b04620d3fe418a0bf48f453fac6d))
+* **skills:** make carrick-audit a full audit that states its cost first ([#5127](https://github.com/carrick-tools/carrick/issues/5127)) ([c72d3b9](https://github.com/carrick-tools/carrick/commit/c72d3b95e88c8cf6f05c4bef9c3d9cc50e51498c))
+* **skills:** the whole-project duplicate ask loads carrick-audit; reuse keeps the targeted check ([#5132](https://github.com/carrick-tools/carrick/issues/5132)) ([7f1f801](https://github.com/carrick-tools/carrick/commit/7f1f801d1da1e247a7af014cf35f52730f3d517e))
+* **types:** the compiler engine names the nodes each answer read ([#4244](https://github.com/carrick-tools/carrick/issues/4244) T3a) ([#4302](https://github.com/carrick-tools/carrick/issues/4302)) ([d8a32f3](https://github.com/carrick-tools/carrick/commit/d8a32f37dc0ce0e8c75b710bc64b222be8abdd3c))
+
+
+### Bug Fixes
+
+* "called from N other files" counts calls written at the top of a file or in a callback ([#5050](https://github.com/carrick-tools/carrick/issues/5050)) ([988391b](https://github.com/carrick-tools/carrick/commit/988391b7843ffdeccbc36a316e9b8cbcb3c2c6eb)), closes [#5041](https://github.com/carrick-tools/carrick/issues/5041)
+* a .carrick folder with no index is not a workspace, and the Deno read writes nothing into a service folder ([#5028](https://github.com/carrick-tools/carrick/issues/5028)) ([ef06eb8](https://github.com/carrick-tools/carrick/commit/ef06eb89bfb64e62113da666662a3102d16a1c9b))
+* a checkout whose folder name differs from the repo's gets its compiler engine and fact lines (origin match) ([#5027](https://github.com/carrick-tools/carrick/issues/5027)) ([f1ed11d](https://github.com/carrick-tools/carrick/commit/f1ed11de3be2872bbf9bf0d4690a0ab945149293))
+* a closed options literal below the deciding call states the body key unwritten ([#4294](https://github.com/carrick-tools/carrick/issues/4294)) ([#4332](https://github.com/carrick-tools/carrick/issues/4332)) ([ea19630](https://github.com/carrick-tools/carrick/commit/ea1963088f6d7de9fb2cbea9a6ac786e833a9a47))
+* a failed main side counts the removals it could not check ([#4292](https://github.com/carrick-tools/carrick/issues/4292) T3) ([#4353](https://github.com/carrick-tools/carrick/issues/4353)) ([65c4579](https://github.com/carrick-tools/carrick/commit/65c4579f7292dd18d3d67b989208bd49fec436fa))
+* a file in a git worktree is never judged by the main checkout's compiler engine, and the session is told once ([#5040](https://github.com/carrick-tools/carrick/issues/5040)) ([b28495b](https://github.com/carrick-tools/carrick/commit/b28495b40035d280e15299b2d014443926b8d537))
+* a key carried through a parameter its function writes onto is not stated unwritten ([#4329](https://github.com/carrick-tools/carrick/issues/4329)) ([9aadf47](https://github.com/carrick-tools/carrick/commit/9aadf474b369b4116c935c422e6e85e8c0b3c875))
+* a re-check names a stale service only when it pairs with or reads the edited file ([#5061](https://github.com/carrick-tools/carrick/issues/5061)) ([775f80b](https://github.com/carrick-tools/carrick/commit/775f80bc8475be05f6056da9b51f20dbfa5f8964))
+* a re-check started in a git worktree records its budget miss under that worktree, not the main checkout ([#5049](https://github.com/carrick-tools/carrick/issues/5049)) ([1401c88](https://github.com/carrick-tools/carrick/commit/1401c88a04c410402982d1b06de734b88e9389e0))
+* a route the model names at a factory call stands at the registration on its line ([#4271](https://github.com/carrick-tools/carrick/issues/4271)) ([#4316](https://github.com/carrick-tools/carrick/issues/4316)) ([54a0964](https://github.com/carrick-tools/carrick/commit/54a0964db516f2ddc03df02921942b6b13919421))
+* a walk that wrote no rows is stated on the boundary ([#4247](https://github.com/carrick-tools/carrick/issues/4247)) ([#4267](https://github.com/carrick-tools/carrick/issues/4267)) ([1ab9572](https://github.com/carrick-tools/carrick/commit/1ab957281c0b2a05d2fce015169c5a76d7da8fd6))
+* an edit made while the compiler engine starts is checked once it is ready ([#5031](https://github.com/carrick-tools/carrick/issues/5031)) ([a503a1d](https://github.com/carrick-tools/carrick/commit/a503a1d498520fe8f61380fd6a778cb0c61acbdd))
+* boundary unread and model lines say what the count is ([#5025](https://github.com/carrick-tools/carrick/issues/5025)) ([01bfb9c](https://github.com/carrick-tools/carrick/commit/01bfb9cd1b71aec86d6f5f73040af3b45f94baa6))
+* **call-graph:** a call through an unproven value is a possible caller ([#5372](https://github.com/carrick-tools/carrick/issues/5372)) ([96f2f63](https://github.com/carrick-tools/carrick/commit/96f2f639620884ed42bb84ebde516a08981e3c0c))
+* **call-through:** settle the fact through-row with the call-through walk ([#4078](https://github.com/carrick-tools/carrick/issues/4078)) ([#4087](https://github.com/carrick-tools/carrick/issues/4087)) ([d19beef](https://github.com/carrick-tools/carrick/commit/d19beefc30fc4bb625eb83c365549687ee80a772))
+* callers of a removed param route held by a literal sibling are a lost pairing ([#4303](https://github.com/carrick-tools/carrick/issues/4303)) ([c6d22cc](https://github.com/carrick-tools/carrick/commit/c6d22ccc322b2803aa09703eee23dfc07820eca8))
+* **capture:** import a printed package type from its bare specifier ([#1855](https://github.com/carrick-tools/carrick/issues/1855)) ([#4666](https://github.com/carrick-tools/carrick/issues/4666)) ([856e4bb](https://github.com/carrick-tools/carrick/commit/856e4bb59cedddff01f404bc75e48b98cf560376))
+* carrick init downloads the fact file, and a file read before it lands gets its fact lines at the next hook ([#5058](https://github.com/carrick-tools/carrick/issues/5058)) ([a9c1300](https://github.com/carrick-tools/carrick/commit/a9c1300610066efffba45cee00895f123d618882))
+* **change_scope:** a carried service takes HEAD's manifest projection ([#5335](https://github.com/carrick-tools/carrick/issues/5335)) ([ece0a91](https://github.com/carrick-tools/carrick/commit/ece0a91286ff55fb3d25067e0545c220f125fdfa))
+* **change_scope:** an uploading run writes every carried service at HEAD ([#5338](https://github.com/carrick-tools/carrick/issues/5338)) ([5b2c745](https://github.com/carrick-tools/carrick/commit/5b2c7452a49cd4c6842b4b47ba5c4f36f8f28399))
+* **change-scope:** a missing alias target names only the paths its mapping probed ([#5346](https://github.com/carrick-tools/carrick/issues/5346)) ([d74231b](https://github.com/carrick-tools/carrick/commit/d74231b4e167f974f537680f931dc9a1688b7a07))
+* **change-scope:** the root path resolves to the empty relative path ([#4569](https://github.com/carrick-tools/carrick/issues/4569)) ([#4577](https://github.com/carrick-tools/carrick/issues/4577)) ([4099bfe](https://github.com/carrick-tools/carrick/commit/4099bfea3170a634711a0ea64e6adf256f2fcb47))
+* **check:** a library mark on a carried service no longer refuses the re-check ([#4811](https://github.com/carrick-tools/carrick/issues/4811)) ([04935be](https://github.com/carrick-tools/carrick/commit/04935becb556bdb96643f22f02808cefd39a0a13))
+* **check:** an edit in a repo below its git top is read by its service ([#4390](https://github.com/carrick-tools/carrick/issues/4390)) ([#4407](https://github.com/carrick-tools/carrick/issues/4407)) ([ae4c828](https://github.com/carrick-tools/carrick/commit/ae4c828ca0c87d7ad4d1927e1828c669677b5867))
+* **check:** an edited file in no service's directory is re-checked for the services that read it ([#4412](https://github.com/carrick-tools/carrick/issues/4412)) ([#4432](https://github.com/carrick-tools/carrick/issues/4432)) ([aeec991](https://github.com/carrick-tools/carrick/commit/aeec99127ed57b6f8c9ec7f49adeb7f1009d533b))
+* **check:** check --changed checks a changed file in no service's roots that a service imports ([#4412](https://github.com/carrick-tools/carrick/issues/4412) T2) ([#4448](https://github.com/carrick-tools/carrick/issues/4448)) ([4f69af2](https://github.com/carrick-tools/carrick/commit/4f69af2a40be88cfcc1f791e1642f2bc92fcdc2f))
+* **check:** name the calls an edit strands when a served operation changes name ([#5374](https://github.com/carrick-tools/carrick/issues/5374)) ([66e16db](https://github.com/carrick-tools/carrick/commit/66e16db1ee964419405fd8989a3057a57a6dee0b))
+* **check:** read the matched answer's repo as the index's bare name ([#5005](https://github.com/carrick-tools/carrick/issues/5005)) ([605e228](https://github.com/carrick-tools/carrick/commit/605e2283404851ac3c139edc1cecadd3966dd65d))
+* **check:** the edit probe never walks every service's imports ([#4034](https://github.com/carrick-tools/carrick/issues/4034)) ([#4392](https://github.com/carrick-tools/carrick/issues/4392)) ([7479437](https://github.com/carrick-tools/carrick/commit/74794379076791a1915c9a6723c2dbde446f787a))
+* **cli:** a finished index run no longer points at a command the CLI does not offer ([#5095](https://github.com/carrick-tools/carrick/issues/5095)) ([168f010](https://github.com/carrick-tools/carrick/commit/168f0107aebd4c385931ee036771197de0e847bb))
+* **compiler engine:** a call on an array or a promise is no route registration ([#4379](https://github.com/carrick-tools/carrick/issues/4379)) ([#4394](https://github.com/carrick-tools/carrick/issues/4394)) ([7b370bf](https://github.com/carrick-tools/carrick/commit/7b370bfa565fe6c411e2d19b3be960e38feb0339))
+* **compiler engine:** a held tsrs engine frees its recipes and facade objects and restarts at its build cap ([#5443](https://github.com/carrick-tools/carrick/issues/5443)) ([fa2905d](https://github.com/carrick-tools/carrick/commit/fa2905d2475510a22924e62fc4f2f31966de4be7))
+* **compiler engine:** a line-only ask reads the registration its route path names ([#4381](https://github.com/carrick-tools/carrick/issues/4381)) ([#4393](https://github.com/carrick-tools/carrick/issues/4393)) ([6db4bcb](https://github.com/carrick-tools/carrick/commit/6db4bcb54d685605df4ce183ee7eea33d453fbc8))
+* **compiler engine:** a span at a registration reads its handler, never the call or its arguments ([#4080](https://github.com/carrick-tools/carrick/issues/4080)) ([#4276](https://github.com/carrick-tools/carrick/issues/4276)) ([7a43640](https://github.com/carrick-tools/carrick/commit/7a4364077a94143e6d49ddf45c04c881b2af61cc))
+* **compiler engine:** a warmed capture's process answers the definitions that read its stub ([#5422](https://github.com/carrick-tools/carrick/issues/5422)) ([#5432](https://github.com/carrick-tools/carrick/issues/5432)) ([7d00e8b](https://github.com/carrick-tools/carrick/commit/7d00e8b839f4c2ea059fa6234e1f5d0871aa3642))
+* **compiler engine:** an RPC procedure's wire form is unknown until its transformer is ([#4402](https://github.com/carrick-tools/carrick/issues/4402)) ([#4487](https://github.com/carrick-tools/carrick/issues/4487)) ([6a6c8b8](https://github.com/carrick-tools/carrick/commit/6a6c8b8b28e5008e81ad446c1b4a3c8384a86838))
+* **compiler engine:** store an HTTP payload's sending side in JSON wire form ([#4280](https://github.com/carrick-tools/carrick/issues/4280)) ([d153b7a](https://github.com/carrick-tools/carrick/commit/d153b7a8b955f8784fd4b9c48a6a1332e2246bb1))
+* **compiler engine:** tsrs lists inherited members and reads DOM text as TypeScript 6 does ([#5436](https://github.com/carrick-tools/carrick/issues/5436)) ([#5450](https://github.com/carrick-tools/carrick/issues/5450)) ([dbff7ea](https://github.com/carrick-tools/carrick/commit/dbff7ea73fc4dc3cfe096b67047326eb94629329))
+* **compiler engine:** verify an of-make on its instance receiver (T1, [#3534](https://github.com/carrick-tools/carrick/issues/3534)) ([#4512](https://github.com/carrick-tools/carrick/issues/4512)) ([9de3a79](https://github.com/carrick-tools/carrick/commit/9de3a79d840fc86f256a9ade44830735c840690f))
+* **decided-sites:** a socket receive whose label states no handler reads it from the call ([#4740](https://github.com/carrick-tools/carrick/issues/4740)) ([4dec240](https://github.com/carrick-tools/carrick/commit/4dec2409fb0aee3a95a3a941c274820b4f926fbc))
+* **decided-sites:** maker-bound names read through the resolver's caller chain (B10-2c1) ([#4571](https://github.com/carrick-tools/carrick/issues/4571)) ([4d8e709](https://github.com/carrick-tools/carrick/commit/4d8e709999315cd5eb1072f870c6ce57855e7ab1))
+* **decided-sites:** the site path's name walk reads the resolver's pieces (B10-2b) ([#4582](https://github.com/carrick-tools/carrick/issues/4582)) ([2105c57](https://github.com/carrick-tools/carrick/commit/2105c57b245f93870ef70ef2782fed4a2ff2eba5))
+* **derive:** a workspace nested below the repo root adds its members as services ([#4967](https://github.com/carrick-tools/carrick/issues/4967)) ([2defa96](https://github.com/carrick-tools/carrick/commit/2defa9673bfd2f51806a0965d08f49f86cec1572))
+* **discovery:** a call whose op check came back unchecked says unanswered ([#4473](https://github.com/carrick-tools/carrick/issues/4473)) ([#4490](https://github.com/carrick-tools/carrick/issues/4490)) ([e736781](https://github.com/carrick-tools/carrick/commit/e736781ce05b149f01d4158ed2f946efc986dc70))
+* **discovery:** a stop in a sibling's function beside an end is saved at the call ([#4474](https://github.com/carrick-tools/carrick/issues/4474)) ([#4504](https://github.com/carrick-tools/carrick/issues/4504)) ([34db18f](https://github.com/carrick-tools/carrick/commit/34db18f4cb7365559fdc1ced7460ab141c32dcb7))
+* **discovery:** ask the verifier about a labelled member a re-exported class lands in ([#4882](https://github.com/carrick-tools/carrick/issues/4882)) ([66c768d](https://github.com/carrick-tools/carrick/commit/66c768da3aa8ebcb101f1b0a91932f4f801003b6))
+* **discovery:** bound one top-level builder read at 50,000 steps ([#3766](https://github.com/carrick-tools/carrick/issues/3766)) ([#4813](https://github.com/carrick-tools/carrick/issues/4813)) ([a0008ef](https://github.com/carrick-tools/carrick/commit/a0008efb69bd89beeba49b53f334a169525894ff))
+* **editor:** last-check list marks broken routes, reason on its own line, repeats counted ([#5296](https://github.com/carrick-tools/carrick/issues/5296)) ([56caca8](https://github.com/carrick-tools/carrick/commit/56caca828a5cee0f0ed811113fde676bb7701125))
+* **editor:** no index row outside the workspace; picker placeholder is the lens title ([#5244](https://github.com/carrick-tools/carrick/issues/5244)) ([2f5bb2d](https://github.com/carrick-tools/carrick/commit/2f5bb2df9a8b64102d9545a5659dae9cfac5216c))
+* **editor:** one diagnostics channel per client; relative paths in the callers picker ([#5269](https://github.com/carrick-tools/carrick/issues/5269)) ([82e09b5](https://github.com/carrick-tools/carrick/commit/82e09b548871a0c0b9c46b37faea1bd420ad425e))
+* **engine:** a death at the capture keeps a typed stored index too ([#4145](https://github.com/carrick-tools/carrick/issues/4145)) ([#4817](https://github.com/carrick-tools/carrick/issues/4817)) ([2993c0d](https://github.com/carrick-tools/carrick/commit/2993c0dc4aaeac45607d19d77ad26d12222dfcbe))
+* **engine:** a root abstain reason makes a manifest entry unknown ([#4307](https://github.com/carrick-tools/carrick/issues/4307)) ([83c9e57](https://github.com/carrick-tools/carrick/commit/83c9e57439c6e98eb4bf75dbc52b9c17369830fb))
+* **engine:** exit only after stdout has drained ([#4683](https://github.com/carrick-tools/carrick/issues/4683)) ([d4c0261](https://github.com/carrick-tools/carrick/commit/d4c026107b92e7bf6cc2e840e5304d9045088702))
+* **engine:** never retry a service that owes only limit-refused descriptions ([#5383](https://github.com/carrick-tools/carrick/issues/5383)) ([db38a10](https://github.com/carrick-tools/carrick/commit/db38a107a076169b56af8d465efdb0dbad8e9045)), closes [#2558](https://github.com/carrick-tools/carrick/issues/2558)
+* **engine:** rewrite module paths before the 320-character cut in row type text ([#5467](https://github.com/carrick-tools/carrick/issues/5467)) ([#5468](https://github.com/carrick-tools/carrick/issues/5468)) ([90506c9](https://github.com/carrick-tools/carrick/commit/90506c9336d3a3cf510ca4c1ffbaea2e47105f23))
+* **engine:** stamp the compiler engine build and refuse a stale one in a checkout ([#4141](https://github.com/carrick-tools/carrick/issues/4141)) ([0c529be](https://github.com/carrick-tools/carrick/commit/0c529befe4f273dae2bf6cc8179d46052e59d3cf))
+* **engine:** the analysis's own library store ask runs on a task of its own ([#4810](https://github.com/carrick-tools/carrick/issues/4810)) ([#4815](https://github.com/carrick-tools/carrick/issues/4815)) ([118b752](https://github.com/carrick-tools/carrick/commit/118b752b16bc77fbd7beb5516fe035136383fbd4))
+* **engine:** time the whole program build in the program built in line ([#5378](https://github.com/carrick-tools/carrick/issues/5378)) ([585f7c5](https://github.com/carrick-tools/carrick/commit/585f7c583000fce018996e23de3ed46d7c209147))
+* **event-bus:** a pub/sub site the bus pass and the model both report is a stated row ([#4754](https://github.com/carrick-tools/carrick/issues/4754)) ([0b576df](https://github.com/carrick-tools/carrick/commit/0b576df3a739e2274b8cd7578cec0199b8cbce33))
+* **facts:** a folder with repos in two projects keeps the fact lines of its main project ([#5182](https://github.com/carrick-tools/carrick/issues/5182)) ([1157db8](https://github.com/carrick-tools/carrick/commit/1157db8ebd8b981967d6e9fd9d981c31a76cd7a1))
+* **facts:** a repo of several services is mapped by the refresh ([#4455](https://github.com/carrick-tools/carrick/issues/4455)) ([#4457](https://github.com/carrick-tools/carrick/issues/4457)) ([56b459d](https://github.com/carrick-tools/carrick/commit/56b459d67f5cbe3e9e03f39a86d577bad19f9d42))
+* **facts:** an edit that changes only comment or blank lines touches nothing ([#5177](https://github.com/carrick-tools/carrick/issues/5177)) ([689c176](https://github.com/carrick-tools/carrick/commit/689c176c80b8bec71690db7a6f1e619648c5ed1a)), closes [#5173](https://github.com/carrick-tools/carrick/issues/5173)
+* **formatter:** the delta flags a removal from marked rows only ([#4292](https://github.com/carrick-tools/carrick/issues/4292) T2) ([#4352](https://github.com/carrick-tools/carrick/issues/4352)) ([f904f6a](https://github.com/carrick-tools/carrick/commit/f904f6a18e7e872d02af95690df6b2aefec3c402))
+* **graphql:** a break the PR's own schema diff proves is introduced, not main_types_unjudged ([#4682](https://github.com/carrick-tools/carrick/issues/4682)) ([97c50bb](https://github.com/carrick-tools/carrick/commit/97c50bbd5896b920e3ab1e9e8ce82fdf5ccb93f0)), closes [#4670](https://github.com/carrick-tools/carrick/issues/4670)
+* **graphql:** a clean tree states unresolved_import and drops operations no call runs (R1, P1) ([#4738](https://github.com/carrick-tools/carrick/issues/4738)) ([fba6022](https://github.com/carrick-tools/carrick/commit/fba6022b1ff19e3c116575fe7da14f434e7413b0))
+* **graphql:** an enum read as a type that cannot hold a string is a break ([#4747](https://github.com/carrick-tools/carrick/issues/4747)) ([#4784](https://github.com/carrick-tools/carrick/issues/4784)) ([2e1f17b](https://github.com/carrick-tools/carrick/commit/2e1f17bf4868f87900f6cb8fe768c99dfbf31ef0))
+* **graphql:** anchor a placed root field's type at its schema-keyed place ([#4733](https://github.com/carrick-tools/carrick/issues/4733)) ([0933f93](https://github.com/carrick-tools/carrick/commit/0933f93fb762948a1368d68056ccfda65adbc6e8))
+* **graphql:** one GraphQL type table per service, read from the producer's root ([#4403](https://github.com/carrick-tools/carrick/issues/4403) T-B1) ([#4447](https://github.com/carrick-tools/carrick/issues/4447)) ([3f66716](https://github.com/carrick-tools/carrick/commit/3f6671690e7fcaf3e6df593de2414e19e8c3463f))
+* **graphql:** place a call whose generated document import is absent at the operation its name states ([#4652](https://github.com/carrick-tools/carrick/issues/4652)) ([cfac480](https://github.com/carrick-tools/carrick/commit/cfac480e29cdafe507e8b17155fa788aaa5c99b4))
+* **graphql:** serve a committed printed schema the server's code defines ([#5307](https://github.com/carrick-tools/carrick/issues/5307)) ([#5316](https://github.com/carrick-tools/carrick/issues/5316)) ([a8bee78](https://github.com/carrick-tools/carrick/commit/a8bee786b077e6d63a4c026a94b8a3fc1dcae4e2))
+* **held:** a break row follows its route when lines are added or removed above it ([#5304](https://github.com/carrick-tools/carrick/issues/5304)) ([1660bbb](https://github.com/carrick-tools/carrick/commit/1660bbb3bc6ad80db7e0800edbd6f56710fc113a))
+* **held:** a caller type declared in a file the producer compiles is unarmed shared_home ([#4658](https://github.com/carrick-tools/carrick/issues/4658)) ([#4902](https://github.com/carrick-tools/carrick/issues/4902)) ([36ecfb4](https://github.com/carrick-tools/carrick/commit/36ecfb4bb99590f047d40f882b339111fdf5df50))
+* **held:** a check keeps its place and verdict when an edit rewrites the value a route sends ([#5267](https://github.com/carrick-tools/carrick/issues/5267)) ([ee90ea5](https://github.com/carrick-tools/carrick/commit/ee90ea5710f1eff9221e89370091604f81a46085))
+* **held:** a compiler break is said once, as the edit's that caused it ([#4728](https://github.com/carrick-tools/carrick/issues/4728)) ([#4895](https://github.com/carrick-tools/carrick/issues/4895)) ([a884b84](https://github.com/carrick-tools/carrick/commit/a884b846bbdbdd6dc6ff70ba491a910c1b109cef)), closes [#4742](https://github.com/carrick-tools/carrick/issues/4742)
+* **held:** a service with no compiler gives back its memory slot ([#4889](https://github.com/carrick-tools/carrick/issues/4889)) ([717664c](https://github.com/carrick-tools/carrick/commit/717664c8cb056a1b38f0b1ea45feeb3d070b3c0d))
+* **held:** a worktree edit made while its slot waits for main is still checked ([#5137](https://github.com/carrick-tools/carrick/issues/5137)) ([a55f664](https://github.com/carrick-tools/carrick/commit/a55f66425b71ac71c42002adf8264a2f84b8dc69))
+* **held:** an ask that finds no daemon starts one and says the check is starting ([#4939](https://github.com/carrick-tools/carrick/issues/4939)) ([#4942](https://github.com/carrick-tools/carrick/issues/4942)) ([d2db6c4](https://github.com/carrick-tools/carrick/commit/d2db6c47d79a68118734d21c5c3cd83c36ef971c))
+* **held:** an early break names what this code sends and what the caller expects ([#4688](https://github.com/carrick-tools/carrick/issues/4688)) ([#4725](https://github.com/carrick-tools/carrick/issues/4725)) ([fa26145](https://github.com/carrick-tools/carrick/commit/fa2614527c2317815a3724e6feea4117c502bbd3))
+* **held:** an early compiler line says which copy of the other side it read ([#4906](https://github.com/carrick-tools/carrick/issues/4906)) ([b2d2f82](https://github.com/carrick-tools/carrick/commit/b2d2f820a3d9597f510a2602432dee84c45c2fc6))
+* **held:** an edit above and below a reply no longer moves its check onto another node ([#5099](https://github.com/carrick-tools/carrick/issues/5099)) ([b1a7071](https://github.com/carrick-tools/carrick/commit/b1a70719704ad959dff66298b1fdf7d5a9120666))
+* **held:** arm the early check only under the judge's fit options; no absent-body drop on a response ([#4640](https://github.com/carrick-tools/carrick/issues/4640)) ([40a3ef5](https://github.com/carrick-tools/carrick/commit/40a3ef57d1216ad2fba17e7f9edfd9cc054e5e77))
+* **held:** compiler memory rule (D8): budget a quarter of RAM, close above 1.5x settled size ([#4903](https://github.com/carrick-tools/carrick/issues/4903)) ([81ce7ce](https://github.com/carrick-tools/carrick/commit/81ce7ce23ad8307cf34aa606ba6bd446810cb87b))
+* **held:** count a GraphQL row kept silent only by the declared fill as not checked ([#4940](https://github.com/carrick-tools/carrick/issues/4940) S1, S2) ([#4955](https://github.com/carrick-tools/carrick/issues/4955)) ([372b156](https://github.com/carrick-tools/carrick/commit/372b156fc4d438ff14e22c2945fe0f6d3ca323df))
+* **held:** find_site places a value by its parent slot, not its old text ([#4556](https://github.com/carrick-tools/carrick/issues/4556)) ([#4558](https://github.com/carrick-tools/carrick/issues/4558)) ([fc37ebf](https://github.com/carrick-tools/carrick/commit/fc37ebf07aab3a114fdd8a6c458f9ae4abd30f68))
+* **held:** index commit not fetched is said plainly and re-tried without a restart ([#5276](https://github.com/carrick-tools/carrick/issues/5276)) ([ad563df](https://github.com/carrick-tools/carrick/commit/ad563df07889add9340fdb61628228f3fe458d6d))
+* **held:** look up the cause of a break for every edit ask ([#5282](https://github.com/carrick-tools/carrick/issues/5282)) ([ca23912](https://github.com/carrick-tools/carrick/commit/ca23912ce2fceb37b40b900d0882c2db0c73180b))
+* **held:** no held ask is lost while the daemon is busy ([#5119](https://github.com/carrick-tools/carrick/issues/5119)) ([267ba69](https://github.com/carrick-tools/carrick/commit/267ba6982b4087dba0ac3a643125be7a4039ae94))
+* **held:** start the engine on the next turn so the cold answer returns first ([#5014](https://github.com/carrick-tools/carrick/issues/5014)) ([#5015](https://github.com/carrick-tools/carrick/issues/5015)) ([113e57b](https://github.com/carrick-tools/carrick/commit/113e57b8ac7bec7356e0b3a714c0dc87c657d549))
+* **held:** the daemon and detached hook children never keep the hook's directory ([#5123](https://github.com/carrick-tools/carrick/issues/5123)) ([991c120](https://github.com/carrick-tools/carrick/commit/991c1206e05365fe3c7474a3fb3dacda9e9d2f8c))
+* **held:** the first gate of a main-checkout engine started by an edit reads the index commit's text ([#5052](https://github.com/carrick-tools/carrick/issues/5052)) ([#5233](https://github.com/carrick-tools/carrick/issues/5233)) ([5a54921](https://github.com/carrick-tools/carrick/commit/5a549219b4ffd4a3df7805de4948c4b740d363c1))
+* **held:** use a held pull only when it answers the text just sent ([#4890](https://github.com/carrick-tools/carrick/issues/4890)) ([8c3b04e](https://github.com/carrick-tools/carrick/commit/8c3b04e2ffb96c06142374bfe65b836ca5599b5a)), closes [#4884](https://github.com/carrick-tools/carrick/issues/4884)
+* **held:** worktree dependency guard ignores main's untracked build output ([#5038](https://github.com/carrick-tools/carrick/issues/5038)) ([#5122](https://github.com/carrick-tools/carrick/issues/5122)) ([4ef3695](https://github.com/carrick-tools/carrick/commit/4ef3695753318b84ee0a19f22c0a2b9e0c23a61f))
+* **hook:** a counterpart edited in the session's own worktree holds the stale-copy break ([#5124](https://github.com/carrick-tools/carrick/issues/5124)) ([b0a0518](https://github.com/carrick-tools/carrick/commit/b0a05181d9d2f0c0b20537dda029e872ddeb52ed))
+* **hook:** a full re-check that ran nothing never retracts an early break ([#4678](https://github.com/carrick-tools/carrick/issues/4678)) ([607037c](https://github.com/carrick-tools/carrick/commit/607037c9411558251f89bdab6a26692d6e966e2a))
+* **hook:** no service re-read or whole-change check from a linked worktree ([#5038](https://github.com/carrick-tools/carrick/issues/5038) T4) ([#5118](https://github.com/carrick-tools/carrick/issues/5118)) ([0c3339c](https://github.com/carrick-tools/carrick/commit/0c3339c01ccd354e170c16c1a77a2363da9112f8))
+* **hook:** one hook result never exceeds what the harness passes whole ([#5183](https://github.com/carrick-tools/carrick/issues/5183)) ([199fdee](https://github.com/carrick-tools/carrick/commit/199fdee02879b7cef87bc0cc628c5665cc352f3b))
+* **hook:** reuse block speaks only for a function the edit added ([#5125](https://github.com/carrick-tools/carrick/issues/5125)) ([323f06f](https://github.com/carrick-tools/carrick/commit/323f06f6964738806ede315e066fc821080b9c80))
+* **hook:** reuse rows print on one line, cut with an ellipsis ([#4416](https://github.com/carrick-tools/carrick/issues/4416)) ([bb1265c](https://github.com/carrick-tools/carrick/commit/bb1265c48e321d90102b74eb468b67bab9f3ef3c))
+* **hooks:** a change to both sides of a contract is judged by the whole-change check, not against a stale copy ([#5107](https://github.com/carrick-tools/carrick/issues/5107)) ([3e4b522](https://github.com/carrick-tools/carrick/commit/3e4b5225b3b4dc467747509860fe54cffe812684))
+* **hooks:** a sub-agent's edit takes the fact-file path like the main session's ([#4615](https://github.com/carrick-tools/carrick/issues/4615)) ([#4615](https://github.com/carrick-tools/carrick/issues/4615)) ([722f065](https://github.com/carrick-tools/carrick/commit/722f06523963659516f02b862db36dab30a16121))
+* **hooks:** agent hooks find Carrick after a Node switch ([#4762](https://github.com/carrick-tools/carrick/issues/4762)) ([76581ff](https://github.com/carrick-tools/carrick/commit/76581ffd1b89c1389e18777968d3875464a3ac8a))
+* **hook:** say fact lines again after a context compaction ([#5175](https://github.com/carrick-tools/carrick/issues/5175)) ([0800035](https://github.com/carrick-tools/carrick/commit/080003575392aa8d332d1b2d3970cb2d681862b3))
+* **hook:** say the same-name line only when the similar answer judges the same job ([#5368](https://github.com/carrick-tools/carrick/issues/5368)) ([5fff084](https://github.com/carrick-tools/carrick/commit/5fff084e781bc37e04f5ebfdfbf24d72c3f058b8))
+* **hook:** say when a folder's fact lines are off or partial ([#5184](https://github.com/carrick-tools/carrick/issues/5184)) ([ccb4f6c](https://github.com/carrick-tools/carrick/commit/ccb4f6c5e0dc643e1523e5ecc46368390bc6cd94))
+* **hooks:** fact lines for a file in a subfolder on Windows ([#5219](https://github.com/carrick-tools/carrick/issues/5219)) ([6438d0b](https://github.com/carrick-tools/carrick/commit/6438d0bb0db2a66f18836391bfb99f6c46fe03f4))
+* **hooks:** match Devin tool names so its edits, reads and commands get answers ([#5257](https://github.com/carrick-tools/carrick/issues/5257)) ([a1b878a](https://github.com/carrick-tools/carrick/commit/a1b878ab646aa8e13df56e1c4345105fe2f38635))
+* **hooks:** print the similar-function block in a fact-file edit's own result ([#4633](https://github.com/carrick-tools/carrick/issues/4633)) ([1c6accd](https://github.com/carrick-tools/carrick/commit/1c6accde7d5d18ae70380b17e90d85112c86ddbf)), closes [#4632](https://github.com/carrick-tools/carrick/issues/4632)
+* **hooks:** Stop says nothing when a change was not fully checked ([#5093](https://github.com/carrick-tools/carrick/issues/5093)) ([daba867](https://github.com/carrick-tools/carrick/commit/daba86714493b166495c7cd3f67bf60050d5529d))
+* **hooks:** the clean line names the files edited, not operations "changed" ([#5106](https://github.com/carrick-tools/carrick/issues/5106)) ([9df56c1](https://github.com/carrick-tools/carrick/commit/9df56c130caab16a9297083fca6c7d3b1697face))
+* **hook:** Stop counts a stated early break once and never contradicts it ([#4904](https://github.com/carrick-tools/carrick/issues/4904)) ([d072186](https://github.com/carrick-tools/carrick/commit/d072186a549b88de9e34c699c72b7850c7024d4d))
+* **hook:** Stop says nothing about a re-check still running ([#4413](https://github.com/carrick-tools/carrick/issues/4413)) ([c074807](https://github.com/carrick-tools/carrick/commit/c074807dc8b62a5f90a84d65bff62575c0239492))
+* **hook:** the Bash hook writes a post-bash timing row through timed ([#4415](https://github.com/carrick-tools/carrick/issues/4415)) ([#4435](https://github.com/carrick-tools/carrick/issues/4435)) ([3ddaa91](https://github.com/carrick-tools/carrick/commit/3ddaa917eef527fda96ff7dc33270f60ea09bb85))
+* **init:** a change in the index's counts alone never rewrites the rules section ([#4999](https://github.com/carrick-tools/carrick/issues/4999)) ([344d211](https://github.com/carrick-tools/carrick/commit/344d211a5a45cd078b9021aa600aab1f19831e66))
+* **init:** a second init re-reads the index when its project moved, and the fact file follows the project ([#5098](https://github.com/carrick-tools/carrick/issues/5098)) ([5e38bda](https://github.com/carrick-tools/carrick/commit/5e38bdaf89b503106ec5e566e9e0970978a8f1f8))
+* **init:** help text no longer says four task skills (five ship) ([#5169](https://github.com/carrick-tools/carrick/issues/5169)) ([dd0e957](https://github.com/carrick-tools/carrick/commit/dd0e95778c0734bb46a6843fb8cf5618f35cf2b0))
+* **init:** hooks in settings.local.json run from a subfolder or linked worktree ([#5245](https://github.com/carrick-tools/carrick/issues/5245)) ([cbbeebd](https://github.com/carrick-tools/carrick/commit/cbbeebd4a0d318214b18f4909787091da73aea7a)), closes [#5035](https://github.com/carrick-tools/carrick/issues/5035)
+* **init:** init updates the Carrick files a team committed, so the commit it asks for exists ([#4979](https://github.com/carrick-tools/carrick/issues/4979)) ([5f72b63](https://github.com/carrick-tools/carrick/commit/5f72b63f19bbad39d47c6aa3c4d7ab8ceeb50346))
+* **init:** refuse below the git root instead of setting up the folder as its own project ([#5261](https://github.com/carrick-tools/carrick/issues/5261)) ([0a18a54](https://github.com/carrick-tools/carrick/commit/0a18a54d0f4ed3429c4df6303ea4b667bf04bff3)), closes [#5035](https://github.com/carrick-tools/carrick/issues/5035)
+* **init:** rule 5 tells the agent each edit is checked in the background ([#5079](https://github.com/carrick-tools/carrick/issues/5079)) ([9722dab](https://github.com/carrick-tools/carrick/commit/9722dab6e0233ecc0cb431f7665cd2d6681684a6)), closes [#5076](https://github.com/carrick-tools/carrick/issues/5076)
+* **init:** say less at setup ([#5092](https://github.com/carrick-tools/carrick/issues/5092)) ([a5049dd](https://github.com/carrick-tools/carrick/commit/a5049ddc01957720b9c0c6c88c5739db149aa522))
+* **init:** the exclude block keeps a running check's temporary files out of git status ([#4983](https://github.com/carrick-tools/carrick/issues/4983)) ([f85acde](https://github.com/carrick-tools/carrick/commit/f85acde9f3d0e7354cfa9b7aacb809fb8e44a9b5))
+* **install:** a Deno repo with no lockfile still gets its dependencies ([#5097](https://github.com/carrick-tools/carrick/issues/5097)) ([c30de5d](https://github.com/carrick-tools/carrick/commit/c30de5dfac0d6ae26b3863a39236e9e4bae7ca39))
+* **intents:** reuse a previous sentence only for the same function ([#5067](https://github.com/carrick-tools/carrick/issues/5067)) ([9ba3048](https://github.com/carrick-tools/carrick/commit/9ba30484ddb6fadeee0432cc328c498940e41611))
+* **judge:** a field the served GraphQL schema declares and the record lacks reads unverifiable ([#4669](https://github.com/carrick-tools/carrick/issues/4669)) ([866a7e2](https://github.com/carrick-tools/carrick/commit/866a7e2e1d82c5ed5ff6bb9ec0da6bad4cd14e47))
+* let Deno fetch modules from non-default hosts in install and type capture ([#5303](https://github.com/carrick-tools/carrick/issues/5303)) ([046b4d4](https://github.com/carrick-tools/carrick/commit/046b4d477c59e6f53a4c297d9ef5ec74c73de44b))
+* **library:** save a decorated method no claim reads as no_op_claim ([#4821](https://github.com/carrick-tools/carrick/issues/4821)) ([c5cb722](https://github.com/carrick-tools/carrick/commit/c5cb722c3a137c80084133ffd3d48ccdda021dc3))
+* **local-mode:** a re-check marks a verdict against a changed service in another repository ([#4837](https://github.com/carrick-tools/carrick/issues/4837)) ([731d4e5](https://github.com/carrick-tools/carrick/commit/731d4e5973ec258b5cbb58fbd53a6080f4add3a7)), closes [#4819](https://github.com/carrick-tools/carrick/issues/4819)
+* **local-mode:** carrick refresh reads the hosted index only and the hook starts no scan ([#5326](https://github.com/carrick-tools/carrick/issues/5326)) ([a03d413](https://github.com/carrick-tools/carrick/commit/a03d413e195a2b5020750da6720bc802030d0afb))
+* **local-mode:** the edit hook states only what the re-check's judge stated ([#4716](https://github.com/carrick-tools/carrick/issues/4716)) ([c13c271](https://github.com/carrick-tools/carrick/commit/c13c2713a7465ce9e1083be4ec0227d07ab30617))
+* **local-mode:** the re-check lists each operation once ([#4714](https://github.com/carrick-tools/carrick/issues/4714)) ([5bbecb3](https://github.com/carrick-tools/carrick/commit/5bbecb397b378bb9e73c65799e3c275b13bb8233))
+* **local-mode:** withhold line numbers about files that differ from the index ([#4842](https://github.com/carrick-tools/carrick/issues/4842)) ([f148401](https://github.com/carrick-tools/carrick/commit/f14840139378339fb34343998ea9962a9eaa9e27))
+* **local:** a re-scan with no compiler engine says the check did not run ([#4875](https://github.com/carrick-tools/carrick/issues/4875)) ([9de530b](https://github.com/carrick-tools/carrick/commit/9de530ba1cee9f474b4fbfb93d324cb677a42678))
+* **local:** a rescan at the held commit replaces the local copy ([#4853](https://github.com/carrick-tools/carrick/issues/4853)) ([37e49e2](https://github.com/carrick-tools/carrick/commit/37e49e2eddbb34aafabf49ee92b564278931cf80))
+* **local:** each repo's hosted copy moves on its own ([#4838](https://github.com/carrick-tools/carrick/issues/4838)) ([f1d2e72](https://github.com/carrick-tools/carrick/commit/f1d2e72d1523e2ebd079abe50cde0969edb162f5))
+* **local:** say it when a repo's local copy is kept back, in one sentence (T2) ([#4845](https://github.com/carrick-tools/carrick/issues/4845)) ([957ca7e](https://github.com/carrick-tools/carrick/commit/957ca7eae585dacd3ecef35e8a3c49090df77bd4))
+* **lsp:** counterpart paths in the client's spelling; lens and definition span the line ([#5223](https://github.com/carrick-tools/carrick/issues/5223)) ([a9a1b82](https://github.com/carrick-tools/carrick/commit/a9a1b820d117b46663d56150b97579c48a86d221))
+* **lsp:** the status bar names the workspace's services ([#911](https://github.com/carrick-tools/carrick/issues/911)) ([#5231](https://github.com/carrick-tools/carrick/issues/5231)) ([bbed4c9](https://github.com/carrick-tools/carrick/commit/bbed4c9b6e3525cb3ff035d273d8926ad424e695))
+* **manifest:** a queue send with no stated scope types its payload at its request slot (T6b) ([#4625](https://github.com/carrick-tools/carrick/issues/4625)) ([f8becbc](https://github.com/carrick-tools/carrick/commit/f8becbca0a2ec76caf7a6be3f200121f265c3868))
+* **manifest:** every socket emit site gets its own type entry and verdict ([#4780](https://github.com/carrick-tools/carrick/issues/4780)) ([1250d11](https://github.com/carrick-tools/carrick/commit/1250d11de3390a933967928637b4b8957999e535)), closes [#4779](https://github.com/carrick-tools/carrick/issues/4779)
+* **match:** a same-name row is moved first only if it is in the score top six ([#4548](https://github.com/carrick-tools/carrick/issues/4548)) ([e54fcee](https://github.com/carrick-tools/carrick/commit/e54fcee9a022567b7573a13da20b93cfd1b5aa6a))
+* **matched-pass:** own the deadline, stop the running service at the ceiling ([#5350](https://github.com/carrick-tools/carrick/issues/5350)) ([13a1556](https://github.com/carrick-tools/carrick/commit/13a15568c209bb513565623b1be8d98fc814556f))
+* **match:** similar ranker breaks score ties by a total order ([#4411](https://github.com/carrick-tools/carrick/issues/4411)) ([cc48965](https://github.com/carrick-tools/carrick/commit/cc48965b676364fe0aa709c08a31bb5a57abfb2c))
+* **npm:** a service with no rows asks for no engine admission and leaves no note ([#5008](https://github.com/carrick-tools/carrick/issues/5008)) ([#5009](https://github.com/carrick-tools/carrick/issues/5009)) ([1575896](https://github.com/carrick-tools/carrick/commit/1575896a5f403d760d3b2e4cd96d4fe91a96dbd6))
+* **npm:** depend on @ts-morph/common with ts-morph's own range so yarn installs one copy ([#4719](https://github.com/carrick-tools/carrick/issues/4719)) ([#4722](https://github.com/carrick-tools/carrick/issues/4722)) ([30a952c](https://github.com/carrick-tools/carrick/commit/30a952c9527c7782e358216be8acd3cc4e3f0cf4))
+* **npm:** editor rows name the dispatch case and drop the raw result code ([#5248](https://github.com/carrick-tools/carrick/issues/5248)) ([#5270](https://github.com/carrick-tools/carrick/issues/5270)) ([483444e](https://github.com/carrick-tools/carrick/commit/483444eef21d39edaac7a0a031d970ed1c1744cb))
+* **npm:** go-to-definition gives no location when the counterpart line is unknown ([#5260](https://github.com/carrick-tools/carrick/issues/5260)) ([84dbded](https://github.com/carrick-tools/carrick/commit/84dbded31ff0c11be3ed99f1cc64304911076ea3))
+* **npm:** never end a busy daemon of this build for a late hello ([#4991](https://github.com/carrick-tools/carrick/issues/4991)) ([#5006](https://github.com/carrick-tools/carrick/issues/5006)) ([a651f4e](https://github.com/carrick-tools/carrick/commit/a651f4eb2d0fcc9ba4b2ef4abb1e722773281b87))
+* **npm:** the hook's root is the one .carrick folder a check reads (carrick[#1534](https://github.com/carrick-tools/carrick/issues/1534)) ([#4593](https://github.com/carrick-tools/carrick/issues/4593)) ([af07dd7](https://github.com/carrick-tools/carrick/commit/af07dd7db525da343a8d0991a0972c5fa0667935))
+* **npm:** the platform package builder's addon is optional in its types ([#5452](https://github.com/carrick-tools/carrick/issues/5452)) ([5216081](https://github.com/carrick-tools/carrick/commit/5216081be744e512cb6af10a5ab20718c94abe7f))
+* **pr-check:** a removal main's own commits placed is main's (F1 T3, [#5393](https://github.com/carrick-tools/carrick/issues/5393)) ([#5396](https://github.com/carrick-tools/carrick/issues/5396)) ([a9e2d26](https://github.com/carrick-tools/carrick/commit/a9e2d266dcbbc6c2ba6f566fb9ef271522851db6))
+* **pr-check:** carry a service the PR leaves alone when only main changed it (F1-T2) ([#5407](https://github.com/carrick-tools/carrick/issues/5407)) ([a60d170](https://github.com/carrick-tools/carrick/commit/a60d17063857ff37fef4897c65ab06ce5781a222))
+* **pr-check:** judge main's index per service when main moved since it (F1-T1) ([#5397](https://github.com/carrick-tools/carrick/issues/5397)) ([dfa77e7](https://github.com/carrick-tools/carrick/commit/dfa77e7f3e0f5d6bd7b2fb570ab8bfe6d8900cea))
+* **pr-check:** replay main's setup when the PR leaves the manifests alone (E4) ([#5412](https://github.com/carrick-tools/carrick/issues/5412)) ([805a548](https://github.com/carrick-tools/carrick/commit/805a5488cccee632a018c31c421c26e9b5972737))
+* **pr:** a removed HTTP route or procedure served by an unread registration the PR wrote is a candidate break row ([#3225](https://github.com/carrick-tools/carrick/issues/3225)) ([#4801](https://github.com/carrick-tools/carrick/issues/4801)) ([8bc98c9](https://github.com/carrick-tools/carrick/commit/8bc98c93f1a8c2b13773b0c1ad017b47a9a33fca))
+* **pr:** a removed socket or pub/sub row served by an unread registration the PR wrote is a candidate ([#4756](https://github.com/carrick-tools/carrick/issues/4756)) ([aa8af6b](https://github.com/carrick-tools/carrick/commit/aa8af6bdb50e23a22e3b8505fcd16c78ed2eb827))
+* **reach:** a changed schema file no longer makes the type reach whole ([#5404](https://github.com/carrick-tools/carrick/issues/5404)) ([d013c41](https://github.com/carrick-tools/carrick/commit/d013c4182150afa71b79e0d2933df641e1a5fc82))
+* **read-place:** a listener or subscriber entry stores the position of its message parameter ([#4751](https://github.com/carrick-tools/carrick/issues/4751)) ([d228d14](https://github.com/carrick-tools/carrick/commit/d228d1418c28e9bb9eb6c750d11291b03a99148d)), closes [#4677](https://github.com/carrick-tools/carrick/issues/4677)
+* **recheck:** a socket or pub/sub mismatch states the sender's type as sent and the listener's as expected ([#4772](https://github.com/carrick-tools/carrick/issues/4772)) ([5e92394](https://github.com/carrick-tools/carrick/commit/5e923942397b30c7e13fc1ba1eb53a26d50f1b95))
+* **recheck:** keep the walks of carried services the re-check's scan also writes ([#4620](https://github.com/carrick-tools/carrick/issues/4620)) ([c5a9f0d](https://github.com/carrick-tools/carrick/commit/c5a9f0d61ec2622de01f6baa4862113d096086fb))
+* **recheck:** verdict against a changed, un-reread service says so ([#4773](https://github.com/carrick-tools/carrick/issues/4773)) ([#4818](https://github.com/carrick-tools/carrick/issues/4818)) ([7e43b6d](https://github.com/carrick-tools/carrick/commit/7e43b6d68c7ace9b6c5b7024bf9a4540c151bf6b))
+* removed.service names the removed side's service (carrick[#4292](https://github.com/carrick-tools/carrick/issues/4292) T1) ([#4339](https://github.com/carrick-tools/carrick/issues/4339)) ([0dfe832](https://github.com/carrick-tools/carrick/commit/0dfe8324e7edf5384fbd2786de06965866a58e8a))
+* **repo:** untrack src/sidecar/node_modules and fail CI when one is tracked outside fixtures ([#5165](https://github.com/carrick-tools/carrick/issues/5165)) ([b587726](https://github.com/carrick-tools/carrick/commit/b587726b44289672a0ba684fa6edd91039fa87d3))
+* **request_summary:** a function handed to a runner is named only by the call that handed it ([#5302](https://github.com/carrick-tools/carrick/issues/5302)) ([b37af43](https://github.com/carrick-tools/carrick/commit/b37af439ef4de6c1495c3388617a35bba85c8270))
+* **request_summary:** a name slot over a lost walk says walk_lost ([#4452](https://github.com/carrick-tools/carrick/issues/4452)) ([#4488](https://github.com/carrick-tools/carrick/issues/4488)) ([53dc916](https://github.com/carrick-tools/carrick/commit/53dc916b1831632b46d85353768e133a05b3d9c4))
+* **request_summary:** one answerer for a body function's value ([#4613](https://github.com/carrick-tools/carrick/issues/4613)) ([d33763a](https://github.com/carrick-tools/carrick/commit/d33763af3514a94e418b22a4586622757e2d2add))
+* **request-summary:** a base-path row at a line its callers state goes (carrick[#4531](https://github.com/carrick-tools/carrick/issues/4531)) ([#4589](https://github.com/carrick-tools/carrick/issues/4589)) ([bf7d5bf](https://github.com/carrick-tools/carrick/commit/bf7d5bf867d31358d2913a89d12bc4c0f6328630))
+* **request-summary:** a maker-bound name decided in a sibling file is read there ([#4471](https://github.com/carrick-tools/carrick/issues/4471)) ([07fb340](https://github.com/carrick-tools/carrick/commit/07fb34047e58661ca4625f4735cc141b9464199a))
+* **request-summary:** a two-row caller states its own request (carrick[#4532](https://github.com/carrick-tools/carrick/issues/4532)) ([#4606](https://github.com/carrick-tools/carrick/issues/4606)) ([9fd01e1](https://github.com/carrick-tools/carrick/commit/9fd01e14a43523dcad2ddade1f30cf0accfb0ec0))
+* **request-summary:** each spelling of a package asks its own maker (carrick[#4562](https://github.com/carrick-tools/carrick/issues/4562)) ([#4575](https://github.com/carrick-tools/carrick/issues/4575)) ([65a5fa7](https://github.com/carrick-tools/carrick/commit/65a5fa71b4b63a6a4f993c7c6bef9704ed140f26))
+* **request-summary:** pooled maker values at two calls state the resolver's reason ([#4450](https://github.com/carrick-tools/carrick/issues/4450)) ([e4ffe0c](https://github.com/carrick-tools/carrick/commit/e4ffe0c022c635591a653fd07d9f354e1cff5982))
+* **request-summary:** the declaration ask covers the siblings' members (carrick[#4445](https://github.com/carrick-tools/carrick/issues/4445) T1) ([#4481](https://github.com/carrick-tools/carrick/issues/4481)) ([3c7e45e](https://github.com/carrick-tools/carrick/commit/3c7e45e91c812ca177ab49cea0f149ac5aacfcc0))
+* **scan:** a dependency-only manifest change keeps per-service reach beside a schema file or a scripts edit (E3, [#3115](https://github.com/carrick-tools/carrick/issues/3115)) ([#5411](https://github.com/carrick-tools/carrick/issues/5411)) ([9c9491f](https://github.com/carrick-tools/carrick/commit/9c9491fa0cca01edc471538d9397786c669f3c77))
+* **scan:** name the file a slow discovery step is on, at info ([#3766](https://github.com/carrick-tools/carrick/issues/3766)) ([#4812](https://github.com/carrick-tools/carrick/issues/4812)) ([7cc23bc](https://github.com/carrick-tools/carrick/commit/7cc23bc8e361282d3585d8c1b0166c675c9491fc))
+* **scanner:** a call through a computed key on a library receiver is saved with its key's reason ([#4327](https://github.com/carrick-tools/carrick/issues/4327) T0) ([#4363](https://github.com/carrick-tools/carrick/issues/4363)) ([0bdc84d](https://github.com/carrick-tools/carrick/commit/0bdc84d8365d69d51f96a7ceb9a5fe44d73f3c4d))
+* **scanner:** a choice handed to a callee that builds the message name is no whole name ([#4365](https://github.com/carrick-tools/carrick/issues/4365)) ([#4368](https://github.com/carrick-tools/carrick/issues/4368)) ([fc4fcad](https://github.com/carrick-tools/carrick/commit/fc4fcad18bd99cf162b2b4115b1b27d1c98384e5))
+* **scanner:** a guard in a loop body drops the element it skips ([#4265](https://github.com/carrick-tools/carrick/issues/4265)) ([#4322](https://github.com/carrick-tools/carrick/issues/4322)) ([6d7b836](https://github.com/carrick-tools/carrick/commit/6d7b836b09599f05a38374f131a9fd8b54719105))
+* **scanner:** a lead whose name is unread says why ([#4500](https://github.com/carrick-tools/carrick/issues/4500)) ([#4550](https://github.com/carrick-tools/carrick/issues/4550)) ([250738c](https://github.com/carrick-tools/carrick/commit/250738c6277439b27e9492e4a38ae84e050c95d4))
+* **scanner:** a loop variable over a stated list is one message name per element ([#4245](https://github.com/carrick-tools/carrick/issues/4245)) ([#4388](https://github.com/carrick-tools/carrick/issues/4388)) ([fd82d6b](https://github.com/carrick-tools/carrick/commit/fd82d6b50f90dc27179bc2dbba5def3bebba1f9c))
+* **scanner:** a lost walk's sites say walk_lost ([#4437](https://github.com/carrick-tools/carrick/issues/4437)) ([bb73df9](https://github.com/carrick-tools/carrick/commit/bb73df9bb73151e64b16376868d314a3ec230114))
+* **scanner:** a maker-bound queue name in a loop is read at the maker ([#4245](https://github.com/carrick-tools/carrick/issues/4245) T3) ([#4406](https://github.com/carrick-tools/carrick/issues/4406)) ([ce93149](https://github.com/carrick-tools/carrick/commit/ce9314981769445279a46f06f208d69e46fabf98))
+* **scanner:** a maker-decided site reads its response at the labelled call ([#4319](https://github.com/carrick-tools/carrick/issues/4319) T1) ([#4384](https://github.com/carrick-tools/carrick/issues/4384)) ([237a051](https://github.com/carrick-tools/carrick/commit/237a0518ce42a03ac37ee0a7b49923bee7058502))
+* **scanner:** a send a sibling makes on a maker's value is saved as missed_inside ([#4445](https://github.com/carrick-tools/carrick/issues/4445) T2) ([#4476](https://github.com/carrick-tools/carrick/issues/4476)) ([a5a9c9a](https://github.com/carrick-tools/carrick/commit/a5a9c9a223e2398f614c4cfe19222f4d925e5da2))
+* **scanner:** a summary row of a labelled send states the label's method ([#4373](https://github.com/carrick-tools/carrick/issues/4373) T1) ([#4408](https://github.com/carrick-tools/carrick/issues/4408)) ([7c4b817](https://github.com/carrick-tools/carrick/commit/7c4b817546afdfb7ab03e588f8dc27de95d349c2))
+* **scanner:** an unfollowable import that names only a package contests no exported object ([#4831](https://github.com/carrick-tools/carrick/issues/4831)) ([fbe5cf2](https://github.com/carrick-tools/carrick/commit/fbe5cf2bd46a46bd2a6619defa22b462bc273f2f))
+* **scanner:** an unread procedure site makes its removed rows candidates ([#4554](https://github.com/carrick-tools/carrick/issues/4554)) ([0500517](https://github.com/carrick-tools/carrick/commit/0500517acae94f853b45db26bfbe5602a17fa53e))
+* **scanner:** ask a hand-back caller only where its wrapper holds the transport ([#4270](https://github.com/carrick-tools/carrick/issues/4270)) ([#4301](https://github.com/carrick-tools/carrick/issues/4301)) ([d171470](https://github.com/carrick-tools/carrick/commit/d171470d7e465c9e0ac7541fdd40db53a2484f87))
+* **scanner:** key an import's uses by its binding, not its name ([#4590](https://github.com/carrick-tools/carrick/issues/4590)) ([#4832](https://github.com/carrick-tools/carrick/issues/4832)) ([54c388d](https://github.com/carrick-tools/carrick/commit/54c388d97be20ca11c74869f4e566c5524a1a39e))
+* **scanner:** the held-open fold step says why it keeps a request line ([#4374](https://github.com/carrick-tools/carrick/issues/4374)) ([#4533](https://github.com/carrick-tools/carrick/issues/4533)) ([bc39ccf](https://github.com/carrick-tools/carrick/commit/bc39ccf1a3a8485be7356022891f2e11fd4ff1bf))
+* **scanner:** the model row at a maker site's labelled call goes ([#4319](https://github.com/carrick-tools/carrick/issues/4319) T2) ([#4505](https://github.com/carrick-tools/carrick/issues/4505)) ([71cd8b4](https://github.com/carrick-tools/carrick/commit/71cd8b4939ec2a69ebb810c50d6a05d582cfb8ec))
+* **scope:** a changed schema file re-analyses only the services that read it ([#5424](https://github.com/carrick-tools/carrick/issues/5424)) ([af621dd](https://github.com/carrick-tools/carrick/commit/af621dd7a6a5c00d5588bed2d059adc0f9afac57))
+* **scope:** name the refusing rule in the unread dependency move line ([#5471](https://github.com/carrick-tools/carrick/issues/5471)) ([5161ab9](https://github.com/carrick-tools/carrick/commit/5161ab970ed203a82bba939ac48421aaf271689c))
+* **sidecar:** a consumer call result that is a bare type parameter or a generic library class states no type ([#4513](https://github.com/carrick-tools/carrick/issues/4513) P1) ([#4791](https://github.com/carrick-tools/carrick/issues/4791)) ([a5eae5e](https://github.com/carrick-tools/carrick/commit/a5eae5eaec741f6cf2282be142de6efca185508c))
+* **sidecar:** a declared handler with no success reply body decides no_success_payload (T2a) ([#4795](https://github.com/carrick-tools/carrick/issues/4795)) ([74d38b4](https://github.com/carrick-tools/carrick/commit/74d38b4a6b24606f89b0715b6b49f53e22ce96f7))
+* **sidecar:** a default-exported type is anchored by its declared name ([#4359](https://github.com/carrick-tools/carrick/issues/4359)) ([#4400](https://github.com/carrick-tools/carrick/issues/4400)) ([402ef9c](https://github.com/carrick-tools/carrick/commit/402ef9c51b1226c69e5ed920daaf7d219d7cbfba))
+* **sidecar:** a GraphQL leaf is compared and stored in its scalar's sent type ([#4403](https://github.com/carrick-tools/carrick/issues/4403) T-B2) ([#4459](https://github.com/carrick-tools/carrick/issues/4459)) ([ac525a9](https://github.com/carrick-tools/carrick/commit/ac525a9824e5115bed0f5b94ec4b9c058d9a1777))
+* **sidecar:** a located status-only call on the reply names no body ([#4300](https://github.com/carrick-tools/carrick/issues/4300)) ([#4337](https://github.com/carrick-tools/carrick/issues/4337)) ([94a4dd9](https://github.com/carrick-tools/carrick/commit/94a4dd962522bab660f838f51956f6d180605536))
+* **sidecar:** a request read never takes an unrelated cast or a line's first expression ([#4709](https://github.com/carrick-tools/carrick/issues/4709)) ([#4711](https://github.com/carrick-tools/carrick/issues/4711)) ([51c4540](https://github.com/carrick-tools/carrick/commit/51c454066567e5d3ed1062918b97e9f6d7ef7efc))
+* **sidecar:** a request read off the reply object answers reply_state ([#4700](https://github.com/carrick-tools/carrick/issues/4700)) ([746e390](https://github.com/carrick-tools/carrick/commit/746e3906c4d6f6e188bd937949a9319875926e70))
+* **sidecar:** a returned send of a repository-declared reply reads the sent value ([#4283](https://github.com/carrick-tools/carrick/issues/4283)) ([#4299](https://github.com/carrick-tools/carrick/issues/4299)) ([63849c4](https://github.com/carrick-tools/carrick/commit/63849c46a152dc635f78ba528f7199eb9df95333))
+* **sidecar:** a returned send that hands back the reply reads the sent value ([#4269](https://github.com/carrick-tools/carrick/issues/4269)) ([#4282](https://github.com/carrick-tools/carrick/issues/4282)) ([da828c1](https://github.com/carrick-tools/carrick/commit/da828c14874fdf2ebfc6d9e1e7d3134d03211b2b))
+* **sidecar:** a root GraphQL scalar the server's serializer rejects is not read as compatible ([#4940](https://github.com/carrick-tools/carrick/issues/4940) B1) ([#4954](https://github.com/carrick-tools/carrick/issues/4954)) ([05bc32e](https://github.com/carrick-tools/carrick/commit/05bc32eeb692153f8a2bcd947abe580e0facb70a))
+* **sidecar:** a service under a hoisted root install is not a bare checkout ([#4820](https://github.com/carrick-tools/carrick/issues/4820)) ([ff25b23](https://github.com/carrick-tools/carrick/commit/ff25b23429b5fb01191a6dcf4ad7f182867ea178))
+* **sidecar:** a text or line anchor outside the row's own handler gives unknown (T2) ([#4727](https://github.com/carrick-tools/carrick/issues/4727)) ([6ebcd44](https://github.com/carrick-tools/carrick/commit/6ebcd448a9c0084d4e48d535cabc875a8444b6a8))
+* **sidecar:** an open wrapper generic is not replaced by the next argument ([#4689](https://github.com/carrick-tools/carrick/issues/4689)) ([#4699](https://github.com/carrick-tools/carrick/issues/4699)) ([7354f2d](https://github.com/carrick-tools/carrick/commit/7354f2d5e97df67a0cdeab2b35d0bc6174945052))
+* **sidecar:** an unread serialised-body handler keeps the sends it found ([#5139](https://github.com/carrick-tools/carrick/issues/5139)) ([8e36961](https://github.com/carrick-tools/carrick/commit/8e36961e0ed9d820e990fe1d60721d00c59b9348)), closes [#5133](https://github.com/carrick-tools/carrick/issues/5133)
+* **sidecar:** call_result reads an open type parameter through through_call ([#4375](https://github.com/carrick-tools/carrick/issues/4375)) ([#4387](https://github.com/carrick-tools/carrick/issues/4387)) ([a757caf](https://github.com/carrick-tools/carrick/commit/a757caff3ad92616916c76836a9cb90253c9624b))
+* **sidecar:** compare GraphQL fields the root record lacks or converts in the type the served schema declares ([#4732](https://github.com/carrick-tools/carrick/issues/4732)) ([229e25e](https://github.com/carrick-tools/carrick/commit/229e25e455d088e2aa8350223052edfacbc85bbb))
+* **sidecar:** give each Deno project read its own graph root and replace shared cache files whole ([#5447](https://github.com/carrick-tools/carrick/issues/5447)) ([ff1129d](https://github.com/carrick-tools/carrick/commit/ff1129d6d1b79264bc164db1a98843ae48e433c3))
+* **sidecar:** GraphQL producer responses are compared and stored in wire form ([#4275](https://github.com/carrick-tools/carrick/issues/4275) T1) ([#4399](https://github.com/carrick-tools/carrick/issues/4399)) ([e4410da](https://github.com/carrick-tools/carrick/commit/e4410da81fbbd6db5bee53d0d1030cb224530345))
+* **sidecar:** held request rules apply below the top level; a zod 4 catch reads silent ([#5291](https://github.com/carrick-tools/carrick/issues/5291)) ([ba2068f](https://github.com/carrick-tools/carrick/commit/ba2068f0ad9b1fc44220597bf93f45aa0e6dbdb8)), closes [#5284](https://github.com/carrick-tools/carrick/issues/5284)
+* **sidecar:** keep ambient-module imports and drop types names in the shadow ([#5431](https://github.com/carrick-tools/carrick/issues/5431)) ([#5435](https://github.com/carrick-tools/carrick/issues/5435)) ([459a2f8](https://github.com/carrick-tools/carrick/commit/459a2f8e691ea13d6675f73225dae15741340a3a))
+* **sidecar:** npm test runs every top-level test file, same list as CI ([#4310](https://github.com/carrick-tools/carrick/issues/4310)) ([#4312](https://github.com/carrick-tools/carrick/issues/4312)) ([47f8eea](https://github.com/carrick-tools/carrick/commit/47f8eea0a215bfc0ac28268aa50de3d431f2cfe3))
+* **sidecar:** one status-only shape; every registration on the ask's line ([#4341](https://github.com/carrick-tools/carrick/issues/4341), [#4309](https://github.com/carrick-tools/carrick/issues/4309)) ([#4383](https://github.com/carrick-tools/carrick/issues/4383)) ([5670672](https://github.com/carrick-tools/carrick/commit/5670672538750b4466de786b9f7d51c23bb33f78))
+* **sidecar:** stop() kills a sidecar that ignores SIGTERM ([#4781](https://github.com/carrick-tools/carrick/issues/4781)) ([#4785](https://github.com/carrick-tools/carrick/issues/4785)) ([f5e4222](https://github.com/carrick-tools/carrick/commit/f5e422204002c707c8c68d73e808a467c965bd23))
+* **sidecar:** the compiler engine's matched pass sets a service up as the scan does ([#5001](https://github.com/carrick-tools/carrick/issues/5001)) ([f71bf8e](https://github.com/carrick-tools/carrick/commit/f71bf8e6e681078bc9c375f2e15f90cdb91d9d04))
+* **site_rows:** a fact replaces a same-key base-path row at its call ([#4434](https://github.com/carrick-tools/carrick/issues/4434)) ([#4465](https://github.com/carrick-tools/carrick/issues/4465)) ([84e4a13](https://github.com/carrick-tools/carrick/commit/84e4a137d5db6e1cfe429a0d5516a214e301e3f7))
+* **site_rows:** a fact replaces the old-path rows of its own request ([#4436](https://github.com/carrick-tools/carrick/issues/4436)) ([b106961](https://github.com/carrick-tools/carrick/commit/b106961442b6e1083355242c2b5fdbe8cfbc1640))
+* **site_rows:** a fact that restates an old-path row keeps its graph role (0.3.157 lost rows) ([#4509](https://github.com/carrick-tools/carrick/issues/4509)) ([36a32a7](https://github.com/carrick-tools/carrick/commit/36a32a791092f43da8cf32c972225ea4ee519e4a))
+* **site_rows:** a row keyed as another site row at the same call is that row's ([#4470](https://github.com/carrick-tools/carrick/issues/4470)) ([a1e4ad2](https://github.com/carrick-tools/carrick/commit/a1e4ad2bf5c4df8f009046439f27f1b51fe2be13))
+* **site-payloads:** a caller row takes the body slot of the site that yielded to it ([#4295](https://github.com/carrick-tools/carrick/issues/4295)) ([be332a6](https://github.com/carrick-tools/carrick/commit/be332a65bf2d894e93d18af08e625ceddc2ad839))
+* **skills:** the audit skill classes similar functions by what they read, signature and a quoted difference ([#4896](https://github.com/carrick-tools/carrick/issues/4896)) ([caf0ba5](https://github.com/carrick-tools/carrick/commit/caf0ba5492b32669b74bf784e90e5029ad7c57b5))
+* **skills:** the audit skill states its index, stops on an empty list and prices itself from a run ([#4887](https://github.com/carrick-tools/carrick/issues/4887)) ([8961910](https://github.com/carrick-tools/carrick/commit/8961910160054ed76aa57ab1a0941fc731c73755))
+* **skills:** the audit's estimate is honest, every group is read once, and section D is one unit ([#5158](https://github.com/carrick-tools/carrick/issues/5158)) ([c58736f](https://github.com/carrick-tools/carrick/commit/c58736f24d20e16dd2dee4092506b56f55722284))
+* Stop names a re-check that ran past its budget when an earlier Stop saw it running ([#5030](https://github.com/carrick-tools/carrick/issues/5030)) ([051d208](https://github.com/carrick-tools/carrick/commit/051d208224f2ec0a6594a5ddc82b1469ce3561ea))
+* Stop names files that share a reason in one clause, not one sentence per file ([#5059](https://github.com/carrick-tools/carrick/issues/5059)) ([59b310a](https://github.com/carrick-tools/carrick/commit/59b310a6ea86c1a370784a21db6e1e149fbeda89))
+* tell the answer from the map by a boundary on stdout ([#4357](https://github.com/carrick-tools/carrick/issues/4357)) ([#4369](https://github.com/carrick-tools/carrick/issues/4369)) ([cea2002](https://github.com/carrick-tools/carrick/commit/cea2002bb1c81576f6eea6e38e3d02c8acbd14e2))
+* **trace:** a mount helper serves each caller's router under that caller's path ([#5320](https://github.com/carrick-tools/carrick/issues/5320)) ([a40fa2f](https://github.com/carrick-tools/carrick/commit/a40fa2fc613f58794cd66be0184fbae025588789))
+* **trpc:** a removed procedure a client still calls states a break row ([#4559](https://github.com/carrick-tools/carrick/issues/4559)) ([a1027f8](https://github.com/carrick-tools/carrick/commit/a1027f8e4a98dce5452b5d55e0c1dfb423c409d1))
+* **trpc:** judge a procedure pair from the consumer's own code ([#937](https://github.com/carrick-tools/carrick/issues/937) T-B) ([#4591](https://github.com/carrick-tools/carrick/issues/4591)) ([5016ae6](https://github.com/carrick-tools/carrick/commit/5016ae6e50c94a8a743ea5717da0628a39e6b1d6))
+* **upload:** every presigned S3 PUT names its Content-Length, zero included ([#4809](https://github.com/carrick-tools/carrick/issues/4809)) ([6ea2fc2](https://github.com/carrick-tools/carrick/commit/6ea2fc2faebdd05ee59d3afa147f4eff85ef1a49))
+* **url-normalizer:** an expression path segment keeps its true row ([#4514](https://github.com/carrick-tools/carrick/issues/4514) T1) ([#4523](https://github.com/carrick-tools/carrick/issues/4523)) ([96a4308](https://github.com/carrick-tools/carrick/commit/96a4308c7ca0a9cd7cccd9cdfcb6a941775a1a67))
+* **url:** a declared variable read as import.meta.env.X strips from a template base ([#4844](https://github.com/carrick-tools/carrick/issues/4844)) ([9867ea7](https://github.com/carrick-tools/carrick/commit/9867ea702251f9537b306e3c288853146e3d4346))
+* **usage:** count a busy day from a per-day tally the timings trim does not drop ([#5366](https://github.com/carrick-tools/carrick/issues/5366)) ([917f829](https://github.com/carrick-tools/carrick/commit/917f829d822ea9a28aa42b0729ae2c3fbb55555d))
+* **visitor:** name a wrapped callback on an exported object for its member ([#4957](https://github.com/carrick-tools/carrick/issues/4957)) ([df177cb](https://github.com/carrick-tools/carrick/commit/df177cbe25a96038a91b7d52be24676cf550a266))
+
+
+### Refactoring
+
+* **check-probe:** the judge's message rules are exported for the early check (no behaviour change) ([#4760](https://github.com/carrick-tools/carrick/issues/4760)) ([5e74ae2](https://github.com/carrick-tools/carrick/commit/5e74ae27312a789fa5aaa79bf5a40bee5d2567d3))
+* **check:** the similar-function ranker can be written and read back ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-2) ([#4438](https://github.com/carrick-tools/carrick/issues/4438)) ([3f883ca](https://github.com/carrick-tools/carrick/commit/3f883ca363e9afed7a5889b4ea8cdbafa61e89a3))
+* **scanner:** Default for InferredType, ApiEndpointDetails, ResolvedEndpoint ([#4320](https://github.com/carrick-tools/carrick/issues/4320)) ([#4321](https://github.com/carrick-tools/carrick/issues/4321)) ([a704c8f](https://github.com/carrick-tools/carrick/commit/a704c8f1c5a795000c4cd6ea025a4f918173981b))
+* **sidecar:** one raw-TypeScript reader of a reply's HTTP status (T1) ([#4790](https://github.com/carrick-tools/carrick/issues/4790)) ([8f88238](https://github.com/carrick-tools/carrick/commit/8f88238b1979718c23262082ca7409faf115a637))
+
+
+### Performance
+
+* **compiler engine:** a tsrs signal hands back one question, not the whole infer request ([#5463](https://github.com/carrick-tools/carrick/issues/5463)) ([d4d5649](https://github.com/carrick-tools/carrick/commit/d4d5649bb4e65f917a19f7e43252d24a67be9be0))
+* **compiler engine:** PR runs type only the aliases their change reaches ([#3105](https://github.com/carrick-tools/carrick/issues/3105)) ([#5413](https://github.com/carrick-tools/carrick/issues/5413)) ([61a59bd](https://github.com/carrick-tools/carrick/commit/61a59bdfdf0d4c5d9713d8eab83405f1d2ca556b))
+* **compiler engine:** read the capture's files while types resolve ([#5423](https://github.com/carrick-tools/carrick/issues/5423)) ([2cfe4fe](https://github.com/carrick-tools/carrick/commit/2cfe4fe70a12667d9c9be6cebee00e507bb05e07))
+* **compiler engine:** stop the implementations walk at the cap and search each node once per ask (carrick[#3374](https://github.com/carrick-tools/carrick/issues/3374)) ([#5457](https://github.com/carrick-tools/carrick/issues/5457)) ([cbd32cb](https://github.com/carrick-tools/carrick/commit/cbd32cb01e5415ee474019d77dc45577b0a3e051))
+* **engine:** retype each consumer service at once, not one after another ([#5376](https://github.com/carrick-tools/carrick/issues/5376)) ([8a03d17](https://github.com/carrick-tools/carrick/commit/8a03d17d1f0deccaae7f4b6adcee3ac1d847913e))
+* **held:** no twin pass after a request that changed no text ([#4567](https://github.com/carrick-tools/carrick/issues/4567)) ([604e236](https://github.com/carrick-tools/carrick/commit/604e2366ebf8f361924483201f872e44b2310367))
+* **held:** the twin pass asks the compiler for all armed files at once ([#4568](https://github.com/carrick-tools/carrick/issues/4568)) ([1180f44](https://github.com/carrick-tools/carrick/commit/1180f44ee306111e51f32cb5c229a0c94e951038))
+* **hook:** run the post-edit probe beside the fact lines ([#4594](https://github.com/carrick-tools/carrick/issues/4594)) ([1ca6194](https://github.com/carrick-tools/carrick/commit/1ca61948b3ab9a43bc0f0dac74eb5a140daa8e68))
+* **local-mode:** one --each probe reads once ([#4389](https://github.com/carrick-tools/carrick/issues/4389)) ([#4507](https://github.com/carrick-tools/carrick/issues/4507)) ([3606814](https://github.com/carrick-tools/carrick/commit/3606814ceef21eeb3ceb3a013974d2f60ae5d643))
+* **local-mode:** the probe reads a kept file, not every blob ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-3) ([#4469](https://github.com/carrick-tools/carrick/issues/4469)) ([ecf8c8a](https://github.com/carrick-tools/carrick/commit/ecf8c8acc5451fa1e0edf47e5df3d26f15dc62a0))
+* **local-mode:** the probe times each step and copies no blob ([#4426](https://github.com/carrick-tools/carrick/issues/4426)) ([aba4e35](https://github.com/carrick-tools/carrick/commit/aba4e35700ec6d57b4593fd10555068c2a79e19f)), closes [#4034](https://github.com/carrick-tools/carrick/issues/4034)
+* **npm:** keep the snapshot's repos array in a small file (carrick[#5196](https://github.com/carrick-tools/carrick/issues/5196)) ([#5198](https://github.com/carrick-tools/carrick/issues/5198)) ([9edffef](https://github.com/carrick-tools/carrick/commit/9edffefad676df5a498554713057277300c5818d))
+* **scan:** split and cut the file reader's answers wait ([#5419](https://github.com/carrick-tools/carrick/issues/5419)) ([d26c196](https://github.com/carrick-tools/carrick/commit/d26c1963b1092c33b2fee10840eb94aa7151a589))
+* **sidecar:** capture self-check reads diagnostics for the stub's own files only ([#5386](https://github.com/carrick-tools/carrick/issues/5386)) ([#5387](https://github.com/carrick-tools/carrick/issues/5387)) ([49db20d](https://github.com/carrick-tools/carrick/commit/49db20deffe5ca1c2e01bdb597b6b9017019f007))
+* **sidecar:** index the Deno resolver's package table once per project ([#5388](https://github.com/carrick-tools/carrick/issues/5388)) ([#5390](https://github.com/carrick-tools/carrick/issues/5390)) ([16a334c](https://github.com/carrick-tools/carrick/commit/16a334c46ee09e02510fb288be235ba8b68bb31a))
+* **sidecar:** keep the Deno resolver's answers across program rebuilds ([#5389](https://github.com/carrick-tools/carrick/issues/5389)) ([#5391](https://github.com/carrick-tools/carrick/issues/5391)) ([ec8739d](https://github.com/carrick-tools/carrick/commit/ec8739d978e59aa278fafd4af74b9260e95b7170))
+* **sidecar:** name implementations without TypeScript's display mapping (R2-3) ([#5403](https://github.com/carrick-tools/carrick/issues/5403)) ([d2b2131](https://github.com/carrick-tools/carrick/commit/d2b2131f7a2d56f204b34c1b1be48ffa54242d49))
+
+
+### Documentation
+
+* add carrick-audit to the task skills reference ([#5147](https://github.com/carrick-tools/carrick/issues/5147)) ([1a290e1](https://github.com/carrick-tools/carrick/commit/1a290e1dc046e145715c09aaaed56b0429356f2a))
+* **check:** --no-rescan wording matches the probe that never walks ([#4405](https://github.com/carrick-tools/carrick/issues/4405)) ([7f4c844](https://github.com/carrick-tools/carrick/commit/7f4c8445d88618de0c6c9ab2fc95e39431db2312))
+* **check:** .carrick/probe/, the kept reads --no-rescan answers from ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-docs) ([#4506](https://github.com/carrick-tools/carrick/issues/4506)) ([26e522c](https://github.com/carrick-tools/carrick/commit/26e522c16d25e8de4011624b86630186c8f4454b))
+* **init:** what init hides from git, what it leaves to the team, and how new skills arrive ([#4905](https://github.com/carrick-tools/carrick/issues/4905)) ([ef54ee4](https://github.com/carrick-tools/carrick/commit/ef54ee44b34aa101fb1bf8b47daeb2003d302c3a))
+* **local-mode:** a changed operation name lists the calls it strands ([#5375](https://github.com/carrick-tools/carrick/issues/5375)) ([92c6af9](https://github.com/carrick-tools/carrick/commit/92c6af9c95343b229d87759c9c735ae9068a2bbb))
+* **local-mode:** a shared file's re-check reads its readers ([#4412](https://github.com/carrick-tools/carrick/issues/4412)) ([#4475](https://github.com/carrick-tools/carrick/issues/4475)) ([4bd8145](https://github.com/carrick-tools/carrick/commit/4bd8145168357600b8e850e071cd038cc16920ee))
+* **readme:** GitHub App first, five skills, get_findings, no Action workflow ([#5188](https://github.com/carrick-tools/carrick/issues/5188)) ([83e4ce3](https://github.com/carrick-tools/carrick/commit/83e4ce3bf4f8ff90d919910090e5e8a46a15877c))
+* **readme:** the census row and the pull request line match the product ([#5189](https://github.com/carrick-tools/carrick/issues/5189)) ([#5239](https://github.com/carrick-tools/carrick/issues/5239)) ([026668b](https://github.com/carrick-tools/carrick/commit/026668b7aee16da48ca2213170dd3911762baef9))
+* **task-skills:** carrick-drift reads its pairs from get_project_map ([#5131](https://github.com/carrick-tools/carrick/issues/5131)) ([251d725](https://github.com/carrick-tools/carrick/commit/251d7250e4cf58c8bc0d89a92e82d33476cc9cdf))
+* **task-skills:** carrick-reuse is the targeted check only ([#5135](https://github.com/carrick-tools/carrick/issues/5135)) ([7d28038](https://github.com/carrick-tools/carrick/commit/7d280381c65c9a888725cf2ec9ce1ac42b64725c))
+* **task-skills:** which agent's files init writes, the temp-file exclude line, and a team's committed files ([#4992](https://github.com/carrick-tools/carrick/issues/4992)) ([7367114](https://github.com/carrick-tools/carrick/commit/73671141a5b751030ba2de168b4e6765ff27a35d))
+* the audit covers the whole project and waits for a go-ahead ([#5150](https://github.com/carrick-tools/carrick/issues/5150)) ([35fae19](https://github.com/carrick-tools/carrick/commit/35fae19e3670db9db0998d2d87b3c31c12b5c57a))
+* the Carrick section in AGENTS.md is one line, and the rules are in .carrick/RULES.md ([#5066](https://github.com/carrick-tools/carrick/issues/5066)) ([b90c155](https://github.com/carrick-tools/carrick/commit/b90c155c7dc60aff02f54ee9540bf65e9024f7bc))
+* the census row of the skills reference matches the skill ([#5255](https://github.com/carrick-tools/carrick/issues/5255)) ([6d9c3b6](https://github.com/carrick-tools/carrick/commit/6d9c3b65fac23e073df1bc07742099bef36ca8d1))
+* the edit hook lists the functions a new function may already exist as ([#4386](https://github.com/carrick-tools/carrick/issues/4386)) ([6bb76cc](https://github.com/carrick-tools/carrick/commit/6bb76cc05ae9e0fb3325f7792403bdd0be5cbca6))
+* **update-check:** hook entries call the launcher, not a bare carrick ([#4763](https://github.com/carrick-tools/carrick/issues/4763)) ([c821e03](https://github.com/carrick-tools/carrick/commit/c821e0351c439280409576aa2ddf6fa97aac4118))
+
+
+### CI/CD
+
+* **plugin:** install the packed package on Node 26, the newest current line ([#4761](https://github.com/carrick-tools/carrick/issues/4761)) ([2e736e8](https://github.com/carrick-tools/carrick/commit/2e736e8d5dccd82767b549739989b4e9a4d02fc5))
+* rebalance Rust test shards and install nextest from a pinned binary ([#4566](https://github.com/carrick-tools/carrick/issues/4566)) ([2c6230d](https://github.com/carrick-tools/carrick/commit/2c6230dc0d87c4d66d972f3e60de0e1f9a0bacc1))
+* resolve "latest" to the newest release that carries the Linux asset ([#4454](https://github.com/carrick-tools/carrick/issues/4454)) ([563e9bd](https://github.com/carrick-tools/carrick/commit/563e9bd7c0084f3c597bed90e228b69d0bd93e97)), closes [#4451](https://github.com/carrick-tools/carrick/issues/4451)
+* shed the slowest Rust test shards onto the lightest ([#4580](https://github.com/carrick-tools/carrick/issues/4580)) ([0e447de](https://github.com/carrick-tools/carrick/commit/0e447dec489aac1375f4d70c3c41f4123d9b2474))
+* **sidecar:** the shard runner kills and names a hung test file ([#4752](https://github.com/carrick-tools/carrick/issues/4752)) ([#4757](https://github.com/carrick-tools/carrick/issues/4757)) ([da23e6a](https://github.com/carrick-tools/carrick/commit/da23e6a580cdf583f3500193630f70cd4b63c9c6))
+
+## [0.3.204](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.203...carrick-v0.3.204) (2026-12-12)
+
+
+### Bug Fixes
+
+* **engine:** rewrite module paths before the 320-character cut in row type text ([#5467](https://github.com/carrick-tools/carrick/issues/5467)) ([#5468](https://github.com/carrick-tools/carrick/issues/5468)) ([90506c9](https://github.com/carrick-tools/carrick/commit/90506c9336d3a3cf510ca4c1ffbaea2e47105f23))
+* **scope:** name the refusing rule in the unread dependency move line ([#5471](https://github.com/carrick-tools/carrick/issues/5471)) ([5161ab9](https://github.com/carrick-tools/carrick/commit/5161ab970ed203a82bba939ac48421aaf271689c))
+
+## [0.3.203](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.202...carrick-v0.3.203) (2026-12-11)
+
+
+### Features
+
+* **engine:** a push run says what reusing stored answers would take (log only) ([#5464](https://github.com/carrick-tools/carrick/issues/5464)) ([28e190a](https://github.com/carrick-tools/carrick/commit/28e190a98fb62008fdc74995f861f10212233d9f))
+
+
+### Bug Fixes
+
+* **local-mode:** carrick refresh reads the hosted index only and the hook starts no scan ([#5326](https://github.com/carrick-tools/carrick/issues/5326)) ([a03d413](https://github.com/carrick-tools/carrick/commit/a03d413e195a2b5020750da6720bc802030d0afb))
+
+
+### Performance
+
+* **compiler engine:** a tsrs signal hands back one question, not the whole infer request ([#5463](https://github.com/carrick-tools/carrick/issues/5463)) ([d4d5649](https://github.com/carrick-tools/carrick/commit/d4d5649bb4e65f917a19f7e43252d24a67be9be0))
+
+## [0.3.202](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.201...carrick-v0.3.202) (2026-12-11)
+
+
+### Features
+
+* **compiler engine:** count the tsrs bridge's calls and re-anchorings, keep a fall-back's response ([#5440](https://github.com/carrick-tools/carrick/issues/5440)) ([73591d9](https://github.com/carrick-tools/carrick/commit/73591d93d37cc94abdd1b698bd4e1f7950df272f))
+* **compiler engine:** go-to-definition on tsrs without the language service (T6) ([#5445](https://github.com/carrick-tools/carrick/issues/5445)) ([ec28999](https://github.com/carrick-tools/carrick/commit/ec289993c5126b9d89a04723c80bff91982ee2fa))
+* **compiler engine:** split the prescreen log line into add time, answer time, reached and carried calls ([#5458](https://github.com/carrick-tools/carrick/issues/5458)) ([0be9505](https://github.com/carrick-tools/carrick/commit/0be9505541b3abdb86179799f115f887e84c66bc))
+* **compiler engine:** the unwidened pass on the tsrs bridge builds no TypeScript 6 program (tsrs T5) ([#5444](https://github.com/carrick-tools/carrick/issues/5444)) ([4f28fc7](https://github.com/carrick-tools/carrick/commit/4f28fc718110f51797f613252e2ac316fa1444a9))
+* **sidecar:** position_rows program_files (walk P4 part 1) ([#5449](https://github.com/carrick-tools/carrick/issues/5449)) ([d886802](https://github.com/carrick-tools/carrick/commit/d886802a5ff8146e2ab16c2231fd44e208dbe73e))
+
+
+### Bug Fixes
+
+* **compiler engine:** a held tsrs engine frees its recipes and facade objects and restarts at its build cap ([#5443](https://github.com/carrick-tools/carrick/issues/5443)) ([fa2905d](https://github.com/carrick-tools/carrick/commit/fa2905d2475510a22924e62fc4f2f31966de4be7))
+* **compiler engine:** tsrs lists inherited members and reads DOM text as TypeScript 6 does ([#5436](https://github.com/carrick-tools/carrick/issues/5436)) ([#5450](https://github.com/carrick-tools/carrick/issues/5450)) ([dbff7ea](https://github.com/carrick-tools/carrick/commit/dbff7ea73fc4dc3cfe096b67047326eb94629329))
+* **npm:** the platform package builder's addon is optional in its types ([#5452](https://github.com/carrick-tools/carrick/issues/5452)) ([5216081](https://github.com/carrick-tools/carrick/commit/5216081be744e512cb6af10a5ab20718c94abe7f))
+
+
+### Performance
+
+* **compiler engine:** stop the implementations walk at the cap and search each node once per ask (carrick[#3374](https://github.com/carrick-tools/carrick/issues/3374)) ([#5457](https://github.com/carrick-tools/carrick/issues/5457)) ([cbd32cb](https://github.com/carrick-tools/carrick/commit/cbd32cb01e5415ee474019d77dc45577b0a3e051))
+
+## [0.3.201](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.200...carrick-v0.3.201) (2026-12-10)
+
+
+### Features
+
+* **pr-check:** a PR run takes main's saved implementations answers for calls its change cannot move ([#5417](https://github.com/carrick-tools/carrick/issues/5417)) ([f6b3948](https://github.com/carrick-tools/carrick/commit/f6b3948cb1f48b1b45e2b8d5db83f218ff991cba))
+* **pr-check:** a PR run takes main's saved library verdicts and asks no definitions for carried aliases ([#5426](https://github.com/carrick-tools/carrick/issues/5426)) ([e808fc5](https://github.com/carrick-tools/carrick/commit/e808fc521498fa5a22f9c8e7afc891ea64f9ed94))
+* **scan:** fill a carried service from its stored walk rows (K-S2, stacked on [#5382](https://github.com/carrick-tools/carrick/issues/5382)) ([#5427](https://github.com/carrick-tools/carrick/issues/5427)) ([1b045a0](https://github.com/carrick-tools/carrick/commit/1b045a03b83994bc7607677e12bf420e7c573554))
+* **sidecar:** compiler engine takes a diff's changed files on a built program ([#5420](https://github.com/carrick-tools/carrick/issues/5420)) ([842771d](https://github.com/carrick-tools/carrick/commit/842771dac58f28981398adbce2d7a6aeaa21f4f5))
+
+
+### Bug Fixes
+
+* **compiler engine:** a warmed capture's process answers the definitions that read its stub ([#5422](https://github.com/carrick-tools/carrick/issues/5422)) ([#5432](https://github.com/carrick-tools/carrick/issues/5432)) ([7d00e8b](https://github.com/carrick-tools/carrick/commit/7d00e8b839f4c2ea059fa6234e1f5d0871aa3642))
+* **scope:** a changed schema file re-analyses only the services that read it ([#5424](https://github.com/carrick-tools/carrick/issues/5424)) ([af621dd](https://github.com/carrick-tools/carrick/commit/af621dd7a6a5c00d5588bed2d059adc0f9afac57))
+* **sidecar:** keep ambient-module imports and drop types names in the shadow ([#5431](https://github.com/carrick-tools/carrick/issues/5431)) ([#5435](https://github.com/carrick-tools/carrick/issues/5435)) ([459a2f8](https://github.com/carrick-tools/carrick/commit/459a2f8e691ea13d6675f73225dae15741340a3a))
+
+
+### Performance
+
+* **compiler engine:** read the capture's files while types resolve ([#5423](https://github.com/carrick-tools/carrick/issues/5423)) ([2cfe4fe](https://github.com/carrick-tools/carrick/commit/2cfe4fe70a12667d9c9be6cebee00e507bb05e07))
+* **scan:** split and cut the file reader's answers wait ([#5419](https://github.com/carrick-tools/carrick/issues/5419)) ([d26c196](https://github.com/carrick-tools/carrick/commit/d26c1963b1092c33b2fee10840eb94aa7151a589))
+
+## [0.3.200](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.199...carrick-v0.3.200) (2026-12-10)
+
+
+### Bug Fixes
+
+* **pr-check:** carry a service the PR leaves alone when only main changed it (F1-T2) ([#5407](https://github.com/carrick-tools/carrick/issues/5407)) ([a60d170](https://github.com/carrick-tools/carrick/commit/a60d17063857ff37fef4897c65ab06ce5781a222))
+* **pr-check:** replay main's setup when the PR leaves the manifests alone (E4) ([#5412](https://github.com/carrick-tools/carrick/issues/5412)) ([805a548](https://github.com/carrick-tools/carrick/commit/805a5488cccee632a018c31c421c26e9b5972737))
+* **scan:** a dependency-only manifest change keeps per-service reach beside a schema file or a scripts edit (E3, [#3115](https://github.com/carrick-tools/carrick/issues/3115)) ([#5411](https://github.com/carrick-tools/carrick/issues/5411)) ([9c9491f](https://github.com/carrick-tools/carrick/commit/9c9491fa0cca01edc471538d9397786c669f3c77))
+
+
+### Performance
+
+* **compiler engine:** PR runs type only the aliases their change reaches ([#3105](https://github.com/carrick-tools/carrick/issues/3105)) ([#5413](https://github.com/carrick-tools/carrick/issues/5413)) ([61a59bd](https://github.com/carrick-tools/carrick/commit/61a59bdfdf0d4c5d9713d8eab83405f1d2ca556b))
+
+## [0.3.199](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.198...carrick-v0.3.199) (2026-12-10)
+
+
+### Features
+
+* **reach:** a changed JSON module reaches its importers instead of going whole ([#5377](https://github.com/carrick-tools/carrick/issues/5377)) ([1d6ded4](https://github.com/carrick-tools/carrick/commit/1d6ded4a2992ee8184027d047e81541f9b15db62))
+* **reach:** write the per-service reach line at info, with where a repo input moved ([#5400](https://github.com/carrick-tools/carrick/issues/5400)) ([e470d7d](https://github.com/carrick-tools/carrick/commit/e470d7d0a4eb01716b77b9d0e52a9b602c46539f))
+
+
+### Bug Fixes
+
+* **pr-check:** a removal main's own commits placed is main's (F1 T3, [#5393](https://github.com/carrick-tools/carrick/issues/5393)) ([#5396](https://github.com/carrick-tools/carrick/issues/5396)) ([a9e2d26](https://github.com/carrick-tools/carrick/commit/a9e2d266dcbbc6c2ba6f566fb9ef271522851db6))
+* **pr-check:** judge main's index per service when main moved since it (F1-T1) ([#5397](https://github.com/carrick-tools/carrick/issues/5397)) ([dfa77e7](https://github.com/carrick-tools/carrick/commit/dfa77e7f3e0f5d6bd7b2fb570ab8bfe6d8900cea))
+* **reach:** a changed schema file no longer makes the type reach whole ([#5404](https://github.com/carrick-tools/carrick/issues/5404)) ([d013c41](https://github.com/carrick-tools/carrick/commit/d013c4182150afa71b79e0d2933df641e1a5fc82))
+
+
+### Performance
+
+* **engine:** retype each consumer service at once, not one after another ([#5376](https://github.com/carrick-tools/carrick/issues/5376)) ([8a03d17](https://github.com/carrick-tools/carrick/commit/8a03d17d1f0deccaae7f4b6adcee3ac1d847913e))
+* **sidecar:** capture self-check reads diagnostics for the stub's own files only ([#5386](https://github.com/carrick-tools/carrick/issues/5386)) ([#5387](https://github.com/carrick-tools/carrick/issues/5387)) ([49db20d](https://github.com/carrick-tools/carrick/commit/49db20deffe5ca1c2e01bdb597b6b9017019f007))
+* **sidecar:** index the Deno resolver's package table once per project ([#5388](https://github.com/carrick-tools/carrick/issues/5388)) ([#5390](https://github.com/carrick-tools/carrick/issues/5390)) ([16a334c](https://github.com/carrick-tools/carrick/commit/16a334c46ee09e02510fb288be235ba8b68bb31a))
+* **sidecar:** keep the Deno resolver's answers across program rebuilds ([#5389](https://github.com/carrick-tools/carrick/issues/5389)) ([#5391](https://github.com/carrick-tools/carrick/issues/5391)) ([ec8739d](https://github.com/carrick-tools/carrick/commit/ec8739d978e59aa278fafd4af74b9260e95b7170))
+* **sidecar:** name implementations without TypeScript's display mapping (R2-3) ([#5403](https://github.com/carrick-tools/carrick/issues/5403)) ([d2b2131](https://github.com/carrick-tools/carrick/commit/d2b2131f7a2d56f204b34c1b1be48ffa54242d49))
+
+## [0.3.198](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.197...carrick-v0.3.198) (2026-12-09)
+
+
+### Features
+
+* **compiler-engine:** log program build time and file count at info (A1 F-time) ([#5365](https://github.com/carrick-tools/carrick/issues/5365)) ([b3faf78](https://github.com/carrick-tools/carrick/commit/b3faf78abe524eae40e23833ead91953cc777748))
+* **scanner:** say where a re-read service's time goes ([#5371](https://github.com/carrick-tools/carrick/issues/5371)) ([3eff706](https://github.com/carrick-tools/carrick/commit/3eff706ddbb0044ec77be6fd8f68c0ef3a880352))
+
+
+### Bug Fixes
+
+* **call-graph:** a call through an unproven value is a possible caller ([#5372](https://github.com/carrick-tools/carrick/issues/5372)) ([96f2f63](https://github.com/carrick-tools/carrick/commit/96f2f639620884ed42bb84ebde516a08981e3c0c))
+* **check:** name the calls an edit strands when a served operation changes name ([#5374](https://github.com/carrick-tools/carrick/issues/5374)) ([66e16db](https://github.com/carrick-tools/carrick/commit/66e16db1ee964419405fd8989a3057a57a6dee0b))
+* **engine:** time the whole program build in the program built in line ([#5378](https://github.com/carrick-tools/carrick/issues/5378)) ([585f7c5](https://github.com/carrick-tools/carrick/commit/585f7c583000fce018996e23de3ed46d7c209147))
+* **hook:** say the same-name line only when the similar answer judges the same job ([#5368](https://github.com/carrick-tools/carrick/issues/5368)) ([5fff084](https://github.com/carrick-tools/carrick/commit/5fff084e781bc37e04f5ebfdfbf24d72c3f058b8))
+* **usage:** count a busy day from a per-day tally the timings trim does not drop ([#5366](https://github.com/carrick-tools/carrick/issues/5366)) ([917f829](https://github.com/carrick-tools/carrick/commit/917f829d822ea9a28aa42b0729ae2c3fbb55555d))
+
+
+### Documentation
+
+* **local-mode:** a changed operation name lists the calls it strands ([#5375](https://github.com/carrick-tools/carrick/issues/5375)) ([92c6af9](https://github.com/carrick-tools/carrick/commit/92c6af9c95343b229d87759c9c735ae9068a2bbb))
+
+## [0.3.197](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.196...carrick-v0.3.197) (2026-12-09)
+
+
+### Features
+
+* **matched-pass:** keep a type the change cannot reach ([#5358](https://github.com/carrick-tools/carrick/issues/5358)) ([daba813](https://github.com/carrick-tools/carrick/commit/daba81303a800830ec586fea54c2d6871e801abe))
+* **scanner:** decide which files a change reaches once per re-read service, on push runs too ([#5353](https://github.com/carrick-tools/carrick/issues/5353)) ([4eb7fbb](https://github.com/carrick-tools/carrick/commit/4eb7fbb794516d5c5a832e0add5a47cc1960869f))
+* **sidecar:** log capture stages and the type stage's split at info level ([#5351](https://github.com/carrick-tools/carrick/issues/5351)) ([46e9781](https://github.com/carrick-tools/carrick/commit/46e9781edfffa091536fff213acd03405941a7b1))
+
+
+### Bug Fixes
+
+* **change-scope:** a missing alias target names only the paths its mapping probed ([#5346](https://github.com/carrick-tools/carrick/issues/5346)) ([d74231b](https://github.com/carrick-tools/carrick/commit/d74231b4e167f974f537680f931dc9a1688b7a07))
+* **matched-pass:** own the deadline, stop the running service at the ceiling ([#5350](https://github.com/carrick-tools/carrick/issues/5350)) ([13a1556](https://github.com/carrick-tools/carrick/commit/13a15568c209bb513565623b1be8d98fc814556f))
+
+## [0.3.196](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.195...carrick-v0.3.196) (2026-12-02)
+
+
+### Bug Fixes
+
+* **change_scope:** an uploading run writes every carried service at HEAD ([#5338](https://github.com/carrick-tools/carrick/issues/5338)) ([5b2c745](https://github.com/carrick-tools/carrick/commit/5b2c7452a49cd4c6842b4b47ba5c4f36f8f28399))
+
+## [0.3.195](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.194...carrick-v0.3.195) (2026-12-02)
+
+
+### Bug Fixes
+
+* **change_scope:** a carried service takes HEAD's manifest projection ([#5335](https://github.com/carrick-tools/carrick/issues/5335)) ([ece0a91](https://github.com/carrick-tools/carrick/commit/ece0a91286ff55fb3d25067e0545c220f125fdfa))
+
+## [0.3.194](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.193...carrick-v0.3.194) (2026-12-02)
+
+
+### Bug Fixes
+
+* **graphql:** serve a committed printed schema the server's code defines ([#5307](https://github.com/carrick-tools/carrick/issues/5307)) ([#5316](https://github.com/carrick-tools/carrick/issues/5316)) ([a8bee78](https://github.com/carrick-tools/carrick/commit/a8bee786b077e6d63a4c026a94b8a3fc1dcae4e2))
+
+## [0.3.193](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.192...carrick-v0.3.193) (2026-12-02)
+
+
+### Features
+
+* **editor:** break on save marks the line that caused the break ([#5254](https://github.com/carrick-tools/carrick/issues/5254)) ([2e60bee](https://github.com/carrick-tools/carrick/commit/2e60beea02521a8bc5701d718e9e11ba07f5ec4a))
+* **editor:** carrick.findSimilar, an on-demand find similar functions command ([#5274](https://github.com/carrick-tools/carrick/issues/5274)) ([f19171b](https://github.com/carrick-tools/carrick/commit/f19171b51c3e4aca4a4da241f1c01eab3354f287))
+* **editor:** the status bar says what the last check covered ([#5256](https://github.com/carrick-tools/carrick/issues/5256)) ([773cad1](https://github.com/carrick-tools/carrick/commit/773cad199b08d57cba19482a6c586a2504d338a4))
+* **facts:** say when an edit leaves a stored route or call site unwritten ([#5238](https://github.com/carrick-tools/carrick/issues/5238)) ([d6002b7](https://github.com/carrick-tools/carrick/commit/d6002b74b45452816b556f67c780ca215dd9037f))
+* **held:** check a route whose reply already differs from its caller's type, leaving out the properties that differ ([#5277](https://github.com/carrick-tools/carrick/issues/5277)) ([d5b9558](https://github.com/carrick-tools/carrick/commit/d5b95587d6521c6f75604f468d616f30713b4646))
+* **held:** check what a route accepts, from its callers' sent types ([#5287](https://github.com/carrick-tools/carrick/issues/5287)) ([06ad66f](https://github.com/carrick-tools/carrick/commit/06ad66f9dc73dfe4150580150bc0cdb636125655))
+* **hook:** name the line that caused a break when it is in another file ([#5283](https://github.com/carrick-tools/carrick/issues/5283)) ([fa82c16](https://github.com/carrick-tools/carrick/commit/fa82c160e45983ae8b8dbab184feb04c4fefa60f))
+* **init:** connect Devin Desktop and Antigravity to the MCP server ([#5258](https://github.com/carrick-tools/carrick/issues/5258)) ([a246c26](https://github.com/carrick-tools/carrick/commit/a246c263a7417221dfd75c564486a06f8bad4332))
+* **lsp:** callers lens for functions and types used from other services ([#5226](https://github.com/carrick-tools/carrick/issues/5226)) ([1b635b0](https://github.com/carrick-tools/carrick/commit/1b635b040d45e7b2a39fc1cca3233216e266032f))
+* **lsp:** the editor shows the compiler engine's break on save ([#878](https://github.com/carrick-tools/carrick/issues/878)) ([#5232](https://github.com/carrick-tools/carrick/issues/5232)) ([b107d69](https://github.com/carrick-tools/carrick/commit/b107d69ee77004416a1687fe3e408b65db505b4f))
+* **request_summary:** a callback an in-repo runner runs is named at the run or the handing call ([#5317](https://github.com/carrick-tools/carrick/issues/5317)) ([b74c794](https://github.com/carrick-tools/carrick/commit/b74c794e05f40d5e5dee2e29d2c7323ec0d464ae))
+* **sidecar:** publish the request rules as declarations beside the message rules ([#5286](https://github.com/carrick-tools/carrick/issues/5286)) ([6d0e13b](https://github.com/carrick-tools/carrick/commit/6d0e13bcc0d1f18ff70f40db770ba6ab2bc46595)), closes [#5284](https://github.com/carrick-tools/carrick/issues/5284)
+
+
+### Bug Fixes
+
+* **editor:** last-check list marks broken routes, reason on its own line, repeats counted ([#5296](https://github.com/carrick-tools/carrick/issues/5296)) ([56caca8](https://github.com/carrick-tools/carrick/commit/56caca828a5cee0f0ed811113fde676bb7701125))
+* **editor:** no index row outside the workspace; picker placeholder is the lens title ([#5244](https://github.com/carrick-tools/carrick/issues/5244)) ([2f5bb2d](https://github.com/carrick-tools/carrick/commit/2f5bb2df9a8b64102d9545a5659dae9cfac5216c))
+* **editor:** one diagnostics channel per client; relative paths in the callers picker ([#5269](https://github.com/carrick-tools/carrick/issues/5269)) ([82e09b5](https://github.com/carrick-tools/carrick/commit/82e09b548871a0c0b9c46b37faea1bd420ad425e))
+* **held:** a break row follows its route when lines are added or removed above it ([#5304](https://github.com/carrick-tools/carrick/issues/5304)) ([1660bbb](https://github.com/carrick-tools/carrick/commit/1660bbb3bc6ad80db7e0800edbd6f56710fc113a))
+* **held:** a check keeps its place and verdict when an edit rewrites the value a route sends ([#5267](https://github.com/carrick-tools/carrick/issues/5267)) ([ee90ea5](https://github.com/carrick-tools/carrick/commit/ee90ea5710f1eff9221e89370091604f81a46085))
+* **held:** index commit not fetched is said plainly and re-tried without a restart ([#5276](https://github.com/carrick-tools/carrick/issues/5276)) ([ad563df](https://github.com/carrick-tools/carrick/commit/ad563df07889add9340fdb61628228f3fe458d6d))
+* **held:** look up the cause of a break for every edit ask ([#5282](https://github.com/carrick-tools/carrick/issues/5282)) ([ca23912](https://github.com/carrick-tools/carrick/commit/ca23912ce2fceb37b40b900d0882c2db0c73180b))
+* **held:** the first gate of a main-checkout engine started by an edit reads the index commit's text ([#5052](https://github.com/carrick-tools/carrick/issues/5052)) ([#5233](https://github.com/carrick-tools/carrick/issues/5233)) ([5a54921](https://github.com/carrick-tools/carrick/commit/5a549219b4ffd4a3df7805de4948c4b740d363c1))
+* **hooks:** match Devin tool names so its edits, reads and commands get answers ([#5257](https://github.com/carrick-tools/carrick/issues/5257)) ([a1b878a](https://github.com/carrick-tools/carrick/commit/a1b878ab646aa8e13df56e1c4345105fe2f38635))
+* **init:** hooks in settings.local.json run from a subfolder or linked worktree ([#5245](https://github.com/carrick-tools/carrick/issues/5245)) ([cbbeebd](https://github.com/carrick-tools/carrick/commit/cbbeebd4a0d318214b18f4909787091da73aea7a)), closes [#5035](https://github.com/carrick-tools/carrick/issues/5035)
+* **init:** refuse below the git root instead of setting up the folder as its own project ([#5261](https://github.com/carrick-tools/carrick/issues/5261)) ([0a18a54](https://github.com/carrick-tools/carrick/commit/0a18a54d0f4ed3429c4df6303ea4b667bf04bff3)), closes [#5035](https://github.com/carrick-tools/carrick/issues/5035)
+* let Deno fetch modules from non-default hosts in install and type capture ([#5303](https://github.com/carrick-tools/carrick/issues/5303)) ([046b4d4](https://github.com/carrick-tools/carrick/commit/046b4d477c59e6f53a4c297d9ef5ec74c73de44b))
+* **lsp:** the status bar names the workspace's services ([#911](https://github.com/carrick-tools/carrick/issues/911)) ([#5231](https://github.com/carrick-tools/carrick/issues/5231)) ([bbed4c9](https://github.com/carrick-tools/carrick/commit/bbed4c9b6e3525cb3ff035d273d8926ad424e695))
+* **npm:** editor rows name the dispatch case and drop the raw result code ([#5248](https://github.com/carrick-tools/carrick/issues/5248)) ([#5270](https://github.com/carrick-tools/carrick/issues/5270)) ([483444e](https://github.com/carrick-tools/carrick/commit/483444eef21d39edaac7a0a031d970ed1c1744cb))
+* **npm:** go-to-definition gives no location when the counterpart line is unknown ([#5260](https://github.com/carrick-tools/carrick/issues/5260)) ([84dbded](https://github.com/carrick-tools/carrick/commit/84dbded31ff0c11be3ed99f1cc64304911076ea3))
+* **request_summary:** a function handed to a runner is named only by the call that handed it ([#5302](https://github.com/carrick-tools/carrick/issues/5302)) ([b37af43](https://github.com/carrick-tools/carrick/commit/b37af439ef4de6c1495c3388617a35bba85c8270))
+* **sidecar:** held request rules apply below the top level; a zod 4 catch reads silent ([#5291](https://github.com/carrick-tools/carrick/issues/5291)) ([ba2068f](https://github.com/carrick-tools/carrick/commit/ba2068f0ad9b1fc44220597bf93f45aa0e6dbdb8)), closes [#5284](https://github.com/carrick-tools/carrick/issues/5284)
+* **trace:** a mount helper serves each caller's router under that caller's path ([#5320](https://github.com/carrick-tools/carrick/issues/5320)) ([a40fa2f](https://github.com/carrick-tools/carrick/commit/a40fa2fc613f58794cd66be0184fbae025588789))
+
+
+### Documentation
+
+* **readme:** the census row and the pull request line match the product ([#5189](https://github.com/carrick-tools/carrick/issues/5189)) ([#5239](https://github.com/carrick-tools/carrick/issues/5239)) ([026668b](https://github.com/carrick-tools/carrick/commit/026668b7aee16da48ca2213170dd3911762baef9))
+* the census row of the skills reference matches the skill ([#5255](https://github.com/carrick-tools/carrick/issues/5255)) ([6d9c3b6](https://github.com/carrick-tools/carrick/commit/6d9c3b65fac23e073df1bc07742099bef36ca8d1))
+
+## [0.3.192](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.191...carrick-v0.3.192) (2026-11-30)
+
+
+### Bug Fixes
+
+* **hooks:** fact lines for a file in a subfolder on Windows ([#5219](https://github.com/carrick-tools/carrick/issues/5219)) ([6438d0b](https://github.com/carrick-tools/carrick/commit/6438d0bb0db2a66f18836391bfb99f6c46fe03f4))
+
+## [0.3.191](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.190...carrick-v0.3.191) (2026-11-29)
+
+
+### Features
+
+* **facts:** say what a route in another repo accepts when its client file is read ([#5210](https://github.com/carrick-tools/carrick/issues/5210)) ([568730d](https://github.com/carrick-tools/carrick/commit/568730d0ff58a0e65f9152e17a31162a6897a9fd))
+* **facts:** the request line follows its own response line, and new code that calls the sender reaches it ([#5212](https://github.com/carrick-tools/carrick/issues/5212)) ([ae70b82](https://github.com/carrick-tools/carrick/commit/ae70b821742e388231fcebabe808979319d31ed8))
+
+## [0.3.190](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.189...carrick-v0.3.190) (2026-11-29)
+
+
+### Features
+
+* **facts:** name a changed file's caller at its moved line ([#5195](https://github.com/carrick-tools/carrick/issues/5195)) ([2e0d903](https://github.com/carrick-tools/carrick/commit/2e0d90301733d612288fe7432af31f553db3c7aa))
+* **facts:** name the caller files when no caller can be proven ([#5199](https://github.com/carrick-tools/carrick/issues/5199)) ([f2a8089](https://github.com/carrick-tools/carrick/commit/f2a80890e89f11775ea0928149fb7362f8da224e))
+
+
+### Performance
+
+* **npm:** keep the snapshot's repos array in a small file (carrick[#5196](https://github.com/carrick-tools/carrick/issues/5196)) ([#5198](https://github.com/carrick-tools/carrick/issues/5198)) ([9edffef](https://github.com/carrick-tools/carrick/commit/9edffefad676df5a498554713057277300c5818d))
+
+
+### Documentation
+
+* **readme:** GitHub App first, five skills, get_findings, no Action workflow ([#5188](https://github.com/carrick-tools/carrick/issues/5188)) ([83e4ce3](https://github.com/carrick-tools/carrick/commit/83e4ce3bf4f8ff90d919910090e5e8a46a15877c))
+
+## [0.3.189](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.188...carrick-v0.3.189) (2026-11-28)
+
+
+### Features
+
+* **facts:** a fn or op line names the callers proven on disk and counts the rest ([#5185](https://github.com/carrick-tools/carrick/issues/5185)) ([25222d1](https://github.com/carrick-tools/carrick/commit/25222d150aad97afd20bfd83e7f53dae3c929a8b))
+* **scanner:** skip minified files before the scan reads them ([#5178](https://github.com/carrick-tools/carrick/issues/5178)) ([c840050](https://github.com/carrick-tools/carrick/commit/c840050994af865e5841cb19c76a0b8a61ba80b2))
+
+
+### Bug Fixes
+
+* **facts:** a folder with repos in two projects keeps the fact lines of its main project ([#5182](https://github.com/carrick-tools/carrick/issues/5182)) ([1157db8](https://github.com/carrick-tools/carrick/commit/1157db8ebd8b981967d6e9fd9d981c31a76cd7a1))
+* **facts:** an edit that changes only comment or blank lines touches nothing ([#5177](https://github.com/carrick-tools/carrick/issues/5177)) ([689c176](https://github.com/carrick-tools/carrick/commit/689c176c80b8bec71690db7a6f1e619648c5ed1a)), closes [#5173](https://github.com/carrick-tools/carrick/issues/5173)
+* **hook:** one hook result never exceeds what the harness passes whole ([#5183](https://github.com/carrick-tools/carrick/issues/5183)) ([199fdee](https://github.com/carrick-tools/carrick/commit/199fdee02879b7cef87bc0cc628c5665cc352f3b))
+* **hook:** say fact lines again after a context compaction ([#5175](https://github.com/carrick-tools/carrick/issues/5175)) ([0800035](https://github.com/carrick-tools/carrick/commit/080003575392aa8d332d1b2d3970cb2d681862b3))
+* **hook:** say when a folder's fact lines are off or partial ([#5184](https://github.com/carrick-tools/carrick/issues/5184)) ([ccb4f6c](https://github.com/carrick-tools/carrick/commit/ccb4f6c5e0dc643e1523e5ecc46368390bc6cd94))
+* **init:** help text no longer says four task skills (five ship) ([#5169](https://github.com/carrick-tools/carrick/issues/5169)) ([dd0e957](https://github.com/carrick-tools/carrick/commit/dd0e95778c0734bb46a6843fb8cf5618f35cf2b0))
+* **repo:** untrack src/sidecar/node_modules and fail CI when one is tracked outside fixtures ([#5165](https://github.com/carrick-tools/carrick/issues/5165)) ([b587726](https://github.com/carrick-tools/carrick/commit/b587726b44289672a0ba684fa6edd91039fa87d3))
+
+## [0.3.188](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.187...carrick-v0.3.188) (2026-11-25)
+
+
+### Bug Fixes
+
+* **skills:** the audit's estimate is honest, every group is read once, and section D is one unit ([#5158](https://github.com/carrick-tools/carrick/issues/5158)) ([c58736f](https://github.com/carrick-tools/carrick/commit/c58736f24d20e16dd2dee4092506b56f55722284))
+
+## [0.3.187](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.186...carrick-v0.3.187) (2026-11-25)
+
+
+### Documentation
+
+* add carrick-audit to the task skills reference ([#5147](https://github.com/carrick-tools/carrick/issues/5147)) ([1a290e1](https://github.com/carrick-tools/carrick/commit/1a290e1dc046e145715c09aaaed56b0429356f2a))
+* the audit covers the whole project and waits for a go-ahead ([#5150](https://github.com/carrick-tools/carrick/issues/5150)) ([35fae19](https://github.com/carrick-tools/carrick/commit/35fae19e3670db9db0998d2d87b3c31c12b5c57a))
+
+## [0.3.186](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.185...carrick-v0.3.186) (2026-11-24)
+
+
+### Features
+
+* **doctor:** tell why the compiler check holds nothing ([#5133](https://github.com/carrick-tools/carrick/issues/5133) T1) ([#5138](https://github.com/carrick-tools/carrick/issues/5138)) ([705d525](https://github.com/carrick-tools/carrick/commit/705d52531f8a7ca060f3dcd642c666e95fcc0696))
+
+
+### Bug Fixes
+
+* **sidecar:** an unread serialised-body handler keeps the sends it found ([#5139](https://github.com/carrick-tools/carrick/issues/5139)) ([8e36961](https://github.com/carrick-tools/carrick/commit/8e36961e0ed9d820e990fe1d60721d00c59b9348)), closes [#5133](https://github.com/carrick-tools/carrick/issues/5133)
+
+## [0.3.185](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.184...carrick-v0.3.185) (2026-11-24)
+
+
+### Features
+
+* **held:** cap live worktree slots, add an off switch (T3) ([#5117](https://github.com/carrick-tools/carrick/issues/5117)) ([d5192fa](https://github.com/carrick-tools/carrick/commit/d5192fa9082d47284cfd77ed993854dabdc5aad7))
+* **held:** clone main's shadow for a worktree ([#5114](https://github.com/carrick-tools/carrick/issues/5114)) ([21ebeef](https://github.com/carrick-tools/carrick/commit/21ebeefd02680a84cf41c0df76e31be916c9df31))
+* **held:** serve a worktree edit from a clone of main's shadow ([#5038](https://github.com/carrick-tools/carrick/issues/5038) T2) ([#5115](https://github.com/carrick-tools/carrick/issues/5115)) ([0a854d9](https://github.com/carrick-tools/carrick/commit/0a854d9bccb1bf297d048505c3b1e9baf8ba2ade))
+* **hook:** tell an agent in a linked worktree where the rules file is ([#5134](https://github.com/carrick-tools/carrick/issues/5134)) ([#5136](https://github.com/carrick-tools/carrick/issues/5136)) ([24deb4d](https://github.com/carrick-tools/carrick/commit/24deb4d20d1d5413ffd90d74d96329df9ea4b8ab))
+* **skills:** drift proves in source whether a difference can break; census looks up every endpoint's callers ([#5130](https://github.com/carrick-tools/carrick/issues/5130)) ([23a31c5](https://github.com/carrick-tools/carrick/commit/23a31c580959b04620d3fe418a0bf48f453fac6d))
+* **skills:** make carrick-audit a full audit that states its cost first ([#5127](https://github.com/carrick-tools/carrick/issues/5127)) ([c72d3b9](https://github.com/carrick-tools/carrick/commit/c72d3b95e88c8cf6f05c4bef9c3d9cc50e51498c))
+* **skills:** the whole-project duplicate ask loads carrick-audit; reuse keeps the targeted check ([#5132](https://github.com/carrick-tools/carrick/issues/5132)) ([7f1f801](https://github.com/carrick-tools/carrick/commit/7f1f801d1da1e247a7af014cf35f52730f3d517e))
+
+
+### Bug Fixes
+
+* **held:** a worktree edit made while its slot waits for main is still checked ([#5137](https://github.com/carrick-tools/carrick/issues/5137)) ([a55f664](https://github.com/carrick-tools/carrick/commit/a55f66425b71ac71c42002adf8264a2f84b8dc69))
+* **held:** no held ask is lost while the daemon is busy ([#5119](https://github.com/carrick-tools/carrick/issues/5119)) ([267ba69](https://github.com/carrick-tools/carrick/commit/267ba6982b4087dba0ac3a643125be7a4039ae94))
+* **held:** the daemon and detached hook children never keep the hook's directory ([#5123](https://github.com/carrick-tools/carrick/issues/5123)) ([991c120](https://github.com/carrick-tools/carrick/commit/991c1206e05365fe3c7474a3fb3dacda9e9d2f8c))
+* **held:** worktree dependency guard ignores main's untracked build output ([#5038](https://github.com/carrick-tools/carrick/issues/5038)) ([#5122](https://github.com/carrick-tools/carrick/issues/5122)) ([4ef3695](https://github.com/carrick-tools/carrick/commit/4ef3695753318b84ee0a19f22c0a2b9e0c23a61f))
+* **hook:** a counterpart edited in the session's own worktree holds the stale-copy break ([#5124](https://github.com/carrick-tools/carrick/issues/5124)) ([b0a0518](https://github.com/carrick-tools/carrick/commit/b0a05181d9d2f0c0b20537dda029e872ddeb52ed))
+* **hook:** no service re-read or whole-change check from a linked worktree ([#5038](https://github.com/carrick-tools/carrick/issues/5038) T4) ([#5118](https://github.com/carrick-tools/carrick/issues/5118)) ([0c3339c](https://github.com/carrick-tools/carrick/commit/0c3339c01ccd354e170c16c1a77a2363da9112f8))
+* **hook:** reuse block speaks only for a function the edit added ([#5125](https://github.com/carrick-tools/carrick/issues/5125)) ([323f06f](https://github.com/carrick-tools/carrick/commit/323f06f6964738806ede315e066fc821080b9c80))
+
+
+### Documentation
+
+* **task-skills:** carrick-drift reads its pairs from get_project_map ([#5131](https://github.com/carrick-tools/carrick/issues/5131)) ([251d725](https://github.com/carrick-tools/carrick/commit/251d7250e4cf58c8bc0d89a92e82d33476cc9cdf))
+* **task-skills:** carrick-reuse is the targeted check only ([#5135](https://github.com/carrick-tools/carrick/issues/5135)) ([7d28038](https://github.com/carrick-tools/carrick/commit/7d280381c65c9a888725cf2ec9ce1ac42b64725c))
+
+## [0.3.184](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.183...carrick-v0.3.184) (2026-11-24)
+
+
+### Bug Fixes
+
+* **hooks:** a change to both sides of a contract is judged by the whole-change check, not against a stale copy ([#5107](https://github.com/carrick-tools/carrick/issues/5107)) ([3e4b522](https://github.com/carrick-tools/carrick/commit/3e4b5225b3b4dc467747509860fe54cffe812684))
+* **hooks:** the clean line names the files edited, not operations "changed" ([#5106](https://github.com/carrick-tools/carrick/issues/5106)) ([9df56c1](https://github.com/carrick-tools/carrick/commit/9df56c130caab16a9297083fca6c7d3b1697face))
+
+## [0.3.183](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.182...carrick-v0.3.183) (2026-11-23)
+
+
+### Bug Fixes
+
+* **install:** a Deno repo with no lockfile still gets its dependencies ([#5097](https://github.com/carrick-tools/carrick/issues/5097)) ([c30de5d](https://github.com/carrick-tools/carrick/commit/c30de5dfac0d6ae26b3863a39236e9e4bae7ca39))
+
+## [0.3.182](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.181...carrick-v0.3.182) (2026-11-23)
+
+
+### Bug Fixes
+
+* **held:** an edit above and below a reply no longer moves its check onto another node ([#5099](https://github.com/carrick-tools/carrick/issues/5099)) ([b1a7071](https://github.com/carrick-tools/carrick/commit/b1a70719704ad959dff66298b1fdf7d5a9120666))
+* **init:** a second init re-reads the index when its project moved, and the fact file follows the project ([#5098](https://github.com/carrick-tools/carrick/issues/5098)) ([5e38bda](https://github.com/carrick-tools/carrick/commit/5e38bdaf89b503106ec5e566e9e0970978a8f1f8))
+
+## [0.3.181](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.180...carrick-v0.3.181) (2026-11-23)
+
+
+### Bug Fixes
+
+* **cli:** a finished index run no longer points at a command the CLI does not offer ([#5095](https://github.com/carrick-tools/carrick/issues/5095)) ([168f010](https://github.com/carrick-tools/carrick/commit/168f0107aebd4c385931ee036771197de0e847bb))
+* **hooks:** Stop says nothing when a change was not fully checked ([#5093](https://github.com/carrick-tools/carrick/issues/5093)) ([daba867](https://github.com/carrick-tools/carrick/commit/daba86714493b166495c7cd3f67bf60050d5529d))
+* **init:** say less at setup ([#5092](https://github.com/carrick-tools/carrick/issues/5092)) ([a5049dd](https://github.com/carrick-tools/carrick/commit/a5049ddc01957720b9c0c6c88c5739db149aa522))
+
+## [0.3.180](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.179...carrick-v0.3.180) (2026-11-23)
+
+
+### Features
+
+* += of literal text on a URL local reads per way (S8 T3) ([#4214](https://github.com/carrick-tools/carrick/issues/4214)) ([5c51df6](https://github.com/carrick-tools/carrick/commit/5c51df6a494f07acd117e5830fc3ab12db263afd))
+* **boundary:** save an unparsed declaration text on the service boundary ([#4226](https://github.com/carrick-tools/carrick/issues/4226)) ([#4650](https://github.com/carrick-tools/carrick/issues/4650)) ([d6a4653](https://github.com/carrick-tools/carrick/commit/d6a46532bff8f90f3ed41bf2411c292e078ad6dd))
+* **check:** PR run lists what each added function may already exist as (cloud[#3490](https://github.com/carrick-tools/carrick/issues/3490) T3a) ([#4409](https://github.com/carrick-tools/carrick/issues/4409)) ([ed34d46](https://github.com/carrick-tools/carrick/commit/ed34d46d3c5a0446474b8c4e942d4f8fb42541cb))
+* **check:** print possible pairs a model found for the changed files ([#4982](https://github.com/carrick-tools/carrick/issues/4982)) ([48181fb](https://github.com/carrick-tools/carrick/commit/48181fb7e04c5ffbab1caea0f83e191595b348b6))
+* **compiler engine:** a handler slot may take a function or a file path (or_file) ([#3962](https://github.com/carrick-tools/carrick/issues/3962)) ([ea24f61](https://github.com/carrick-tools/carrick/commit/ea24f6179550dfaed6584b02df4f1c12c8958bf0))
+* **compiler engine:** a schema-validated request names its schema's declaration ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H3) ([#4417](https://github.com/carrick-tools/carrick/issues/4417)) ([2b3d12a](https://github.com/carrick-tools/carrick/commit/2b3d12ae3b7f840d40c9279fbabf4b5f2411fced))
+* **compiler engine:** a type that reads another service's declaration is unverifiable ([#1047](https://github.com/carrick-tools/carrick/issues/1047) J1-1) ([#3889](https://github.com/carrick-tools/carrick/issues/3889)) ([efe2256](https://github.com/carrick-tools/carrick/commit/efe22564a13c375408af01619fb911e308d533ae))
+* **compiler engine:** every answer names the declared home of the type it printed ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H1) ([#4338](https://github.com/carrick-tools/carrick/issues/4338)) ([8cd419e](https://github.com/carrick-tools/carrick/commit/8cd419ea8a5f4017af5df83ba4f1eef21e4c8106))
+* **compiler engine:** judge a procedure call by the consumer's own code in the retype ([#937](https://github.com/carrick-tools/carrick/issues/937) T-A) ([#4578](https://github.com/carrick-tools/carrick/issues/4578)) ([f49ba0c](https://github.com/carrick-tools/carrick/commit/f49ba0cc04a473d78326ad699aa2a570880e0695))
+* **compiler-engine:** verifier accepts protocol graphql on a server make (S2a) ([#4054](https://github.com/carrick-tools/carrick/issues/4054)) ([5aec76b](https://github.com/carrick-tools/carrick/commit/5aec76bfa15a4ef89b509f037552df257d746615))
+* **compiler-engine:** verify invoke_client claims ([#3439](https://github.com/carrick-tools/carrick/issues/3439) S) ([#3970](https://github.com/carrick-tools/carrick/issues/3970)) ([b6efc47](https://github.com/carrick-tools/carrick/commit/b6efc4700c5f36badab59f411dfff125547c6d33))
+* **compiler-engine:** verify path-less mounts, handle mounts and pass-through scopes (K1a) ([#3930](https://github.com/carrick-tools/carrick/issues/3930)) ([78773c9](https://github.com/carrick-tools/carrick/commit/78773c9d564f570fa1d8babfd29f5f962a98c481))
+* **compiler-engine:** write_shadow action for a held-open compiler ([#4491](https://github.com/carrick-tools/carrick/issues/4491)) ([bc12519](https://github.com/carrick-tools/carrick/commit/bc125191a516322efe3cc1db29c07da697fb3cb6))
+* **config:** a declared operation row names the carrick.json line that declares it ([#4002](https://github.com/carrick-tools/carrick/issues/4002)) ([665d397](https://github.com/carrick-tools/carrick/commit/665d397d2d98acad003ae2a5616d10dec24c6890))
+* **discovery:** a named function a library runner is handed is walked ([#3442](https://github.com/carrick-tools/carrick/issues/3442)) ([#3901](https://github.com/carrick-tools/carrick/issues/3901)) ([fdff807](https://github.com/carrick-tools/carrick/commit/fdff807fe7cb055cdac8226fb2bc3d6863f3d985))
+* **engine:** export the judge's GraphQL rules for the held check (S-G1) ([#4679](https://github.com/carrick-tools/carrick/issues/4679)) ([6e00de1](https://github.com/carrick-tools/carrick/commit/6e00de19bd6072afa592f2f7fca709562bf4c0f8))
+* **engine:** one wire rule and the judge's tolerances for the held check; site finder action (S1) ([#4527](https://github.com/carrick-tools/carrick/issues/4527)) ([116e0e3](https://github.com/carrick-tools/carrick/commit/116e0e31c78588ff53066d2a37b17ff95d7a2f0f))
+* **engine:** one writer stores the place of every value ask (carrick[#4244](https://github.com/carrick-tools/carrick/issues/4244) T1) ([#4254](https://github.com/carrick-tools/carrick/issues/4254)) ([52048a9](https://github.com/carrick-tools/carrick/commit/52048a9b680b8e1eea6e42043864641d0e770a6e))
+* **fact layer:** the text reader reads this.&lt;field&gt; set from a constructor parameter ([#3678](https://github.com/carrick-tools/carrick/issues/3678) S6-2) ([#4024](https://github.com/carrick-tools/carrick/issues/4024)) ([231300e](https://github.com/carrick-tools/carrick/commit/231300ea398e75a0fbfcec3966526461055143e4))
+* **facts:** contract line and chain line on by default; off with "0" ([#4664](https://github.com/carrick-tools/carrick/issues/4664)) ([24d1508](https://github.com/carrick-tools/carrick/commit/24d1508f41e5080b92727b430ee45c194e1ba6ba))
+* **facts:** print the contract line on an edit behind CARRICK_CONTRACT_LINES ([#4225](https://github.com/carrick-tools/carrick/issues/4225)) ([91a09e2](https://github.com/carrick-tools/carrick/commit/91a09e2aa19584b66b7ff8e77ec5b43009bb5ea2))
+* **facts:** store contract rows behind an opt-in switch ([#4223](https://github.com/carrick-tools/carrick/issues/4223)) ([d8d5ad8](https://github.com/carrick-tools/carrick/commit/d8d5ad85aaec04e30ec554b08ec22265a79efb6a))
+* **facts:** the laptop hook prints request-direction contract lines (A6-L) ([#4646](https://github.com/carrick-tools/carrick/issues/4646)) ([09ffad0](https://github.com/carrick-tools/carrick/commit/09ffad0d0dd04f565834c4cf850e757717052567))
+* **held:** an early break's sentence is true for the edited side ([#4767](https://github.com/carrick-tools/carrick/issues/4767)) ([a5c9d40](https://github.com/carrick-tools/carrick/commit/a5c9d4040359e527d36eab5a9b636523744201cf))
+* **held:** fact store and check overlay for GraphQL send-form rows (L-G1a) ([#4681](https://github.com/carrick-tools/carrick/issues/4681)) ([3eed7dd](https://github.com/carrick-tools/carrick/commit/3eed7dd67d7949d6d578a069cc4950d6746d92cf))
+* **held:** one LSP framer and the Engine interface (part 3 T3) ([#4492](https://github.com/carrick-tools/carrick/issues/4492)) ([af9fa95](https://github.com/carrick-tools/carrick/commit/af9fa95f1c4b42b30f44032a8e52791e2b40996c))
+* **held:** place checks at the producer's send positions and read them in the runtime (part 3 L1 + L2) ([#4528](https://github.com/carrick-tools/carrick/issues/4528)) ([ad399c2](https://github.com/carrick-tools/carrick/commit/ad399c2eed31b02ef88bb1ca91f2b354229422eb))
+* **held:** place, arm and attribute route checks (part 3 T4) ([#4489](https://github.com/carrick-tools/carrick/issues/4489)) ([df86d80](https://github.com/carrick-tools/carrick/commit/df86d80be0e6bb20867153e9d51578cd08e8318a))
+* **held:** show what the compiler check does not check ([#4897](https://github.com/carrick-tools/carrick/issues/4897)) ([ccc346f](https://github.com/carrick-tools/carrick/commit/ccc346f88bb6a21af2e34a04f834750f45ae2243))
+* **held:** the compiler check is on by default ([#4910](https://github.com/carrick-tools/carrick/issues/4910)) ([49fde03](https://github.com/carrick-tools/carrick/commit/49fde0343c1a602da53371ed831363b9003f3b5b))
+* **held:** the daemon knows its build; a daemon of another build is replaced ([#4629](https://github.com/carrick-tools/carrick/issues/4629)) ([9109967](https://github.com/carrick-tools/carrick/commit/9109967cc95800f126c13a3f645edcc7c46aaaee))
+* **held:** the daemon's request log names where each answer's time went ([#4563](https://github.com/carrick-tools/carrick/issues/4563)) ([2f69eac](https://github.com/carrick-tools/carrick/commit/2f69eac8aa2a7d3018be1aa47b90d3cca117adf8))
+* **held:** the early answer states a socket emit break and the re-check confirms it ([#4777](https://github.com/carrick-tools/carrick/issues/4777)) ([24d9e0d](https://github.com/carrick-tools/carrick/commit/24d9e0daaff25f0327177126b7cc7ff97ca2d600))
+* **held:** the early check reads a socket emit against the listener's type ([#4766](https://github.com/carrick-tools/carrick/issues/4766)) ([e880455](https://github.com/carrick-tools/carrick/commit/e88045546f0ff70c0597e69063675701f5b0d628))
+* **held:** the held compiler arms GraphQL resolver rows; early answer joins part 2 by label (L-G1b) ([#4684](https://github.com/carrick-tools/carrick/issues/4684)) ([b941486](https://github.com/carrick-tools/carrick/commit/b941486a022b696743152f4b0bc49cc37f38e0ac))
+* **held:** the store query and join a socket early check will read (unwired) ([#4758](https://github.com/carrick-tools/carrick/issues/4758)) ([2fcff1e](https://github.com/carrick-tools/carrick/commit/2fcff1ece66b53ba13c62d838f6d57068d6e0423))
+* **hook:** a dropped fact-line candidate saves its stop word ([#4607](https://github.com/carrick-tools/carrick/issues/4607)) ([67e3c51](https://github.com/carrick-tools/carrick/commit/67e3c513e038bc8428fb6bdbb6288cfb5612ddf1))
+* **hook:** a similar row says which repo it is in and whether this machine has it ([#4549](https://github.com/carrick-tools/carrick/issues/4549)) ([fa0e0be](https://github.com/carrick-tools/carrick/commit/fa0e0be189ee06e2be9d05d14428de04407b7eee))
+* **hook:** fact lines for shell writes and Write over a file, from git diff against HEAD ([#4010](https://github.com/carrick-tools/carrick/issues/4010)) ([3ac0557](https://github.com/carrick-tools/carrick/commit/3ac055713eddc334b4014bdea8091c55d7647419))
+* **hooks:** a clean late answer for files Stop named is said once ([#3905](https://github.com/carrick-tools/carrick/issues/3905)) ([9e08384](https://github.com/carrick-tools/carrick/commit/9e08384ffea022074f90bbbfff66d7813cec4c5a))
+* **hooks:** Grep, Glob and MCP calls carry late re-check answers ([#3908](https://github.com/carrick-tools/carrick/issues/3908)) ([5e65b22](https://github.com/carrick-tools/carrick/commit/5e65b226467d904de5f3becc344d75b09e34ac54))
+* **hooks:** one entry with an early answer; the held lane deleted (B1) ([#4623](https://github.com/carrick-tools/carrick/issues/4623)) ([a98fc96](https://github.com/carrick-tools/carrick/commit/a98fc96cacc2301d0205b2cf576abeefe8b98a91))
+* **hooks:** record each hook's run time; status shows p50/p90; session start names a slow hook ([#3900](https://github.com/carrick-tools/carrick/issues/3900)) ([6220782](https://github.com/carrick-tools/carrick/commit/6220782fb817b32e2f201677da59418de34ee022))
+* **hooks:** state which index each part reads, and start the move on a new fact file (Refs [#3434](https://github.com/carrick-tools/carrick/issues/3434)) ([#4596](https://github.com/carrick-tools/carrick/issues/4596)) ([0b1db2c](https://github.com/carrick-tools/carrick/commit/0b1db2c562e96a7404397f8395691e27d364fa3f))
+* **hooks:** the compiler engine's verdict rides part 2's late carrier (part 3 T9) ([#4564](https://github.com/carrick-tools/carrick/issues/4564)) ([6b888cd](https://github.com/carrick-tools/carrick/commit/6b888cda44975a7e0940dba3e173db3e1d2fc29d))
+* **hook:** the edit lists the indexed functions a new function may already exist as ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T2) ([#4364](https://github.com/carrick-tools/carrick/issues/4364)) ([d46726a](https://github.com/carrick-tools/carrick/commit/d46726a323b333a659ef232412eb04e294df7589))
+* **hook:** the re-check confirms an early call item by its place ([#4769](https://github.com/carrick-tools/carrick/issues/4769)) ([d3af5f0](https://github.com/carrick-tools/carrick/commit/d3af5f021a5b3a964f013e32cb965eb8fc5d7719))
+* **init:** a task skill new in a release reaches an existing install ([#4893](https://github.com/carrick-tools/carrick/issues/4893)) ([4e187ed](https://github.com/carrick-tools/carrick/commit/4e187edb487b372f0dad7e22197ad523bb044223))
+* **init:** allow Carrick's MCP tools in the settings file that holds its hooks ([#4899](https://github.com/carrick-tools/carrick/issues/4899)) ([b9a5521](https://github.com/carrick-tools/carrick/commit/b9a5521db9f51b72d6c9e956e93fb30fe48f74ff))
+* **init:** connect Codex to Carrick's MCP server with its own command ([#4901](https://github.com/carrick-tools/carrick/issues/4901)) ([cab49c8](https://github.com/carrick-tools/carrick/commit/cab49c8c9e96b6e24ce672e16e44fb97999b7bbc))
+* **init:** keep init's own files out of git in a single repo ([#4888](https://github.com/carrick-tools/carrick/issues/4888)) ([b78881e](https://github.com/carrick-tools/carrick/commit/b78881e43b5864c3453e9f313d668d42cc240716))
+* **init:** one line in AGENTS.md and CLAUDE.md, the rules in .carrick/RULES.md ([#5064](https://github.com/carrick-tools/carrick/issues/5064)) ([7200b40](https://github.com/carrick-tools/carrick/commit/7200b4016f913e63b0adbd79f79d52507e5ff948))
+* **init:** set up only the coding agent this developer uses, and say what init writes, hides and allows ([#4984](https://github.com/carrick-tools/carrick/issues/4984)) ([e3da910](https://github.com/carrick-tools/carrick/commit/e3da91037efbaf96c249fe55ca8e8941c00b880d))
+* **library-store:** ask bare Deno imports mapped to npm: packages ([#4070](https://github.com/carrick-tools/carrick/issues/4070)) ([#4111](https://github.com/carrick-tools/carrick/issues/4111)) ([7a788be](https://github.com/carrick-tools/carrick/commit/7a788be57dd8016ed2c168013ac2148e10baa9dc))
+* **library-store:** honour a configured Deno lock path ([#4070](https://github.com/carrick-tools/carrick/issues/4070)) ([#4112](https://github.com/carrick-tools/carrick/issues/4112)) ([f45b94b](https://github.com/carrick-tools/carrick/commit/f45b94bd663c597dc8669260a20e042df44426a2))
+* **library:** the library reader reads its name slot through the text reader (B10-3) ([#3853](https://github.com/carrick-tools/carrick/issues/3853)) ([c84b7b2](https://github.com/carrick-tools/carrick/commit/c84b7b279fe1145429c00a7f89e26d148a0c9bc3))
+* **lister:** mark abstract construct signatures ([#4626](https://github.com/carrick-tools/carrick/issues/4626)) ([d1e7160](https://github.com/carrick-tools/carrick/commit/d1e71604e66641a006f27f9b075103ca7c6fd27a))
+* **local-mode:** carrick held-programs prints each service's program init ([#4494](https://github.com/carrick-tools/carrick/issues/4494)) ([68ac82e](https://github.com/carrick-tools/carrick/commit/68ac82e4008de02549d0e08a144799c323fd8b65))
+* **local-mode:** held-compiler daemon lifecycle (part 3 T5a) ([#4508](https://github.com/carrick-tools/carrick/issues/4508)) ([b4494e8](https://github.com/carrick-tools/carrick/commit/b4494e8b28f67f9d57ea6f4a6c080dc5267eec5b))
+* **local-mode:** held-compiler request path (part 3 T5b) ([#4518](https://github.com/carrick-tools/carrick/issues/4518)) ([bd6f420](https://github.com/carrick-tools/carrick/commit/bd6f42083a86d0d40f2a59556d93233d1ab70b1f))
+* **local-mode:** part 2 does not repeat a part-3 line (part 3 T7) ([#4557](https://github.com/carrick-tools/carrick/issues/4557)) ([6f026bc](https://github.com/carrick-tools/carrick/commit/6f026bc64033220335577663d6d3f092bab0cbe3))
+* **local-mode:** the held compiler's line in the post-edit hook (part 3 T6) ([#4522](https://github.com/carrick-tools/carrick/issues/4522)) ([bde9f21](https://github.com/carrick-tools/carrick/commit/bde9f2115e08664a24f58230a7dad99b1522e99b))
+* **local:** a hosted move rebuilds the local read model in the same run ([#4649](https://github.com/carrick-tools/carrick/issues/4649)) ([0ff143b](https://github.com/carrick-tools/carrick/commit/0ff143b226e269b3e973f4306f57d27f89b1a3a9))
+* **matched-pass:** type each end of a carrick.matched/2 record (T-S1) ([#5057](https://github.com/carrick-tools/carrick/issues/5057)) ([54027a6](https://github.com/carrick-tools/carrick/commit/54027a6b2d0212a057c1eb678f262bd728525c1d))
+* **matched:** the type stage and judge read a GraphQL field pair (SB4-1a) ([#5007](https://github.com/carrick-tools/carrick/issues/5007)) ([1589689](https://github.com/carrick-tools/carrick/commit/15896898c758443875d4b543da55324b8bddea04))
+* **match:** one ranker for which indexed function a new function looks like ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T1) ([#4351](https://github.com/carrick-tools/carrick/issues/4351)) ([d9f10e9](https://github.com/carrick-tools/carrick/commit/d9f10e955fb60b37e3dda6c2bb9060046869e09f))
+* **match:** wasm SimilarRanker for find_similar ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T5) ([#4424](https://github.com/carrick-tools/carrick/issues/4424)) ([cc6b809](https://github.com/carrick-tools/carrick/commit/cc6b809f5d97d7aad0182f38deff9f84c5c9aa50))
+* **model_carry:** carry an edited file's GraphQL, pub/sub and dispatch rows ([#4713](https://github.com/carrick-tools/carrick/issues/4713)) ([af33a43](https://github.com/carrick-tools/carrick/commit/af33a43eca3c1b6849136aa73a976cb3fae1b1b6))
+* **npm:** a Read answers from the fact file (T5) ([#4131](https://github.com/carrick-tools/carrick/issues/4131)) ([f9e62fe](https://github.com/carrick-tools/carrick/commit/f9e62fee1ff77ac79113137414aaec003836dc79))
+* **npm:** at most three fact lines per action (T2) ([#4130](https://github.com/carrick-tools/carrick/issues/4130)) ([fde9af9](https://github.com/carrick-tools/carrick/commit/fde9af9e38574bd9ca3b1679cc523bb974acd601))
+* **npm:** callers, same-name and package fact lines at edit time ([#4016](https://github.com/carrick-tools/carrick/issues/4016)) ([c2bacb1](https://github.com/carrick-tools/carrick/commit/c2bacb11cc60db8a58e11f96083317c32bf67b02))
+* **npm:** chain line (Edit and Read) names every other-service caller with its expected type ([#5044](https://github.com/carrick-tools/carrick/issues/5044)) ([a03c20c](https://github.com/carrick-tools/carrick/commit/a03c20c1e58aff8e2d0af69c7efb3ea6fe0f9484))
+* **npm:** chain line behind CARRICK_CHAIN_LINES (chain rows N3) ([#4261](https://github.com/carrick-tools/carrick/issues/4261)) ([1478dfe](https://github.com/carrick-tools/carrick/commit/1478dfe3aafbef1fc8e6ace134ea429500dad663))
+* **npm:** edit-time fact lines from a local fact file ([#3974](https://github.com/carrick-tools/carrick/issues/3974)) ([3b4dd93](https://github.com/carrick-tools/carrick/commit/3b4dd93e9d9fa8dcc7995fff3fcd730c454eafb0))
+* **npm:** edit-time fact lines show possible pairs a model found ([#4990](https://github.com/carrick-tools/carrick/issues/4990)) ([c496f79](https://github.com/carrick-tools/carrick/commit/c496f7968c2dd539c92c0b31947e897bc82e25de))
+* **npm:** fact lines are on by default; CARRICK_FACT_LINES=0 turns them off ([#4132](https://github.com/carrick-tools/carrick/issues/4132)) ([f880b94](https://github.com/carrick-tools/carrick/commit/f880b940540cac4ab38524017c8ea3400e6961c8))
+* **npm:** send daily hook usage counts after a one-time notice ([#5084](https://github.com/carrick-tools/carrick/issues/5084)) ([63fea6f](https://github.com/carrick-tools/carrick/commit/63fea6f79f0a4b924d2e949da3bce3dcfccae003))
+* **npm:** with a fact file, the edit hook prints at once and queues the probe's work (T12-2) ([#4129](https://github.com/carrick-tools/carrick/issues/4129)) ([c70da0a](https://github.com/carrick-tools/carrick/commit/c70da0ae8a3ff245b37ed40fc91b3b23c97de639))
+* **possible-calls:** a lead lists every end its call reaches ([#3838](https://github.com/carrick-tools/carrick/issues/3838)) ([c7aedc9](https://github.com/carrick-tools/carrick/commit/c7aedc9e1c1b18682f1b202d0814cf9546bd46cb))
+* **pr-result:** count edited-file rows a no-model carry did not carry (carrick[#4768](https://github.com/carrick-tools/carrick/issues/4768)) ([#4787](https://github.com/carrick-tools/carrick/issues/4787)) ([a41d0d6](https://github.com/carrick-tools/carrick/commit/a41d0d6ed433fc15966a8e52f616e44e26b5c8a9))
+* **recheck:** one "this service's copy is current" rule for both checks ([#4634](https://github.com/carrick-tools/carrick/issues/4634)) ([02ae5c2](https://github.com/carrick-tools/carrick/commit/02ae5c2050c93566ae8616f4d96875dd0d3de0ae))
+* **release:** ship the type reasons list with the pinned matcher ([#4231](https://github.com/carrick-tools/carrick/issues/4231) T2b) ([#4317](https://github.com/carrick-tools/carrick/issues/4317)) ([e72406c](https://github.com/carrick-tools/carrick/commit/e72406c9353e8485a8ebe95ebd6deff892fc0f0f))
+* **request-summary:** a URL builder that only calls a method on its query local is still a builder (C11 T2) ([#3903](https://github.com/carrick-tools/carrick/issues/3903)) ([993986f](https://github.com/carrick-tools/carrick/commit/993986ffdc1ceee1a269871ae2254f5a17d8c6f6))
+* **request-summary:** read a key no spread source writes as absent (R-SP) ([#3856](https://github.com/carrick-tools/carrick/issues/3856)) ([958ea04](https://github.com/carrick-tools/carrick/commit/958ea04ebc5b2b9aa3d06b649bad7a3c321b186a))
+* **request-summary:** the instance walk keeps own-factory calls (QW-2a) ([#4579](https://github.com/carrick-tools/carrick/issues/4579)) ([6e31c24](https://github.com/carrick-tools/carrick/commit/6e31c24dd20d3020aa0b4cde364dfcfe56c2d684))
+* **resolve:** a destructured options key with a default is the caller's key, else the default ([#3608](https://github.com/carrick-tools/carrick/issues/3608) T1) ([#3623](https://github.com/carrick-tools/carrick/issues/3623)) ([1c6306e](https://github.com/carrick-tools/carrick/commit/1c6306e110b31cf403fa154c1f13bf12f8ddd950))
+* save non-budget unchecked library checks as label_unchecked ([#4162](https://github.com/carrick-tools/carrick/issues/4162)) ([#4169](https://github.com/carrick-tools/carrick/issues/4169)) ([4934ee9](https://github.com/carrick-tools/carrick/commit/4934ee93d926e0084a61af26d79e15eea165b12a))
+* **scan:** a client made on an env base the repo serves makes that base internal ([#4846](https://github.com/carrick-tools/carrick/issues/4846)) ([8ad1135](https://github.com/carrick-tools/carrick/commit/8ad113523d938afb6661f7e167a6f3742f9f6d5f))
+* **scan:** count rows an edited file did not carry, per reason ([#4749](https://github.com/carrick-tools/carrick/issues/4749)) ([#4765](https://github.com/carrick-tools/carrick/issues/4765)) ([2364e48](https://github.com/carrick-tools/carrick/commit/2364e48610a991da3e5fbb5ddf3c19d3ae1ef51b))
+* **scanner:** a key read off a loop head over a stated list of objects is each element's ([#4266](https://github.com/carrick-tools/carrick/issues/4266)) ([#4323](https://github.com/carrick-tools/carrick/issues/4323)) ([a298624](https://github.com/carrick-tools/carrick/commit/a29862466a4433d57486111a948f95d1664bd3e3))
+* **scanner:** a producer entry stores each value its answer read ([#4244](https://github.com/carrick-tools/carrick/issues/4244) T3b) ([#4342](https://github.com/carrick-tools/carrick/issues/4342)) ([571177c](https://github.com/carrick-tools/carrick/commit/571177c22bae86611454f78d6df6e137f32a6a2d))
+* **scanner:** a route registered in a loop over a stated list is one route per element ([#2093](https://github.com/carrick-tools/carrick/issues/2093) T1) ([#4251](https://github.com/carrick-tools/carrick/issues/4251)) ([acb866d](https://github.com/carrick-tools/carrick/commit/acb866d838e7d05a5a3f67cac3aa6555fad3ae1f))
+* **scanner:** a socket event in a loop over a stated list is one row per element ([#4245](https://github.com/carrick-tools/carrick/issues/4245), socket half) ([#4326](https://github.com/carrick-tools/carrick/issues/4326)) ([b3d0183](https://github.com/carrick-tools/carrick/commit/b3d0183e51075fa6b5dd68a3b5fd84a0ce7d64c6))
+* **scanner:** a written let holds, at each read, only the writes that reach it ([#3679](https://github.com/carrick-tools/carrick/issues/3679) S8 T1) ([#4109](https://github.com/carrick-tools/carrick/issues/4109)) ([08b75f1](https://github.com/carrick-tools/carrick/commit/08b75f11a598c87c6ef25143b7d0afcd2fde5036))
+* **scanner:** an unserved procedure route is saved with the walk's own reason ([#3929](https://github.com/carrick-tools/carrick/issues/3929)) ([28d3797](https://github.com/carrick-tools/carrick/commit/28d3797af2190b776176d7487c0a8cb4423848ce))
+* **scanner:** empty similar list when the best row scores under 0.30 ([#4551](https://github.com/carrick-tools/carrick/issues/4551)) ([f2f1b26](https://github.com/carrick-tools/carrick/commit/f2f1b26c1034ae3cce883801d6a166037d79859b))
+* **scanner:** keep position rows for the cloud runner when it asks (L8) ([#5004](https://github.com/carrick-tools/carrick/issues/5004)) ([ec5c9e5](https://github.com/carrick-tools/carrick/commit/ec5c9e5eebfd6dfeb51a3f9059f39b50314ab067))
+* **scanner:** one pass stores the declared home of every type entry ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H2) ([#4385](https://github.com/carrick-tools/carrick/issues/4385)) ([cf60ac2](https://github.com/carrick-tools/carrick/commit/cf60ac22a7ad29cc3ae041bab8737c97145c377d))
+* **scanner:** PR result counts pairs main compared that this run could not ([#4008](https://github.com/carrick-tools/carrick/issues/4008)) ([c6a1624](https://github.com/carrick-tools/carrick/commit/c6a162427f08ce3ecff09ae4f8483a180e4b5d99))
+* **scanner:** read a graphql make's mount into Decided::graphql_mounts (S2b-1) ([#4068](https://github.com/carrick-tools/carrick/issues/4068)) ([76e4938](https://github.com/carrick-tools/carrick/commit/76e493857187368dc1fea345926e4005b13615bf))
+* **scanner:** save a call made through a listed client into a never-asked package as package_unmatched ([#4839](https://github.com/carrick-tools/carrick/issues/4839)) ([ab0cfc6](https://github.com/carrick-tools/carrick/commit/ab0cfc6e7e8a1f8edc3a9c2ea4b846266badbd27))
+* **scanner:** save handler_not_located on a GraphQL root field no reader places ([#3989](https://github.com/carrick-tools/carrick/issues/3989)) ([#4168](https://github.com/carrick-tools/carrick/issues/4168)) ([b5de43a](https://github.com/carrick-tools/carrick/commit/b5de43a1499b140e79767d56f26c2e103ffcb899))
+* **scanner:** state functions served one per folder as fact rows (named-function P1) ([#4829](https://github.com/carrick-tools/carrick/issues/4829)) ([cf6c332](https://github.com/carrick-tools/carrick/commit/cf6c33273c3cce103ff3f77acb6df3f34142c8c6))
+* **scanner:** the engine pass over a model's pairs (__matched-pass) ([#4986](https://github.com/carrick-tools/carrick/issues/4986)) ([d46b627](https://github.com/carrick-tools/carrick/commit/d46b627557a4abd5a82c51c9d75045c85b7318a4))
+* **scanner:** the text reader reads block and nested locals ([#3794](https://github.com/carrick-tools/carrick/issues/3794) T2) ([#3835](https://github.com/carrick-tools/carrick/issues/3835)) ([aa6f3df](https://github.com/carrick-tools/carrick/commit/aa6f3df10bb08afc547350d44642f000c59624a9))
+* **scanner:** the value readers read block entries and functions declared in a body ([#3794](https://github.com/carrick-tools/carrick/issues/3794) T3) ([#3837](https://github.com/carrick-tools/carrick/issues/3837)) ([6061b1f](https://github.com/carrick-tools/carrick/commit/6061b1f08640a4e8de68c5d0b90322766c4b75df))
+* **scan:** read path-less mounts, handle mounts and pass-through members (K1b) ([#3955](https://github.com/carrick-tools/carrick/issues/3955)) ([292399d](https://github.com/carrick-tools/carrick/commit/292399d58338d60d44ae3c917d32120859d820a8))
+* **scan:** say which local stage a service's analysis is in ([#3906](https://github.com/carrick-tools/carrick/issues/3906)) ([b0e1357](https://github.com/carrick-tools/carrick/commit/b0e1357aedbcece59b22944fb58a62d09a8414f4))
+* **sidecar:** every untyped manifest entry says why ([#3995](https://github.com/carrick-tools/carrick/issues/3995) T1) ([#4021](https://github.com/carrick-tools/carrick/issues/4021)) ([38f07bd](https://github.com/carrick-tools/carrick/commit/38f07bdf5eddca34301530dcbdf1cf808a163c26))
+* **sidecar:** one list of type reasons, read by the engine and Rust (carrick[#4231](https://github.com/carrick-tools/carrick/issues/4231)) ([#4313](https://github.com/carrick-tools/carrick/issues/4313)) ([6a24210](https://github.com/carrick-tools/carrick/commit/6a24210f74fda3da45c0c819886e6dd0058948a3))
+* **sidecar:** the compiler engine names why an untyped alias is untyped ([#3995](https://github.com/carrick-tools/carrick/issues/3995) T2) ([#4027](https://github.com/carrick-tools/carrick/issues/4027)) ([53ad13f](https://github.com/carrick-tools/carrick/commit/53ad13f158730b185f694e5830a615a01bd1c096))
+* **sidecar:** type stage and judge over a given list of call-to-server pairs ([#4977](https://github.com/carrick-tools/carrick/issues/4977)) ([129157b](https://github.com/carrick-tools/carrick/commit/129157be66f735605066ad5ac17bead4c9931596))
+* **sidecar:** word a sent type wider than the expected one (open leaf note) ([#4685](https://github.com/carrick-tools/carrick/issues/4685)) ([#4692](https://github.com/carrick-tools/carrick/issues/4692)) ([3e7e2dd](https://github.com/carrick-tools/carrick/commit/3e7e2dd1718975205a4dc065383aa2a47805577f))
+* **skills:** census v2 and the carrick-audit task skill ([#4822](https://github.com/carrick-tools/carrick/issues/4822)) ([41774f7](https://github.com/carrick-tools/carrick/commit/41774f74a042014091d26eca1c4cc60bcff7f180))
+* **types:** add bound_by_callers and body_member_undecided reason words (S0) ([#4234](https://github.com/carrick-tools/carrick/issues/4234)) ([d8997ac](https://github.com/carrick-tools/carrick/commit/d8997ac1399522fb31e566ed425d46b15ea575f1))
+* **types:** the compiler engine names the nodes each answer read ([#4244](https://github.com/carrick-tools/carrick/issues/4244) T3a) ([#4302](https://github.com/carrick-tools/carrick/issues/4302)) ([d8a32f3](https://github.com/carrick-tools/carrick/commit/d8a32f37dc0ce0e8c75b710bc64b222be8abdd3c))
+* **types:** the compiler engine writes the package alias a receiver is declared as ([#3931](https://github.com/carrick-tools/carrick/issues/3931)) ([b6bc4bd](https://github.com/carrick-tools/carrick/commit/b6bc4bd1ba42b53d0da56ccc45c93aa692ab4b5c))
+* **unread-sites:** cap by whole files and name the files it cut ([#3688](https://github.com/carrick-tools/carrick/issues/3688) U7) ([#3960](https://github.com/carrick-tools/carrick/issues/3960)) ([482d82e](https://github.com/carrick-tools/carrick/commit/482d82ef8b7df89e490b78486f84c59b306b2fc8))
+
+
+### Bug Fixes
+
+* "called from N other files" counts calls written at the top of a file or in a callback ([#5050](https://github.com/carrick-tools/carrick/issues/5050)) ([988391b](https://github.com/carrick-tools/carrick/commit/988391b7843ffdeccbc36a316e9b8cbcb3c2c6eb)), closes [#5041](https://github.com/carrick-tools/carrick/issues/5041)
+* a .carrick folder with no index is not a workspace, and the Deno read writes nothing into a service folder ([#5028](https://github.com/carrick-tools/carrick/issues/5028)) ([ef06eb8](https://github.com/carrick-tools/carrick/commit/ef06eb89bfb64e62113da666662a3102d16a1c9b))
+* a blob without imported_handlers reads (carrick[#4253](https://github.com/carrick-tools/carrick/issues/4253) step 1) ([#4284](https://github.com/carrick-tools/carrick/issues/4284)) ([c7e66c3](https://github.com/carrick-tools/carrick/commit/c7e66c38a7bdc21a37992d5fd780f6b62cb30fe9))
+* a call that writes no body argument states no_request_body from that fact ([#4165](https://github.com/carrick-tools/carrick/issues/4165)) ([#4233](https://github.com/carrick-tools/carrick/issues/4233)) ([3e48c0c](https://github.com/carrick-tools/carrick/commit/3e48c0ca852c3956695ef58f0df8c38602750325))
+* a checkout whose folder name differs from the repo's gets its compiler engine and fact lines (origin match) ([#5027](https://github.com/carrick-tools/carrick/issues/5027)) ([f1ed11d](https://github.com/carrick-tools/carrick/commit/f1ed11de3be2872bbf9bf0d4690a0ab945149293))
+* a closed options literal below the deciding call states the body key unwritten ([#4294](https://github.com/carrick-tools/carrick/issues/4294)) ([#4332](https://github.com/carrick-tools/carrick/issues/4332)) ([ea19630](https://github.com/carrick-tools/carrick/commit/ea1963088f6d7de9fb2cbea9a6ac786e833a9a47))
+* a failed main side counts the removals it could not check ([#4292](https://github.com/carrick-tools/carrick/issues/4292) T3) ([#4353](https://github.com/carrick-tools/carrick/issues/4353)) ([65c4579](https://github.com/carrick-tools/carrick/commit/65c4579f7292dd18d3d67b989208bd49fec436fa))
+* a file in a git worktree is never judged by the main checkout's compiler engine, and the session is told once ([#5040](https://github.com/carrick-tools/carrick/issues/5040)) ([b28495b](https://github.com/carrick-tools/carrick/commit/b28495b40035d280e15299b2d014443926b8d537))
+* a generic function's own row answers bound_by_callers ([#4164](https://github.com/carrick-tools/carrick/issues/4164), [#4201](https://github.com/carrick-tools/carrick/issues/4201)) ([#4241](https://github.com/carrick-tools/carrick/issues/4241)) ([214ef37](https://github.com/carrick-tools/carrick/commit/214ef375b7987f43320876b6319df95f50f55d47))
+* a GET call that sends no body states no_request_body, not not_located ([#4163](https://github.com/carrick-tools/carrick/issues/4163)) ([e7b2c5f](https://github.com/carrick-tools/carrick/commit/e7b2c5f263fc43a913e8ea8292e5f7fc4c70622d))
+* a hand-back caller gets one response type whoever owns its row ([#4196](https://github.com/carrick-tools/carrick/issues/4196)) ([#4209](https://github.com/carrick-tools/carrick/issues/4209)) ([271ef75](https://github.com/carrick-tools/carrick/commit/271ef7504e4aff2c0615054c37ef8cf81cdfd69e))
+* a key carried through a parameter its function writes onto is not stated unwritten ([#4329](https://github.com/carrick-tools/carrick/issues/4329)) ([9aadf47](https://github.com/carrick-tools/carrick/commit/9aadf474b369b4116c935c422e6e85e8c0b3c875))
+* a re-check names a stale service only when it pairs with or reads the edited file ([#5061](https://github.com/carrick-tools/carrick/issues/5061)) ([775f80b](https://github.com/carrick-tools/carrick/commit/775f80bc8475be05f6056da9b51f20dbfa5f8964))
+* a re-check started in a git worktree records its budget miss under that worktree, not the main checkout ([#5049](https://github.com/carrick-tools/carrick/issues/5049)) ([1401c88](https://github.com/carrick-tools/carrick/commit/1401c88a04c410402982d1b06de734b88e9389e0))
+* a registration's request body follows the member read off a cast ([#4212](https://github.com/carrick-tools/carrick/issues/4212)) ([#4236](https://github.com/carrick-tools/carrick/issues/4236)) ([454357b](https://github.com/carrick-tools/carrick/commit/454357b542e5a5b112fa087fd45490efacf97f22))
+* a route the model names at a factory call stands at the registration on its line ([#4271](https://github.com/carrick-tools/carrick/issues/4271)) ([#4316](https://github.com/carrick-tools/carrick/issues/4316)) ([54a0964](https://github.com/carrick-tools/carrick/commit/54a0964db516f2ddc03df02921942b6b13919421))
+* a route the receiver trace writes asks for its response type ([#4097](https://github.com/carrick-tools/carrick/issues/4097)) ([0911780](https://github.com/carrick-tools/carrick/commit/0911780356977d04702c688ce162c04a7df23ab1))
+* a through site's request type is the body its wrapper builds ([#4128](https://github.com/carrick-tools/carrick/issues/4128)) ([#4156](https://github.com/carrick-tools/carrick/issues/4156)) ([9900e5a](https://github.com/carrick-tools/carrick/commit/9900e5a481902bad6302e3d5eaf0bb8468156bc7))
+* a walk that wrote no rows is stated on the boundary ([#4247](https://github.com/carrick-tools/carrick/issues/4247)) ([#4267](https://github.com/carrick-tools/carrick/issues/4267)) ([1ab9572](https://github.com/carrick-tools/carrick/commit/1ab957281c0b2a05d2fce015169c5a76d7da8fd6))
+* an edit made while the compiler engine starts is checked once it is ready ([#5031](https://github.com/carrick-tools/carrick/issues/5031)) ([a503a1d](https://github.com/carrick-tools/carrick/commit/a503a1d498520fe8f61380fd6a778cb0c61acbdd))
+* boundary unread and model lines say what the count is ([#5025](https://github.com/carrick-tools/carrick/issues/5025)) ([01bfb9c](https://github.com/carrick-tools/carrick/commit/01bfb9cd1b71aec86d6f5f73040af3b45f94baa6))
+* **boundary:** write the retired literal fields again, and check older releases read every blob ([#3894](https://github.com/carrick-tools/carrick/issues/3894)) ([4c9afbb](https://github.com/carrick-tools/carrick/commit/4c9afbbcdc35e44bcbf12d5bf68f41e98aa67252))
+* **call-through:** settle the fact through-row with the call-through walk ([#4078](https://github.com/carrick-tools/carrick/issues/4078)) ([#4087](https://github.com/carrick-tools/carrick/issues/4087)) ([d19beef](https://github.com/carrick-tools/carrick/commit/d19beefc30fc4bb625eb83c365549687ee80a772))
+* callers of a removed param route held by a literal sibling are a lost pairing ([#4303](https://github.com/carrick-tools/carrick/issues/4303)) ([c6d22cc](https://github.com/carrick-tools/carrick/commit/c6d22ccc322b2803aa09703eee23dfc07820eca8))
+* callers the summaries do not compose are checked against their fact rows ([#4127](https://github.com/carrick-tools/carrick/issues/4127)) ([#4150](https://github.com/carrick-tools/carrick/issues/4150)) ([bd5c3e8](https://github.com/carrick-tools/carrick/commit/bd5c3e8193512a46ac9464e28eaf8616e0efd717))
+* **capture:** an unanswered route request takes the unknown placeholder, never the registration call's type (closes [#4204](https://github.com/carrick-tools/carrick/issues/4204), [#4079](https://github.com/carrick-tools/carrick/issues/4079)) ([#4211](https://github.com/carrick-tools/carrick/issues/4211)) ([b98661f](https://github.com/carrick-tools/carrick/commit/b98661f9cda2958c12c3a3e0c701a59c6355c6a8))
+* **capture:** import a printed package type from its bare specifier ([#1855](https://github.com/carrick-tools/carrick/issues/1855)) ([#4666](https://github.com/carrick-tools/carrick/issues/4666)) ([856e4bb](https://github.com/carrick-tools/carrick/commit/856e4bb59cedddff01f404bc75e48b98cf560376))
+* carrick init downloads the fact file, and a file read before it lands gets its fact lines at the next hook ([#5058](https://github.com/carrick-tools/carrick/issues/5058)) ([a9c1300](https://github.com/carrick-tools/carrick/commit/a9c1300610066efffba45cee00895f123d618882))
+* **change-scope:** the root path resolves to the empty relative path ([#4569](https://github.com/carrick-tools/carrick/issues/4569)) ([#4577](https://github.com/carrick-tools/carrick/issues/4577)) ([4099bfe](https://github.com/carrick-tools/carrick/commit/4099bfea3170a634711a0ea64e6adf256f2fcb47))
+* **check:** a library mark on a carried service no longer refuses the re-check ([#4811](https://github.com/carrick-tools/carrick/issues/4811)) ([04935be](https://github.com/carrick-tools/carrick/commit/04935becb556bdb96643f22f02808cefd39a0a13))
+* **check:** an edit in a repo below its git top is read by its service ([#4390](https://github.com/carrick-tools/carrick/issues/4390)) ([#4407](https://github.com/carrick-tools/carrick/issues/4407)) ([ae4c828](https://github.com/carrick-tools/carrick/commit/ae4c828ca0c87d7ad4d1927e1828c669677b5867))
+* **check:** an edited file in no service's directory is re-checked for the services that read it ([#4412](https://github.com/carrick-tools/carrick/issues/4412)) ([#4432](https://github.com/carrick-tools/carrick/issues/4432)) ([aeec991](https://github.com/carrick-tools/carrick/commit/aeec99127ed57b6f8c9ec7f49adeb7f1009d533b))
+* **check:** check --changed checks a changed file in no service's roots that a service imports ([#4412](https://github.com/carrick-tools/carrick/issues/4412) T2) ([#4448](https://github.com/carrick-tools/carrick/issues/4448)) ([4f69af2](https://github.com/carrick-tools/carrick/commit/4f69af2a40be88cfcc1f791e1642f2bc92fcdc2f))
+* **check:** read the matched answer's repo as the index's bare name ([#5005](https://github.com/carrick-tools/carrick/issues/5005)) ([605e228](https://github.com/carrick-tools/carrick/commit/605e2283404851ac3c139edc1cecadd3966dd65d))
+* **check:** the edit probe never walks every service's imports ([#4034](https://github.com/carrick-tools/carrick/issues/4034)) ([#4392](https://github.com/carrick-tools/carrick/issues/4392)) ([7479437](https://github.com/carrick-tools/carrick/commit/74794379076791a1915c9a6723c2dbde446f787a))
+* **ci:** clippy 1.100 needless_bool on main, lint toolchain pinned ([#4032](https://github.com/carrick-tools/carrick/issues/4032)) ([aed38ef](https://github.com/carrick-tools/carrick/commit/aed38ef78cb3c72e3b33d23468a5a666481f004a))
+* **cloud-storage:** a sibling blob's unknown reason word is kept, not a failed read ([#3989](https://github.com/carrick-tools/carrick/issues/3989) S0) ([#4033](https://github.com/carrick-tools/carrick/issues/4033)) ([d904950](https://github.com/carrick-tools/carrick/commit/d904950553293cdfb661733eb6a7c9159f1ebf57))
+* **compat:** a no-surface pair says why its types were lost and is not judged (LED-2) ([#3997](https://github.com/carrick-tools/carrick/issues/3997)) ([d8935d2](https://github.com/carrick-tools/carrick/commit/d8935d2c9fbc0d40859f5361a16dd9e056f6bf65))
+* **compiler engine:** a call on an array or a promise is no route registration ([#4379](https://github.com/carrick-tools/carrick/issues/4379)) ([#4394](https://github.com/carrick-tools/carrick/issues/4394)) ([7b370bf](https://github.com/carrick-tools/carrick/commit/7b370bfa565fe6c411e2d19b3be960e38feb0339))
+* **compiler engine:** a line-only ask reads the registration its route path names ([#4381](https://github.com/carrick-tools/carrick/issues/4381)) ([#4393](https://github.com/carrick-tools/carrick/issues/4393)) ([6db4bcb](https://github.com/carrick-tools/carrick/commit/6db4bcb54d685605df4ce183ee7eea33d453fbc8))
+* **compiler engine:** a span at a registration reads its handler, never the call or its arguments ([#4080](https://github.com/carrick-tools/carrick/issues/4080)) ([#4276](https://github.com/carrick-tools/carrick/issues/4276)) ([7a43640](https://github.com/carrick-tools/carrick/commit/7a4364077a94143e6d49ddf45c04c881b2af61cc))
+* **compiler engine:** an RPC procedure's wire form is unknown until its transformer is ([#4402](https://github.com/carrick-tools/carrick/issues/4402)) ([#4487](https://github.com/carrick-tools/carrick/issues/4487)) ([6a6c8b8](https://github.com/carrick-tools/carrick/commit/6a6c8b8b28e5008e81ad446c1b4a3c8384a86838))
+* **compiler engine:** store an HTTP payload's sending side in JSON wire form ([#4280](https://github.com/carrick-tools/carrick/issues/4280)) ([d153b7a](https://github.com/carrick-tools/carrick/commit/d153b7a8b955f8784fd4b9c48a6a1332e2246bb1))
+* **compiler engine:** the untrusted read bound admits the Deno npm packages the scan resolved ([#4076](https://github.com/carrick-tools/carrick/issues/4076)) ([#4086](https://github.com/carrick-tools/carrick/issues/4086)) ([2a2c4a7](https://github.com/carrick-tools/carrick/commit/2a2c4a7298de01c88878c5625b7affd892a2dbb0))
+* **compiler engine:** verify an of-make on its instance receiver (T1, [#3534](https://github.com/carrick-tools/carrick/issues/3534)) ([#4512](https://github.com/carrick-tools/carrick/issues/4512)) ([9de3a79](https://github.com/carrick-tools/carrick/commit/9de3a79d840fc86f256a9ade44830735c840690f))
+* **compiler-engine:** library verification asks a fresh process once when the engine died ([#3933](https://github.com/carrick-tools/carrick/issues/3933)) ([76a3a7a](https://github.com/carrick-tools/carrick/commit/76a3a7ae25466e6494aa90d97e78b67036f427ae))
+* **compiler-engine:** load packages a TypeScript file only requires into the rows walk ([#3971](https://github.com/carrick-tools/carrick/issues/3971)) ([#3979](https://github.com/carrick-tools/carrick/issues/3979)) ([c47bd64](https://github.com/carrick-tools/carrick/commit/c47bd643b602662918b9da2caf73b97a77e7f21d))
+* **compiler-engine:** the retype abstains when the stated type holds an enclosing type parameter ([#3897](https://github.com/carrick-tools/carrick/issues/3897)) ([#3927](https://github.com/carrick-tools/carrick/issues/3927)) ([5371be2](https://github.com/carrick-tools/carrick/commit/5371be229dab415e0ca31831978de1a3ff32a36c))
+* customer text says compiler engine, not sidecar ([#4221](https://github.com/carrick-tools/carrick/issues/4221)) ([#4242](https://github.com/carrick-tools/carrick/issues/4242)) ([d72ec7d](https://github.com/carrick-tools/carrick/commit/d72ec7d6879efb6083a84bb68a3c89606fa66fec))
+* **decided-sites:** a socket receive whose label states no handler reads it from the call ([#4740](https://github.com/carrick-tools/carrick/issues/4740)) ([4dec240](https://github.com/carrick-tools/carrick/commit/4dec2409fb0aee3a95a3a941c274820b4f926fbc))
+* **decided-sites:** an op that runs the function it is handed is a runner on its member ([#3481](https://github.com/carrick-tools/carrick/issues/3481) T5) ([#4055](https://github.com/carrick-tools/carrick/issues/4055)) ([04a9a96](https://github.com/carrick-tools/carrick/commit/04a9a96c34a26dcece148ec1a3d2d512918d7123))
+* **decided-sites:** maker-bound names read through the resolver's caller chain (B10-2c1) ([#4571](https://github.com/carrick-tools/carrick/issues/4571)) ([4d8e709](https://github.com/carrick-tools/carrick/commit/4d8e709999315cd5eb1072f870c6ce57855e7ab1))
+* **decided-sites:** the site path's name walk reads the resolver's pieces (B10-2b) ([#4582](https://github.com/carrick-tools/carrick/issues/4582)) ([2105c57](https://github.com/carrick-tools/carrick/commit/2105c57b245f93870ef70ef2782fed4a2ff2eba5))
+* **derive:** a workspace nested below the repo root adds its members as services ([#4967](https://github.com/carrick-tools/carrick/issues/4967)) ([2defa96](https://github.com/carrick-tools/carrick/commit/2defa9673bfd2f51806a0965d08f49f86cec1572))
+* **derive:** derive a Deno app a workspace glob holds without a package.json ([#3972](https://github.com/carrick-tools/carrick/issues/3972)) ([fc4eed1](https://github.com/carrick-tools/carrick/commit/fc4eed1d183fadb6d298b180e3582ffd9be7a645))
+* **discovery:** a call whose op check came back unchecked says unanswered ([#4473](https://github.com/carrick-tools/carrick/issues/4473)) ([#4490](https://github.com/carrick-tools/carrick/issues/4490)) ([e736781](https://github.com/carrick-tools/carrick/commit/e736781ce05b149f01d4158ed2f946efc986dc70))
+* **discovery:** a client call of a procedure its router lacks stays a call row (S0) ([#3832](https://github.com/carrick-tools/carrick/issues/3832)) ([e7de652](https://github.com/carrick-tools/carrick/commit/e7de652caaddde5372b9a30f4e92f2c10e168203))
+* **discovery:** a stop in a sibling's function beside an end is saved at the call ([#4474](https://github.com/carrick-tools/carrick/issues/4474)) ([#4504](https://github.com/carrick-tools/carrick/issues/4504)) ([34db18f](https://github.com/carrick-tools/carrick/commit/34db18f4cb7365559fdc1ced7460ab141c32dcb7))
+* **discovery:** ask the verifier about a labelled member a re-exported class lands in ([#4882](https://github.com/carrick-tools/carrick/issues/4882)) ([66c768d](https://github.com/carrick-tools/carrick/commit/66c768da3aa8ebcb101f1b0a91932f4f801003b6))
+* **discovery:** bound one top-level builder read at 50,000 steps ([#3766](https://github.com/carrick-tools/carrick/issues/3766)) ([#4813](https://github.com/carrick-tools/carrick/issues/4813)) ([a0008ef](https://github.com/carrick-tools/carrick/commit/a0008efb69bd89beeba49b53f334a169525894ff))
+* **discovery:** the first answer's discovery reads the receiver trace ([#4077](https://github.com/carrick-tools/carrick/issues/4077)) ([#4101](https://github.com/carrick-tools/carrick/issues/4101)) ([345a5f9](https://github.com/carrick-tools/carrick/commit/345a5f9338bf139ae044078e369ad75f3cf29a07))
+* **engine:** a death at the capture keeps a typed stored index too ([#4145](https://github.com/carrick-tools/carrick/issues/4145)) ([#4817](https://github.com/carrick-tools/carrick/issues/4817)) ([2993c0d](https://github.com/carrick-tools/carrick/commit/2993c0dc4aaeac45607d19d77ad26d12222dfcbe))
+* **engine:** a held service keeps its stored position rows ([#4183](https://github.com/carrick-tools/carrick/issues/4183)) ([#4216](https://github.com/carrick-tools/carrick/issues/4216)) ([3df7728](https://github.com/carrick-tools/carrick/commit/3df7728c39ef17a786a9b20027f56d319a5919c8))
+* **engine:** a late type loss keeps the stored typed index ([#3992](https://github.com/carrick-tools/carrick/issues/3992)) ([#4147](https://github.com/carrick-tools/carrick/issues/4147)) ([e26731e](https://github.com/carrick-tools/carrick/commit/e26731eb92860e34955a631367d43acef3d644a8))
+* **engine:** a root abstain reason makes a manifest entry unknown ([#4307](https://github.com/carrick-tools/carrick/issues/4307)) ([83c9e57](https://github.com/carrick-tools/carrick/commit/83c9e57439c6e98eb4bf75dbc52b9c17369830fb))
+* **engine:** exit only after stdout has drained ([#4683](https://github.com/carrick-tools/carrick/issues/4683)) ([d4c0261](https://github.com/carrick-tools/carrick/commit/d4c026107b92e7bf6cc2e840e5304d9045088702))
+* **engine:** re-analyse a memory death under the service's cap at the run's cap in every mode ([#4180](https://github.com/carrick-tools/carrick/issues/4180)) ([#4182](https://github.com/carrick-tools/carrick/issues/4182)) ([fdd6aa2](https://github.com/carrick-tools/carrick/commit/fdd6aa2c1e76ced5ca1e36d1a33c775acec39097))
+* **engine:** stamp the compiler engine build and refuse a stale one in a checkout ([#4141](https://github.com/carrick-tools/carrick/issues/4141)) ([0c529be](https://github.com/carrick-tools/carrick/commit/0c529befe4f273dae2bf6cc8179d46052e59d3cf))
+* **engine:** the analysis's own library store ask runs on a task of its own ([#4810](https://github.com/carrick-tools/carrick/issues/4810)) ([#4815](https://github.com/carrick-tools/carrick/issues/4815)) ([118b752](https://github.com/carrick-tools/carrick/commit/118b752b16bc77fbd7beb5516fe035136383fbd4))
+* **engine:** the workspace join takes each pair's stored outcome, so check --changed prints the retype's break ([#3884](https://github.com/carrick-tools/carrick/issues/3884)) ([#3899](https://github.com/carrick-tools/carrick/issues/3899)) ([e5cba2e](https://github.com/carrick-tools/carrick/commit/e5cba2e03c773df0a006819721cb441daf1955e3))
+* **event-bus:** a pub/sub site the bus pass and the model both report is a stated row ([#4754](https://github.com/carrick-tools/carrick/issues/4754)) ([0b576df](https://github.com/carrick-tools/carrick/commit/0b576df3a739e2274b8cd7578cec0199b8cbce33))
+* **fact layer:** save a message template's own call when no caller fills its hole ([#3784](https://github.com/carrick-tools/carrick/issues/3784)) ([#3983](https://github.com/carrick-tools/carrick/issues/3983)) ([002eab8](https://github.com/carrick-tools/carrick/commit/002eab80378a268bc4910ba7d8107c23f5b6dfbb))
+* **facts:** a repo of several services is mapped by the refresh ([#4455](https://github.com/carrick-tools/carrick/issues/4455)) ([#4457](https://github.com/carrick-tools/carrick/issues/4457)) ([56b459d](https://github.com/carrick-tools/carrick/commit/56b459d67f5cbe3e9e03f39a86d577bad19f9d42))
+* **facts:** read a regex inside a template substitution with the main lexer ([#4030](https://github.com/carrick-tools/carrick/issues/4030)) ([f528f37](https://github.com/carrick-tools/carrick/commit/f528f37ee0345d0bec7e8f01a4bac244282df446))
+* **findings:** on_main wins over the candidate checks in the break answer ([#3895](https://github.com/carrick-tools/carrick/issues/3895)) ([#3904](https://github.com/carrick-tools/carrick/issues/3904)) ([45fd096](https://github.com/carrick-tools/carrick/commit/45fd0967f7dff86828502f3ce6bdf0ddee409df3))
+* **formatter:** the delta flags a removal from marked rows only ([#4292](https://github.com/carrick-tools/carrick/issues/4292) T2) ([#4352](https://github.com/carrick-tools/carrick/issues/4352)) ([f904f6a](https://github.com/carrick-tools/carrick/commit/f904f6a18e7e872d02af95690df6b2aefec3c402))
+* **graphql:** a break the PR's own schema diff proves is introduced, not main_types_unjudged ([#4682](https://github.com/carrick-tools/carrick/issues/4682)) ([97c50bb](https://github.com/carrick-tools/carrick/commit/97c50bbd5896b920e3ab1e9e8ce82fdf5ccb93f0)), closes [#4670](https://github.com/carrick-tools/carrick/issues/4670)
+* **graphql:** a clean tree states unresolved_import and drops operations no call runs (R1, P1) ([#4738](https://github.com/carrick-tools/carrick/issues/4738)) ([fba6022](https://github.com/carrick-tools/carrick/commit/fba6022b1ff19e3c116575fe7da14f434e7413b0))
+* **graphql:** a field the PR deletes from a printed schema is a certain break ([#4001](https://github.com/carrick-tools/carrick/issues/4001)) ([f50a60c](https://github.com/carrick-tools/carrick/commit/f50a60c6be0381d2c50f2526153188e0108b99ea))
+* **graphql:** a selected field the PR retypes in a printed schema is a certain break ([#4019](https://github.com/carrick-tools/carrick/issues/4019)) ([600e8fe](https://github.com/carrick-tools/carrick/commit/600e8fef486efdb628d85082d2b5b1ec11cef87d))
+* **graphql:** a walked schema's served verdict does not depend on service order ([#3663](https://github.com/carrick-tools/carrick/issues/3663)) ([#3888](https://github.com/carrick-tools/carrick/issues/3888)) ([75d6a28](https://github.com/carrick-tools/carrick/commit/75d6a28f26d69c068f7b9368d4130552b4445c1c))
+* **graphql:** an enum read as a type that cannot hold a string is a break ([#4747](https://github.com/carrick-tools/carrick/issues/4747)) ([#4784](https://github.com/carrick-tools/carrick/issues/4784)) ([2e1f17b](https://github.com/carrick-tools/carrick/commit/2e1f17bf4868f87900f6cb8fe768c99dfbf31ef0))
+* **graphql:** anchor a placed root field's type at its schema-keyed place ([#4733](https://github.com/carrick-tools/carrick/issues/4733)) ([0933f93](https://github.com/carrick-tools/carrick/commit/0933f93fb762948a1368d68056ccfda65adbc6e8))
+* **graphql:** one GraphQL type table per service, read from the producer's root ([#4403](https://github.com/carrick-tools/carrick/issues/4403) T-B1) ([#4447](https://github.com/carrick-tools/carrick/issues/4447)) ([3f66716](https://github.com/carrick-tools/carrick/commit/3f6671690e7fcaf3e6df593de2414e19e8c3463f))
+* **graphql:** place a call whose generated document import is absent at the operation its name states ([#4652](https://github.com/carrick-tools/carrick/issues/4652)) ([cfac480](https://github.com/carrick-tools/carrick/commit/cfac480e29cdafe507e8b17155fa788aaa5c99b4))
+* **graphql:** place a schema producer on its field's name line ([#1295](https://github.com/carrick-tools/carrick/issues/1295)) ([#4000](https://github.com/carrick-tools/carrick/issues/4000)) ([65a8768](https://github.com/carrick-tools/carrick/commit/65a87688da9995e45e7c631466de7826b6013d42))
+* **graphql:** place code-first root fields from the service's schema ([#1295](https://github.com/carrick-tools/carrick/issues/1295)) ([#3998](https://github.com/carrick-tools/carrick/issues/3998)) ([1e0fcdf](https://github.com/carrick-tools/carrick/commit/1e0fcdfeda5266db955c8c569dba3af116fb4c26))
+* **held:** a caller type declared in a file the producer compiles is unarmed shared_home ([#4658](https://github.com/carrick-tools/carrick/issues/4658)) ([#4902](https://github.com/carrick-tools/carrick/issues/4902)) ([36ecfb4](https://github.com/carrick-tools/carrick/commit/36ecfb4bb99590f047d40f882b339111fdf5df50))
+* **held:** a compiler break is said once, as the edit's that caused it ([#4728](https://github.com/carrick-tools/carrick/issues/4728)) ([#4895](https://github.com/carrick-tools/carrick/issues/4895)) ([a884b84](https://github.com/carrick-tools/carrick/commit/a884b846bbdbdd6dc6ff70ba491a910c1b109cef)), closes [#4742](https://github.com/carrick-tools/carrick/issues/4742)
+* **held:** a service with no compiler gives back its memory slot ([#4889](https://github.com/carrick-tools/carrick/issues/4889)) ([717664c](https://github.com/carrick-tools/carrick/commit/717664c8cb056a1b38f0b1ea45feeb3d070b3c0d))
+* **held:** an ask that finds no daemon starts one and says the check is starting ([#4939](https://github.com/carrick-tools/carrick/issues/4939)) ([#4942](https://github.com/carrick-tools/carrick/issues/4942)) ([d2db6c4](https://github.com/carrick-tools/carrick/commit/d2db6c47d79a68118734d21c5c3cd83c36ef971c))
+* **held:** an early break names what this code sends and what the caller expects ([#4688](https://github.com/carrick-tools/carrick/issues/4688)) ([#4725](https://github.com/carrick-tools/carrick/issues/4725)) ([fa26145](https://github.com/carrick-tools/carrick/commit/fa2614527c2317815a3724e6feea4117c502bbd3))
+* **held:** an early compiler line says which copy of the other side it read ([#4906](https://github.com/carrick-tools/carrick/issues/4906)) ([b2d2f82](https://github.com/carrick-tools/carrick/commit/b2d2f820a3d9597f510a2602432dee84c45c2fc6))
+* **held:** arm the early check only under the judge's fit options; no absent-body drop on a response ([#4640](https://github.com/carrick-tools/carrick/issues/4640)) ([40a3ef5](https://github.com/carrick-tools/carrick/commit/40a3ef57d1216ad2fba17e7f9edfd9cc054e5e77))
+* **held:** compiler memory rule (D8): budget a quarter of RAM, close above 1.5x settled size ([#4903](https://github.com/carrick-tools/carrick/issues/4903)) ([81ce7ce](https://github.com/carrick-tools/carrick/commit/81ce7ce23ad8307cf34aa606ba6bd446810cb87b))
+* **held:** count a GraphQL row kept silent only by the declared fill as not checked ([#4940](https://github.com/carrick-tools/carrick/issues/4940) S1, S2) ([#4955](https://github.com/carrick-tools/carrick/issues/4955)) ([372b156](https://github.com/carrick-tools/carrick/commit/372b156fc4d438ff14e22c2945fe0f6d3ca323df))
+* **held:** find_site places a value by its parent slot, not its old text ([#4556](https://github.com/carrick-tools/carrick/issues/4556)) ([#4558](https://github.com/carrick-tools/carrick/issues/4558)) ([fc37ebf](https://github.com/carrick-tools/carrick/commit/fc37ebf07aab3a114fdd8a6c458f9ae4abd30f68))
+* **held:** start the engine on the next turn so the cold answer returns first ([#5014](https://github.com/carrick-tools/carrick/issues/5014)) ([#5015](https://github.com/carrick-tools/carrick/issues/5015)) ([113e57b](https://github.com/carrick-tools/carrick/commit/113e57b8ac7bec7356e0b3a714c0dc87c657d549))
+* **held:** use a held pull only when it answers the text just sent ([#4890](https://github.com/carrick-tools/carrick/issues/4890)) ([8c3b04e](https://github.com/carrick-tools/carrick/commit/8c3b04e2ffb96c06142374bfe65b836ca5599b5a)), closes [#4884](https://github.com/carrick-tools/carrick/issues/4884)
+* **hook:** a full re-check that ran nothing never retracts an early break ([#4678](https://github.com/carrick-tools/carrick/issues/4678)) ([607037c](https://github.com/carrick-tools/carrick/commit/607037c9411558251f89bdab6a26692d6e966e2a))
+* **hook:** an ended sub-agent's late answers reach the main session once ([#4074](https://github.com/carrick-tools/carrick/issues/4074)) ([#4110](https://github.com/carrick-tools/carrick/issues/4110)) ([6d7a31b](https://github.com/carrick-tools/carrick/commit/6d7a31b580cebfd9b56dd0714b6525d1181d8fad))
+* **hook:** key the session record on agent_id too, so a sub-agent's edits stay out of the parent's Stop ([#4009](https://github.com/carrick-tools/carrick/issues/4009)) ([80245d0](https://github.com/carrick-tools/carrick/commit/80245d0bc9242de12a1b8be821789ef4e76a72bc)), closes [#3965](https://github.com/carrick-tools/carrick/issues/3965)
+* **hook:** print each dispatch case once, with its case, on a Read ([#3957](https://github.com/carrick-tools/carrick/issues/3957)) ([09bf99b](https://github.com/carrick-tools/carrick/commit/09bf99b9272168d8226d3d562ce7803c24b806b0))
+* **hook:** reuse rows print on one line, cut with an ellipsis ([#4416](https://github.com/carrick-tools/carrick/issues/4416)) ([bb1265c](https://github.com/carrick-tools/carrick/commit/bb1265c48e321d90102b74eb468b67bab9f3ef3c))
+* **hooks:** a sub-agent's edit takes the fact-file path like the main session's ([#4615](https://github.com/carrick-tools/carrick/issues/4615)) ([#4615](https://github.com/carrick-tools/carrick/issues/4615)) ([722f065](https://github.com/carrick-tools/carrick/commit/722f06523963659516f02b862db36dab30a16121))
+* **hooks:** agent hooks find Carrick after a Node switch ([#4762](https://github.com/carrick-tools/carrick/issues/4762)) ([76581ff](https://github.com/carrick-tools/carrick/commit/76581ffd1b89c1389e18777968d3875464a3ac8a))
+* **hooks:** fact lines off unless CARRICK_FACT_LINES=1 ([#4040](https://github.com/carrick-tools/carrick/issues/4040)) ([12deeba](https://github.com/carrick-tools/carrick/commit/12deeba39cc99e1fc0c2b17e6bb55f77bfff4aa9))
+* **hooks:** print no unread-call lines in post-edit, late and Stop hooks ([#3932](https://github.com/carrick-tools/carrick/issues/3932)) ([#3976](https://github.com/carrick-tools/carrick/issues/3976)) ([c50401e](https://github.com/carrick-tools/carrick/commit/c50401eb0c40bf12496d8c74a87a21d455d21174))
+* **hooks:** print the similar-function block in a fact-file edit's own result ([#4633](https://github.com/carrick-tools/carrick/issues/4633)) ([1c6accd](https://github.com/carrick-tools/carrick/commit/1c6accde7d5d18ae70380b17e90d85112c86ddbf)), closes [#4632](https://github.com/carrick-tools/carrick/issues/4632)
+* **hooks:** Stop never waits; late answers ride the next hook event ([#3902](https://github.com/carrick-tools/carrick/issues/3902)) ([b912c77](https://github.com/carrick-tools/carrick/commit/b912c77f912139e2c78c4c21db98e5139e4d320c))
+* **hooks:** the post-edit probe waits at most 600 ms ([#3907](https://github.com/carrick-tools/carrick/issues/3907)) ([3d25628](https://github.com/carrick-tools/carrick/commit/3d2562855a6a2422cc0c4aa8b1f659d2ed485433))
+* **hook:** Stop counts a stated early break once and never contradicts it ([#4904](https://github.com/carrick-tools/carrick/issues/4904)) ([d072186](https://github.com/carrick-tools/carrick/commit/d072186a549b88de9e34c699c72b7850c7024d4d))
+* **hook:** Stop says a clean named whole-change check once ([#4082](https://github.com/carrick-tools/carrick/issues/4082)) ([#4085](https://github.com/carrick-tools/carrick/issues/4085)) ([a29e6c6](https://github.com/carrick-tools/carrick/commit/a29e6c650feb39ceab2d239b28080e09c9b5670f))
+* **hook:** Stop says nothing about a re-check still running ([#4413](https://github.com/carrick-tools/carrick/issues/4413)) ([c074807](https://github.com/carrick-tools/carrick/commit/c074807dc8b62a5f90a84d65bff62575c0239492))
+* **hook:** the Bash hook writes a post-bash timing row through timed ([#4415](https://github.com/carrick-tools/carrick/issues/4415)) ([#4435](https://github.com/carrick-tools/carrick/issues/4435)) ([3ddaa91](https://github.com/carrick-tools/carrick/commit/3ddaa917eef527fda96ff7dc33270f60ea09bb85))
+* **imported-member:** the name join drops a member the compiler says the call does not reach ([#4120](https://github.com/carrick-tools/carrick/issues/4120)) ([#4125](https://github.com/carrick-tools/carrick/issues/4125)) ([0241d40](https://github.com/carrick-tools/carrick/commit/0241d40fff371934ee802b3a80cef113e6c77946))
+* **init:** a change in the index's counts alone never rewrites the rules section ([#4999](https://github.com/carrick-tools/carrick/issues/4999)) ([344d211](https://github.com/carrick-tools/carrick/commit/344d211a5a45cd078b9021aa600aab1f19831e66))
+* **init:** init updates the Carrick files a team committed, so the commit it asks for exists ([#4979](https://github.com/carrick-tools/carrick/issues/4979)) ([5f72b63](https://github.com/carrick-tools/carrick/commit/5f72b63f19bbad39d47c6aa3c4d7ab8ceeb50346))
+* **init:** rule 5 tells the agent each edit is checked in the background ([#5079](https://github.com/carrick-tools/carrick/issues/5079)) ([9722dab](https://github.com/carrick-tools/carrick/commit/9722dab6e0233ecc0cb431f7665cd2d6681684a6)), closes [#5076](https://github.com/carrick-tools/carrick/issues/5076)
+* **init:** the exclude block keeps a running check's temporary files out of git status ([#4983](https://github.com/carrick-tools/carrick/issues/4983)) ([f85acde](https://github.com/carrick-tools/carrick/commit/f85acde9f3d0e7354cfa9b7aacb809fb8e44a9b5))
+* **intents:** reuse a previous sentence only for the same function ([#5067](https://github.com/carrick-tools/carrick/issues/5067)) ([9ba3048](https://github.com/carrick-tools/carrick/commit/9ba30484ddb6fadeee0432cc328c498940e41611))
+* **judge:** a field the served GraphQL schema declares and the record lacks reads unverifiable ([#4669](https://github.com/carrick-tools/carrick/issues/4669)) ([866a7e2](https://github.com/carrick-tools/carrick/commit/866a7e2e1d82c5ed5ff6bb9ec0da6bad4cd14e47))
+* **library store:** unanswered packages are saved, and failures count only what the scan asked ([#4018](https://github.com/carrick-tools/carrick/issues/4018)) ([9cb3360](https://github.com/carrick-tools/carrick/commit/9cb3360ff179ba7c2829b4cf6f264463ed8780da))
+* **library-claims:** save library sites with no verdict as unanswered unread sites (DS-V-2) ([#3952](https://github.com/carrick-tools/carrick/issues/3952)) ([7e77e41](https://github.com/carrick-tools/carrick/commit/7e77e41043815838b7f859fe73ab8b8f7af31ad8))
+* **library-store:** ask and join Deno npm: specifiers ([#4070](https://github.com/carrick-tools/carrick/issues/4070), [#1722](https://github.com/carrick-tools/carrick/issues/1722)) ([#4098](https://github.com/carrick-tools/carrick/issues/4098)) ([eeef640](https://github.com/carrick-tools/carrick/commit/eeef64000f61556e160bd163938b5577628a0a62))
+* **library:** save a decorated method no claim reads as no_op_claim ([#4821](https://github.com/carrick-tools/carrick/issues/4821)) ([c5cb722](https://github.com/carrick-tools/carrick/commit/c5cb722c3a137c80084133ffd3d48ccdda021dc3))
+* **local-mode:** a re-check marks a verdict against a changed service in another repository ([#4837](https://github.com/carrick-tools/carrick/issues/4837)) ([731d4e5](https://github.com/carrick-tools/carrick/commit/731d4e5973ec258b5cbb58fbd53a6080f4add3a7)), closes [#4819](https://github.com/carrick-tools/carrick/issues/4819)
+* **local-mode:** the edit hook states only what the re-check's judge stated ([#4716](https://github.com/carrick-tools/carrick/issues/4716)) ([c13c271](https://github.com/carrick-tools/carrick/commit/c13c2713a7465ce9e1083be4ec0227d07ab30617))
+* **local-mode:** the re-check lists each operation once ([#4714](https://github.com/carrick-tools/carrick/issues/4714)) ([5bbecb3](https://github.com/carrick-tools/carrick/commit/5bbecb397b378bb9e73c65799e3c275b13bb8233))
+* **local-mode:** withhold line numbers about files that differ from the index ([#4842](https://github.com/carrick-tools/carrick/issues/4842)) ([f148401](https://github.com/carrick-tools/carrick/commit/f14840139378339fb34343998ea9962a9eaa9e27))
+* **local:** a re-scan with no compiler engine says the check did not run ([#4875](https://github.com/carrick-tools/carrick/issues/4875)) ([9de530b](https://github.com/carrick-tools/carrick/commit/9de530ba1cee9f474b4fbfb93d324cb677a42678))
+* **local:** a rescan at the held commit replaces the local copy ([#4853](https://github.com/carrick-tools/carrick/issues/4853)) ([37e49e2](https://github.com/carrick-tools/carrick/commit/37e49e2eddbb34aafabf49ee92b564278931cf80))
+* **local:** each repo's hosted copy moves on its own ([#4838](https://github.com/carrick-tools/carrick/issues/4838)) ([f1d2e72](https://github.com/carrick-tools/carrick/commit/f1d2e72d1523e2ebd079abe50cde0969edb162f5))
+* **local:** say it when a repo's local copy is kept back, in one sentence (T2) ([#4845](https://github.com/carrick-tools/carrick/issues/4845)) ([957ca7e](https://github.com/carrick-tools/carrick/commit/957ca7eae585dacd3ecef35e8a3c49090df77bd4))
+* **manifest:** a queue send with no stated scope types its payload at its request slot (T6b) ([#4625](https://github.com/carrick-tools/carrick/issues/4625)) ([f8becbc](https://github.com/carrick-tools/carrick/commit/f8becbca0a2ec76caf7a6be3f200121f265c3868))
+* **manifest:** every socket emit site gets its own type entry and verdict ([#4780](https://github.com/carrick-tools/carrick/issues/4780)) ([1250d11](https://github.com/carrick-tools/carrick/commit/1250d11de3390a933967928637b4b8957999e535)), closes [#4779](https://github.com/carrick-tools/carrick/issues/4779)
+* **match:** a call placeholder over a route literal loses the tie and cannot outvote the literals it confirms ([#4262](https://github.com/carrick-tools/carrick/issues/4262)) ([#4281](https://github.com/carrick-tools/carrick/issues/4281)) ([3f45eac](https://github.com/carrick-tools/carrick/commit/3f45eac081d1710838273865cbae21d84e1012ec))
+* **match:** a named wildcard route is a catch-all ([#4205](https://github.com/carrick-tools/carrick/issues/4205)) ([#4240](https://github.com/carrick-tools/carrick/issues/4240)) ([6bf745c](https://github.com/carrick-tools/carrick/commit/6bf745c785bdc5932a550ad769cfda6c0c28dd84))
+* **match:** a same-name row is moved first only if it is in the score top six ([#4548](https://github.com/carrick-tools/carrick/issues/4548)) ([e54fcee](https://github.com/carrick-tools/carrick/commit/e54fcee9a022567b7573a13da20b93cfd1b5aa6a))
+* **match:** similar ranker breaks score ties by a total order ([#4411](https://github.com/carrick-tools/carrick/issues/4411)) ([cc48965](https://github.com/carrick-tools/carrick/commit/cc48965b676364fe0aa709c08a31bb5a57abfb2c))
+* **npm:** a service with no rows asks for no engine admission and leaves no note ([#5008](https://github.com/carrick-tools/carrick/issues/5008)) ([#5009](https://github.com/carrick-tools/carrick/issues/5009)) ([1575896](https://github.com/carrick-tools/carrick/commit/1575896a5f403d760d3b2e4cd96d4fe91a96dbd6))
+* **npm:** depend on @ts-morph/common with ts-morph's own range so yarn installs one copy ([#4719](https://github.com/carrick-tools/carrick/issues/4719)) ([#4722](https://github.com/carrick-tools/carrick/issues/4722)) ([30a952c](https://github.com/carrick-tools/carrick/commit/30a952c9527c7782e358216be8acd3cc4e3f0cf4))
+* **npm:** never end a busy daemon of this build for a late hello ([#4991](https://github.com/carrick-tools/carrick/issues/4991)) ([#5006](https://github.com/carrick-tools/carrick/issues/5006)) ([a651f4e](https://github.com/carrick-tools/carrick/commit/a651f4eb2d0fcc9ba4b2ef4abb1e722773281b87))
+* **npm:** the edit hook's source scan reads eleven more shapes ([#4279](https://github.com/carrick-tools/carrick/issues/4279)) ([2bccce9](https://github.com/carrick-tools/carrick/commit/2bccce924a19a535115eac3e2658b0028871dcff))
+* **npm:** the edit hook's source scan reads JSX attribute elements, tag comments and generic get/set ([#4264](https://github.com/carrick-tools/carrick/issues/4264)) ([c41fcb6](https://github.com/carrick-tools/carrick/commit/c41fcb6e1f3799857ce794aa5f5f81eafe7ce393))
+* **npm:** the hook says nothing for a deleted file the index holds no rows for ([#4287](https://github.com/carrick-tools/carrick/issues/4287)) ([8c6093f](https://github.com/carrick-tools/carrick/commit/8c6093fd32f9a5851f3d747a287eae471eb03bc2))
+* **npm:** the hook's root is the one .carrick folder a check reads (carrick[#1534](https://github.com/carrick-tools/carrick/issues/1534)) ([#4593](https://github.com/carrick-tools/carrick/issues/4593)) ([af07dd7](https://github.com/carrick-tools/carrick/commit/af07dd7db525da343a8d0991a0972c5fa0667935))
+* one row per operation at a call line (carrick[#3984](https://github.com/carrick-tools/carrick/issues/3984)) ([#4100](https://github.com/carrick-tools/carrick/issues/4100)) ([b10852a](https://github.com/carrick-tools/carrick/commit/b10852a635b2315f2962a7b729695c770a336861))
+* **plugin:** the hook manifest registers what carrick init installs ([#4084](https://github.com/carrick-tools/carrick/issues/4084)) ([#4114](https://github.com/carrick-tools/carrick/issues/4114)) ([cc60ba1](https://github.com/carrick-tools/carrick/commit/cc60ba18fb9a60f74fc7ac6f48e8babd2700e6e6))
+* **pr:** a removed HTTP route or procedure served by an unread registration the PR wrote is a candidate break row ([#3225](https://github.com/carrick-tools/carrick/issues/3225)) ([#4801](https://github.com/carrick-tools/carrick/issues/4801)) ([8bc98c9](https://github.com/carrick-tools/carrick/commit/8bc98c93f1a8c2b13773b0c1ad017b47a9a33fca))
+* **pr:** a removed socket or pub/sub row served by an unread registration the PR wrote is a candidate ([#4756](https://github.com/carrick-tools/carrick/issues/4756)) ([aa8af6b](https://github.com/carrick-tools/carrick/commit/aa8af6bdb50e23a22e3b8505fcd16c78ed2eb827))
+* **read-place:** a listener or subscriber entry stores the position of its message parameter ([#4751](https://github.com/carrick-tools/carrick/issues/4751)) ([d228d14](https://github.com/carrick-tools/carrick/commit/d228d1418c28e9bb9eb6c750d11291b03a99148d)), closes [#4677](https://github.com/carrick-tools/carrick/issues/4677)
+* **recheck:** a socket or pub/sub mismatch states the sender's type as sent and the listener's as expected ([#4772](https://github.com/carrick-tools/carrick/issues/4772)) ([5e92394](https://github.com/carrick-tools/carrick/commit/5e923942397b30c7e13fc1ba1eb53a26d50f1b95))
+* **recheck:** keep the walks of carried services the re-check's scan also writes ([#4620](https://github.com/carrick-tools/carrick/issues/4620)) ([c5a9f0d](https://github.com/carrick-tools/carrick/commit/c5a9f0d61ec2622de01f6baa4862113d096086fb))
+* **recheck:** verdict against a changed, un-reread service says so ([#4773](https://github.com/carrick-tools/carrick/issues/4773)) ([#4818](https://github.com/carrick-tools/carrick/issues/4818)) ([7e43b6d](https://github.com/carrick-tools/carrick/commit/7e43b6d68c7ace9b6c5b7024bf9a4540c151bf6b))
+* removed.service names the removed side's service (carrick[#4292](https://github.com/carrick-tools/carrick/issues/4292) T1) ([#4339](https://github.com/carrick-tools/carrick/issues/4339)) ([0dfe832](https://github.com/carrick-tools/carrick/commit/0dfe8324e7edf5384fbd2786de06965866a58e8a))
+* **request_summary:** a name slot over a lost walk says walk_lost ([#4452](https://github.com/carrick-tools/carrick/issues/4452)) ([#4488](https://github.com/carrick-tools/carrick/issues/4488)) ([53dc916](https://github.com/carrick-tools/carrick/commit/53dc916b1831632b46d85353768e133a05b3d9c4))
+* **request_summary:** one answerer for a body function's value ([#4613](https://github.com/carrick-tools/carrick/issues/4613)) ([d33763a](https://github.com/carrick-tools/carrick/commit/d33763af3514a94e418b22a4586622757e2d2add))
+* **request-summary:** a base-path row at a line its callers state goes (carrick[#4531](https://github.com/carrick-tools/carrick/issues/4531)) ([#4589](https://github.com/carrick-tools/carrick/issues/4589)) ([bf7d5bf](https://github.com/carrick-tools/carrick/commit/bf7d5bf867d31358d2913a89d12bc4c0f6328630))
+* **request-summary:** a maker-bound name decided in a sibling file is read there ([#4471](https://github.com/carrick-tools/carrick/issues/4471)) ([07fb340](https://github.com/carrick-tools/carrick/commit/07fb34047e58661ca4625f4735cc141b9464199a))
+* **request-summary:** a two-row caller states its own request (carrick[#4532](https://github.com/carrick-tools/carrick/issues/4532)) ([#4606](https://github.com/carrick-tools/carrick/issues/4606)) ([9fd01e1](https://github.com/carrick-tools/carrick/commit/9fd01e14a43523dcad2ddade1f30cf0accfb0ec0))
+* **request-summary:** a URL local of an unstated base and a parameter keeps its pieces ([#3780](https://github.com/carrick-tools/carrick/issues/3780)) ([fb11729](https://github.com/carrick-tools/carrick/commit/fb11729a1f70ff35077bd7147349ef6a08bf64d8))
+* **request-summary:** a URL local written more than once is read one way per write ([#3833](https://github.com/carrick-tools/carrick/issues/3833)) ([f526b1d](https://github.com/carrick-tools/carrick/commit/f526b1d4fcf6267a2887f129fe1bca24482ad44a))
+* **request-summary:** callers decide the parameter tests on the path to a request ([#4093](https://github.com/carrick-tools/carrick/issues/4093)) ([#4217](https://github.com/carrick-tools/carrick/issues/4217)) ([9a9d0b4](https://github.com/carrick-tools/carrick/commit/9a9d0b4e3a194eaf8f8856876ec9c7fa3c004a2f))
+* **request-summary:** each spelling of a package asks its own maker (carrick[#4562](https://github.com/carrick-tools/carrick/issues/4562)) ([#4575](https://github.com/carrick-tools/carrick/issues/4575)) ([65a5fa7](https://github.com/carrick-tools/carrick/commit/65a5fa71b4b63a6a4f993c7c6bef9704ed140f26))
+* **request-summary:** keep wrapper callers' sites beside a summary row (C11 T1) ([#3918](https://github.com/carrick-tools/carrick/issues/3918)) ([b7d1eed](https://github.com/carrick-tools/carrick/commit/b7d1eeda8889984e2649ed9b3878a0ee9b6a5b37))
+* **request-summary:** never state value_never_bound for a parameter of a function run only through a value ([#4025](https://github.com/carrick-tools/carrick/issues/4025)) ([#4167](https://github.com/carrick-tools/carrick/issues/4167)) ([dfc7616](https://github.com/carrick-tools/carrick/commit/dfc7616adb3e34473a32cde2dc0a85d9dc84a6ce))
+* **request-summary:** pooled maker values at two calls state the resolver's reason ([#4450](https://github.com/carrick-tools/carrick/issues/4450)) ([e4ffe0c](https://github.com/carrick-tools/carrick/commit/e4ffe0c022c635591a653fd07d9f354e1cff5982))
+* **request-summary:** read new URL(input, base) by the URL standard in one reader ([#4124](https://github.com/carrick-tools/carrick/issues/4124)) ([#4152](https://github.com/carrick-tools/carrick/issues/4152)) ([925b085](https://github.com/carrick-tools/carrick/commit/925b0856492e63baff65a1c37bcbf874ddfe2661))
+* **request-summary:** state a wrapper's open request once, at its callers ([#3961](https://github.com/carrick-tools/carrick/issues/3961)) ([#4003](https://github.com/carrick-tools/carrick/issues/4003)) ([f6b0daf](https://github.com/carrick-tools/carrick/commit/f6b0dafc6dc05af799ea0340b53b6fdb70502462))
+* **request-summary:** the declaration ask covers the siblings' members (carrick[#4445](https://github.com/carrick-tools/carrick/issues/4445) T1) ([#4481](https://github.com/carrick-tools/carrick/issues/4481)) ([3c7e45e](https://github.com/carrick-tools/carrick/commit/3c7e45e91c812ca177ab49cea0f149ac5aacfcc0))
+* save library sites read and dropped as unread sites ([#3947](https://github.com/carrick-tools/carrick/issues/3947), [#3946](https://github.com/carrick-tools/carrick/issues/3946)) ([#4146](https://github.com/carrick-tools/carrick/issues/4146)) ([93bb164](https://github.com/carrick-tools/carrick/commit/93bb164da627a58d083acc918d490685d486662d))
+* **scan:** name the file a slow discovery step is on, at info ([#3766](https://github.com/carrick-tools/carrick/issues/3766)) ([#4812](https://github.com/carrick-tools/carrick/issues/4812)) ([7cc23bc](https://github.com/carrick-tools/carrick/commit/7cc23bc8e361282d3585d8c1b0166c675c9491fc))
+* **scanner:** a call through a computed key on a library receiver is saved with its key's reason ([#4327](https://github.com/carrick-tools/carrick/issues/4327) T0) ([#4363](https://github.com/carrick-tools/carrick/issues/4363)) ([0bdc84d](https://github.com/carrick-tools/carrick/commit/0bdc84d8365d69d51f96a7ceb9a5fe44d73f3c4d))
+* **scanner:** a callback parameter in a runner-run function stops as runs_by_library ([#3481](https://github.com/carrick-tools/carrick/issues/3481)) ([#4057](https://github.com/carrick-tools/carrick/issues/4057)) ([9b2f9bf](https://github.com/carrick-tools/carrick/commit/9b2f9bffa03984c276825d977fdb528aad4900c0))
+* **scanner:** a choice handed to a callee that builds the message name is no whole name ([#4365](https://github.com/carrick-tools/carrick/issues/4365)) ([#4368](https://github.com/carrick-tools/carrick/issues/4368)) ([fc4fcad](https://github.com/carrick-tools/carrick/commit/fc4fcad18bd99cf162b2b4115b1b27d1c98384e5))
+* **scanner:** a client procedure call whose router type does not resolve is saved unread ([#3847](https://github.com/carrick-tools/carrick/issues/3847)) ([#3975](https://github.com/carrick-tools/carrick/issues/3975)) ([e878c31](https://github.com/carrick-tools/carrick/commit/e878c311c349809edbbaeb66df4804d4b9950815))
+* **scanner:** a decorator route with an array of paths states one route per literal ([#3977](https://github.com/carrick-tools/carrick/issues/3977)) ([515bb33](https://github.com/carrick-tools/carrick/commit/515bb33ed4c7c273809fc9fae7d54cda27583308))
+* **scanner:** a guard in a loop body drops the element it skips ([#4265](https://github.com/carrick-tools/carrick/issues/4265)) ([#4322](https://github.com/carrick-tools/carrick/issues/4322)) ([6d7b836](https://github.com/carrick-tools/carrick/commit/6d7b836b09599f05a38374f131a9fd8b54719105))
+* **scanner:** a lead whose name is unread says why ([#4500](https://github.com/carrick-tools/carrick/issues/4500)) ([#4550](https://github.com/carrick-tools/carrick/issues/4550)) ([250738c](https://github.com/carrick-tools/carrick/commit/250738c6277439b27e9492e4a38ae84e050c95d4))
+* **scanner:** a loop variable over a stated list is one message name per element ([#4245](https://github.com/carrick-tools/carrick/issues/4245)) ([#4388](https://github.com/carrick-tools/carrick/issues/4388)) ([fd82d6b](https://github.com/carrick-tools/carrick/commit/fd82d6b50f90dc27179bc2dbba5def3bebba1f9c))
+* **scanner:** a lost walk's sites say walk_lost ([#4437](https://github.com/carrick-tools/carrick/issues/4437)) ([bb73df9](https://github.com/carrick-tools/carrick/commit/bb73df9bb73151e64b16376868d314a3ec230114))
+* **scanner:** a maker-bound queue name in a loop is read at the maker ([#4245](https://github.com/carrick-tools/carrick/issues/4245) T3) ([#4406](https://github.com/carrick-tools/carrick/issues/4406)) ([ce93149](https://github.com/carrick-tools/carrick/commit/ce9314981769445279a46f06f208d69e46fabf98))
+* **scanner:** a maker-decided site reads its response at the labelled call ([#4319](https://github.com/carrick-tools/carrick/issues/4319) T1) ([#4384](https://github.com/carrick-tools/carrick/issues/4384)) ([237a051](https://github.com/carrick-tools/carrick/commit/237a0518ce42a03ac37ee0a7b49923bee7058502))
+* **scanner:** a model row over an unread URL states no relative base ([#4171](https://github.com/carrick-tools/carrick/issues/4171)) ([#4228](https://github.com/carrick-tools/carrick/issues/4228)) ([455c69a](https://github.com/carrick-tools/carrick/commit/455c69aa118e33cd061f768f232e3c1cc339fb14))
+* **scanner:** a runner's slot is read through the argument's value ([#3481](https://github.com/carrick-tools/carrick/issues/3481) T1) ([#4058](https://github.com/carrick-tools/carrick/issues/4058)) ([685edc2](https://github.com/carrick-tools/carrick/commit/685edc26cedc0593b37f67220a9577d8e1bb537b))
+* **scanner:** a send a sibling makes on a maker's value is saved as missed_inside ([#4445](https://github.com/carrick-tools/carrick/issues/4445) T2) ([#4476](https://github.com/carrick-tools/carrick/issues/4476)) ([a5a9c9a](https://github.com/carrick-tools/carrick/commit/a5a9c9a223e2398f614c4cfe19222f4d925e5da2))
+* **scanner:** a subscription states no method unless its label does ([#4048](https://github.com/carrick-tools/carrick/issues/4048)) ([#4075](https://github.com/carrick-tools/carrick/issues/4075)) ([4d42636](https://github.com/carrick-tools/carrick/commit/4d42636844bd8db6e0b88dec06eb8e385dfe55d4))
+* **scanner:** a summary row of a labelled send states the label's method ([#4373](https://github.com/carrick-tools/carrick/issues/4373) T1) ([#4408](https://github.com/carrick-tools/carrick/issues/4408)) ([7c4b817](https://github.com/carrick-tools/carrick/commit/7c4b817546afdfb7ab03e588f8dc27de95d349c2))
+* **scanner:** an unfollowable import that names only a package contests no exported object ([#4831](https://github.com/carrick-tools/carrick/issues/4831)) ([fbe5cf2](https://github.com/carrick-tools/carrick/commit/fbe5cf2bd46a46bd2a6619defa22b462bc273f2f))
+* **scanner:** an unread procedure site makes its removed rows candidates ([#4554](https://github.com/carrick-tools/carrick/issues/4554)) ([0500517](https://github.com/carrick-tools/carrick/commit/0500517acae94f853b45db26bfbe5602a17fa53e))
+* **scanner:** ask a hand-back caller only where its wrapper holds the transport ([#4270](https://github.com/carrick-tools/carrick/issues/4270)) ([#4301](https://github.com/carrick-tools/carrick/issues/4301)) ([d171470](https://github.com/carrick-tools/carrick/commit/d171470d7e465c9e0ac7541fdd40db53a2484f87))
+* **scanner:** drop a stop beside a row only when the code decided that row ([#4208](https://github.com/carrick-tools/carrick/issues/4208)) ([cdb3dd2](https://github.com/carrick-tools/carrick/commit/cdb3dd268981f051e8114f3b15f2c8cc289363ab))
+* **scanner:** key an import's uses by its binding, not its name ([#4590](https://github.com/carrick-tools/carrick/issues/4590)) ([#4832](https://github.com/carrick-tools/carrick/issues/4832)) ([54c388d](https://github.com/carrick-tools/carrick/commit/54c388d97be20ca11c74869f4e566c5524a1a39e))
+* **scanner:** one record of a function handed on as a value ([#4176](https://github.com/carrick-tools/carrick/issues/4176) T1) ([#4268](https://github.com/carrick-tools/carrick/issues/4268)) ([568bef2](https://github.com/carrick-tools/carrick/commit/568bef23279359bed2fd5227f5834176d6c05f38))
+* **scanner:** place an imported handler in its declaring file ([#4244](https://github.com/carrick-tools/carrick/issues/4244) T4) ([#4257](https://github.com/carrick-tools/carrick/issues/4257)) ([21182ba](https://github.com/carrick-tools/carrick/commit/21182ba16b517077de0569f989d13737e46f1c33))
+* **scanner:** save a wrapper's callers when its URL runs through an unread helper ([#4026](https://github.com/carrick-tools/carrick/issues/4026)) ([718b575](https://github.com/carrick-tools/carrick/commit/718b5757e62ac7fd4121e024103f128a3992c288))
+* **scanner:** save an unanswered site question on a row's line as an unread site ([#4143](https://github.com/carrick-tools/carrick/issues/4143)) ([f412038](https://github.com/carrick-tools/carrick/commit/f412038cf71f8503e6bc03f5a43c994ca17b0ce5))
+* **scanner:** server procedure sites state their method through procedure_wire_label ([#4064](https://github.com/carrick-tools/carrick/issues/4064)) ([56557bb](https://github.com/carrick-tools/carrick/commit/56557bbd93f964faf46aeaccf0cb532a63313c31))
+* **scanner:** tag routes registered in test-helper files as mock ([#3973](https://github.com/carrick-tools/carrick/issues/3973)) ([f292663](https://github.com/carrick-tools/carrick/commit/f292663618d9b9ef68c938d756ad7f3fe2562161))
+* **scanner:** the handed walk reads the one handed record ([#4176](https://github.com/carrick-tools/carrick/issues/4176) T2) ([#4290](https://github.com/carrick-tools/carrick/issues/4290)) ([2c69156](https://github.com/carrick-tools/carrick/commit/2c691568ce2acd521b6c91e8982bac45927550c5))
+* **scanner:** the held-open fold step says why it keeps a request line ([#4374](https://github.com/carrick-tools/carrick/issues/4374)) ([#4533](https://github.com/carrick-tools/carrick/issues/4533)) ([bc39ccf](https://github.com/carrick-tools/carrick/commit/bc39ccf1a3a8485be7356022891f2e11fd4ff1bf))
+* **scanner:** the model row at a maker site's labelled call goes ([#4319](https://github.com/carrick-tools/carrick/issues/4319) T2) ([#4505](https://github.com/carrick-tools/carrick/issues/4505)) ([71cd8b4](https://github.com/carrick-tools/carrick/commit/71cd8b4939ec2a69ebb810c50d6a05d582cfb8ec))
+* **scanner:** x.toString() over a choice reads as the choice (C11 T3b) ([#3987](https://github.com/carrick-tools/carrick/issues/3987)) ([fbdf579](https://github.com/carrick-tools/carrick/commit/fbdf5790f4d23a8e74775ae7782338a2d66f7be0))
+* **sidecar:** a call-result anchor binds only a call ([#4232](https://github.com/carrick-tools/carrick/issues/4232)) ([#4235](https://github.com/carrick-tools/carrick/issues/4235)) ([ec147e2](https://github.com/carrick-tools/carrick/commit/ec147e2ec408247fde528a178374b848c635c3c1))
+* **sidecar:** a consumer call result that is a bare type parameter or a generic library class states no type ([#4513](https://github.com/carrick-tools/carrick/issues/4513) P1) ([#4791](https://github.com/carrick-tools/carrick/issues/4791)) ([a5eae5e](https://github.com/carrick-tools/carrick/commit/a5eae5eaec741f6cf2282be142de6efca185508c))
+* **sidecar:** a declared handler with no success reply body decides no_success_payload (T2a) ([#4795](https://github.com/carrick-tools/carrick/issues/4795)) ([74d38b4](https://github.com/carrick-tools/carrick/commit/74d38b4a6b24606f89b0715b6b49f53e22ce96f7))
+* **sidecar:** a default-exported type is anchored by its declared name ([#4359](https://github.com/carrick-tools/carrick/issues/4359)) ([#4400](https://github.com/carrick-tools/carrick/issues/4400)) ([402ef9c](https://github.com/carrick-tools/carrick/commit/402ef9c51b1226c69e5ed920daaf7d219d7cbfba))
+* **sidecar:** a GraphQL leaf is compared and stored in its scalar's sent type ([#4403](https://github.com/carrick-tools/carrick/issues/4403) T-B2) ([#4459](https://github.com/carrick-tools/carrick/issues/4459)) ([ac525a9](https://github.com/carrick-tools/carrick/commit/ac525a9824e5115bed0f5b94ec4b9c058d9a1777))
+* **sidecar:** a hand-back member filled from a text read states no JSON contract ([#4288](https://github.com/carrick-tools/carrick/issues/4288)) ([#4298](https://github.com/carrick-tools/carrick/issues/4298)) ([fbe1b70](https://github.com/carrick-tools/carrick/commit/fbe1b705d1f2e2e9466af7888f6a18f60e8dfec3))
+* **sidecar:** a line-only route row reads the labelled sends of a handler that returns nothing ([#4103](https://github.com/carrick-tools/carrick/issues/4103)) ([b5258b9](https://github.com/carrick-tools/carrick/commit/b5258b9d36fe08c5668d618bcf684620e8e1fe49))
+* **sidecar:** a located bare any/unknown says declared, not not_recorded ([#4046](https://github.com/carrick-tools/carrick/issues/4046)) ([#4072](https://github.com/carrick-tools/carrick/issues/4072)) ([45996cd](https://github.com/carrick-tools/carrick/commit/45996cd8093faa19758c703246cab9f590373589))
+* **sidecar:** a located status-only call on the reply names no body ([#4300](https://github.com/carrick-tools/carrick/issues/4300)) ([#4337](https://github.com/carrick-tools/carrick/issues/4337)) ([94a4dd9](https://github.com/carrick-tools/carrick/commit/94a4dd962522bab660f838f51956f6d180605536))
+* **sidecar:** a request read never takes an unrelated cast or a line's first expression ([#4709](https://github.com/carrick-tools/carrick/issues/4709)) ([#4711](https://github.com/carrick-tools/carrick/issues/4711)) ([51c4540](https://github.com/carrick-tools/carrick/commit/51c454066567e5d3ed1062918b97e9f6d7ef7efc))
+* **sidecar:** a request read off the reply object answers reply_state ([#4700](https://github.com/carrick-tools/carrick/issues/4700)) ([746e390](https://github.com/carrick-tools/carrick/commit/746e3906c4d6f6e188bd937949a9319875926e70))
+* **sidecar:** a returned send of a repository-declared reply reads the sent value ([#4283](https://github.com/carrick-tools/carrick/issues/4283)) ([#4299](https://github.com/carrick-tools/carrick/issues/4299)) ([63849c4](https://github.com/carrick-tools/carrick/commit/63849c46a152dc635f78ba528f7199eb9df95333))
+* **sidecar:** a returned send that hands back the reply reads the sent value ([#4269](https://github.com/carrick-tools/carrick/issues/4269)) ([#4282](https://github.com/carrick-tools/carrick/issues/4282)) ([da828c1](https://github.com/carrick-tools/carrick/commit/da828c14874fdf2ebfc6d9e1e7d3134d03211b2b))
+* **sidecar:** a root GraphQL scalar the server's serializer rejects is not read as compatible ([#4940](https://github.com/carrick-tools/carrick/issues/4940) B1) ([#4954](https://github.com/carrick-tools/carrick/issues/4954)) ([05bc32e](https://github.com/carrick-tools/carrick/commit/05bc32eeb692153f8a2bcd947abe580e0facb70a))
+* **sidecar:** a service under a hoisted root install is not a bare checkout ([#4820](https://github.com/carrick-tools/carrick/issues/4820)) ([ff25b23](https://github.com/carrick-tools/carrick/commit/ff25b23429b5fb01191a6dcf4ad7f182867ea178))
+* **sidecar:** a text or line anchor outside the row's own handler gives unknown (T2) ([#4727](https://github.com/carrick-tools/carrick/issues/4727)) ([6ebcd44](https://github.com/carrick-tools/carrick/commit/6ebcd448a9c0084d4e48d535cabc875a8444b6a8))
+* **sidecar:** a wrapper's hand-back object is not the response body ([#4185](https://github.com/carrick-tools/carrick/issues/4185)) ([#4192](https://github.com/carrick-tools/carrick/issues/4192)) ([54ca9cb](https://github.com/carrick-tools/carrick/commit/54ca9cb927c7406797cdef0e4580ab0305128968))
+* **sidecar:** an open wrapper generic is not replaced by the next argument ([#4689](https://github.com/carrick-tools/carrick/issues/4689)) ([#4699](https://github.com/carrick-tools/carrick/issues/4699)) ([7354f2d](https://github.com/carrick-tools/carrick/commit/7354f2d5e97df67a0cdeab2b35d0bc6174945052))
+* **sidecar:** call_result reads an open type parameter through through_call ([#4375](https://github.com/carrick-tools/carrick/issues/4375)) ([#4387](https://github.com/carrick-tools/carrick/issues/4387)) ([a757caf](https://github.com/carrick-tools/carrick/commit/a757caff3ad92616916c76836a9cb90253c9624b))
+* **sidecar:** compare GraphQL fields the root record lacks or converts in the type the served schema declares ([#4732](https://github.com/carrick-tools/carrick/issues/4732)) ([229e25e](https://github.com/carrick-tools/carrick/commit/229e25e455d088e2aa8350223052edfacbc85bbb))
+* **sidecar:** error and redirect only returns decide no_success_payload ([#4148](https://github.com/carrick-tools/carrick/issues/4148)) ([#4149](https://github.com/carrick-tools/carrick/issues/4149)) ([3e1d2a2](https://github.com/carrick-tools/carrick/commit/3e1d2a2f79d95ea9217913551ff282c558ffdb26))
+* **sidecar:** GraphQL producer responses are compared and stored in wire form ([#4275](https://github.com/carrick-tools/carrick/issues/4275) T1) ([#4399](https://github.com/carrick-tools/carrick/issues/4399)) ([e4410da](https://github.com/carrick-tools/carrick/commit/e4410da81fbbd6db5bee53d0d1030cb224530345))
+* **sidecar:** npm test runs every top-level test file, same list as CI ([#4310](https://github.com/carrick-tools/carrick/issues/4310)) ([#4312](https://github.com/carrick-tools/carrick/issues/4312)) ([47f8eea](https://github.com/carrick-tools/carrick/commit/47f8eea0a215bfc0ac28268aa50de3d431f2cfe3))
+* **sidecar:** one status-only shape; every registration on the ask's line ([#4341](https://github.com/carrick-tools/carrick/issues/4341), [#4309](https://github.com/carrick-tools/carrick/issues/4309)) ([#4383](https://github.com/carrick-tools/carrick/issues/4383)) ([5670672](https://github.com/carrick-tools/carrick/commit/5670672538750b4466de786b9f7d51c23bb33f78))
+* **sidecar:** package tools the scan spawns get only the environment they need ([#4116](https://github.com/carrick-tools/carrick/issues/4116)) ([44c9b35](https://github.com/carrick-tools/carrick/commit/44c9b356be4100db1fd13d2e7894a0400774b461))
+* **sidecar:** read a conditional JSON.stringify request body through each arm ([#4308](https://github.com/carrick-tools/carrick/issues/4308)) ([bbc8806](https://github.com/carrick-tools/carrick/commit/bbc8806c24a2bdd33451c0f919f373a36427f1ce))
+* **sidecar:** stop() kills a sidecar that ignores SIGTERM ([#4781](https://github.com/carrick-tools/carrick/issues/4781)) ([#4785](https://github.com/carrick-tools/carrick/issues/4785)) ([f5e4222](https://github.com/carrick-tools/carrick/commit/f5e422204002c707c8c68d73e808a467c965bd23))
+* **sidecar:** the compiler engine's matched pass sets a service up as the scan does ([#5001](https://github.com/carrick-tools/carrick/issues/5001)) ([f71bf8e](https://github.com/carrick-tools/carrick/commit/f71bf8e6e681078bc9c375f2e15f90cdb91d9d04))
+* **signature:** store a signature on one line with its member separators (carrick[#4248](https://github.com/carrick-tools/carrick/issues/4248)) ([#4263](https://github.com/carrick-tools/carrick/issues/4263)) ([46ee8ca](https://github.com/carrick-tools/carrick/commit/46ee8cad2c37e095af4297f4a8ab7606b0b41cb9))
+* **site_rows:** a fact replaces a same-key base-path row at its call ([#4434](https://github.com/carrick-tools/carrick/issues/4434)) ([#4465](https://github.com/carrick-tools/carrick/issues/4465)) ([84e4a13](https://github.com/carrick-tools/carrick/commit/84e4a137d5db6e1cfe429a0d5516a214e301e3f7))
+* **site_rows:** a fact replaces the old-path rows of its own request ([#4436](https://github.com/carrick-tools/carrick/issues/4436)) ([b106961](https://github.com/carrick-tools/carrick/commit/b106961442b6e1083355242c2b5fdbe8cfbc1640))
+* **site_rows:** a fact that restates an old-path row keeps its graph role (0.3.157 lost rows) ([#4509](https://github.com/carrick-tools/carrick/issues/4509)) ([36a32a7](https://github.com/carrick-tools/carrick/commit/36a32a791092f43da8cf32c972225ea4ee519e4a))
+* **site_rows:** a row keyed as another site row at the same call is that row's ([#4470](https://github.com/carrick-tools/carrick/issues/4470)) ([a1e4ad2](https://github.com/carrick-tools/carrick/commit/a1e4ad2bf5c4df8f009046439f27f1b51fe2be13))
+* **site-payloads:** a caller row takes the body slot of the site that yielded to it ([#4295](https://github.com/carrick-tools/carrick/issues/4295)) ([be332a6](https://github.com/carrick-tools/carrick/commit/be332a65bf2d894e93d18af08e625ceddc2ad839))
+* **skills:** the audit skill classes similar functions by what they read, signature and a quoted difference ([#4896](https://github.com/carrick-tools/carrick/issues/4896)) ([caf0ba5](https://github.com/carrick-tools/carrick/commit/caf0ba5492b32669b74bf784e90e5029ad7c57b5))
+* **skills:** the audit skill states its index, stops on an empty list and prices itself from a run ([#4887](https://github.com/carrick-tools/carrick/issues/4887)) ([8961910](https://github.com/carrick-tools/carrick/commit/8961910160054ed76aa57ab1a0941fc731c73755))
+* Stop names a re-check that ran past its budget when an earlier Stop saw it running ([#5030](https://github.com/carrick-tools/carrick/issues/5030)) ([051d208](https://github.com/carrick-tools/carrick/commit/051d208224f2ec0a6594a5ddc82b1469ce3561ea))
+* Stop names files that share a reason in one clause, not one sentence per file ([#5059](https://github.com/carrick-tools/carrick/issues/5059)) ([59b310a](https://github.com/carrick-tools/carrick/commit/59b310a6ea86c1a370784a21db6e1e149fbeda89))
+* tell the answer from the map by a boundary on stdout ([#4357](https://github.com/carrick-tools/carrick/issues/4357)) ([#4369](https://github.com/carrick-tools/carrick/issues/4369)) ([cea2002](https://github.com/carrick-tools/carrick/commit/cea2002bb1c81576f6eea6e38e3d02c8acbd14e2))
+* the CARRICK_OUTPUT_JSON output carries the unread site keys ([#4144](https://github.com/carrick-tools/carrick/issues/4144)) ([0673ade](https://github.com/carrick-tools/carrick/commit/0673ade98226088245e97dbbc6cb1f9695896e3c))
+* the library reader logs and saves its sites when no compiler engine ran ([#3948](https://github.com/carrick-tools/carrick/issues/3948)) ([#4158](https://github.com/carrick-tools/carrick/issues/4158)) ([9cdbd24](https://github.com/carrick-tools/carrick/commit/9cdbd24018520307b42168e4d4f80720130dba44))
+* the site fold asks is_candidate whether a row is a fact ([#4170](https://github.com/carrick-tools/carrick/issues/4170)) ([#4224](https://github.com/carrick-tools/carrick/issues/4224)) ([f4d944e](https://github.com/carrick-tools/carrick/commit/f4d944e994c37052768a8d1dd3001622f7c49138))
+* **trpc:** a removed procedure a client still calls states a break row ([#4559](https://github.com/carrick-tools/carrick/issues/4559)) ([a1027f8](https://github.com/carrick-tools/carrick/commit/a1027f8e4a98dce5452b5d55e0c1dfb423c409d1))
+* **trpc:** judge a procedure pair from the consumer's own code ([#937](https://github.com/carrick-tools/carrick/issues/937) T-B) ([#4591](https://github.com/carrick-tools/carrick/issues/4591)) ([5016ae6](https://github.com/carrick-tools/carrick/commit/5016ae6e50c94a8a743ea5717da0628a39e6b1d6))
+* **types:** a dead result ask publishes its labelled calls unread, not as the envelope ([#4154](https://github.com/carrick-tools/carrick/issues/4154)) ([#4173](https://github.com/carrick-tools/carrick/issues/4173)) ([d059fd9](https://github.com/carrick-tools/carrick/commit/d059fd9a9ff6c7d6231e7b4c0a951219ac30906c))
+* **unread sites:** save a sibling-helper route registration as an HTTP route (T3a) ([#4015](https://github.com/carrick-tools/carrick/issues/4015)) ([e8e22dc](https://github.com/carrick-tools/carrick/commit/e8e22dc5f3a63a2d7da78452adf622ad7fda670d))
+* **unread-sites:** the cap lists operation rows first ([#4029](https://github.com/carrick-tools/carrick/issues/4029)) ([75707f1](https://github.com/carrick-tools/carrick/commit/75707f1ab236ef82d56ad23c6e29de7e56a28233))
+* **unread:** a dead declaration ask saves the calls it would have decided unanswered ([#4160](https://github.com/carrick-tools/carrick/issues/4160)) ([f259af3](https://github.com/carrick-tools/carrick/commit/f259af33fa859b21cfcf699a21299fb934feb739))
+* **unread:** a failed implementations ask marks its interface_member sites unanswered ([#3999](https://github.com/carrick-tools/carrick/issues/3999)) ([9f68494](https://github.com/carrick-tools/carrick/commit/9f6849441407e172459ef28de6f7a8ccb49d3205))
+* **unread:** sites a dead scope check leaves open say unanswered ([#4155](https://github.com/carrick-tools/carrick/issues/4155)) ([#4177](https://github.com/carrick-tools/carrick/issues/4177)) ([e699fc6](https://github.com/carrick-tools/carrick/commit/e699fc62db200a9d4910aa29e2da35e9f27ec7e0))
+* **upload:** every presigned S3 PUT names its Content-Length, zero included ([#4809](https://github.com/carrick-tools/carrick/issues/4809)) ([6ea2fc2](https://github.com/carrick-tools/carrick/commit/6ea2fc2faebdd05ee59d3afa147f4eff85ef1a49))
+* **url-normalizer:** an expression path segment keeps its true row ([#4514](https://github.com/carrick-tools/carrick/issues/4514) T1) ([#4523](https://github.com/carrick-tools/carrick/issues/4523)) ([96a4308](https://github.com/carrick-tools/carrick/commit/96a4308c7ca0a9cd7cccd9cdfcb6a941775a1a67))
+* **url:** a declared variable read as import.meta.env.X strips from a template base ([#4844](https://github.com/carrick-tools/carrick/issues/4844)) ([9867ea7](https://github.com/carrick-tools/carrick/commit/9867ea702251f9537b306e3c288853146e3d4346))
+* **visitor:** name a wrapped callback on an exported object for its member ([#4957](https://github.com/carrick-tools/carrick/issues/4957)) ([df177cb](https://github.com/carrick-tools/carrick/commit/df177cbe25a96038a91b7d52be24676cf550a266))
+* withdraw a model route row inside a handler another file registers ([#4238](https://github.com/carrick-tools/carrick/issues/4238)) ([#4258](https://github.com/carrick-tools/carrick/issues/4258)) ([838a099](https://github.com/carrick-tools/carrick/commit/838a0993ab55e388ad4987670576008c0cc00799))
+
+
+### Refactoring
+
+* **check-probe:** the judge's message rules are exported for the early check (no behaviour change) ([#4760](https://github.com/carrick-tools/carrick/issues/4760)) ([5e74ae2](https://github.com/carrick-tools/carrick/commit/5e74ae27312a789fa5aaa79bf5a40bee5d2567d3))
+* **check:** the similar-function ranker can be written and read back ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-2) ([#4438](https://github.com/carrick-tools/carrick/issues/4438)) ([3f883ca](https://github.com/carrick-tools/carrick/commit/3f883ca363e9afed7a5889b4ea8cdbafa61e89a3))
+* **scanner:** Default for InferredType, ApiEndpointDetails, ResolvedEndpoint ([#4320](https://github.com/carrick-tools/carrick/issues/4320)) ([#4321](https://github.com/carrick-tools/carrick/issues/4321)) ([a704c8f](https://github.com/carrick-tools/carrick/commit/a704c8f1c5a795000c4cd6ea025a4f918173981b))
+* **scanner:** delete the new_url_target rule (C11) ([#3951](https://github.com/carrick-tools/carrick/issues/3951)) ([81038ec](https://github.com/carrick-tools/carrick/commit/81038ec9f35d3379d6e792511bb095fe911476f3))
+* **sidecar:** one node locator and one machinery test for the compiler engine's infer and capture ([#3500](https://github.com/carrick-tools/carrick/issues/3500)) ([#3813](https://github.com/carrick-tools/carrick/issues/3813)) ([757189f](https://github.com/carrick-tools/carrick/commit/757189f9df4c033285946d15a84e775394d246d8))
+* **sidecar:** one raw-TypeScript reader of a reply's HTTP status (T1) ([#4790](https://github.com/carrick-tools/carrick/issues/4790)) ([8f88238](https://github.com/carrick-tools/carrick/commit/8f88238b1979718c23262082ca7409faf115a637))
+* **socket:** delete the socket.io package-name rules from the socket pass (C06 D3) ([#3854](https://github.com/carrick-tools/carrick/issues/3854)) ([25d37bc](https://github.com/carrick-tools/carrick/commit/25d37bcfd54bfd688cdc4913344984df8fe0d592))
+
+
+### Performance
+
+* **engine:** send the library-store ask before the implementations ask, and start each service's compiler engine before its discovery ([#3869](https://github.com/carrick-tools/carrick/issues/3869)) ([3b7b508](https://github.com/carrick-tools/carrick/commit/3b7b508bb6c25ea080a765e5c3f26ebb1bf4b52c))
+* **held:** no twin pass after a request that changed no text ([#4567](https://github.com/carrick-tools/carrick/issues/4567)) ([604e236](https://github.com/carrick-tools/carrick/commit/604e2366ebf8f361924483201f872e44b2310367))
+* **held:** the twin pass asks the compiler for all armed files at once ([#4568](https://github.com/carrick-tools/carrick/issues/4568)) ([1180f44](https://github.com/carrick-tools/carrick/commit/1180f44ee306111e51f32cb5c229a0c94e951038))
+* **hook:** a session write prunes the sessions folder at most once an hour ([#4038](https://github.com/carrick-tools/carrick/issues/4038)) ([2d4a1b8](https://github.com/carrick-tools/carrick/commit/2d4a1b8b909f53efd5adcf78c782874e3dc8cb25))
+* **hook:** late delivery reads only what may still be owed ([#4037](https://github.com/carrick-tools/carrick/issues/4037)) ([2bf80a8](https://github.com/carrick-tools/carrick/commit/2bf80a8403e3f623aabf8679024a075635ef4b89))
+* **hook:** run the post-edit probe beside the fact lines ([#4594](https://github.com/carrick-tools/carrick/issues/4594)) ([1ca6194](https://github.com/carrick-tools/carrick/commit/1ca61948b3ab9a43bc0f0dac74eb5a140daa8e68))
+* **local-mode:** one --each probe reads once ([#4389](https://github.com/carrick-tools/carrick/issues/4389)) ([#4507](https://github.com/carrick-tools/carrick/issues/4507)) ([3606814](https://github.com/carrick-tools/carrick/commit/3606814ceef21eeb3ceb3a013974d2f60ae5d643))
+* **local-mode:** the probe reads a kept file, not every blob ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-3) ([#4469](https://github.com/carrick-tools/carrick/issues/4469)) ([ecf8c8a](https://github.com/carrick-tools/carrick/commit/ecf8c8acc5451fa1e0edf47e5df3d26f15dc62a0))
+* **local-mode:** the probe times each step and copies no blob ([#4426](https://github.com/carrick-tools/carrick/issues/4426)) ([aba4e35](https://github.com/carrick-tools/carrick/commit/aba4e35700ec6d57b4593fd10555068c2a79e19f)), closes [#4034](https://github.com/carrick-tools/carrick/issues/4034)
+* **match:** split each path once in the pairing pool ([#3875](https://github.com/carrick-tools/carrick/issues/3875)) ([2ed4a8c](https://github.com/carrick-tools/carrick/commit/2ed4a8c6d705a65c51fe7a08f98c088975056c52))
+
+
+### Documentation
+
+* **check:** --no-rescan wording matches the probe that never walks ([#4405](https://github.com/carrick-tools/carrick/issues/4405)) ([7f4c844](https://github.com/carrick-tools/carrick/commit/7f4c8445d88618de0c6c9ab2fc95e39431db2312))
+* **check:** .carrick/probe/, the kept reads --no-rescan answers from ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-docs) ([#4506](https://github.com/carrick-tools/carrick/issues/4506)) ([26e522c](https://github.com/carrick-tools/carrick/commit/26e522c16d25e8de4011624b86630186c8f4454b))
+* client semantics names command-object sends ([#3473](https://github.com/carrick-tools/carrick/issues/3473)) ([dcd7bd1](https://github.com/carrick-tools/carrick/commit/dcd7bd13741e05daab93ed2dc177f77ec884c33c))
+* **hook:** name the plan in stop-wait's reference by what it covers ([#3964](https://github.com/carrick-tools/carrick/issues/3964)) ([00c0779](https://github.com/carrick-tools/carrick/commit/00c07797faf00e6669b788065bd49268a772a567))
+* **init:** what init hides from git, what it leaves to the team, and how new skills arrive ([#4905](https://github.com/carrick-tools/carrick/issues/4905)) ([ef54ee4](https://github.com/carrick-tools/carrick/commit/ef54ee44b34aa101fb1bf8b47daeb2003d302c3a))
+* local-mode output lists the hosted sync record ([#3469](https://github.com/carrick-tools/carrick/issues/3469)) ([14bbbc5](https://github.com/carrick-tools/carrick/commit/14bbbc50f3b8586092397c4b8bc289cf2a317c5a))
+* **local-mode:** a shared file's re-check reads its readers ([#4412](https://github.com/carrick-tools/carrick/issues/4412)) ([#4475](https://github.com/carrick-tools/carrick/issues/4475)) ([4bd8145](https://github.com/carrick-tools/carrick/commit/4bd8145168357600b8e850e071cd038cc16920ee))
+* no hook waits for a running re-check ([#3926](https://github.com/carrick-tools/carrick/issues/3926)) ([2e8b8de](https://github.com/carrick-tools/carrick/commit/2e8b8debf6669848ab93e1f58b32cc48eda526e0))
+* **runner:** type loss holds the stored index; memory deaths re-analysed at the run's cap ([#4147](https://github.com/carrick-tools/carrick/issues/4147), [#4182](https://github.com/carrick-tools/carrick/issues/4182)) ([#4222](https://github.com/carrick-tools/carrick/issues/4222)) ([fcf991c](https://github.com/carrick-tools/carrick/commit/fcf991c3bfe9e95db124deb1fc2a2f35b0ec1e8a))
+* **sidecar:** the declared reason is stated by the code or a library it uses (carrick[#3995](https://github.com/carrick-tools/carrick/issues/3995) T7) ([#4243](https://github.com/carrick-tools/carrick/issues/4243)) ([d0c32c9](https://github.com/carrick-tools/carrick/commit/d0c32c98c9c274590ccc36dadc4840d1a1eea0c4))
+* **task-skills:** which agent's files init writes, the temp-file exclude line, and a team's committed files ([#4992](https://github.com/carrick-tools/carrick/issues/4992)) ([7367114](https://github.com/carrick-tools/carrick/commit/73671141a5b751030ba2de168b4e6765ff27a35d))
+* the Carrick section in AGENTS.md is one line, and the rules are in .carrick/RULES.md ([#5066](https://github.com/carrick-tools/carrick/issues/5066)) ([b90c155](https://github.com/carrick-tools/carrick/commit/b90c155c7dc60aff02f54ee9540bf65e9024f7bc))
+* the edit hook lists the functions a new function may already exist as ([#4386](https://github.com/carrick-tools/carrick/issues/4386)) ([6bb76cc](https://github.com/carrick-tools/carrick/commit/6bb76cc05ae9e0fb3325f7792403bdd0be5cbca6))
+* the generated operations marker and older-scanner behaviour (C16 T2) ([#3812](https://github.com/carrick-tools/carrick/issues/3812)) ([285fa6c](https://github.com/carrick-tools/carrick/commit/285fa6cc6077da43e92cafd07ab9e32422cb666b))
+* the local boundary note and status no longer carry a route-literal count ([#3761](https://github.com/carrick-tools/carrick/issues/3761)) ([a15238d](https://github.com/carrick-tools/carrick/commit/a15238debffaa1ee44695357cfe805f577da3f70))
+* the recheck block's engine_ready field ([#3948](https://github.com/carrick-tools/carrick/issues/3948)) ([#4179](https://github.com/carrick-tools/carrick/issues/4179)) ([ac6e4b6](https://github.com/carrick-tools/carrick/commit/ac6e4b6ea08521bf087dcd901117c2565d1b6265))
+* **update-check:** hook entries call the launcher, not a bare carrick ([#4763](https://github.com/carrick-tools/carrick/issues/4763)) ([c821e03](https://github.com/carrick-tools/carrick/commit/c821e0351c439280409576aa2ddf6fa97aac4118))
+* what the hooks deliver, with no reuse nudge ([#3464](https://github.com/carrick-tools/carrick/issues/3464)) ([4281298](https://github.com/carrick-tools/carrick/commit/4281298a3965d540c3dc4ad8a691dd5fc8391ae7))
+
+
+### CI/CD
+
+* **plugin:** install the packed package on Node 26, the newest current line ([#4761](https://github.com/carrick-tools/carrick/issues/4761)) ([2e736e8](https://github.com/carrick-tools/carrick/commit/2e736e8d5dccd82767b549739989b4e9a4d02fc5))
+* **plugin:** run the package suite in the merge queue ([#4140](https://github.com/carrick-tools/carrick/issues/4140)) ([60b9719](https://github.com/carrick-tools/carrick/commit/60b9719709962cc064064ed4aea03d6f1001c6ba))
+* rebalance Rust test shards and install nextest from a pinned binary ([#4566](https://github.com/carrick-tools/carrick/issues/4566)) ([2c6230d](https://github.com/carrick-tools/carrick/commit/2c6230dc0d87c4d66d972f3e60de0e1f9a0bacc1))
+* **release:** cut from the release pointer branch; release-please only writes the version PR ([#4043](https://github.com/carrick-tools/carrick/issues/4043)) ([54f9c98](https://github.com/carrick-tools/carrick/commit/54f9c98a3ca7839a33fc2b4bd0de5a2bf4413c85))
+* **release:** release-cut-check.py, the one gate every cut reads ([#4042](https://github.com/carrick-tools/carrick/issues/4042)) ([338df4c](https://github.com/carrick-tools/carrick/commit/338df4c52cba90510702d06bcc9d9b8413495c1f))
+* resolve "latest" to the newest release that carries the Linux asset ([#4454](https://github.com/carrick-tools/carrick/issues/4454)) ([563e9bd](https://github.com/carrick-tools/carrick/commit/563e9bd7c0084f3c597bed90e228b69d0bd93e97)), closes [#4451](https://github.com/carrick-tools/carrick/issues/4451)
+* shed the slowest Rust test shards onto the lightest ([#4580](https://github.com/carrick-tools/carrick/issues/4580)) ([0e447de](https://github.com/carrick-tools/carrick/commit/0e447dec489aac1375f4d70c3c41f4123d9b2474))
+* **sidecar:** the shard runner kills and names a hung test file ([#4752](https://github.com/carrick-tools/carrick/issues/4752)) ([#4757](https://github.com/carrick-tools/carrick/issues/4757)) ([da23e6a](https://github.com/carrick-tools/carrick/commit/da23e6a580cdf583f3500193630f70cd4b63c9c6))
+
+## [0.3.179](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.178...carrick-v0.3.179) (2026-11-23)
+
+
+### Features
+
+* **npm:** send daily hook usage counts after a one-time notice ([#5084](https://github.com/carrick-tools/carrick/issues/5084)) ([63fea6f](https://github.com/carrick-tools/carrick/commit/63fea6f79f0a4b924d2e949da3bce3dcfccae003))
+
+## [0.3.178](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.177...carrick-v0.3.178) (2026-11-23)
+
+
+### Bug Fixes
+
+* **init:** rule 5 tells the agent each edit is checked in the background ([#5079](https://github.com/carrick-tools/carrick/issues/5079)) ([9722dab](https://github.com/carrick-tools/carrick/commit/9722dab6e0233ecc0cb431f7665cd2d6681684a6)), closes [#5076](https://github.com/carrick-tools/carrick/issues/5076)
+
+## [0.3.177](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.176...carrick-v0.3.177) (2026-11-23)
+
+
+### Bug Fixes
+
+* **intents:** reuse a previous sentence only for the same function ([#5067](https://github.com/carrick-tools/carrick/issues/5067)) ([9ba3048](https://github.com/carrick-tools/carrick/commit/9ba30484ddb6fadeee0432cc328c498940e41611))
+
+
+### Documentation
+
+* the Carrick section in AGENTS.md is one line, and the rules are in .carrick/RULES.md ([#5066](https://github.com/carrick-tools/carrick/issues/5066)) ([b90c155](https://github.com/carrick-tools/carrick/commit/b90c155c7dc60aff02f54ee9540bf65e9024f7bc))
+
+## [0.3.176](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.175...carrick-v0.3.176) (2026-11-22)
+
+
+### Features
+
+* **init:** one line in AGENTS.md and CLAUDE.md, the rules in .carrick/RULES.md ([#5064](https://github.com/carrick-tools/carrick/issues/5064)) ([7200b40](https://github.com/carrick-tools/carrick/commit/7200b4016f913e63b0adbd79f79d52507e5ff948))
+* **matched-pass:** type each end of a carrick.matched/2 record (T-S1) ([#5057](https://github.com/carrick-tools/carrick/issues/5057)) ([54027a6](https://github.com/carrick-tools/carrick/commit/54027a6b2d0212a057c1eb678f262bd728525c1d))
+
+
+### Bug Fixes
+
+* a .carrick folder with no index is not a workspace, and the Deno read writes nothing into a service folder ([#5028](https://github.com/carrick-tools/carrick/issues/5028)) ([ef06eb8](https://github.com/carrick-tools/carrick/commit/ef06eb89bfb64e62113da666662a3102d16a1c9b))
+* a re-check names a stale service only when it pairs with or reads the edited file ([#5061](https://github.com/carrick-tools/carrick/issues/5061)) ([775f80b](https://github.com/carrick-tools/carrick/commit/775f80bc8475be05f6056da9b51f20dbfa5f8964))
+
+## [0.3.175](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.174...carrick-v0.3.175) (2026-11-22)
+
+
+### Features
+
+* **npm:** chain line (Edit and Read) names every other-service caller with its expected type ([#5044](https://github.com/carrick-tools/carrick/issues/5044)) ([a03c20c](https://github.com/carrick-tools/carrick/commit/a03c20c1e58aff8e2d0af69c7efb3ea6fe0f9484))
+
+
+### Bug Fixes
+
+* "called from N other files" counts calls written at the top of a file or in a callback ([#5050](https://github.com/carrick-tools/carrick/issues/5050)) ([988391b](https://github.com/carrick-tools/carrick/commit/988391b7843ffdeccbc36a316e9b8cbcb3c2c6eb)), closes [#5041](https://github.com/carrick-tools/carrick/issues/5041)
+* a file in a git worktree is never judged by the main checkout's compiler engine, and the session is told once ([#5040](https://github.com/carrick-tools/carrick/issues/5040)) ([b28495b](https://github.com/carrick-tools/carrick/commit/b28495b40035d280e15299b2d014443926b8d537))
+* a re-check started in a git worktree records its budget miss under that worktree, not the main checkout ([#5049](https://github.com/carrick-tools/carrick/issues/5049)) ([1401c88](https://github.com/carrick-tools/carrick/commit/1401c88a04c410402982d1b06de734b88e9389e0))
+* carrick init downloads the fact file, and a file read before it lands gets its fact lines at the next hook ([#5058](https://github.com/carrick-tools/carrick/issues/5058)) ([a9c1300](https://github.com/carrick-tools/carrick/commit/a9c1300610066efffba45cee00895f123d618882))
+* Stop names files that share a reason in one clause, not one sentence per file ([#5059](https://github.com/carrick-tools/carrick/issues/5059)) ([59b310a](https://github.com/carrick-tools/carrick/commit/59b310a6ea86c1a370784a21db6e1e149fbeda89))
+
+## [0.3.174](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.173...carrick-v0.3.174) (2026-11-22)
+
+
+### Bug Fixes
+
+* a checkout whose folder name differs from the repo's gets its compiler engine and fact lines (origin match) ([#5027](https://github.com/carrick-tools/carrick/issues/5027)) ([f1ed11d](https://github.com/carrick-tools/carrick/commit/f1ed11de3be2872bbf9bf0d4690a0ab945149293))
+* an edit made while the compiler engine starts is checked once it is ready ([#5031](https://github.com/carrick-tools/carrick/issues/5031)) ([a503a1d](https://github.com/carrick-tools/carrick/commit/a503a1d498520fe8f61380fd6a778cb0c61acbdd))
+* boundary unread and model lines say what the count is ([#5025](https://github.com/carrick-tools/carrick/issues/5025)) ([01bfb9c](https://github.com/carrick-tools/carrick/commit/01bfb9cd1b71aec86d6f5f73040af3b45f94baa6))
+* Stop names a re-check that ran past its budget when an earlier Stop saw it running ([#5030](https://github.com/carrick-tools/carrick/issues/5030)) ([051d208](https://github.com/carrick-tools/carrick/commit/051d208224f2ec0a6594a5ddc82b1469ce3561ea))
+
+## [0.3.173](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.172...carrick-v0.3.173) (2026-11-21)
+
+
+### Bug Fixes
+
+* **held:** start the engine on the next turn so the cold answer returns first ([#5014](https://github.com/carrick-tools/carrick/issues/5014)) ([#5015](https://github.com/carrick-tools/carrick/issues/5015)) ([113e57b](https://github.com/carrick-tools/carrick/commit/113e57b8ac7bec7356e0b3a714c0dc87c657d549))
+
+## [0.3.172](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.171...carrick-v0.3.172) (2026-11-20)
+
+
+### Features
+
+* **matched:** the type stage and judge read a GraphQL field pair (SB4-1a) ([#5007](https://github.com/carrick-tools/carrick/issues/5007)) ([1589689](https://github.com/carrick-tools/carrick/commit/15896898c758443875d4b543da55324b8bddea04))
+
+
+### Bug Fixes
+
+* **npm:** a service with no rows asks for no engine admission and leaves no note ([#5008](https://github.com/carrick-tools/carrick/issues/5008)) ([#5009](https://github.com/carrick-tools/carrick/issues/5009)) ([1575896](https://github.com/carrick-tools/carrick/commit/1575896a5f403d760d3b2e4cd96d4fe91a96dbd6))
+* **npm:** never end a busy daemon of this build for a late hello ([#4991](https://github.com/carrick-tools/carrick/issues/4991)) ([#5006](https://github.com/carrick-tools/carrick/issues/5006)) ([a651f4e](https://github.com/carrick-tools/carrick/commit/a651f4eb2d0fcc9ba4b2ef4abb1e722773281b87))
+
+## [0.3.171](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.170...carrick-v0.3.171) (2026-11-20)
+
+
+### Features
+
+* **check:** print possible pairs a model found for the changed files ([#4982](https://github.com/carrick-tools/carrick/issues/4982)) ([48181fb](https://github.com/carrick-tools/carrick/commit/48181fb7e04c5ffbab1caea0f83e191595b348b6))
+* **init:** set up only the coding agent this developer uses, and say what init writes, hides and allows ([#4984](https://github.com/carrick-tools/carrick/issues/4984)) ([e3da910](https://github.com/carrick-tools/carrick/commit/e3da91037efbaf96c249fe55ca8e8941c00b880d))
+* **npm:** edit-time fact lines show possible pairs a model found ([#4990](https://github.com/carrick-tools/carrick/issues/4990)) ([c496f79](https://github.com/carrick-tools/carrick/commit/c496f7968c2dd539c92c0b31947e897bc82e25de))
+* **scanner:** keep position rows for the cloud runner when it asks (L8) ([#5004](https://github.com/carrick-tools/carrick/issues/5004)) ([ec5c9e5](https://github.com/carrick-tools/carrick/commit/ec5c9e5eebfd6dfeb51a3f9059f39b50314ab067))
+* **scanner:** the engine pass over a model's pairs (__matched-pass) ([#4986](https://github.com/carrick-tools/carrick/issues/4986)) ([d46b627](https://github.com/carrick-tools/carrick/commit/d46b627557a4abd5a82c51c9d75045c85b7318a4))
+
+
+### Bug Fixes
+
+* **init:** a change in the index's counts alone never rewrites the rules section ([#4999](https://github.com/carrick-tools/carrick/issues/4999)) ([344d211](https://github.com/carrick-tools/carrick/commit/344d211a5a45cd078b9021aa600aab1f19831e66))
+* **init:** the exclude block keeps a running check's temporary files out of git status ([#4983](https://github.com/carrick-tools/carrick/issues/4983)) ([f85acde](https://github.com/carrick-tools/carrick/commit/f85acde9f3d0e7354cfa9b7aacb809fb8e44a9b5))
+* **sidecar:** the compiler engine's matched pass sets a service up as the scan does ([#5001](https://github.com/carrick-tools/carrick/issues/5001)) ([f71bf8e](https://github.com/carrick-tools/carrick/commit/f71bf8e6e681078bc9c375f2e15f90cdb91d9d04))
+
+
+### Documentation
+
+* **task-skills:** which agent's files init writes, the temp-file exclude line, and a team's committed files ([#4992](https://github.com/carrick-tools/carrick/issues/4992)) ([7367114](https://github.com/carrick-tools/carrick/commit/73671141a5b751030ba2de168b4e6765ff27a35d))
+
+## [0.3.170](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.169...carrick-v0.3.170) (2026-11-20)
+
+
+### Bug Fixes
+
+* **derive:** a workspace nested below the repo root adds its members as services ([#4967](https://github.com/carrick-tools/carrick/issues/4967)) ([2defa96](https://github.com/carrick-tools/carrick/commit/2defa9673bfd2f51806a0965d08f49f86cec1572))
+
+## [0.3.169](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.168...carrick-v0.3.169) (2026-11-20)
+
+
+### Bug Fixes
+
+* **visitor:** name a wrapped callback on an exported object for its member ([#4957](https://github.com/carrick-tools/carrick/issues/4957)) ([df177cb](https://github.com/carrick-tools/carrick/commit/df177cbe25a96038a91b7d52be24676cf550a266))
+
+## [0.3.168](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.167...carrick-v0.3.168) (2026-11-20)
+
+
+### Bug Fixes
+
+* **held:** count a GraphQL row kept silent only by the declared fill as not checked ([#4940](https://github.com/carrick-tools/carrick/issues/4940) S1, S2) ([#4955](https://github.com/carrick-tools/carrick/issues/4955)) ([372b156](https://github.com/carrick-tools/carrick/commit/372b156fc4d438ff14e22c2945fe0f6d3ca323df))
+* **sidecar:** a root GraphQL scalar the server's serializer rejects is not read as compatible ([#4940](https://github.com/carrick-tools/carrick/issues/4940) B1) ([#4954](https://github.com/carrick-tools/carrick/issues/4954)) ([05bc32e](https://github.com/carrick-tools/carrick/commit/05bc32eeb692153f8a2bcd947abe580e0facb70a))
+
+## [0.3.167](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.166...carrick-v0.3.167) (2026-11-20)
+
+
+### Bug Fixes
+
+* **discovery:** ask the verifier about a labelled member a re-exported class lands in ([#4882](https://github.com/carrick-tools/carrick/issues/4882)) ([66c768d](https://github.com/carrick-tools/carrick/commit/66c768da3aa8ebcb101f1b0a91932f4f801003b6))
+* **held:** an ask that finds no daemon starts one and says the check is starting ([#4939](https://github.com/carrick-tools/carrick/issues/4939)) ([#4942](https://github.com/carrick-tools/carrick/issues/4942)) ([d2db6c4](https://github.com/carrick-tools/carrick/commit/d2db6c47d79a68118734d21c5c3cd83c36ef971c))
+
+## [0.3.166](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.165...carrick-v0.3.166) (2026-11-20)
+
+
+### Features
+
+* **held:** show what the compiler check does not check ([#4897](https://github.com/carrick-tools/carrick/issues/4897)) ([ccc346f](https://github.com/carrick-tools/carrick/commit/ccc346f88bb6a21af2e34a04f834750f45ae2243))
+* **held:** the compiler check is on by default ([#4910](https://github.com/carrick-tools/carrick/issues/4910)) ([49fde03](https://github.com/carrick-tools/carrick/commit/49fde0343c1a602da53371ed831363b9003f3b5b))
+* **init:** a task skill new in a release reaches an existing install ([#4893](https://github.com/carrick-tools/carrick/issues/4893)) ([4e187ed](https://github.com/carrick-tools/carrick/commit/4e187edb487b372f0dad7e22197ad523bb044223))
+* **init:** allow Carrick's MCP tools in the settings file that holds its hooks ([#4899](https://github.com/carrick-tools/carrick/issues/4899)) ([b9a5521](https://github.com/carrick-tools/carrick/commit/b9a5521db9f51b72d6c9e956e93fb30fe48f74ff))
+* **init:** connect Codex to Carrick's MCP server with its own command ([#4901](https://github.com/carrick-tools/carrick/issues/4901)) ([cab49c8](https://github.com/carrick-tools/carrick/commit/cab49c8c9e96b6e24ce672e16e44fb97999b7bbc))
+* **init:** keep init's own files out of git in a single repo ([#4888](https://github.com/carrick-tools/carrick/issues/4888)) ([b78881e](https://github.com/carrick-tools/carrick/commit/b78881e43b5864c3453e9f313d668d42cc240716))
+
+
+### Bug Fixes
+
+* **held:** a caller type declared in a file the producer compiles is unarmed shared_home ([#4658](https://github.com/carrick-tools/carrick/issues/4658)) ([#4902](https://github.com/carrick-tools/carrick/issues/4902)) ([36ecfb4](https://github.com/carrick-tools/carrick/commit/36ecfb4bb99590f047d40f882b339111fdf5df50))
+* **held:** a compiler break is said once, as the edit's that caused it ([#4728](https://github.com/carrick-tools/carrick/issues/4728)) ([#4895](https://github.com/carrick-tools/carrick/issues/4895)) ([a884b84](https://github.com/carrick-tools/carrick/commit/a884b846bbdbdd6dc6ff70ba491a910c1b109cef)), closes [#4742](https://github.com/carrick-tools/carrick/issues/4742)
+* **held:** a service with no compiler gives back its memory slot ([#4889](https://github.com/carrick-tools/carrick/issues/4889)) ([717664c](https://github.com/carrick-tools/carrick/commit/717664c8cb056a1b38f0b1ea45feeb3d070b3c0d))
+* **held:** an early compiler line says which copy of the other side it read ([#4906](https://github.com/carrick-tools/carrick/issues/4906)) ([b2d2f82](https://github.com/carrick-tools/carrick/commit/b2d2f820a3d9597f510a2602432dee84c45c2fc6))
+* **held:** compiler memory rule (D8): budget a quarter of RAM, close above 1.5x settled size ([#4903](https://github.com/carrick-tools/carrick/issues/4903)) ([81ce7ce](https://github.com/carrick-tools/carrick/commit/81ce7ce23ad8307cf34aa606ba6bd446810cb87b))
+* **held:** use a held pull only when it answers the text just sent ([#4890](https://github.com/carrick-tools/carrick/issues/4890)) ([8c3b04e](https://github.com/carrick-tools/carrick/commit/8c3b04e2ffb96c06142374bfe65b836ca5599b5a)), closes [#4884](https://github.com/carrick-tools/carrick/issues/4884)
+* **hook:** Stop counts a stated early break once and never contradicts it ([#4904](https://github.com/carrick-tools/carrick/issues/4904)) ([d072186](https://github.com/carrick-tools/carrick/commit/d072186a549b88de9e34c699c72b7850c7024d4d))
+* **local:** a re-scan with no compiler engine says the check did not run ([#4875](https://github.com/carrick-tools/carrick/issues/4875)) ([9de530b](https://github.com/carrick-tools/carrick/commit/9de530ba1cee9f474b4fbfb93d324cb677a42678))
+* **skills:** the audit skill classes similar functions by what they read, signature and a quoted difference ([#4896](https://github.com/carrick-tools/carrick/issues/4896)) ([caf0ba5](https://github.com/carrick-tools/carrick/commit/caf0ba5492b32669b74bf784e90e5029ad7c57b5))
+* **skills:** the audit skill states its index, stops on an empty list and prices itself from a run ([#4887](https://github.com/carrick-tools/carrick/issues/4887)) ([8961910](https://github.com/carrick-tools/carrick/commit/8961910160054ed76aa57ab1a0941fc731c73755))
+
+
+### Documentation
+
+* **init:** what init hides from git, what it leaves to the team, and how new skills arrive ([#4905](https://github.com/carrick-tools/carrick/issues/4905)) ([ef54ee4](https://github.com/carrick-tools/carrick/commit/ef54ee44b34aa101fb1bf8b47daeb2003d302c3a))
+
+## [0.3.165](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.164...carrick-v0.3.165) (2026-11-19)
+
+
+### Features
+
+* **scan:** a client made on an env base the repo serves makes that base internal ([#4846](https://github.com/carrick-tools/carrick/issues/4846)) ([8ad1135](https://github.com/carrick-tools/carrick/commit/8ad113523d938afb6661f7e167a6f3742f9f6d5f))
+* **scanner:** save a call made through a listed client into a never-asked package as package_unmatched ([#4839](https://github.com/carrick-tools/carrick/issues/4839)) ([ab0cfc6](https://github.com/carrick-tools/carrick/commit/ab0cfc6e7e8a1f8edc3a9c2ea4b846266badbd27))
+
+
+### Bug Fixes
+
+* **local-mode:** a re-check marks a verdict against a changed service in another repository ([#4837](https://github.com/carrick-tools/carrick/issues/4837)) ([731d4e5](https://github.com/carrick-tools/carrick/commit/731d4e5973ec258b5cbb58fbd53a6080f4add3a7)), closes [#4819](https://github.com/carrick-tools/carrick/issues/4819)
+* **local-mode:** withhold line numbers about files that differ from the index ([#4842](https://github.com/carrick-tools/carrick/issues/4842)) ([f148401](https://github.com/carrick-tools/carrick/commit/f14840139378339fb34343998ea9962a9eaa9e27))
+* **local:** a rescan at the held commit replaces the local copy ([#4853](https://github.com/carrick-tools/carrick/issues/4853)) ([37e49e2](https://github.com/carrick-tools/carrick/commit/37e49e2eddbb34aafabf49ee92b564278931cf80))
+* **local:** each repo's hosted copy moves on its own ([#4838](https://github.com/carrick-tools/carrick/issues/4838)) ([f1d2e72](https://github.com/carrick-tools/carrick/commit/f1d2e72d1523e2ebd079abe50cde0969edb162f5))
+* **local:** say it when a repo's local copy is kept back, in one sentence (T2) ([#4845](https://github.com/carrick-tools/carrick/issues/4845)) ([957ca7e](https://github.com/carrick-tools/carrick/commit/957ca7eae585dacd3ecef35e8a3c49090df77bd4))
+* **scanner:** key an import's uses by its binding, not its name ([#4590](https://github.com/carrick-tools/carrick/issues/4590)) ([#4832](https://github.com/carrick-tools/carrick/issues/4832)) ([54c388d](https://github.com/carrick-tools/carrick/commit/54c388d97be20ca11c74869f4e566c5524a1a39e))
+* **url:** a declared variable read as import.meta.env.X strips from a template base ([#4844](https://github.com/carrick-tools/carrick/issues/4844)) ([9867ea7](https://github.com/carrick-tools/carrick/commit/9867ea702251f9537b306e3c288853146e3d4346))
+
+## [0.3.164](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.163...carrick-v0.3.164) (2026-11-18)
+
+
+### Features
+
+* **scanner:** state functions served one per folder as fact rows (named-function P1) ([#4829](https://github.com/carrick-tools/carrick/issues/4829)) ([cf6c332](https://github.com/carrick-tools/carrick/commit/cf6c33273c3cce103ff3f77acb6df3f34142c8c6))
+
+
+### Bug Fixes
+
+* **library:** save a decorated method no claim reads as no_op_claim ([#4821](https://github.com/carrick-tools/carrick/issues/4821)) ([c5cb722](https://github.com/carrick-tools/carrick/commit/c5cb722c3a137c80084133ffd3d48ccdda021dc3))
+* **sidecar:** a service under a hoisted root install is not a bare checkout ([#4820](https://github.com/carrick-tools/carrick/issues/4820)) ([ff25b23](https://github.com/carrick-tools/carrick/commit/ff25b23429b5fb01191a6dcf4ad7f182867ea178))
+
+## [0.3.163](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.162...carrick-v0.3.163) (2026-11-18)
+
+
+### Features
+
+* **held:** the early answer states a socket emit break and the re-check confirms it ([#4777](https://github.com/carrick-tools/carrick/issues/4777)) ([24d9e0d](https://github.com/carrick-tools/carrick/commit/24d9e0daaff25f0327177126b7cc7ff97ca2d600))
+
+
+### Bug Fixes
+
+* **check:** a library mark on a carried service no longer refuses the re-check ([#4811](https://github.com/carrick-tools/carrick/issues/4811)) ([04935be](https://github.com/carrick-tools/carrick/commit/04935becb556bdb96643f22f02808cefd39a0a13))
+* **discovery:** bound one top-level builder read at 50,000 steps ([#3766](https://github.com/carrick-tools/carrick/issues/3766)) ([#4813](https://github.com/carrick-tools/carrick/issues/4813)) ([a0008ef](https://github.com/carrick-tools/carrick/commit/a0008efb69bd89beeba49b53f334a169525894ff))
+* **engine:** a death at the capture keeps a typed stored index too ([#4145](https://github.com/carrick-tools/carrick/issues/4145)) ([#4817](https://github.com/carrick-tools/carrick/issues/4817)) ([2993c0d](https://github.com/carrick-tools/carrick/commit/2993c0dc4aaeac45607d19d77ad26d12222dfcbe))
+* **engine:** the analysis's own library store ask runs on a task of its own ([#4810](https://github.com/carrick-tools/carrick/issues/4810)) ([#4815](https://github.com/carrick-tools/carrick/issues/4815)) ([118b752](https://github.com/carrick-tools/carrick/commit/118b752b16bc77fbd7beb5516fe035136383fbd4))
+* **graphql:** an enum read as a type that cannot hold a string is a break ([#4747](https://github.com/carrick-tools/carrick/issues/4747)) ([#4784](https://github.com/carrick-tools/carrick/issues/4784)) ([2e1f17b](https://github.com/carrick-tools/carrick/commit/2e1f17bf4868f87900f6cb8fe768c99dfbf31ef0))
+* **manifest:** every socket emit site gets its own type entry and verdict ([#4780](https://github.com/carrick-tools/carrick/issues/4780)) ([1250d11](https://github.com/carrick-tools/carrick/commit/1250d11de3390a933967928637b4b8957999e535)), closes [#4779](https://github.com/carrick-tools/carrick/issues/4779)
+* **pr:** a removed HTTP route or procedure served by an unread registration the PR wrote is a candidate break row ([#3225](https://github.com/carrick-tools/carrick/issues/3225)) ([#4801](https://github.com/carrick-tools/carrick/issues/4801)) ([8bc98c9](https://github.com/carrick-tools/carrick/commit/8bc98c93f1a8c2b13773b0c1ad017b47a9a33fca))
+* **recheck:** verdict against a changed, un-reread service says so ([#4773](https://github.com/carrick-tools/carrick/issues/4773)) ([#4818](https://github.com/carrick-tools/carrick/issues/4818)) ([7e43b6d](https://github.com/carrick-tools/carrick/commit/7e43b6d68c7ace9b6c5b7024bf9a4540c151bf6b))
+* **scan:** name the file a slow discovery step is on, at info ([#3766](https://github.com/carrick-tools/carrick/issues/3766)) ([#4812](https://github.com/carrick-tools/carrick/issues/4812)) ([7cc23bc](https://github.com/carrick-tools/carrick/commit/7cc23bc8e361282d3585d8c1b0166c675c9491fc))
+* **sidecar:** a consumer call result that is a bare type parameter or a generic library class states no type ([#4513](https://github.com/carrick-tools/carrick/issues/4513) P1) ([#4791](https://github.com/carrick-tools/carrick/issues/4791)) ([a5eae5e](https://github.com/carrick-tools/carrick/commit/a5eae5eaec741f6cf2282be142de6efca185508c))
+* **sidecar:** a declared handler with no success reply body decides no_success_payload (T2a) ([#4795](https://github.com/carrick-tools/carrick/issues/4795)) ([74d38b4](https://github.com/carrick-tools/carrick/commit/74d38b4a6b24606f89b0715b6b49f53e22ce96f7))
+* **upload:** every presigned S3 PUT names its Content-Length, zero included ([#4809](https://github.com/carrick-tools/carrick/issues/4809)) ([6ea2fc2](https://github.com/carrick-tools/carrick/commit/6ea2fc2faebdd05ee59d3afa147f4eff85ef1a49))
+
+## [0.3.162](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.161...carrick-v0.3.162) (2026-11-18)
+
+
+### Features
+
+* **held:** an early break's sentence is true for the edited side ([#4767](https://github.com/carrick-tools/carrick/issues/4767)) ([a5c9d40](https://github.com/carrick-tools/carrick/commit/a5c9d4040359e527d36eab5a9b636523744201cf))
+* **held:** the early check reads a socket emit against the listener's type ([#4766](https://github.com/carrick-tools/carrick/issues/4766)) ([e880455](https://github.com/carrick-tools/carrick/commit/e88045546f0ff70c0597e69063675701f5b0d628))
+* **held:** the store query and join a socket early check will read (unwired) ([#4758](https://github.com/carrick-tools/carrick/issues/4758)) ([2fcff1e](https://github.com/carrick-tools/carrick/commit/2fcff1ece66b53ba13c62d838f6d57068d6e0423))
+* **hook:** the re-check confirms an early call item by its place ([#4769](https://github.com/carrick-tools/carrick/issues/4769)) ([d3af5f0](https://github.com/carrick-tools/carrick/commit/d3af5f021a5b3a964f013e32cb965eb8fc5d7719))
+* **pr-result:** count edited-file rows a no-model carry did not carry (carrick[#4768](https://github.com/carrick-tools/carrick/issues/4768)) ([#4787](https://github.com/carrick-tools/carrick/issues/4787)) ([a41d0d6](https://github.com/carrick-tools/carrick/commit/a41d0d6ed433fc15966a8e52f616e44e26b5c8a9))
+* **scan:** count rows an edited file did not carry, per reason ([#4749](https://github.com/carrick-tools/carrick/issues/4749)) ([#4765](https://github.com/carrick-tools/carrick/issues/4765)) ([2364e48](https://github.com/carrick-tools/carrick/commit/2364e48610a991da3e5fbb5ddf3c19d3ae1ef51b))
+
+
+### Bug Fixes
+
+* **decided-sites:** a socket receive whose label states no handler reads it from the call ([#4740](https://github.com/carrick-tools/carrick/issues/4740)) ([4dec240](https://github.com/carrick-tools/carrick/commit/4dec2409fb0aee3a95a3a941c274820b4f926fbc))
+* **event-bus:** a pub/sub site the bus pass and the model both report is a stated row ([#4754](https://github.com/carrick-tools/carrick/issues/4754)) ([0b576df](https://github.com/carrick-tools/carrick/commit/0b576df3a739e2274b8cd7578cec0199b8cbce33))
+* **graphql:** a clean tree states unresolved_import and drops operations no call runs (R1, P1) ([#4738](https://github.com/carrick-tools/carrick/issues/4738)) ([fba6022](https://github.com/carrick-tools/carrick/commit/fba6022b1ff19e3c116575fe7da14f434e7413b0))
+* **graphql:** anchor a placed root field's type at its schema-keyed place ([#4733](https://github.com/carrick-tools/carrick/issues/4733)) ([0933f93](https://github.com/carrick-tools/carrick/commit/0933f93fb762948a1368d68056ccfda65adbc6e8))
+* **hooks:** agent hooks find Carrick after a Node switch ([#4762](https://github.com/carrick-tools/carrick/issues/4762)) ([76581ff](https://github.com/carrick-tools/carrick/commit/76581ffd1b89c1389e18777968d3875464a3ac8a))
+* **manifest:** a queue send with no stated scope types its payload at its request slot (T6b) ([#4625](https://github.com/carrick-tools/carrick/issues/4625)) ([f8becbc](https://github.com/carrick-tools/carrick/commit/f8becbca0a2ec76caf7a6be3f200121f265c3868))
+* **pr:** a removed socket or pub/sub row served by an unread registration the PR wrote is a candidate ([#4756](https://github.com/carrick-tools/carrick/issues/4756)) ([aa8af6b](https://github.com/carrick-tools/carrick/commit/aa8af6bdb50e23a22e3b8505fcd16c78ed2eb827))
+* **read-place:** a listener or subscriber entry stores the position of its message parameter ([#4751](https://github.com/carrick-tools/carrick/issues/4751)) ([d228d14](https://github.com/carrick-tools/carrick/commit/d228d1418c28e9bb9eb6c750d11291b03a99148d)), closes [#4677](https://github.com/carrick-tools/carrick/issues/4677)
+* **recheck:** a socket or pub/sub mismatch states the sender's type as sent and the listener's as expected ([#4772](https://github.com/carrick-tools/carrick/issues/4772)) ([5e92394](https://github.com/carrick-tools/carrick/commit/5e923942397b30c7e13fc1ba1eb53a26d50f1b95))
+* **sidecar:** a text or line anchor outside the row's own handler gives unknown (T2) ([#4727](https://github.com/carrick-tools/carrick/issues/4727)) ([6ebcd44](https://github.com/carrick-tools/carrick/commit/6ebcd448a9c0084d4e48d535cabc875a8444b6a8))
+* **sidecar:** compare GraphQL fields the root record lacks or converts in the type the served schema declares ([#4732](https://github.com/carrick-tools/carrick/issues/4732)) ([229e25e](https://github.com/carrick-tools/carrick/commit/229e25e455d088e2aa8350223052edfacbc85bbb))
+* **sidecar:** stop() kills a sidecar that ignores SIGTERM ([#4781](https://github.com/carrick-tools/carrick/issues/4781)) ([#4785](https://github.com/carrick-tools/carrick/issues/4785)) ([f5e4222](https://github.com/carrick-tools/carrick/commit/f5e422204002c707c8c68d73e808a467c965bd23))
+* **trpc:** judge a procedure pair from the consumer's own code ([#937](https://github.com/carrick-tools/carrick/issues/937) T-B) ([#4591](https://github.com/carrick-tools/carrick/issues/4591)) ([5016ae6](https://github.com/carrick-tools/carrick/commit/5016ae6e50c94a8a743ea5717da0628a39e6b1d6))
+
+
+### Refactoring
+
+* **check-probe:** the judge's message rules are exported for the early check (no behaviour change) ([#4760](https://github.com/carrick-tools/carrick/issues/4760)) ([5e74ae2](https://github.com/carrick-tools/carrick/commit/5e74ae27312a789fa5aaa79bf5a40bee5d2567d3))
+* **sidecar:** one raw-TypeScript reader of a reply's HTTP status (T1) ([#4790](https://github.com/carrick-tools/carrick/issues/4790)) ([8f88238](https://github.com/carrick-tools/carrick/commit/8f88238b1979718c23262082ca7409faf115a637))
+
+
+### Documentation
+
+* **update-check:** hook entries call the launcher, not a bare carrick ([#4763](https://github.com/carrick-tools/carrick/issues/4763)) ([c821e03](https://github.com/carrick-tools/carrick/commit/c821e0351c439280409576aa2ddf6fa97aac4118))
+
+
+### CI/CD
+
+* **plugin:** install the packed package on Node 26, the newest current line ([#4761](https://github.com/carrick-tools/carrick/issues/4761)) ([2e736e8](https://github.com/carrick-tools/carrick/commit/2e736e8d5dccd82767b549739989b4e9a4d02fc5))
+* **sidecar:** the shard runner kills and names a hung test file ([#4752](https://github.com/carrick-tools/carrick/issues/4752)) ([#4757](https://github.com/carrick-tools/carrick/issues/4757)) ([da23e6a](https://github.com/carrick-tools/carrick/commit/da23e6a580cdf583f3500193630f70cd4b63c9c6))
+
+## [0.3.161](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.160...carrick-v0.3.161) (2026-11-17)
+
+
+### Bug Fixes
+
+* **held:** an early break names what this code sends and what the caller expects ([#4688](https://github.com/carrick-tools/carrick/issues/4688)) ([#4725](https://github.com/carrick-tools/carrick/issues/4725)) ([fa26145](https://github.com/carrick-tools/carrick/commit/fa2614527c2317815a3724e6feea4117c502bbd3))
+
+## [0.3.160](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.159...carrick-v0.3.160) (2026-11-16)
+
+
+### Features
+
+* **engine:** export the judge's GraphQL rules for the held check (S-G1) ([#4679](https://github.com/carrick-tools/carrick/issues/4679)) ([6e00de1](https://github.com/carrick-tools/carrick/commit/6e00de19bd6072afa592f2f7fca709562bf4c0f8))
+* **facts:** contract line and chain line on by default; off with "0" ([#4664](https://github.com/carrick-tools/carrick/issues/4664)) ([24d1508](https://github.com/carrick-tools/carrick/commit/24d1508f41e5080b92727b430ee45c194e1ba6ba))
+* **held:** fact store and check overlay for GraphQL send-form rows (L-G1a) ([#4681](https://github.com/carrick-tools/carrick/issues/4681)) ([3eed7dd](https://github.com/carrick-tools/carrick/commit/3eed7dd67d7949d6d578a069cc4950d6746d92cf))
+* **held:** the held compiler arms GraphQL resolver rows; early answer joins part 2 by label (L-G1b) ([#4684](https://github.com/carrick-tools/carrick/issues/4684)) ([b941486](https://github.com/carrick-tools/carrick/commit/b941486a022b696743152f4b0bc49cc37f38e0ac))
+* **local:** a hosted move rebuilds the local read model in the same run ([#4649](https://github.com/carrick-tools/carrick/issues/4649)) ([0ff143b](https://github.com/carrick-tools/carrick/commit/0ff143b226e269b3e973f4306f57d27f89b1a3a9))
+* **model_carry:** carry an edited file's GraphQL, pub/sub and dispatch rows ([#4713](https://github.com/carrick-tools/carrick/issues/4713)) ([af33a43](https://github.com/carrick-tools/carrick/commit/af33a43eca3c1b6849136aa73a976cb3fae1b1b6))
+* **sidecar:** word a sent type wider than the expected one (open leaf note) ([#4685](https://github.com/carrick-tools/carrick/issues/4685)) ([#4692](https://github.com/carrick-tools/carrick/issues/4692)) ([3e7e2dd](https://github.com/carrick-tools/carrick/commit/3e7e2dd1718975205a4dc065383aa2a47805577f))
+
+
+### Bug Fixes
+
+* **capture:** import a printed package type from its bare specifier ([#1855](https://github.com/carrick-tools/carrick/issues/1855)) ([#4666](https://github.com/carrick-tools/carrick/issues/4666)) ([856e4bb](https://github.com/carrick-tools/carrick/commit/856e4bb59cedddff01f404bc75e48b98cf560376))
+* **engine:** exit only after stdout has drained ([#4683](https://github.com/carrick-tools/carrick/issues/4683)) ([d4c0261](https://github.com/carrick-tools/carrick/commit/d4c026107b92e7bf6cc2e840e5304d9045088702))
+* **graphql:** a break the PR's own schema diff proves is introduced, not main_types_unjudged ([#4682](https://github.com/carrick-tools/carrick/issues/4682)) ([97c50bb](https://github.com/carrick-tools/carrick/commit/97c50bbd5896b920e3ab1e9e8ce82fdf5ccb93f0)), closes [#4670](https://github.com/carrick-tools/carrick/issues/4670)
+* **graphql:** place a call whose generated document import is absent at the operation its name states ([#4652](https://github.com/carrick-tools/carrick/issues/4652)) ([cfac480](https://github.com/carrick-tools/carrick/commit/cfac480e29cdafe507e8b17155fa788aaa5c99b4))
+* **hook:** a full re-check that ran nothing never retracts an early break ([#4678](https://github.com/carrick-tools/carrick/issues/4678)) ([607037c](https://github.com/carrick-tools/carrick/commit/607037c9411558251f89bdab6a26692d6e966e2a))
+* **judge:** a field the served GraphQL schema declares and the record lacks reads unverifiable ([#4669](https://github.com/carrick-tools/carrick/issues/4669)) ([866a7e2](https://github.com/carrick-tools/carrick/commit/866a7e2e1d82c5ed5ff6bb9ec0da6bad4cd14e47))
+* **local-mode:** the edit hook states only what the re-check's judge stated ([#4716](https://github.com/carrick-tools/carrick/issues/4716)) ([c13c271](https://github.com/carrick-tools/carrick/commit/c13c2713a7465ce9e1083be4ec0227d07ab30617))
+* **local-mode:** the re-check lists each operation once ([#4714](https://github.com/carrick-tools/carrick/issues/4714)) ([5bbecb3](https://github.com/carrick-tools/carrick/commit/5bbecb397b378bb9e73c65799e3c275b13bb8233))
+* **npm:** depend on @ts-morph/common with ts-morph's own range so yarn installs one copy ([#4719](https://github.com/carrick-tools/carrick/issues/4719)) ([#4722](https://github.com/carrick-tools/carrick/issues/4722)) ([30a952c](https://github.com/carrick-tools/carrick/commit/30a952c9527c7782e358216be8acd3cc4e3f0cf4))
+* **sidecar:** a request read never takes an unrelated cast or a line's first expression ([#4709](https://github.com/carrick-tools/carrick/issues/4709)) ([#4711](https://github.com/carrick-tools/carrick/issues/4711)) ([51c4540](https://github.com/carrick-tools/carrick/commit/51c454066567e5d3ed1062918b97e9f6d7ef7efc))
+* **sidecar:** a request read off the reply object answers reply_state ([#4700](https://github.com/carrick-tools/carrick/issues/4700)) ([746e390](https://github.com/carrick-tools/carrick/commit/746e3906c4d6f6e188bd937949a9319875926e70))
+* **sidecar:** an open wrapper generic is not replaced by the next argument ([#4689](https://github.com/carrick-tools/carrick/issues/4689)) ([#4699](https://github.com/carrick-tools/carrick/issues/4699)) ([7354f2d](https://github.com/carrick-tools/carrick/commit/7354f2d5e97df67a0cdeab2b35d0bc6174945052))
+
+## [0.3.159](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.158...carrick-v0.3.159) (2026-11-16)
+
+
+### Features
+
+* **boundary:** save an unparsed declaration text on the service boundary ([#4226](https://github.com/carrick-tools/carrick/issues/4226)) ([#4650](https://github.com/carrick-tools/carrick/issues/4650)) ([d6a4653](https://github.com/carrick-tools/carrick/commit/d6a46532bff8f90f3ed41bf2411c292e078ad6dd))
+* **facts:** the laptop hook prints request-direction contract lines (A6-L) ([#4646](https://github.com/carrick-tools/carrick/issues/4646)) ([09ffad0](https://github.com/carrick-tools/carrick/commit/09ffad0d0dd04f565834c4cf850e757717052567))
+* **recheck:** one "this service's copy is current" rule for both checks ([#4634](https://github.com/carrick-tools/carrick/issues/4634)) ([02ae5c2](https://github.com/carrick-tools/carrick/commit/02ae5c2050c93566ae8616f4d96875dd0d3de0ae))
+
+
+### Bug Fixes
+
+* **decided-sites:** the site path's name walk reads the resolver's pieces (B10-2b) ([#4582](https://github.com/carrick-tools/carrick/issues/4582)) ([2105c57](https://github.com/carrick-tools/carrick/commit/2105c57b245f93870ef70ef2782fed4a2ff2eba5))
+* **held:** arm the early check only under the judge's fit options; no absent-body drop on a response ([#4640](https://github.com/carrick-tools/carrick/issues/4640)) ([40a3ef5](https://github.com/carrick-tools/carrick/commit/40a3ef57d1216ad2fba17e7f9edfd9cc054e5e77))
+
+## [0.3.158](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.157...carrick-v0.3.158) (2026-11-15)
+
+
+### Features
+
+* **compiler engine:** judge a procedure call by the consumer's own code in the retype ([#937](https://github.com/carrick-tools/carrick/issues/937) T-A) ([#4578](https://github.com/carrick-tools/carrick/issues/4578)) ([f49ba0c](https://github.com/carrick-tools/carrick/commit/f49ba0cc04a473d78326ad699aa2a570880e0695))
+* **engine:** one wire rule and the judge's tolerances for the held check; site finder action (S1) ([#4527](https://github.com/carrick-tools/carrick/issues/4527)) ([116e0e3](https://github.com/carrick-tools/carrick/commit/116e0e31c78588ff53066d2a37b17ff95d7a2f0f))
+* **held:** place checks at the producer's send positions and read them in the runtime (part 3 L1 + L2) ([#4528](https://github.com/carrick-tools/carrick/issues/4528)) ([ad399c2](https://github.com/carrick-tools/carrick/commit/ad399c2eed31b02ef88bb1ca91f2b354229422eb))
+* **held:** the daemon knows its build; a daemon of another build is replaced ([#4629](https://github.com/carrick-tools/carrick/issues/4629)) ([9109967](https://github.com/carrick-tools/carrick/commit/9109967cc95800f126c13a3f645edcc7c46aaaee))
+* **held:** the daemon's request log names where each answer's time went ([#4563](https://github.com/carrick-tools/carrick/issues/4563)) ([2f69eac](https://github.com/carrick-tools/carrick/commit/2f69eac8aa2a7d3018be1aa47b90d3cca117adf8))
+* **hook:** a dropped fact-line candidate saves its stop word ([#4607](https://github.com/carrick-tools/carrick/issues/4607)) ([67e3c51](https://github.com/carrick-tools/carrick/commit/67e3c513e038bc8428fb6bdbb6288cfb5612ddf1))
+* **hook:** a similar row says which repo it is in and whether this machine has it ([#4549](https://github.com/carrick-tools/carrick/issues/4549)) ([fa0e0be](https://github.com/carrick-tools/carrick/commit/fa0e0be189ee06e2be9d05d14428de04407b7eee))
+* **hooks:** one entry with an early answer; the held lane deleted (B1) ([#4623](https://github.com/carrick-tools/carrick/issues/4623)) ([a98fc96](https://github.com/carrick-tools/carrick/commit/a98fc96cacc2301d0205b2cf576abeefe8b98a91))
+* **hooks:** state which index each part reads, and start the move on a new fact file (Refs [#3434](https://github.com/carrick-tools/carrick/issues/3434)) ([#4596](https://github.com/carrick-tools/carrick/issues/4596)) ([0b1db2c](https://github.com/carrick-tools/carrick/commit/0b1db2c562e96a7404397f8395691e27d364fa3f))
+* **hooks:** the compiler engine's verdict rides part 2's late carrier (part 3 T9) ([#4564](https://github.com/carrick-tools/carrick/issues/4564)) ([6b888cd](https://github.com/carrick-tools/carrick/commit/6b888cda44975a7e0940dba3e173db3e1d2fc29d))
+* **lister:** mark abstract construct signatures ([#4626](https://github.com/carrick-tools/carrick/issues/4626)) ([d1e7160](https://github.com/carrick-tools/carrick/commit/d1e71604e66641a006f27f9b075103ca7c6fd27a))
+* **local-mode:** held-compiler request path (part 3 T5b) ([#4518](https://github.com/carrick-tools/carrick/issues/4518)) ([bd6f420](https://github.com/carrick-tools/carrick/commit/bd6f42083a86d0d40f2a59556d93233d1ab70b1f))
+* **local-mode:** part 2 does not repeat a part-3 line (part 3 T7) ([#4557](https://github.com/carrick-tools/carrick/issues/4557)) ([6f026bc](https://github.com/carrick-tools/carrick/commit/6f026bc64033220335577663d6d3f092bab0cbe3))
+* **local-mode:** the held compiler's line in the post-edit hook (part 3 T6) ([#4522](https://github.com/carrick-tools/carrick/issues/4522)) ([bde9f21](https://github.com/carrick-tools/carrick/commit/bde9f2115e08664a24f58230a7dad99b1522e99b))
+* **request-summary:** the instance walk keeps own-factory calls (QW-2a) ([#4579](https://github.com/carrick-tools/carrick/issues/4579)) ([6e31c24](https://github.com/carrick-tools/carrick/commit/6e31c24dd20d3020aa0b4cde364dfcfe56c2d684))
+* save non-budget unchecked library checks as label_unchecked ([#4162](https://github.com/carrick-tools/carrick/issues/4162)) ([#4169](https://github.com/carrick-tools/carrick/issues/4169)) ([4934ee9](https://github.com/carrick-tools/carrick/commit/4934ee93d926e0084a61af26d79e15eea165b12a))
+* **scanner:** a key read off a loop head over a stated list of objects is each element's ([#4266](https://github.com/carrick-tools/carrick/issues/4266)) ([#4323](https://github.com/carrick-tools/carrick/issues/4323)) ([a298624](https://github.com/carrick-tools/carrick/commit/a29862466a4433d57486111a948f95d1664bd3e3))
+* **scanner:** empty similar list when the best row scores under 0.30 ([#4551](https://github.com/carrick-tools/carrick/issues/4551)) ([f2f1b26](https://github.com/carrick-tools/carrick/commit/f2f1b26c1034ae3cce883801d6a166037d79859b))
+* **scanner:** save handler_not_located on a GraphQL root field no reader places ([#3989](https://github.com/carrick-tools/carrick/issues/3989)) ([#4168](https://github.com/carrick-tools/carrick/issues/4168)) ([b5de43a](https://github.com/carrick-tools/carrick/commit/b5de43a1499b140e79767d56f26c2e103ffcb899))
+* **scanner:** the value readers read block entries and functions declared in a body ([#3794](https://github.com/carrick-tools/carrick/issues/3794) T3) ([#3837](https://github.com/carrick-tools/carrick/issues/3837)) ([6061b1f](https://github.com/carrick-tools/carrick/commit/6061b1f08640a4e8de68c5d0b90322766c4b75df))
+
+
+### Bug Fixes
+
+* **call-through:** settle the fact through-row with the call-through walk ([#4078](https://github.com/carrick-tools/carrick/issues/4078)) ([#4087](https://github.com/carrick-tools/carrick/issues/4087)) ([d19beef](https://github.com/carrick-tools/carrick/commit/d19beefc30fc4bb625eb83c365549687ee80a772))
+* **change-scope:** the root path resolves to the empty relative path ([#4569](https://github.com/carrick-tools/carrick/issues/4569)) ([#4577](https://github.com/carrick-tools/carrick/issues/4577)) ([4099bfe](https://github.com/carrick-tools/carrick/commit/4099bfea3170a634711a0ea64e6adf256f2fcb47))
+* **compiler engine:** an RPC procedure's wire form is unknown until its transformer is ([#4402](https://github.com/carrick-tools/carrick/issues/4402)) ([#4487](https://github.com/carrick-tools/carrick/issues/4487)) ([6a6c8b8](https://github.com/carrick-tools/carrick/commit/6a6c8b8b28e5008e81ad446c1b4a3c8384a86838))
+* **decided-sites:** maker-bound names read through the resolver's caller chain (B10-2c1) ([#4571](https://github.com/carrick-tools/carrick/issues/4571)) ([4d8e709](https://github.com/carrick-tools/carrick/commit/4d8e709999315cd5eb1072f870c6ce57855e7ab1))
+* **discovery:** a stop in a sibling's function beside an end is saved at the call ([#4474](https://github.com/carrick-tools/carrick/issues/4474)) ([#4504](https://github.com/carrick-tools/carrick/issues/4504)) ([34db18f](https://github.com/carrick-tools/carrick/commit/34db18f4cb7365559fdc1ced7460ab141c32dcb7))
+* **engine:** a root abstain reason makes a manifest entry unknown ([#4307](https://github.com/carrick-tools/carrick/issues/4307)) ([83c9e57](https://github.com/carrick-tools/carrick/commit/83c9e57439c6e98eb4bf75dbc52b9c17369830fb))
+* **graphql:** one GraphQL type table per service, read from the producer's root ([#4403](https://github.com/carrick-tools/carrick/issues/4403) T-B1) ([#4447](https://github.com/carrick-tools/carrick/issues/4447)) ([3f66716](https://github.com/carrick-tools/carrick/commit/3f6671690e7fcaf3e6df593de2414e19e8c3463f))
+* **held:** find_site places a value by its parent slot, not its old text ([#4556](https://github.com/carrick-tools/carrick/issues/4556)) ([#4558](https://github.com/carrick-tools/carrick/issues/4558)) ([fc37ebf](https://github.com/carrick-tools/carrick/commit/fc37ebf07aab3a114fdd8a6c458f9ae4abd30f68))
+* **hooks:** a sub-agent's edit takes the fact-file path like the main session's ([#4615](https://github.com/carrick-tools/carrick/issues/4615)) ([#4615](https://github.com/carrick-tools/carrick/issues/4615)) ([722f065](https://github.com/carrick-tools/carrick/commit/722f06523963659516f02b862db36dab30a16121))
+* **hooks:** print the similar-function block in a fact-file edit's own result ([#4633](https://github.com/carrick-tools/carrick/issues/4633)) ([1c6accd](https://github.com/carrick-tools/carrick/commit/1c6accde7d5d18ae70380b17e90d85112c86ddbf)), closes [#4632](https://github.com/carrick-tools/carrick/issues/4632)
+* **match:** a same-name row is moved first only if it is in the score top six ([#4548](https://github.com/carrick-tools/carrick/issues/4548)) ([e54fcee](https://github.com/carrick-tools/carrick/commit/e54fcee9a022567b7573a13da20b93cfd1b5aa6a))
+* **npm:** the hook's root is the one .carrick folder a check reads (carrick[#1534](https://github.com/carrick-tools/carrick/issues/1534)) ([#4593](https://github.com/carrick-tools/carrick/issues/4593)) ([af07dd7](https://github.com/carrick-tools/carrick/commit/af07dd7db525da343a8d0991a0972c5fa0667935))
+* **recheck:** keep the walks of carried services the re-check's scan also writes ([#4620](https://github.com/carrick-tools/carrick/issues/4620)) ([c5a9f0d](https://github.com/carrick-tools/carrick/commit/c5a9f0d61ec2622de01f6baa4862113d096086fb))
+* **request_summary:** a name slot over a lost walk says walk_lost ([#4452](https://github.com/carrick-tools/carrick/issues/4452)) ([#4488](https://github.com/carrick-tools/carrick/issues/4488)) ([53dc916](https://github.com/carrick-tools/carrick/commit/53dc916b1831632b46d85353768e133a05b3d9c4))
+* **request_summary:** one answerer for a body function's value ([#4613](https://github.com/carrick-tools/carrick/issues/4613)) ([d33763a](https://github.com/carrick-tools/carrick/commit/d33763af3514a94e418b22a4586622757e2d2add))
+* **request-summary:** a base-path row at a line its callers state goes (carrick[#4531](https://github.com/carrick-tools/carrick/issues/4531)) ([#4589](https://github.com/carrick-tools/carrick/issues/4589)) ([bf7d5bf](https://github.com/carrick-tools/carrick/commit/bf7d5bf867d31358d2913a89d12bc4c0f6328630))
+* **request-summary:** a two-row caller states its own request (carrick[#4532](https://github.com/carrick-tools/carrick/issues/4532)) ([#4606](https://github.com/carrick-tools/carrick/issues/4606)) ([9fd01e1](https://github.com/carrick-tools/carrick/commit/9fd01e14a43523dcad2ddade1f30cf0accfb0ec0))
+* **request-summary:** each spelling of a package asks its own maker (carrick[#4562](https://github.com/carrick-tools/carrick/issues/4562)) ([#4575](https://github.com/carrick-tools/carrick/issues/4575)) ([65a5fa7](https://github.com/carrick-tools/carrick/commit/65a5fa71b4b63a6a4f993c7c6bef9704ed140f26))
+* **request-summary:** the declaration ask covers the siblings' members (carrick[#4445](https://github.com/carrick-tools/carrick/issues/4445) T1) ([#4481](https://github.com/carrick-tools/carrick/issues/4481)) ([3c7e45e](https://github.com/carrick-tools/carrick/commit/3c7e45e91c812ca177ab49cea0f149ac5aacfcc0))
+* **scanner:** a call through a computed key on a library receiver is saved with its key's reason ([#4327](https://github.com/carrick-tools/carrick/issues/4327) T0) ([#4363](https://github.com/carrick-tools/carrick/issues/4363)) ([0bdc84d](https://github.com/carrick-tools/carrick/commit/0bdc84d8365d69d51f96a7ceb9a5fe44d73f3c4d))
+* **scanner:** a guard in a loop body drops the element it skips ([#4265](https://github.com/carrick-tools/carrick/issues/4265)) ([#4322](https://github.com/carrick-tools/carrick/issues/4322)) ([6d7b836](https://github.com/carrick-tools/carrick/commit/6d7b836b09599f05a38374f131a9fd8b54719105))
+* **scanner:** a lead whose name is unread says why ([#4500](https://github.com/carrick-tools/carrick/issues/4500)) ([#4550](https://github.com/carrick-tools/carrick/issues/4550)) ([250738c](https://github.com/carrick-tools/carrick/commit/250738c6277439b27e9492e4a38ae84e050c95d4))
+* **scanner:** an unread procedure site makes its removed rows candidates ([#4554](https://github.com/carrick-tools/carrick/issues/4554)) ([0500517](https://github.com/carrick-tools/carrick/commit/0500517acae94f853b45db26bfbe5602a17fa53e))
+* **scanner:** the held-open fold step says why it keeps a request line ([#4374](https://github.com/carrick-tools/carrick/issues/4374)) ([#4533](https://github.com/carrick-tools/carrick/issues/4533)) ([bc39ccf](https://github.com/carrick-tools/carrick/commit/bc39ccf1a3a8485be7356022891f2e11fd4ff1bf))
+* **scanner:** the model row at a maker site's labelled call goes ([#4319](https://github.com/carrick-tools/carrick/issues/4319) T2) ([#4505](https://github.com/carrick-tools/carrick/issues/4505)) ([71cd8b4](https://github.com/carrick-tools/carrick/commit/71cd8b4939ec2a69ebb810c50d6a05d582cfb8ec))
+* **sidecar:** a GraphQL leaf is compared and stored in its scalar's sent type ([#4403](https://github.com/carrick-tools/carrick/issues/4403) T-B2) ([#4459](https://github.com/carrick-tools/carrick/issues/4459)) ([ac525a9](https://github.com/carrick-tools/carrick/commit/ac525a9824e5115bed0f5b94ec4b9c058d9a1777))
+* **trpc:** a removed procedure a client still calls states a break row ([#4559](https://github.com/carrick-tools/carrick/issues/4559)) ([a1027f8](https://github.com/carrick-tools/carrick/commit/a1027f8e4a98dce5452b5d55e0c1dfb423c409d1))
+* **url-normalizer:** an expression path segment keeps its true row ([#4514](https://github.com/carrick-tools/carrick/issues/4514) T1) ([#4523](https://github.com/carrick-tools/carrick/issues/4523)) ([96a4308](https://github.com/carrick-tools/carrick/commit/96a4308c7ca0a9cd7cccd9cdfcb6a941775a1a67))
+
+
+### Performance
+
+* **held:** no twin pass after a request that changed no text ([#4567](https://github.com/carrick-tools/carrick/issues/4567)) ([604e236](https://github.com/carrick-tools/carrick/commit/604e2366ebf8f361924483201f872e44b2310367))
+* **held:** the twin pass asks the compiler for all armed files at once ([#4568](https://github.com/carrick-tools/carrick/issues/4568)) ([1180f44](https://github.com/carrick-tools/carrick/commit/1180f44ee306111e51f32cb5c229a0c94e951038))
+* **hook:** run the post-edit probe beside the fact lines ([#4594](https://github.com/carrick-tools/carrick/issues/4594)) ([1ca6194](https://github.com/carrick-tools/carrick/commit/1ca61948b3ab9a43bc0f0dac74eb5a140daa8e68))
+* **local-mode:** one --each probe reads once ([#4389](https://github.com/carrick-tools/carrick/issues/4389)) ([#4507](https://github.com/carrick-tools/carrick/issues/4507)) ([3606814](https://github.com/carrick-tools/carrick/commit/3606814ceef21eeb3ceb3a013974d2f60ae5d643))
+
+
+### CI/CD
+
+* rebalance Rust test shards and install nextest from a pinned binary ([#4566](https://github.com/carrick-tools/carrick/issues/4566)) ([2c6230d](https://github.com/carrick-tools/carrick/commit/2c6230dc0d87c4d66d972f3e60de0e1f9a0bacc1))
+* shed the slowest Rust test shards onto the lightest ([#4580](https://github.com/carrick-tools/carrick/issues/4580)) ([0e447de](https://github.com/carrick-tools/carrick/commit/0e447dec489aac1375f4d70c3c41f4123d9b2474))
+
+## [0.3.157](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.156...carrick-v0.3.157) (2026-11-14)
+
+
+### Features
+
+* **compiler engine:** a schema-validated request names its schema's declaration ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H3) ([#4417](https://github.com/carrick-tools/carrick/issues/4417)) ([2b3d12a](https://github.com/carrick-tools/carrick/commit/2b3d12ae3b7f840d40c9279fbabf4b5f2411fced))
+* **match:** wasm SimilarRanker for find_similar ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T5) ([#4424](https://github.com/carrick-tools/carrick/issues/4424)) ([cc6b809](https://github.com/carrick-tools/carrick/commit/cc6b809f5d97d7aad0182f38deff9f84c5c9aa50))
+* **release:** ship the type reasons list with the pinned matcher ([#4231](https://github.com/carrick-tools/carrick/issues/4231) T2b) ([#4317](https://github.com/carrick-tools/carrick/issues/4317)) ([e72406c](https://github.com/carrick-tools/carrick/commit/e72406c9353e8485a8ebe95ebd6deff892fc0f0f))
+* **sidecar:** one list of type reasons, read by the engine and Rust (carrick[#4231](https://github.com/carrick-tools/carrick/issues/4231)) ([#4313](https://github.com/carrick-tools/carrick/issues/4313)) ([6a24210](https://github.com/carrick-tools/carrick/commit/6a24210f74fda3da45c0c819886e6dd0058948a3))
+
+
+### Bug Fixes
+
+* a walk that wrote no rows is stated on the boundary ([#4247](https://github.com/carrick-tools/carrick/issues/4247)) ([#4267](https://github.com/carrick-tools/carrick/issues/4267)) ([1ab9572](https://github.com/carrick-tools/carrick/commit/1ab957281c0b2a05d2fce015169c5a76d7da8fd6))
+* **check:** an edit in a repo below its git top is read by its service ([#4390](https://github.com/carrick-tools/carrick/issues/4390)) ([#4407](https://github.com/carrick-tools/carrick/issues/4407)) ([ae4c828](https://github.com/carrick-tools/carrick/commit/ae4c828ca0c87d7ad4d1927e1828c669677b5867))
+* **check:** an edited file in no service's directory is re-checked for the services that read it ([#4412](https://github.com/carrick-tools/carrick/issues/4412)) ([#4432](https://github.com/carrick-tools/carrick/issues/4432)) ([aeec991](https://github.com/carrick-tools/carrick/commit/aeec99127ed57b6f8c9ec7f49adeb7f1009d533b))
+* **check:** check --changed checks a changed file in no service's roots that a service imports ([#4412](https://github.com/carrick-tools/carrick/issues/4412) T2) ([#4448](https://github.com/carrick-tools/carrick/issues/4448)) ([4f69af2](https://github.com/carrick-tools/carrick/commit/4f69af2a40be88cfcc1f791e1642f2bc92fcdc2f))
+* **facts:** a repo of several services is mapped by the refresh ([#4455](https://github.com/carrick-tools/carrick/issues/4455)) ([#4457](https://github.com/carrick-tools/carrick/issues/4457)) ([56b459d](https://github.com/carrick-tools/carrick/commit/56b459d67f5cbe3e9e03f39a86d577bad19f9d42))
+* **formatter:** the delta flags a removal from marked rows only ([#4292](https://github.com/carrick-tools/carrick/issues/4292) T2) ([#4352](https://github.com/carrick-tools/carrick/issues/4352)) ([f904f6a](https://github.com/carrick-tools/carrick/commit/f904f6a18e7e872d02af95690df6b2aefec3c402))
+* **hook:** the Bash hook writes a post-bash timing row through timed ([#4415](https://github.com/carrick-tools/carrick/issues/4415)) ([#4435](https://github.com/carrick-tools/carrick/issues/4435)) ([3ddaa91](https://github.com/carrick-tools/carrick/commit/3ddaa917eef527fda96ff7dc33270f60ea09bb85))
+* **request-summary:** a maker-bound name decided in a sibling file is read there ([#4471](https://github.com/carrick-tools/carrick/issues/4471)) ([07fb340](https://github.com/carrick-tools/carrick/commit/07fb34047e58661ca4625f4735cc141b9464199a))
+* **request-summary:** pooled maker values at two calls state the resolver's reason ([#4450](https://github.com/carrick-tools/carrick/issues/4450)) ([e4ffe0c](https://github.com/carrick-tools/carrick/commit/e4ffe0c022c635591a653fd07d9f354e1cff5982))
+* **scanner:** a lost walk's sites say walk_lost ([#4437](https://github.com/carrick-tools/carrick/issues/4437)) ([bb73df9](https://github.com/carrick-tools/carrick/commit/bb73df9bb73151e64b16376868d314a3ec230114))
+* **site_rows:** a fact replaces a same-key base-path row at its call ([#4434](https://github.com/carrick-tools/carrick/issues/4434)) ([#4465](https://github.com/carrick-tools/carrick/issues/4465)) ([84e4a13](https://github.com/carrick-tools/carrick/commit/84e4a137d5db6e1cfe429a0d5516a214e301e3f7))
+* **site_rows:** a fact replaces the old-path rows of its own request ([#4436](https://github.com/carrick-tools/carrick/issues/4436)) ([b106961](https://github.com/carrick-tools/carrick/commit/b106961442b6e1083355242c2b5fdbe8cfbc1640))
+
+
+### Refactoring
+
+* **check:** the similar-function ranker can be written and read back ([#4034](https://github.com/carrick-tools/carrick/issues/4034) T3-2) ([#4438](https://github.com/carrick-tools/carrick/issues/4438)) ([3f883ca](https://github.com/carrick-tools/carrick/commit/3f883ca363e9afed7a5889b4ea8cdbafa61e89a3))
+* **scanner:** Default for InferredType, ApiEndpointDetails, ResolvedEndpoint ([#4320](https://github.com/carrick-tools/carrick/issues/4320)) ([#4321](https://github.com/carrick-tools/carrick/issues/4321)) ([a704c8f](https://github.com/carrick-tools/carrick/commit/a704c8f1c5a795000c4cd6ea025a4f918173981b))
+
+
+### Performance
+
+* **local-mode:** the probe times each step and copies no blob ([#4426](https://github.com/carrick-tools/carrick/issues/4426)) ([aba4e35](https://github.com/carrick-tools/carrick/commit/aba4e35700ec6d57b4593fd10555068c2a79e19f)), closes [#4034](https://github.com/carrick-tools/carrick/issues/4034)
+
+
+### Documentation
+
+* **local-mode:** a shared file's re-check reads its readers ([#4412](https://github.com/carrick-tools/carrick/issues/4412)) ([#4475](https://github.com/carrick-tools/carrick/issues/4475)) ([4bd8145](https://github.com/carrick-tools/carrick/commit/4bd8145168357600b8e850e071cd038cc16920ee))
+* the edit hook lists the functions a new function may already exist as ([#4386](https://github.com/carrick-tools/carrick/issues/4386)) ([6bb76cc](https://github.com/carrick-tools/carrick/commit/6bb76cc05ae9e0fb3325f7792403bdd0be5cbca6))
+
+
+### CI/CD
+
+* resolve "latest" to the newest release that carries the Linux asset ([#4454](https://github.com/carrick-tools/carrick/issues/4454)) ([563e9bd](https://github.com/carrick-tools/carrick/commit/563e9bd7c0084f3c597bed90e228b69d0bd93e97)), closes [#4451](https://github.com/carrick-tools/carrick/issues/4451)
+
+## [0.3.156](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.155...carrick-v0.3.156) (2026-11-14)
+
+
+### Features
+
+* += of literal text on a URL local reads per way (S8 T3) ([#4214](https://github.com/carrick-tools/carrick/issues/4214)) ([5c51df6](https://github.com/carrick-tools/carrick/commit/5c51df6a494f07acd117e5830fc3ab12db263afd))
+* **check:** PR run lists what each added function may already exist as (cloud[#3490](https://github.com/carrick-tools/carrick/issues/3490) T3a) ([#4409](https://github.com/carrick-tools/carrick/issues/4409)) ([ed34d46](https://github.com/carrick-tools/carrick/commit/ed34d46d3c5a0446474b8c4e942d4f8fb42541cb))
+* **compiler engine:** every answer names the declared home of the type it printed ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H1) ([#4338](https://github.com/carrick-tools/carrick/issues/4338)) ([8cd419e](https://github.com/carrick-tools/carrick/commit/8cd419ea8a5f4017af5df83ba4f1eef21e4c8106))
+* **engine:** one writer stores the place of every value ask (carrick[#4244](https://github.com/carrick-tools/carrick/issues/4244) T1) ([#4254](https://github.com/carrick-tools/carrick/issues/4254)) ([52048a9](https://github.com/carrick-tools/carrick/commit/52048a9b680b8e1eea6e42043864641d0e770a6e))
+* **facts:** print the contract line on an edit behind CARRICK_CONTRACT_LINES ([#4225](https://github.com/carrick-tools/carrick/issues/4225)) ([91a09e2](https://github.com/carrick-tools/carrick/commit/91a09e2aa19584b66b7ff8e77ec5b43009bb5ea2))
+* **facts:** store contract rows behind an opt-in switch ([#4223](https://github.com/carrick-tools/carrick/issues/4223)) ([d8d5ad8](https://github.com/carrick-tools/carrick/commit/d8d5ad85aaec04e30ec554b08ec22265a79efb6a))
+* **hook:** the edit lists the indexed functions a new function may already exist as ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T2) ([#4364](https://github.com/carrick-tools/carrick/issues/4364)) ([d46726a](https://github.com/carrick-tools/carrick/commit/d46726a323b333a659ef232412eb04e294df7589))
+* **match:** one ranker for which indexed function a new function looks like ([#3490](https://github.com/carrick-tools/carrick/issues/3490) T1) ([#4351](https://github.com/carrick-tools/carrick/issues/4351)) ([d9f10e9](https://github.com/carrick-tools/carrick/commit/d9f10e955fb60b37e3dda6c2bb9060046869e09f))
+* **npm:** a Read answers from the fact file (T5) ([#4131](https://github.com/carrick-tools/carrick/issues/4131)) ([f9e62fe](https://github.com/carrick-tools/carrick/commit/f9e62fee1ff77ac79113137414aaec003836dc79))
+* **npm:** at most three fact lines per action (T2) ([#4130](https://github.com/carrick-tools/carrick/issues/4130)) ([fde9af9](https://github.com/carrick-tools/carrick/commit/fde9af9e38574bd9ca3b1679cc523bb974acd601))
+* **npm:** chain line behind CARRICK_CHAIN_LINES (chain rows N3) ([#4261](https://github.com/carrick-tools/carrick/issues/4261)) ([1478dfe](https://github.com/carrick-tools/carrick/commit/1478dfe3aafbef1fc8e6ace134ea429500dad663))
+* **request-summary:** read a key no spread source writes as absent (R-SP) ([#3856](https://github.com/carrick-tools/carrick/issues/3856)) ([958ea04](https://github.com/carrick-tools/carrick/commit/958ea04ebc5b2b9aa3d06b649bad7a3c321b186a))
+* **scanner:** a producer entry stores each value its answer read ([#4244](https://github.com/carrick-tools/carrick/issues/4244) T3b) ([#4342](https://github.com/carrick-tools/carrick/issues/4342)) ([571177c](https://github.com/carrick-tools/carrick/commit/571177c22bae86611454f78d6df6e137f32a6a2d))
+* **scanner:** a route registered in a loop over a stated list is one route per element ([#2093](https://github.com/carrick-tools/carrick/issues/2093) T1) ([#4251](https://github.com/carrick-tools/carrick/issues/4251)) ([acb866d](https://github.com/carrick-tools/carrick/commit/acb866d838e7d05a5a3f67cac3aa6555fad3ae1f))
+* **scanner:** a socket event in a loop over a stated list is one row per element ([#4245](https://github.com/carrick-tools/carrick/issues/4245), socket half) ([#4326](https://github.com/carrick-tools/carrick/issues/4326)) ([b3d0183](https://github.com/carrick-tools/carrick/commit/b3d0183e51075fa6b5dd68a3b5fd84a0ce7d64c6))
+* **scanner:** one pass stores the declared home of every type entry ([#2148](https://github.com/carrick-tools/carrick/issues/2148) H2) ([#4385](https://github.com/carrick-tools/carrick/issues/4385)) ([cf60ac2](https://github.com/carrick-tools/carrick/commit/cf60ac22a7ad29cc3ae041bab8737c97145c377d))
+* **types:** add bound_by_callers and body_member_undecided reason words (S0) ([#4234](https://github.com/carrick-tools/carrick/issues/4234)) ([d8997ac](https://github.com/carrick-tools/carrick/commit/d8997ac1399522fb31e566ed425d46b15ea575f1))
+* **types:** the compiler engine names the nodes each answer read ([#4244](https://github.com/carrick-tools/carrick/issues/4244) T3a) ([#4302](https://github.com/carrick-tools/carrick/issues/4302)) ([d8a32f3](https://github.com/carrick-tools/carrick/commit/d8a32f37dc0ce0e8c75b710bc64b222be8abdd3c))
+
+
+### Bug Fixes
+
+* a blob without imported_handlers reads (carrick[#4253](https://github.com/carrick-tools/carrick/issues/4253) step 1) ([#4284](https://github.com/carrick-tools/carrick/issues/4284)) ([c7e66c3](https://github.com/carrick-tools/carrick/commit/c7e66c38a7bdc21a37992d5fd780f6b62cb30fe9))
+* a call that writes no body argument states no_request_body from that fact ([#4165](https://github.com/carrick-tools/carrick/issues/4165)) ([#4233](https://github.com/carrick-tools/carrick/issues/4233)) ([3e48c0c](https://github.com/carrick-tools/carrick/commit/3e48c0ca852c3956695ef58f0df8c38602750325))
+* a closed options literal below the deciding call states the body key unwritten ([#4294](https://github.com/carrick-tools/carrick/issues/4294)) ([#4332](https://github.com/carrick-tools/carrick/issues/4332)) ([ea19630](https://github.com/carrick-tools/carrick/commit/ea1963088f6d7de9fb2cbea9a6ac786e833a9a47))
+* a failed main side counts the removals it could not check ([#4292](https://github.com/carrick-tools/carrick/issues/4292) T3) ([#4353](https://github.com/carrick-tools/carrick/issues/4353)) ([65c4579](https://github.com/carrick-tools/carrick/commit/65c4579f7292dd18d3d67b989208bd49fec436fa))
+* a generic function's own row answers bound_by_callers ([#4164](https://github.com/carrick-tools/carrick/issues/4164), [#4201](https://github.com/carrick-tools/carrick/issues/4201)) ([#4241](https://github.com/carrick-tools/carrick/issues/4241)) ([214ef37](https://github.com/carrick-tools/carrick/commit/214ef375b7987f43320876b6319df95f50f55d47))
+* a GET call that sends no body states no_request_body, not not_located ([#4163](https://github.com/carrick-tools/carrick/issues/4163)) ([e7b2c5f](https://github.com/carrick-tools/carrick/commit/e7b2c5f263fc43a913e8ea8292e5f7fc4c70622d))
+* a hand-back caller gets one response type whoever owns its row ([#4196](https://github.com/carrick-tools/carrick/issues/4196)) ([#4209](https://github.com/carrick-tools/carrick/issues/4209)) ([271ef75](https://github.com/carrick-tools/carrick/commit/271ef7504e4aff2c0615054c37ef8cf81cdfd69e))
+* a key carried through a parameter its function writes onto is not stated unwritten ([#4329](https://github.com/carrick-tools/carrick/issues/4329)) ([9aadf47](https://github.com/carrick-tools/carrick/commit/9aadf474b369b4116c935c422e6e85e8c0b3c875))
+* a registration's request body follows the member read off a cast ([#4212](https://github.com/carrick-tools/carrick/issues/4212)) ([#4236](https://github.com/carrick-tools/carrick/issues/4236)) ([454357b](https://github.com/carrick-tools/carrick/commit/454357b542e5a5b112fa087fd45490efacf97f22))
+* a route the model names at a factory call stands at the registration on its line ([#4271](https://github.com/carrick-tools/carrick/issues/4271)) ([#4316](https://github.com/carrick-tools/carrick/issues/4316)) ([54a0964](https://github.com/carrick-tools/carrick/commit/54a0964db516f2ddc03df02921942b6b13919421))
+* a through site's request type is the body its wrapper builds ([#4128](https://github.com/carrick-tools/carrick/issues/4128)) ([#4156](https://github.com/carrick-tools/carrick/issues/4156)) ([9900e5a](https://github.com/carrick-tools/carrick/commit/9900e5a481902bad6302e3d5eaf0bb8468156bc7))
+* callers of a removed param route held by a literal sibling are a lost pairing ([#4303](https://github.com/carrick-tools/carrick/issues/4303)) ([c6d22cc](https://github.com/carrick-tools/carrick/commit/c6d22ccc322b2803aa09703eee23dfc07820eca8))
+* callers the summaries do not compose are checked against their fact rows ([#4127](https://github.com/carrick-tools/carrick/issues/4127)) ([#4150](https://github.com/carrick-tools/carrick/issues/4150)) ([bd5c3e8](https://github.com/carrick-tools/carrick/commit/bd5c3e8193512a46ac9464e28eaf8616e0efd717))
+* **capture:** an unanswered route request takes the unknown placeholder, never the registration call's type (closes [#4204](https://github.com/carrick-tools/carrick/issues/4204), [#4079](https://github.com/carrick-tools/carrick/issues/4079)) ([#4211](https://github.com/carrick-tools/carrick/issues/4211)) ([b98661f](https://github.com/carrick-tools/carrick/commit/b98661f9cda2958c12c3a3e0c701a59c6355c6a8))
+* **check:** the edit probe never walks every service's imports ([#4034](https://github.com/carrick-tools/carrick/issues/4034)) ([#4392](https://github.com/carrick-tools/carrick/issues/4392)) ([7479437](https://github.com/carrick-tools/carrick/commit/74794379076791a1915c9a6723c2dbde446f787a))
+* **compiler engine:** a call on an array or a promise is no route registration ([#4379](https://github.com/carrick-tools/carrick/issues/4379)) ([#4394](https://github.com/carrick-tools/carrick/issues/4394)) ([7b370bf](https://github.com/carrick-tools/carrick/commit/7b370bfa565fe6c411e2d19b3be960e38feb0339))
+* **compiler engine:** a line-only ask reads the registration its route path names ([#4381](https://github.com/carrick-tools/carrick/issues/4381)) ([#4393](https://github.com/carrick-tools/carrick/issues/4393)) ([6db4bcb](https://github.com/carrick-tools/carrick/commit/6db4bcb54d685605df4ce183ee7eea33d453fbc8))
+* **compiler engine:** a span at a registration reads its handler, never the call or its arguments ([#4080](https://github.com/carrick-tools/carrick/issues/4080)) ([#4276](https://github.com/carrick-tools/carrick/issues/4276)) ([7a43640](https://github.com/carrick-tools/carrick/commit/7a4364077a94143e6d49ddf45c04c881b2af61cc))
+* **compiler engine:** store an HTTP payload's sending side in JSON wire form ([#4280](https://github.com/carrick-tools/carrick/issues/4280)) ([d153b7a](https://github.com/carrick-tools/carrick/commit/d153b7a8b955f8784fd4b9c48a6a1332e2246bb1))
+* customer text says compiler engine, not sidecar ([#4221](https://github.com/carrick-tools/carrick/issues/4221)) ([#4242](https://github.com/carrick-tools/carrick/issues/4242)) ([d72ec7d](https://github.com/carrick-tools/carrick/commit/d72ec7d6879efb6083a84bb68a3c89606fa66fec))
+* **engine:** a held service keeps its stored position rows ([#4183](https://github.com/carrick-tools/carrick/issues/4183)) ([#4216](https://github.com/carrick-tools/carrick/issues/4216)) ([3df7728](https://github.com/carrick-tools/carrick/commit/3df7728c39ef17a786a9b20027f56d319a5919c8))
+* **engine:** a late type loss keeps the stored typed index ([#3992](https://github.com/carrick-tools/carrick/issues/3992)) ([#4147](https://github.com/carrick-tools/carrick/issues/4147)) ([e26731e](https://github.com/carrick-tools/carrick/commit/e26731eb92860e34955a631367d43acef3d644a8))
+* **engine:** re-analyse a memory death under the service's cap at the run's cap in every mode ([#4180](https://github.com/carrick-tools/carrick/issues/4180)) ([#4182](https://github.com/carrick-tools/carrick/issues/4182)) ([fdd6aa2](https://github.com/carrick-tools/carrick/commit/fdd6aa2c1e76ced5ca1e36d1a33c775acec39097))
+* **engine:** the workspace join takes each pair's stored outcome, so check --changed prints the retype's break ([#3884](https://github.com/carrick-tools/carrick/issues/3884)) ([#3899](https://github.com/carrick-tools/carrick/issues/3899)) ([e5cba2e](https://github.com/carrick-tools/carrick/commit/e5cba2e03c773df0a006819721cb441daf1955e3))
+* **match:** a call placeholder over a route literal loses the tie and cannot outvote the literals it confirms ([#4262](https://github.com/carrick-tools/carrick/issues/4262)) ([#4281](https://github.com/carrick-tools/carrick/issues/4281)) ([3f45eac](https://github.com/carrick-tools/carrick/commit/3f45eac081d1710838273865cbae21d84e1012ec))
+* **match:** a named wildcard route is a catch-all ([#4205](https://github.com/carrick-tools/carrick/issues/4205)) ([#4240](https://github.com/carrick-tools/carrick/issues/4240)) ([6bf745c](https://github.com/carrick-tools/carrick/commit/6bf745c785bdc5932a550ad769cfda6c0c28dd84))
+* **match:** similar ranker breaks score ties by a total order ([#4411](https://github.com/carrick-tools/carrick/issues/4411)) ([cc48965](https://github.com/carrick-tools/carrick/commit/cc48965b676364fe0aa709c08a31bb5a57abfb2c))
+* **npm:** the edit hook's source scan reads eleven more shapes ([#4279](https://github.com/carrick-tools/carrick/issues/4279)) ([2bccce9](https://github.com/carrick-tools/carrick/commit/2bccce924a19a535115eac3e2658b0028871dcff))
+* **npm:** the edit hook's source scan reads JSX attribute elements, tag comments and generic get/set ([#4264](https://github.com/carrick-tools/carrick/issues/4264)) ([c41fcb6](https://github.com/carrick-tools/carrick/commit/c41fcb6e1f3799857ce794aa5f5f81eafe7ce393))
+* **npm:** the hook says nothing for a deleted file the index holds no rows for ([#4287](https://github.com/carrick-tools/carrick/issues/4287)) ([8c6093f](https://github.com/carrick-tools/carrick/commit/8c6093fd32f9a5851f3d747a287eae471eb03bc2))
+* removed.service names the removed side's service (carrick[#4292](https://github.com/carrick-tools/carrick/issues/4292) T1) ([#4339](https://github.com/carrick-tools/carrick/issues/4339)) ([0dfe832](https://github.com/carrick-tools/carrick/commit/0dfe8324e7edf5384fbd2786de06965866a58e8a))
+* **request-summary:** a URL local written more than once is read one way per write ([#3833](https://github.com/carrick-tools/carrick/issues/3833)) ([f526b1d](https://github.com/carrick-tools/carrick/commit/f526b1d4fcf6267a2887f129fe1bca24482ad44a))
+* **request-summary:** callers decide the parameter tests on the path to a request ([#4093](https://github.com/carrick-tools/carrick/issues/4093)) ([#4217](https://github.com/carrick-tools/carrick/issues/4217)) ([9a9d0b4](https://github.com/carrick-tools/carrick/commit/9a9d0b4e3a194eaf8f8856876ec9c7fa3c004a2f))
+* **request-summary:** never state value_never_bound for a parameter of a function run only through a value ([#4025](https://github.com/carrick-tools/carrick/issues/4025)) ([#4167](https://github.com/carrick-tools/carrick/issues/4167)) ([dfc7616](https://github.com/carrick-tools/carrick/commit/dfc7616adb3e34473a32cde2dc0a85d9dc84a6ce))
+* **request-summary:** read new URL(input, base) by the URL standard in one reader ([#4124](https://github.com/carrick-tools/carrick/issues/4124)) ([#4152](https://github.com/carrick-tools/carrick/issues/4152)) ([925b085](https://github.com/carrick-tools/carrick/commit/925b0856492e63baff65a1c37bcbf874ddfe2661))
+* save library sites read and dropped as unread sites ([#3947](https://github.com/carrick-tools/carrick/issues/3947), [#3946](https://github.com/carrick-tools/carrick/issues/3946)) ([#4146](https://github.com/carrick-tools/carrick/issues/4146)) ([93bb164](https://github.com/carrick-tools/carrick/commit/93bb164da627a58d083acc918d490685d486662d))
+* **scanner:** a choice handed to a callee that builds the message name is no whole name ([#4365](https://github.com/carrick-tools/carrick/issues/4365)) ([#4368](https://github.com/carrick-tools/carrick/issues/4368)) ([fc4fcad](https://github.com/carrick-tools/carrick/commit/fc4fcad18bd99cf162b2b4115b1b27d1c98384e5))
+* **scanner:** a loop variable over a stated list is one message name per element ([#4245](https://github.com/carrick-tools/carrick/issues/4245)) ([#4388](https://github.com/carrick-tools/carrick/issues/4388)) ([fd82d6b](https://github.com/carrick-tools/carrick/commit/fd82d6b50f90dc27179bc2dbba5def3bebba1f9c))
+* **scanner:** a model row over an unread URL states no relative base ([#4171](https://github.com/carrick-tools/carrick/issues/4171)) ([#4228](https://github.com/carrick-tools/carrick/issues/4228)) ([455c69a](https://github.com/carrick-tools/carrick/commit/455c69aa118e33cd061f768f232e3c1cc339fb14))
+* **scanner:** drop a stop beside a row only when the code decided that row ([#4208](https://github.com/carrick-tools/carrick/issues/4208)) ([cdb3dd2](https://github.com/carrick-tools/carrick/commit/cdb3dd268981f051e8114f3b15f2c8cc289363ab))
+* **scanner:** one record of a function handed on as a value ([#4176](https://github.com/carrick-tools/carrick/issues/4176) T1) ([#4268](https://github.com/carrick-tools/carrick/issues/4268)) ([568bef2](https://github.com/carrick-tools/carrick/commit/568bef23279359bed2fd5227f5834176d6c05f38))
+* **scanner:** place an imported handler in its declaring file ([#4244](https://github.com/carrick-tools/carrick/issues/4244) T4) ([#4257](https://github.com/carrick-tools/carrick/issues/4257)) ([21182ba](https://github.com/carrick-tools/carrick/commit/21182ba16b517077de0569f989d13737e46f1c33))
+* **scanner:** save an unanswered site question on a row's line as an unread site ([#4143](https://github.com/carrick-tools/carrick/issues/4143)) ([f412038](https://github.com/carrick-tools/carrick/commit/f412038cf71f8503e6bc03f5a43c994ca17b0ce5))
+* **scanner:** the handed walk reads the one handed record ([#4176](https://github.com/carrick-tools/carrick/issues/4176) T2) ([#4290](https://github.com/carrick-tools/carrick/issues/4290)) ([2c69156](https://github.com/carrick-tools/carrick/commit/2c691568ce2acd521b6c91e8982bac45927550c5))
+* **sidecar:** a call-result anchor binds only a call ([#4232](https://github.com/carrick-tools/carrick/issues/4232)) ([#4235](https://github.com/carrick-tools/carrick/issues/4235)) ([ec147e2](https://github.com/carrick-tools/carrick/commit/ec147e2ec408247fde528a178374b848c635c3c1))
+* **sidecar:** a default-exported type is anchored by its declared name ([#4359](https://github.com/carrick-tools/carrick/issues/4359)) ([#4400](https://github.com/carrick-tools/carrick/issues/4400)) ([402ef9c](https://github.com/carrick-tools/carrick/commit/402ef9c51b1226c69e5ed920daaf7d219d7cbfba))
+* **sidecar:** a hand-back member filled from a text read states no JSON contract ([#4288](https://github.com/carrick-tools/carrick/issues/4288)) ([#4298](https://github.com/carrick-tools/carrick/issues/4298)) ([fbe1b70](https://github.com/carrick-tools/carrick/commit/fbe1b705d1f2e2e9466af7888f6a18f60e8dfec3))
+* **sidecar:** a located status-only call on the reply names no body ([#4300](https://github.com/carrick-tools/carrick/issues/4300)) ([#4337](https://github.com/carrick-tools/carrick/issues/4337)) ([94a4dd9](https://github.com/carrick-tools/carrick/commit/94a4dd962522bab660f838f51956f6d180605536))
+* **sidecar:** a returned send of a repository-declared reply reads the sent value ([#4283](https://github.com/carrick-tools/carrick/issues/4283)) ([#4299](https://github.com/carrick-tools/carrick/issues/4299)) ([63849c4](https://github.com/carrick-tools/carrick/commit/63849c46a152dc635f78ba528f7199eb9df95333))
+* **sidecar:** a returned send that hands back the reply reads the sent value ([#4269](https://github.com/carrick-tools/carrick/issues/4269)) ([#4282](https://github.com/carrick-tools/carrick/issues/4282)) ([da828c1](https://github.com/carrick-tools/carrick/commit/da828c14874fdf2ebfc6d9e1e7d3134d03211b2b))
+* **sidecar:** a wrapper's hand-back object is not the response body ([#4185](https://github.com/carrick-tools/carrick/issues/4185)) ([#4192](https://github.com/carrick-tools/carrick/issues/4192)) ([54ca9cb](https://github.com/carrick-tools/carrick/commit/54ca9cb927c7406797cdef0e4580ab0305128968))
+* **sidecar:** call_result reads an open type parameter through through_call ([#4375](https://github.com/carrick-tools/carrick/issues/4375)) ([#4387](https://github.com/carrick-tools/carrick/issues/4387)) ([a757caf](https://github.com/carrick-tools/carrick/commit/a757caff3ad92616916c76836a9cb90253c9624b))
+* **sidecar:** error and redirect only returns decide no_success_payload ([#4148](https://github.com/carrick-tools/carrick/issues/4148)) ([#4149](https://github.com/carrick-tools/carrick/issues/4149)) ([3e1d2a2](https://github.com/carrick-tools/carrick/commit/3e1d2a2f79d95ea9217913551ff282c558ffdb26))
+* **sidecar:** npm test runs every top-level test file, same list as CI ([#4310](https://github.com/carrick-tools/carrick/issues/4310)) ([#4312](https://github.com/carrick-tools/carrick/issues/4312)) ([47f8eea](https://github.com/carrick-tools/carrick/commit/47f8eea0a215bfc0ac28268aa50de3d431f2cfe3))
+* **sidecar:** one status-only shape; every registration on the ask's line ([#4341](https://github.com/carrick-tools/carrick/issues/4341), [#4309](https://github.com/carrick-tools/carrick/issues/4309)) ([#4383](https://github.com/carrick-tools/carrick/issues/4383)) ([5670672](https://github.com/carrick-tools/carrick/commit/5670672538750b4466de786b9f7d51c23bb33f78))
+* **sidecar:** read a conditional JSON.stringify request body through each arm ([#4308](https://github.com/carrick-tools/carrick/issues/4308)) ([bbc8806](https://github.com/carrick-tools/carrick/commit/bbc8806c24a2bdd33451c0f919f373a36427f1ce))
+* **signature:** store a signature on one line with its member separators (carrick[#4248](https://github.com/carrick-tools/carrick/issues/4248)) ([#4263](https://github.com/carrick-tools/carrick/issues/4263)) ([46ee8ca](https://github.com/carrick-tools/carrick/commit/46ee8cad2c37e095af4297f4a8ab7606b0b41cb9))
+* **site-payloads:** a caller row takes the body slot of the site that yielded to it ([#4295](https://github.com/carrick-tools/carrick/issues/4295)) ([be332a6](https://github.com/carrick-tools/carrick/commit/be332a65bf2d894e93d18af08e625ceddc2ad839))
+* tell the answer from the map by a boundary on stdout ([#4357](https://github.com/carrick-tools/carrick/issues/4357)) ([#4369](https://github.com/carrick-tools/carrick/issues/4369)) ([cea2002](https://github.com/carrick-tools/carrick/commit/cea2002bb1c81576f6eea6e38e3d02c8acbd14e2))
+* the CARRICK_OUTPUT_JSON output carries the unread site keys ([#4144](https://github.com/carrick-tools/carrick/issues/4144)) ([0673ade](https://github.com/carrick-tools/carrick/commit/0673ade98226088245e97dbbc6cb1f9695896e3c))
+* the library reader logs and saves its sites when no compiler engine ran ([#3948](https://github.com/carrick-tools/carrick/issues/3948)) ([#4158](https://github.com/carrick-tools/carrick/issues/4158)) ([9cdbd24](https://github.com/carrick-tools/carrick/commit/9cdbd24018520307b42168e4d4f80720130dba44))
+* the site fold asks is_candidate whether a row is a fact ([#4170](https://github.com/carrick-tools/carrick/issues/4170)) ([#4224](https://github.com/carrick-tools/carrick/issues/4224)) ([f4d944e](https://github.com/carrick-tools/carrick/commit/f4d944e994c37052768a8d1dd3001622f7c49138))
+* **types:** a dead result ask publishes its labelled calls unread, not as the envelope ([#4154](https://github.com/carrick-tools/carrick/issues/4154)) ([#4173](https://github.com/carrick-tools/carrick/issues/4173)) ([d059fd9](https://github.com/carrick-tools/carrick/commit/d059fd9a9ff6c7d6231e7b4c0a951219ac30906c))
+* **unread:** a dead declaration ask saves the calls it would have decided unanswered ([#4160](https://github.com/carrick-tools/carrick/issues/4160)) ([f259af3](https://github.com/carrick-tools/carrick/commit/f259af33fa859b21cfcf699a21299fb934feb739))
+* **unread:** sites a dead scope check leaves open say unanswered ([#4155](https://github.com/carrick-tools/carrick/issues/4155)) ([#4177](https://github.com/carrick-tools/carrick/issues/4177)) ([e699fc6](https://github.com/carrick-tools/carrick/commit/e699fc62db200a9d4910aa29e2da35e9f27ec7e0))
+* withdraw a model route row inside a handler another file registers ([#4238](https://github.com/carrick-tools/carrick/issues/4238)) ([#4258](https://github.com/carrick-tools/carrick/issues/4258)) ([838a099](https://github.com/carrick-tools/carrick/commit/838a0993ab55e388ad4987670576008c0cc00799))
+
+
+### Refactoring
+
+* **scanner:** delete the new_url_target rule (C11) ([#3951](https://github.com/carrick-tools/carrick/issues/3951)) ([81038ec](https://github.com/carrick-tools/carrick/commit/81038ec9f35d3379d6e792511bb095fe911476f3))
+
+
+### Documentation
+
+* **check:** --no-rescan wording matches the probe that never walks ([#4405](https://github.com/carrick-tools/carrick/issues/4405)) ([7f4c844](https://github.com/carrick-tools/carrick/commit/7f4c8445d88618de0c6c9ab2fc95e39431db2312))
+* **runner:** type loss holds the stored index; memory deaths re-analysed at the run's cap ([#4147](https://github.com/carrick-tools/carrick/issues/4147), [#4182](https://github.com/carrick-tools/carrick/issues/4182)) ([#4222](https://github.com/carrick-tools/carrick/issues/4222)) ([fcf991c](https://github.com/carrick-tools/carrick/commit/fcf991c3bfe9e95db124deb1fc2a2f35b0ec1e8a))
+* **sidecar:** the declared reason is stated by the code or a library it uses (carrick[#3995](https://github.com/carrick-tools/carrick/issues/3995) T7) ([#4243](https://github.com/carrick-tools/carrick/issues/4243)) ([d0c32c9](https://github.com/carrick-tools/carrick/commit/d0c32c98c9c274590ccc36dadc4840d1a1eea0c4))
+* the recheck block's engine_ready field ([#3948](https://github.com/carrick-tools/carrick/issues/3948)) ([#4179](https://github.com/carrick-tools/carrick/issues/4179)) ([ac6e4b6](https://github.com/carrick-tools/carrick/commit/ac6e4b6ea08521bf087dcd901117c2565d1b6265))
+
+
+### CI/CD
+
+* **plugin:** run the package suite in the merge queue ([#4140](https://github.com/carrick-tools/carrick/issues/4140)) ([60b9719](https://github.com/carrick-tools/carrick/commit/60b9719709962cc064064ed4aea03d6f1001c6ba))
+
+## [0.3.155](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.154...carrick-v0.3.155) (2026-11-13)
+
+
+### Features
+
+* **compiler engine:** a handler slot may take a function or a file path (or_file) ([#3962](https://github.com/carrick-tools/carrick/issues/3962)) ([ea24f61](https://github.com/carrick-tools/carrick/commit/ea24f6179550dfaed6584b02df4f1c12c8958bf0))
+* **compiler engine:** a type that reads another service's declaration is unverifiable ([#1047](https://github.com/carrick-tools/carrick/issues/1047) J1-1) ([#3889](https://github.com/carrick-tools/carrick/issues/3889)) ([efe2256](https://github.com/carrick-tools/carrick/commit/efe22564a13c375408af01619fb911e308d533ae))
+* **compiler-engine:** verifier accepts protocol graphql on a server make (S2a) ([#4054](https://github.com/carrick-tools/carrick/issues/4054)) ([5aec76b](https://github.com/carrick-tools/carrick/commit/5aec76bfa15a4ef89b509f037552df257d746615))
+* **compiler-engine:** verify invoke_client claims ([#3439](https://github.com/carrick-tools/carrick/issues/3439) S) ([#3970](https://github.com/carrick-tools/carrick/issues/3970)) ([b6efc47](https://github.com/carrick-tools/carrick/commit/b6efc4700c5f36badab59f411dfff125547c6d33))
+* **compiler-engine:** verify path-less mounts, handle mounts and pass-through scopes (K1a) ([#3930](https://github.com/carrick-tools/carrick/issues/3930)) ([78773c9](https://github.com/carrick-tools/carrick/commit/78773c9d564f570fa1d8babfd29f5f962a98c481))
+* **config:** a declared operation row names the carrick.json line that declares it ([#4002](https://github.com/carrick-tools/carrick/issues/4002)) ([665d397](https://github.com/carrick-tools/carrick/commit/665d397d2d98acad003ae2a5616d10dec24c6890))
+* **discovery:** a named function a library runner is handed is walked ([#3442](https://github.com/carrick-tools/carrick/issues/3442)) ([#3901](https://github.com/carrick-tools/carrick/issues/3901)) ([fdff807](https://github.com/carrick-tools/carrick/commit/fdff807fe7cb055cdac8226fb2bc3d6863f3d985))
+* **fact layer:** the text reader reads this.&lt;field&gt; set from a constructor parameter ([#3678](https://github.com/carrick-tools/carrick/issues/3678) S6-2) ([#4024](https://github.com/carrick-tools/carrick/issues/4024)) ([231300e](https://github.com/carrick-tools/carrick/commit/231300ea398e75a0fbfcec3966526461055143e4))
+* **hook:** fact lines for shell writes and Write over a file, from git diff against HEAD ([#4010](https://github.com/carrick-tools/carrick/issues/4010)) ([3ac0557](https://github.com/carrick-tools/carrick/commit/3ac055713eddc334b4014bdea8091c55d7647419))
+* **hooks:** a clean late answer for files Stop named is said once ([#3905](https://github.com/carrick-tools/carrick/issues/3905)) ([9e08384](https://github.com/carrick-tools/carrick/commit/9e08384ffea022074f90bbbfff66d7813cec4c5a))
+* **hooks:** Grep, Glob and MCP calls carry late re-check answers ([#3908](https://github.com/carrick-tools/carrick/issues/3908)) ([5e65b22](https://github.com/carrick-tools/carrick/commit/5e65b226467d904de5f3becc344d75b09e34ac54))
+* **hooks:** record each hook's run time; status shows p50/p90; session start names a slow hook ([#3900](https://github.com/carrick-tools/carrick/issues/3900)) ([6220782](https://github.com/carrick-tools/carrick/commit/6220782fb817b32e2f201677da59418de34ee022))
+* **library-store:** ask bare Deno imports mapped to npm: packages ([#4070](https://github.com/carrick-tools/carrick/issues/4070)) ([#4111](https://github.com/carrick-tools/carrick/issues/4111)) ([7a788be](https://github.com/carrick-tools/carrick/commit/7a788be57dd8016ed2c168013ac2148e10baa9dc))
+* **library-store:** honour a configured Deno lock path ([#4070](https://github.com/carrick-tools/carrick/issues/4070)) ([#4112](https://github.com/carrick-tools/carrick/issues/4112)) ([f45b94b](https://github.com/carrick-tools/carrick/commit/f45b94bd663c597dc8669260a20e042df44426a2))
+* **library:** the library reader reads its name slot through the text reader (B10-3) ([#3853](https://github.com/carrick-tools/carrick/issues/3853)) ([c84b7b2](https://github.com/carrick-tools/carrick/commit/c84b7b279fe1145429c00a7f89e26d148a0c9bc3))
+* **npm:** callers, same-name and package fact lines at edit time ([#4016](https://github.com/carrick-tools/carrick/issues/4016)) ([c2bacb1](https://github.com/carrick-tools/carrick/commit/c2bacb11cc60db8a58e11f96083317c32bf67b02))
+* **npm:** edit-time fact lines from a local fact file ([#3974](https://github.com/carrick-tools/carrick/issues/3974)) ([3b4dd93](https://github.com/carrick-tools/carrick/commit/3b4dd93e9d9fa8dcc7995fff3fcd730c454eafb0))
+* **npm:** fact lines are on by default; CARRICK_FACT_LINES=0 turns them off ([#4132](https://github.com/carrick-tools/carrick/issues/4132)) ([f880b94](https://github.com/carrick-tools/carrick/commit/f880b940540cac4ab38524017c8ea3400e6961c8))
+* **npm:** with a fact file, the edit hook prints at once and queues the probe's work (T12-2) ([#4129](https://github.com/carrick-tools/carrick/issues/4129)) ([c70da0a](https://github.com/carrick-tools/carrick/commit/c70da0ae8a3ff245b37ed40fc91b3b23c97de639))
+* **possible-calls:** a lead lists every end its call reaches ([#3838](https://github.com/carrick-tools/carrick/issues/3838)) ([c7aedc9](https://github.com/carrick-tools/carrick/commit/c7aedc9e1c1b18682f1b202d0814cf9546bd46cb))
+* **request-summary:** a URL builder that only calls a method on its query local is still a builder (C11 T2) ([#3903](https://github.com/carrick-tools/carrick/issues/3903)) ([993986f](https://github.com/carrick-tools/carrick/commit/993986ffdc1ceee1a269871ae2254f5a17d8c6f6))
+* **resolve:** a destructured options key with a default is the caller's key, else the default ([#3608](https://github.com/carrick-tools/carrick/issues/3608) T1) ([#3623](https://github.com/carrick-tools/carrick/issues/3623)) ([1c6306e](https://github.com/carrick-tools/carrick/commit/1c6306e110b31cf403fa154c1f13bf12f8ddd950))
+* **scanner:** a written let holds, at each read, only the writes that reach it ([#3679](https://github.com/carrick-tools/carrick/issues/3679) S8 T1) ([#4109](https://github.com/carrick-tools/carrick/issues/4109)) ([08b75f1](https://github.com/carrick-tools/carrick/commit/08b75f11a598c87c6ef25143b7d0afcd2fde5036))
+* **scanner:** an unserved procedure route is saved with the walk's own reason ([#3929](https://github.com/carrick-tools/carrick/issues/3929)) ([28d3797](https://github.com/carrick-tools/carrick/commit/28d3797af2190b776176d7487c0a8cb4423848ce))
+* **scanner:** PR result counts pairs main compared that this run could not ([#4008](https://github.com/carrick-tools/carrick/issues/4008)) ([c6a1624](https://github.com/carrick-tools/carrick/commit/c6a162427f08ce3ecff09ae4f8483a180e4b5d99))
+* **scanner:** read a graphql make's mount into Decided::graphql_mounts (S2b-1) ([#4068](https://github.com/carrick-tools/carrick/issues/4068)) ([76e4938](https://github.com/carrick-tools/carrick/commit/76e493857187368dc1fea345926e4005b13615bf))
+* **scan:** read path-less mounts, handle mounts and pass-through members (K1b) ([#3955](https://github.com/carrick-tools/carrick/issues/3955)) ([292399d](https://github.com/carrick-tools/carrick/commit/292399d58338d60d44ae3c917d32120859d820a8))
+* **scan:** say which local stage a service's analysis is in ([#3906](https://github.com/carrick-tools/carrick/issues/3906)) ([b0e1357](https://github.com/carrick-tools/carrick/commit/b0e1357aedbcece59b22944fb58a62d09a8414f4))
+* **sidecar:** every untyped manifest entry says why ([#3995](https://github.com/carrick-tools/carrick/issues/3995) T1) ([#4021](https://github.com/carrick-tools/carrick/issues/4021)) ([38f07bd](https://github.com/carrick-tools/carrick/commit/38f07bdf5eddca34301530dcbdf1cf808a163c26))
+* **sidecar:** the compiler engine names why an untyped alias is untyped ([#3995](https://github.com/carrick-tools/carrick/issues/3995) T2) ([#4027](https://github.com/carrick-tools/carrick/issues/4027)) ([53ad13f](https://github.com/carrick-tools/carrick/commit/53ad13f158730b185f694e5830a615a01bd1c096))
+* **types:** the compiler engine writes the package alias a receiver is declared as ([#3931](https://github.com/carrick-tools/carrick/issues/3931)) ([b6bc4bd](https://github.com/carrick-tools/carrick/commit/b6bc4bd1ba42b53d0da56ccc45c93aa692ab4b5c))
+* **unread-sites:** cap by whole files and name the files it cut ([#3688](https://github.com/carrick-tools/carrick/issues/3688) U7) ([#3960](https://github.com/carrick-tools/carrick/issues/3960)) ([482d82e](https://github.com/carrick-tools/carrick/commit/482d82ef8b7df89e490b78486f84c59b306b2fc8))
+
+
+### Bug Fixes
+
+* a route the receiver trace writes asks for its response type ([#4097](https://github.com/carrick-tools/carrick/issues/4097)) ([0911780](https://github.com/carrick-tools/carrick/commit/0911780356977d04702c688ce162c04a7df23ab1))
+* **boundary:** write the retired literal fields again, and check older releases read every blob ([#3894](https://github.com/carrick-tools/carrick/issues/3894)) ([4c9afbb](https://github.com/carrick-tools/carrick/commit/4c9afbbcdc35e44bcbf12d5bf68f41e98aa67252))
+* **ci:** clippy 1.100 needless_bool on main, lint toolchain pinned ([#4032](https://github.com/carrick-tools/carrick/issues/4032)) ([aed38ef](https://github.com/carrick-tools/carrick/commit/aed38ef78cb3c72e3b33d23468a5a666481f004a))
+* **cloud-storage:** a sibling blob's unknown reason word is kept, not a failed read ([#3989](https://github.com/carrick-tools/carrick/issues/3989) S0) ([#4033](https://github.com/carrick-tools/carrick/issues/4033)) ([d904950](https://github.com/carrick-tools/carrick/commit/d904950553293cdfb661733eb6a7c9159f1ebf57))
+* **compat:** a no-surface pair says why its types were lost and is not judged (LED-2) ([#3997](https://github.com/carrick-tools/carrick/issues/3997)) ([d8935d2](https://github.com/carrick-tools/carrick/commit/d8935d2c9fbc0d40859f5361a16dd9e056f6bf65))
+* **compiler engine:** the untrusted read bound admits the Deno npm packages the scan resolved ([#4076](https://github.com/carrick-tools/carrick/issues/4076)) ([#4086](https://github.com/carrick-tools/carrick/issues/4086)) ([2a2c4a7](https://github.com/carrick-tools/carrick/commit/2a2c4a7298de01c88878c5625b7affd892a2dbb0))
+* **compiler-engine:** library verification asks a fresh process once when the engine died ([#3933](https://github.com/carrick-tools/carrick/issues/3933)) ([76a3a7a](https://github.com/carrick-tools/carrick/commit/76a3a7ae25466e6494aa90d97e78b67036f427ae))
+* **compiler-engine:** load packages a TypeScript file only requires into the rows walk ([#3971](https://github.com/carrick-tools/carrick/issues/3971)) ([#3979](https://github.com/carrick-tools/carrick/issues/3979)) ([c47bd64](https://github.com/carrick-tools/carrick/commit/c47bd643b602662918b9da2caf73b97a77e7f21d))
+* **compiler-engine:** the retype abstains when the stated type holds an enclosing type parameter ([#3897](https://github.com/carrick-tools/carrick/issues/3897)) ([#3927](https://github.com/carrick-tools/carrick/issues/3927)) ([5371be2](https://github.com/carrick-tools/carrick/commit/5371be229dab415e0ca31831978de1a3ff32a36c))
+* **decided-sites:** an op that runs the function it is handed is a runner on its member ([#3481](https://github.com/carrick-tools/carrick/issues/3481) T5) ([#4055](https://github.com/carrick-tools/carrick/issues/4055)) ([04a9a96](https://github.com/carrick-tools/carrick/commit/04a9a96c34a26dcece148ec1a3d2d512918d7123))
+* **derive:** derive a Deno app a workspace glob holds without a package.json ([#3972](https://github.com/carrick-tools/carrick/issues/3972)) ([fc4eed1](https://github.com/carrick-tools/carrick/commit/fc4eed1d183fadb6d298b180e3582ffd9be7a645))
+* **discovery:** a client call of a procedure its router lacks stays a call row (S0) ([#3832](https://github.com/carrick-tools/carrick/issues/3832)) ([e7de652](https://github.com/carrick-tools/carrick/commit/e7de652caaddde5372b9a30f4e92f2c10e168203))
+* **discovery:** the first answer's discovery reads the receiver trace ([#4077](https://github.com/carrick-tools/carrick/issues/4077)) ([#4101](https://github.com/carrick-tools/carrick/issues/4101)) ([345a5f9](https://github.com/carrick-tools/carrick/commit/345a5f9338bf139ae044078e369ad75f3cf29a07))
+* **fact layer:** save a message template's own call when no caller fills its hole ([#3784](https://github.com/carrick-tools/carrick/issues/3784)) ([#3983](https://github.com/carrick-tools/carrick/issues/3983)) ([002eab8](https://github.com/carrick-tools/carrick/commit/002eab80378a268bc4910ba7d8107c23f5b6dfbb))
+* **facts:** read a regex inside a template substitution with the main lexer ([#4030](https://github.com/carrick-tools/carrick/issues/4030)) ([f528f37](https://github.com/carrick-tools/carrick/commit/f528f37ee0345d0bec7e8f01a4bac244282df446))
+* **findings:** on_main wins over the candidate checks in the break answer ([#3895](https://github.com/carrick-tools/carrick/issues/3895)) ([#3904](https://github.com/carrick-tools/carrick/issues/3904)) ([45fd096](https://github.com/carrick-tools/carrick/commit/45fd0967f7dff86828502f3ce6bdf0ddee409df3))
+* **graphql:** a field the PR deletes from a printed schema is a certain break ([#4001](https://github.com/carrick-tools/carrick/issues/4001)) ([f50a60c](https://github.com/carrick-tools/carrick/commit/f50a60c6be0381d2c50f2526153188e0108b99ea))
+* **graphql:** a selected field the PR retypes in a printed schema is a certain break ([#4019](https://github.com/carrick-tools/carrick/issues/4019)) ([600e8fe](https://github.com/carrick-tools/carrick/commit/600e8fef486efdb628d85082d2b5b1ec11cef87d))
+* **graphql:** a walked schema's served verdict does not depend on service order ([#3663](https://github.com/carrick-tools/carrick/issues/3663)) ([#3888](https://github.com/carrick-tools/carrick/issues/3888)) ([75d6a28](https://github.com/carrick-tools/carrick/commit/75d6a28f26d69c068f7b9368d4130552b4445c1c))
+* **graphql:** place a schema producer on its field's name line ([#1295](https://github.com/carrick-tools/carrick/issues/1295)) ([#4000](https://github.com/carrick-tools/carrick/issues/4000)) ([65a8768](https://github.com/carrick-tools/carrick/commit/65a87688da9995e45e7c631466de7826b6013d42))
+* **graphql:** place code-first root fields from the service's schema ([#1295](https://github.com/carrick-tools/carrick/issues/1295)) ([#3998](https://github.com/carrick-tools/carrick/issues/3998)) ([1e0fcdf](https://github.com/carrick-tools/carrick/commit/1e0fcdfeda5266db955c8c569dba3af116fb4c26))
+* **hook:** an ended sub-agent's late answers reach the main session once ([#4074](https://github.com/carrick-tools/carrick/issues/4074)) ([#4110](https://github.com/carrick-tools/carrick/issues/4110)) ([6d7a31b](https://github.com/carrick-tools/carrick/commit/6d7a31b580cebfd9b56dd0714b6525d1181d8fad))
+* **hook:** key the session record on agent_id too, so a sub-agent's edits stay out of the parent's Stop ([#4009](https://github.com/carrick-tools/carrick/issues/4009)) ([80245d0](https://github.com/carrick-tools/carrick/commit/80245d0bc9242de12a1b8be821789ef4e76a72bc)), closes [#3965](https://github.com/carrick-tools/carrick/issues/3965)
+* **hook:** print each dispatch case once, with its case, on a Read ([#3957](https://github.com/carrick-tools/carrick/issues/3957)) ([09bf99b](https://github.com/carrick-tools/carrick/commit/09bf99b9272168d8226d3d562ce7803c24b806b0))
+* **hooks:** fact lines off unless CARRICK_FACT_LINES=1 ([#4040](https://github.com/carrick-tools/carrick/issues/4040)) ([12deeba](https://github.com/carrick-tools/carrick/commit/12deeba39cc99e1fc0c2b17e6bb55f77bfff4aa9))
+* **hooks:** print no unread-call lines in post-edit, late and Stop hooks ([#3932](https://github.com/carrick-tools/carrick/issues/3932)) ([#3976](https://github.com/carrick-tools/carrick/issues/3976)) ([c50401e](https://github.com/carrick-tools/carrick/commit/c50401eb0c40bf12496d8c74a87a21d455d21174))
+* **hooks:** Stop never waits; late answers ride the next hook event ([#3902](https://github.com/carrick-tools/carrick/issues/3902)) ([b912c77](https://github.com/carrick-tools/carrick/commit/b912c77f912139e2c78c4c21db98e5139e4d320c))
+* **hooks:** the post-edit probe waits at most 600 ms ([#3907](https://github.com/carrick-tools/carrick/issues/3907)) ([3d25628](https://github.com/carrick-tools/carrick/commit/3d2562855a6a2422cc0c4aa8b1f659d2ed485433))
+* **hook:** Stop says a clean named whole-change check once ([#4082](https://github.com/carrick-tools/carrick/issues/4082)) ([#4085](https://github.com/carrick-tools/carrick/issues/4085)) ([a29e6c6](https://github.com/carrick-tools/carrick/commit/a29e6c650feb39ceab2d239b28080e09c9b5670f))
+* **imported-member:** the name join drops a member the compiler says the call does not reach ([#4120](https://github.com/carrick-tools/carrick/issues/4120)) ([#4125](https://github.com/carrick-tools/carrick/issues/4125)) ([0241d40](https://github.com/carrick-tools/carrick/commit/0241d40fff371934ee802b3a80cef113e6c77946))
+* **library store:** unanswered packages are saved, and failures count only what the scan asked ([#4018](https://github.com/carrick-tools/carrick/issues/4018)) ([9cb3360](https://github.com/carrick-tools/carrick/commit/9cb3360ff179ba7c2829b4cf6f264463ed8780da))
+* **library-claims:** save library sites with no verdict as unanswered unread sites (DS-V-2) ([#3952](https://github.com/carrick-tools/carrick/issues/3952)) ([7e77e41](https://github.com/carrick-tools/carrick/commit/7e77e41043815838b7f859fe73ab8b8f7af31ad8))
+* **library-store:** ask and join Deno npm: specifiers ([#4070](https://github.com/carrick-tools/carrick/issues/4070), [#1722](https://github.com/carrick-tools/carrick/issues/1722)) ([#4098](https://github.com/carrick-tools/carrick/issues/4098)) ([eeef640](https://github.com/carrick-tools/carrick/commit/eeef64000f61556e160bd163938b5577628a0a62))
+* **local:** a re-check stopped at its budget is never a clean result ([#3860](https://github.com/carrick-tools/carrick/issues/3860)) ([#3863](https://github.com/carrick-tools/carrick/issues/3863)) ([617a280](https://github.com/carrick-tools/carrick/commit/617a280d4952d926a5347fc7b71257ce4b73fb5b))
+* **names:** a message name built over an environment read is an unread site (env_value) ([#3846](https://github.com/carrick-tools/carrick/issues/3846)) ([#3864](https://github.com/carrick-tools/carrick/issues/3864)) ([ca7b213](https://github.com/carrick-tools/carrick/commit/ca7b2138bb48154b825950c5a7c262cc76d436a6))
+* one row per operation at a call line (carrick[#3984](https://github.com/carrick-tools/carrick/issues/3984)) ([#4100](https://github.com/carrick-tools/carrick/issues/4100)) ([b10852a](https://github.com/carrick-tools/carrick/commit/b10852a635b2315f2962a7b729695c770a336861))
+* **plugin:** the hook manifest registers what carrick init installs ([#4084](https://github.com/carrick-tools/carrick/issues/4084)) ([#4114](https://github.com/carrick-tools/carrick/issues/4114)) ([cc60ba1](https://github.com/carrick-tools/carrick/commit/cc60ba18fb9a60f74fc7ac6f48e8babd2700e6e6))
+* **request-summary:** a URL local of an unstated base and a parameter keeps its pieces ([#3780](https://github.com/carrick-tools/carrick/issues/3780)) ([fb11729](https://github.com/carrick-tools/carrick/commit/fb11729a1f70ff35077bd7147349ef6a08bf64d8))
+* **request-summary:** keep wrapper callers' sites beside a summary row (C11 T1) ([#3918](https://github.com/carrick-tools/carrick/issues/3918)) ([b7d1eed](https://github.com/carrick-tools/carrick/commit/b7d1eeda8889984e2649ed9b3878a0ee9b6a5b37))
+* **request-summary:** state a wrapper's open request once, at its callers ([#3961](https://github.com/carrick-tools/carrick/issues/3961)) ([#4003](https://github.com/carrick-tools/carrick/issues/4003)) ([f6b0daf](https://github.com/carrick-tools/carrick/commit/f6b0dafc6dc05af799ea0340b53b6fdb70502462))
+* **scanner:** a callback parameter in a runner-run function stops as runs_by_library ([#3481](https://github.com/carrick-tools/carrick/issues/3481)) ([#4057](https://github.com/carrick-tools/carrick/issues/4057)) ([9b2f9bf](https://github.com/carrick-tools/carrick/commit/9b2f9bffa03984c276825d977fdb528aad4900c0))
+* **scanner:** a client procedure call whose router type does not resolve is saved unread ([#3847](https://github.com/carrick-tools/carrick/issues/3847)) ([#3975](https://github.com/carrick-tools/carrick/issues/3975)) ([e878c31](https://github.com/carrick-tools/carrick/commit/e878c311c349809edbbaeb66df4804d4b9950815))
+* **scanner:** a decorator route with an array of paths states one route per literal ([#3977](https://github.com/carrick-tools/carrick/issues/3977)) ([515bb33](https://github.com/carrick-tools/carrick/commit/515bb33ed4c7c273809fc9fae7d54cda27583308))
+* **scanner:** a runner's slot is read through the argument's value ([#3481](https://github.com/carrick-tools/carrick/issues/3481) T1) ([#4058](https://github.com/carrick-tools/carrick/issues/4058)) ([685edc2](https://github.com/carrick-tools/carrick/commit/685edc26cedc0593b37f67220a9577d8e1bb537b))
+* **scanner:** a subscription states no method unless its label does ([#4048](https://github.com/carrick-tools/carrick/issues/4048)) ([#4075](https://github.com/carrick-tools/carrick/issues/4075)) ([4d42636](https://github.com/carrick-tools/carrick/commit/4d42636844bd8db6e0b88dec06eb8e385dfe55d4))
+* **scanner:** save a wrapper's callers when its URL runs through an unread helper ([#4026](https://github.com/carrick-tools/carrick/issues/4026)) ([718b575](https://github.com/carrick-tools/carrick/commit/718b5757e62ac7fd4121e024103f128a3992c288))
+* **scanner:** server procedure sites state their method through procedure_wire_label ([#4064](https://github.com/carrick-tools/carrick/issues/4064)) ([56557bb](https://github.com/carrick-tools/carrick/commit/56557bbd93f964faf46aeaccf0cb532a63313c31))
+* **scanner:** tag routes registered in test-helper files as mock ([#3973](https://github.com/carrick-tools/carrick/issues/3973)) ([f292663](https://github.com/carrick-tools/carrick/commit/f292663618d9b9ef68c938d756ad7f3fe2562161))
+* **scanner:** x.toString() over a choice reads as the choice (C11 T3b) ([#3987](https://github.com/carrick-tools/carrick/issues/3987)) ([fbdf579](https://github.com/carrick-tools/carrick/commit/fbdf5790f4d23a8e74775ae7782338a2d66f7be0))
+* **sidecar:** a line-only route row reads the labelled sends of a handler that returns nothing ([#4103](https://github.com/carrick-tools/carrick/issues/4103)) ([b5258b9](https://github.com/carrick-tools/carrick/commit/b5258b9d36fe08c5668d618bcf684620e8e1fe49))
+* **sidecar:** a located bare any/unknown says declared, not not_recorded ([#4046](https://github.com/carrick-tools/carrick/issues/4046)) ([#4072](https://github.com/carrick-tools/carrick/issues/4072)) ([45996cd](https://github.com/carrick-tools/carrick/commit/45996cd8093faa19758c703246cab9f590373589))
+* **sidecar:** package tools the scan spawns get only the environment they need ([#4116](https://github.com/carrick-tools/carrick/issues/4116)) ([44c9b35](https://github.com/carrick-tools/carrick/commit/44c9b356be4100db1fd13d2e7894a0400774b461))
+* **unread sites:** save a sibling-helper route registration as an HTTP route (T3a) ([#4015](https://github.com/carrick-tools/carrick/issues/4015)) ([e8e22dc](https://github.com/carrick-tools/carrick/commit/e8e22dc5f3a63a2d7da78452adf622ad7fda670d))
+* **unread-sites:** the cap lists operation rows first ([#4029](https://github.com/carrick-tools/carrick/issues/4029)) ([75707f1](https://github.com/carrick-tools/carrick/commit/75707f1ab236ef82d56ad23c6e29de7e56a28233))
+* **unread:** a failed implementations ask marks its interface_member sites unanswered ([#3999](https://github.com/carrick-tools/carrick/issues/3999)) ([9f68494](https://github.com/carrick-tools/carrick/commit/9f6849441407e172459ef28de6f7a8ccb49d3205))
+
+
+### Refactoring
+
+* **sidecar:** one node locator and one machinery test for the compiler engine's infer and capture ([#3500](https://github.com/carrick-tools/carrick/issues/3500)) ([#3813](https://github.com/carrick-tools/carrick/issues/3813)) ([757189f](https://github.com/carrick-tools/carrick/commit/757189f9df4c033285946d15a84e775394d246d8))
+* **socket:** delete the socket.io package-name rules from the socket pass (C06 D3) ([#3854](https://github.com/carrick-tools/carrick/issues/3854)) ([25d37bc](https://github.com/carrick-tools/carrick/commit/25d37bcfd54bfd688cdc4913344984df8fe0d592))
+
+
+### Performance
+
+* **check:** time the check parent and keep judge answers per index and build ([#3868](https://github.com/carrick-tools/carrick/issues/3868)) ([b1e71fc](https://github.com/carrick-tools/carrick/commit/b1e71fc88aa325a771071fb945f5be76ca4a9a25))
+* **engine:** build a service's site records once ([#3866](https://github.com/carrick-tools/carrick/issues/3866)) ([feba486](https://github.com/carrick-tools/carrick/commit/feba486634f0fb8652ba76aec126a230eb977ad8))
+* **engine:** send the library-store ask before the implementations ask, and start each service's compiler engine before its discovery ([#3869](https://github.com/carrick-tools/carrick/issues/3869)) ([3b7b508](https://github.com/carrick-tools/carrick/commit/3b7b508bb6c25ea080a765e5c3f26ebb1bf4b52c))
+* **hook:** a session write prunes the sessions folder at most once an hour ([#4038](https://github.com/carrick-tools/carrick/issues/4038)) ([2d4a1b8](https://github.com/carrick-tools/carrick/commit/2d4a1b8b909f53efd5adcf78c782874e3dc8cb25))
+* **hook:** late delivery reads only what may still be owed ([#4037](https://github.com/carrick-tools/carrick/issues/4037)) ([2bf80a8](https://github.com/carrick-tools/carrick/commit/2bf80a8403e3f623aabf8679024a075635ef4b89))
+* **match:** split each path once in the pairing pool ([#3875](https://github.com/carrick-tools/carrick/issues/3875)) ([2ed4a8c](https://github.com/carrick-tools/carrick/commit/2ed4a8c6d705a65c51fe7a08f98c088975056c52))
+
+
+### Documentation
+
+* client semantics names command-object sends ([#3473](https://github.com/carrick-tools/carrick/issues/3473)) ([dcd7bd1](https://github.com/carrick-tools/carrick/commit/dcd7bd13741e05daab93ed2dc177f77ec884c33c))
+* **hook:** name the plan in stop-wait's reference by what it covers ([#3964](https://github.com/carrick-tools/carrick/issues/3964)) ([00c0779](https://github.com/carrick-tools/carrick/commit/00c07797faf00e6669b788065bd49268a772a567))
+* local-mode output lists the hosted sync record ([#3469](https://github.com/carrick-tools/carrick/issues/3469)) ([14bbbc5](https://github.com/carrick-tools/carrick/commit/14bbbc50f3b8586092397c4b8bc289cf2a317c5a))
+* no hook waits for a running re-check ([#3926](https://github.com/carrick-tools/carrick/issues/3926)) ([2e8b8de](https://github.com/carrick-tools/carrick/commit/2e8b8debf6669848ab93e1f58b32cc48eda526e0))
+* the generated operations marker and older-scanner behaviour (C16 T2) ([#3812](https://github.com/carrick-tools/carrick/issues/3812)) ([285fa6c](https://github.com/carrick-tools/carrick/commit/285fa6cc6077da43e92cafd07ab9e32422cb666b))
+* the lister's receiver properties in the sidecar protocol ([#3706](https://github.com/carrick-tools/carrick/issues/3706)) ([e2f6164](https://github.com/carrick-tools/carrick/commit/e2f6164eefea49f39dabe38c08c3f568e9be13cf))
+* the local boundary note and status no longer carry a route-literal count ([#3761](https://github.com/carrick-tools/carrick/issues/3761)) ([a15238d](https://github.com/carrick-tools/carrick/commit/a15238debffaa1ee44695357cfe805f577da3f70))
+* the recheck block's new_functions[].lead field ([#3717](https://github.com/carrick-tools/carrick/issues/3717)) ([dcc323c](https://github.com/carrick-tools/carrick/commit/dcc323c5617df81d4e578b9c5086464dc6de6d60))
+* what the hooks deliver, with no reuse nudge ([#3464](https://github.com/carrick-tools/carrick/issues/3464)) ([4281298](https://github.com/carrick-tools/carrick/commit/4281298a3965d540c3dc4ad8a691dd5fc8391ae7))
+
+
+### CI/CD
+
+* **release:** cut from the release pointer branch; release-please only writes the version PR ([#4043](https://github.com/carrick-tools/carrick/issues/4043)) ([54f9c98](https://github.com/carrick-tools/carrick/commit/54f9c98a3ca7839a33fc2b4bd0de5a2bf4413c85))
+* **release:** release-cut-check.py, the one gate every cut reads ([#4042](https://github.com/carrick-tools/carrick/issues/4042)) ([338df4c](https://github.com/carrick-tools/carrick/commit/338df4c52cba90510702d06bcc9d9b8413495c1f))
+
+## [0.3.154](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.153...carrick-v0.3.154) (2026-11-11)
+
+
+### Features
+
+* **check:** an added test that moves no test-only file is answered from the index ([#3765](https://github.com/carrick-tools/carrick/issues/3765)) ([ab65184](https://github.com/carrick-tools/carrick/commit/ab65184d2fdb6237aa24d75fb8be6be2841fc5a3))
+* **check:** an edit no service reads is answered from the index ([#3759](https://github.com/carrick-tools/carrick/issues/3759)) ([65d45cc](https://github.com/carrick-tools/carrick/commit/65d45ccff7d7fc9b9dbfcd3f8edf85a7c642a186))
+* **check:** record each judged pair's outcome and reason kind in the run log ([#3733](https://github.com/carrick-tools/carrick/issues/3733)) ([3feaee6](https://github.com/carrick-tools/carrick/commit/3feaee6979abc3d0ce45bfe473c6e23b9acbf237))
+* **config:** a generated operations block writes candidate rows ([#3820](https://github.com/carrick-tools/carrick/issues/3820)) ([0777faa](https://github.com/carrick-tools/carrick/commit/0777faa60ac848b8f168a818c9345213071bd632))
+* discovery logs the file a slow per-file step is on ([#3770](https://github.com/carrick-tools/carrick/issues/3770)) ([fb85928](https://github.com/carrick-tools/carrick/commit/fb85928478203ed2e1ce7a83e204fd574c75a98f))
+* **findings:** break on the wire, edge source on stored sites (B1) ([#3734](https://github.com/carrick-tools/carrick/issues/3734)) ([ff40391](https://github.com/carrick-tools/carrick/commit/ff40391814d4bced79f4bc913bc03b7a519da316))
+* **match:** a call that names a procedure pairs by its router and key path ([#3755](https://github.com/carrick-tools/carrick/issues/3755)) ([156a9bb](https://github.com/carrick-tools/carrick/commit/156a9bbb0d39a0a8488fd53ef6f9027f7ef13e94))
+* **resolve:** a parameter table and each call's arguments as text (B10-1a) ([#3796](https://github.com/carrick-tools/carrick/issues/3796)) ([faae020](https://github.com/carrick-tools/carrick/commit/faae0200743f77adf14a52ac3115fa2a034c1c92))
+* **resolve:** read a name through callers as pieces, cap per caller chain, and a dry-run census (B10-2a2) ([#3844](https://github.com/carrick-tools/carrick/issues/3844)) ([ca85ee8](https://github.com/carrick-tools/carrick/commit/ca85ee83b929ee5daf42b949bc0788fc2251bb53))
+* **resolve:** spans on text terms, the summaries' pieces per argument part, and the detached-member parameter key (B10-2a1) ([#3831](https://github.com/carrick-tools/carrick/issues/3831)) ([ec0853d](https://github.com/carrick-tools/carrick/commit/ec0853d939754912ee14cb62dc264ebec610765e))
+* **resolve:** the text reader reads a parameter through its callers, on request (B10-1b) ([#3801](https://github.com/carrick-tools/carrick/issues/3801)) ([096fa39](https://github.com/carrick-tools/carrick/commit/096fa39cbd4ad28776bfafd9a7b309fbf1c07820))
+* **resolve:** the value resolver says why it read nothing ([#3688](https://github.com/carrick-tools/carrick/issues/3688) U2) ([#3723](https://github.com/carrick-tools/carrick/issues/3723)) ([4107a86](https://github.com/carrick-tools/carrick/commit/4107a86a1957c80bcbf2c95d2c5711d17b37f403))
+* **scanner:** a client procedure call states its router and key path ([#3763](https://github.com/carrick-tools/carrick/issues/3763)) ([6b6236f](https://github.com/carrick-tools/carrick/commit/6b6236fe528a4bfd42cd4636174b7d25aa822664))
+* **scanner:** a method decorated through an in-repo decorator factory saves a stop at the method ([#3688](https://github.com/carrick-tools/carrick/issues/3688) C1) ([#3851](https://github.com/carrick-tools/carrick/issues/3851)) ([29506f7](https://github.com/carrick-tools/carrick/commit/29506f7082854f37c4102c4c14cb4121e90e8b4f))
+* **scanner:** a wrapper caller the send side could not compose is an unread site ([#3688](https://github.com/carrick-tools/carrick/issues/3688) F) ([#3826](https://github.com/carrick-tools/carrick/issues/3826)) ([a23821b](https://github.com/carrick-tools/carrick/commit/a23821b4207d879639e9d374d4f62b482652f44f))
+* **scanner:** block-scoped and nested-function locals enter the binding table, read by no one yet ([#3794](https://github.com/carrick-tools/carrick/issues/3794) T1) ([#3827](https://github.com/carrick-tools/carrick/issues/3827)) ([1112578](https://github.com/carrick-tools/carrick/commit/11125782807444789fdf147ef939882bf5308faa))
+* **scanner:** count how each reader names a message site (B10-0) ([#3790](https://github.com/carrick-tools/carrick/issues/3790)) ([45364bc](https://github.com/carrick-tools/carrick/commit/45364bc1af998ad98574954d25fb5f3ee610bf21))
+* **scanner:** one producer writes unread_sites on the blob ([#3688](https://github.com/carrick-tools/carrick/issues/3688) U3) ([#3721](https://github.com/carrick-tools/carrick/issues/3721)) ([45e6ae4](https://github.com/carrick-tools/carrick/commit/45e6ae408ee5b6842f7dcc7dc69687228266fe04))
+* **scanner:** procedure rows state their router and key path ([#3757](https://github.com/carrick-tools/carrick/issues/3757)) ([219c88f](https://github.com/carrick-tools/carrick/commit/219c88f31bdced7d9111a2d9dcb26d09a042c097))
+* **scanner:** save calls into packages the scan ended without as unread ([#3684](https://github.com/carrick-tools/carrick/issues/3684)) ([#3752](https://github.com/carrick-tools/carrick/issues/3752)) ([ea8ac9a](https://github.com/carrick-tools/carrick/commit/ea8ac9a03c1ed07b755b565f287c315c09cdc06b))
+* **scanner:** the boundary stops writing the route-literal count ([#3762](https://github.com/carrick-tools/carrick/issues/3762)) ([e2088fa](https://github.com/carrick-tools/carrick/commit/e2088faad6f9e2092ad6e625f6d9407d28c55d80))
+* **scanner:** the CLI, check and the post-edit hook show the unread sites ([#3688](https://github.com/carrick-tools/carrick/issues/3688) U4) ([#3787](https://github.com/carrick-tools/carrick/issues/3787)) ([dbb0534](https://github.com/carrick-tools/carrick/commit/dbb0534935a5c38c5c6a93e9a035936a20573626))
+
+
+### Bug Fixes
+
+* a wrapper's new URL(param, base) is read at the caller ([#3786](https://github.com/carrick-tools/carrick/issues/3786)) ([87e483e](https://github.com/carrick-tools/carrick/commit/87e483e3f6ed3ce2616fceeec64a80bc6ad66ffa))
+* **boundary:** leave tRPC procedure calls out of unknown_call_paths and calls_without_expected_type ([#3809](https://github.com/carrick-tools/carrick/issues/3809)) ([#3817](https://github.com/carrick-tools/carrick/issues/3817)) ([150fc23](https://github.com/carrick-tools/carrick/commit/150fc238de44fbb9f5bf865296790a969eccb1e9))
+* **census:** the dry run reads the argument the site path reads; differs line names term and values (B10-2a2) ([#3858](https://github.com/carrick-tools/carrick/issues/3858)) ([b097cb0](https://github.com/carrick-tools/carrick/commit/b097cb000f1f944aa16f8c10ed1212dfdfd98821))
+* **check:** check --changed passes the stated edge source to the shared break answer (B0b) ([#3737](https://github.com/carrick-tools/carrick/issues/3737)) ([6d925b6](https://github.com/carrick-tools/carrick/commit/6d925b6d8429cb812f623dd38093a1abeae64656))
+* **ci:** auto-release readies and enqueues with the release token ([#3777](https://github.com/carrick-tools/carrick/issues/3777)) ([6de2e72](https://github.com/carrick-tools/carrick/commit/6de2e72546dba018187200496e308b632e91f5dd))
+* **engine:** the run log times the implementations ask as its own phase ([#3861](https://github.com/carrick-tools/carrick/issues/3861)) ([#3865](https://github.com/carrick-tools/carrick/issues/3865)) ([23535ee](https://github.com/carrick-tools/carrick/commit/23535eeac8aec60c4d7f1656fdef471d375e4165))
+* **npm:** lockfile platform packages match package.json ([#3783](https://github.com/carrick-tools/carrick/issues/3783)) ([57932db](https://github.com/carrick-tools/carrick/commit/57932db206bb5f4039bb8488833bbfdc15dd8814))
+* **output:** the result block names the files the scan could not read and never says every call matches while one is unread ([#3748](https://github.com/carrick-tools/carrick/issues/3748)) ([#3769](https://github.com/carrick-tools/carrick/issues/3769)) ([0b79360](https://github.com/carrick-tools/carrick/commit/0b7936002af1909d57ac25abbd09516e4d5652b3))
+* **pr:** a file the scan could not read lists none of its functions as changed ([#3747](https://github.com/carrick-tools/carrick/issues/3747)) ([#3764](https://github.com/carrick-tools/carrick/issues/3764)) ([7eb3a94](https://github.com/carrick-tools/carrick/commit/7eb3a94a5f3223e019f8436bc46f191efd5c33b9))
+* **request_summary:** a listener's class is read from the receiver_type rows, not from names ([#3756](https://github.com/carrick-tools/carrick/issues/3756)) ([a197d67](https://github.com/carrick-tools/carrick/commit/a197d67a830b4fcdff71ec6d2d36698cde429bd8))
+* **resolve:** a parameter the reader does not read through callers stops as parameter_unread ([#3795](https://github.com/carrick-tools/carrick/issues/3795)) ([#3804](https://github.com/carrick-tools/carrick/issues/3804)) ([f2b2206](https://github.com/carrick-tools/carrick/commit/f2b220609658dfaa075a0d614e5da8639673daa1))
+* **scanner:** a .graphql file that does not parse is on the unread list ([#3772](https://github.com/carrick-tools/carrick/issues/3772)) ([39c6909](https://github.com/carrick-tools/carrick/commit/39c69096e2b484141f604fa6d6888ede24e63e60))
+* **scanner:** a file main edited after its index is not listed by place ([#3697](https://github.com/carrick-tools/carrick/issues/3697) T2) ([#3732](https://github.com/carrick-tools/carrick/issues/3732)) ([0e9d466](https://github.com/carrick-tools/carrick/commit/0e9d466fd902d81ce54e53f51d78519f6b58270e))
+* **scanner:** discovery walks each callback once ([#3775](https://github.com/carrick-tools/carrick/issues/3775)) ([d1e3cd7](https://github.com/carrick-tools/carrick/commit/d1e3cd73900304c97424ca2edf3ba3958b8f8f17))
+* **scanner:** every failed library ask sets boundary.library_ask_failed ([#3792](https://github.com/carrick-tools/carrick/issues/3792)) ([#3793](https://github.com/carrick-tools/carrick/issues/3793)) ([13e99dd](https://github.com/carrick-tools/carrick/commit/13e99ddab86b84566bb7863c54a047ee648172d2))
+* **scanner:** leave Yarn's own folder out of every walk ([#3746](https://github.com/carrick-tools/carrick/issues/3746)) ([5deaa30](https://github.com/carrick-tools/carrick/commit/5deaa305f109f53375cb17cd39135dcaee87d3a7))
+* **scanner:** minimal boolean at the untracked-entry gate (clippy nonminimal_bool) ([#3785](https://github.com/carrick-tools/carrick/issues/3785)) ([84f5460](https://github.com/carrick-tools/carrick/commit/84f54606b23c76707f8ef537bbdd13c5a985fa9f))
+* **scanner:** request summaries read return_flow for whether a function hands back its body ([#3823](https://github.com/carrick-tools/carrick/issues/3823)) ([#3850](https://github.com/carrick-tools/carrick/issues/3850)) ([18de52d](https://github.com/carrick-tools/carrick/commit/18de52dc1b99c9281496ccb8b750841c643ba9ff))
+* **scan:** NestJS URI versioning is part of a decorator route's path ([#3422](https://github.com/carrick-tools/carrick/issues/3422)) ([#3431](https://github.com/carrick-tools/carrick/issues/3431)) ([6104a58](https://github.com/carrick-tools/carrick/commit/6104a5814362fb37c3dab0d44aea284ce9df78c6))
+* **sidecar:** a name slot typed by a defaulted type parameter reads its default (T2b) ([#3753](https://github.com/carrick-tools/carrick/issues/3753)) ([42bcaba](https://github.com/carrick-tools/carrick/commit/42bcabad11a0465df00f3a43902639d16767a0f5))
+* **sidecar:** a one-argument result envelope read only for its status states no response ([#3741](https://github.com/carrick-tools/carrick/issues/3741)) ([#3749](https://github.com/carrick-tools/carrick/issues/3749)) ([7d57584](https://github.com/carrick-tools/carrick/commit/7d57584999e91b11cd4e93bea37c7a0879cd5dda))
+* **sidecar:** library members keep their real declaration lines ([#3509](https://github.com/carrick-tools/carrick/issues/3509)) ([#3730](https://github.com/carrick-tools/carrick/issues/3730)) ([751db33](https://github.com/carrick-tools/carrick/commit/751db3395adde36ce3cba248a88c91e7d95a0666))
+* **sidecar:** list the keys of options intersected with a deferred conditional ([#3736](https://github.com/carrick-tools/carrick/issues/3736)) ([5495ee3](https://github.com/carrick-tools/carrick/commit/5495ee38daa806985ff3de92a22b633d348b6a0f))
+* **sidecar:** the lister lists a print that would expand without bound as not printed ([#3750](https://github.com/carrick-tools/carrick/issues/3750)) ([b332148](https://github.com/carrick-tools/carrick/commit/b3321480f2c6bc863b2ec2f13a65d961c36f210d))
+* **site-rows:** an old-path site row no longer folds a disagreeing wrapper caller ([#3822](https://github.com/carrick-tools/carrick/issues/3822)) ([#3834](https://github.com/carrick-tools/carrick/issues/3834)) ([64395c6](https://github.com/carrick-tools/carrick/commit/64395c65c6633d3293bd0f46881488f7a1bc8a11))
+* **sockets:** a bus op yields to a socket row by call span, not line (C06 D1) ([#3840](https://github.com/carrick-tools/carrick/issues/3840)) ([869b637](https://github.com/carrick-tools/carrick/commit/869b6378a459666534dbf09b7da5a9b7610f368d))
+* **socket:** the fact layer drops a reserved connect and an env-named emit (C06 R-D3b) ([#3845](https://github.com/carrick-tools/carrick/issues/3845)) ([3b86e8e](https://github.com/carrick-tools/carrick/commit/3b86e8e7821e3217acfd2623d28b4ef5b8d302b0))
+* **types:** a stated global socket row gets its type-manifest entry without the socket pass (D2) ([#3839](https://github.com/carrick-tools/carrick/issues/3839)) ([09f85f0](https://github.com/carrick-tools/carrick/commit/09f85f047a2f7de0c3b36beefcd5c02f7449870c))
+* **types:** an annotated const does not type a call inside a function in its initializer ([#3857](https://github.com/carrick-tools/carrick/issues/3857)) ([a8fb7d2](https://github.com/carrick-tools/carrick/commit/a8fb7d2be018b283bf5beece044c1c7fadccc275))
+
+
+### Refactoring
+
+* **scanner:** one lister and one fork point for what a PR changed ([#3697](https://github.com/carrick-tools/carrick/issues/3697) T3, T5) ([#3729](https://github.com/carrick-tools/carrick/issues/3729)) ([d17d16d](https://github.com/carrick-tools/carrick/commit/d17d16df148e09c55698256103cf4d3399680a25))
+* **scanner:** procedures read routers through the binding table ([#3538](https://github.com/carrick-tools/carrick/issues/3538) B10-4a) ([#3797](https://github.com/carrick-tools/carrick/issues/3797)) ([67d1c6b](https://github.com/carrick-tools/carrick/commit/67d1c6bd1624d79850fecd8d78bbf1315f89dff3))
+
+
+### Documentation
+
+* a re-check stopped at its budget is not checked (carrick[#3860](https://github.com/carrick-tools/carrick/issues/3860)) ([#3867](https://github.com/carrick-tools/carrick/issues/3867)) ([c8c654a](https://github.com/carrick-tools/carrick/commit/c8c654a7ecb2cacd2216cec5d6af2705db3da889))
+
+
+### CI/CD
+
+* **npm:** refresh lockfile platform entries after each publish; gate main on the lock test ([#3789](https://github.com/carrick-tools/carrick/issues/3789)) ([#3791](https://github.com/carrick-tools/carrick/issues/3791)) ([544de35](https://github.com/carrick-tools/carrick/commit/544de35eafa24d1d3aba8f20d3ce02e33f56b2db))
+
+## [0.3.153](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.152...carrick-v0.3.153) (2026-11-10)
+
+
+### Features
+
+* **call-graph:** write the in-repo definitions discovery's walk entered ([#3714](https://github.com/carrick-tools/carrick/issues/3714)) ([a055773](https://github.com/carrick-tools/carrick/commit/a055773088865c19b99289c82eb5d9e7c751b350))
+* **findings:** one break answer, Finding::break_status ([#3731](https://github.com/carrick-tools/carrick/issues/3731)) ([be95c8f](https://github.com/carrick-tools/carrick/commit/be95c8f1bf03c62b5f6f711bf55a55314ee82b78))
+* **npm:** post-edit speaks only with a finding (T4) ([#3687](https://github.com/carrick-tools/carrick/issues/3687)) ([3041924](https://github.com/carrick-tools/carrick/commit/3041924adc50c801f569e28eef0720cd12bc5b43))
+* **npm:** the post-edit hook names the indexed function a new one looks like ([#3249](https://github.com/carrick-tools/carrick/issues/3249) T-B) ([#3720](https://github.com/carrick-tools/carrick/issues/3720)) ([245823f](https://github.com/carrick-tools/carrick/commit/245823fe51acf962d48517ce8c84855f0151763e))
+
+
+### Bug Fixes
+
+* **sidecar:** the position rows read an unbuilt workspace package from its source ([#1910](https://github.com/carrick-tools/carrick/issues/1910)) ([#3699](https://github.com/carrick-tools/carrick/issues/3699)) ([95011c4](https://github.com/carrick-tools/carrick/commit/95011c43d6e9efef730c6d53d10a30ec1ba04894))
+
+
+### Refactoring
+
+* delete the config-object request candidate gate (blueprint row N22) ([#3704](https://github.com/carrick-tools/carrick/issues/3704)) ([997880c](https://github.com/carrick-tools/carrick/commit/997880c1d0863c203d678b6bf20a4647d027b787))
+* delete the fact-file off arms (blueprint row SW4) ([#3707](https://github.com/carrick-tools/carrick/issues/3707)) ([338929e](https://github.com/carrick-tools/carrick/commit/338929e2f859d8f26b33343968fadecd93aad88c))
+* delete the messaging-import constructor anchor (blueprint row N20) ([#3703](https://github.com/carrick-tools/carrick/issues/3703)) ([85b4bf4](https://github.com/carrick-tools/carrick/commit/85b4bf48f3e608b28f5ab8ba3f45febec7342194))
+* **scanner:** one Stop enum replaces the stop vocabularies ([#3688](https://github.com/carrick-tools/carrick/issues/3688) U1) ([#3715](https://github.com/carrick-tools/carrick/issues/3715)) ([ad3e400](https://github.com/carrick-tools/carrick/commit/ad3e40092c79e14c229f8a290a45bf5bf2fdffbb))
+
+## [0.3.152](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.151...carrick-v0.3.152) (2026-11-09)
+
+
+### Features
+
+* a class field holds its initialiser and every value written to it (S4c) ([#3637](https://github.com/carrick-tools/carrick/issues/3637)) ([feb15f6](https://github.com/carrick-tools/carrick/commit/feb15f640d72093ae664d9557c24ee86e54f45b8))
+* **guards:** a binding written as `new URL(req.url, base)` reads in a dispatch guard (S7b-2) ([#3651](https://github.com/carrick-tools/carrick/issues/3651)) ([bdd7761](https://github.com/carrick-tools/carrick/commit/bdd776129d0ce6994514607d72356cf8388caf59))
+* **guards:** a compared binding reads every value written to it (S7b-1) ([#3635](https://github.com/carrick-tools/carrick/issues/3635)) ([207fade](https://github.com/carrick-tools/carrick/commit/207fade13a8222c832c2ee0555c868a4bd684443))
+* **guards:** a compared constant reads through the text reader (S7c) ([#3652](https://github.com/carrick-tools/carrick/issues/3652)) ([e279832](https://github.com/carrick-tools/carrick/commit/e279832f4499a9570e2253d2dd5d70f6095a38be)), closes [#3504](https://github.com/carrick-tools/carrick/issues/3504)
+* **local:** the probe names the indexed function a new one looks like ([#3716](https://github.com/carrick-tools/carrick/issues/3716)) ([08badb6](https://github.com/carrick-tools/carrick/commit/08badb63c4724194a88e94d9ada128f7b6950561))
+* **npm:** a Bash read of a TS file gets the post-read callers line ([#3698](https://github.com/carrick-tools/carrick/issues/3698)) ([166b1b2](https://github.com/carrick-tools/carrick/commit/166b1b2087146604e3a2768eb6ebb5c63885280a))
+* **npm:** a Bash write of a TS file goes through the post-edit flow ([#3700](https://github.com/carrick-tools/carrick/issues/3700)) ([7307850](https://github.com/carrick-tools/carrick/commit/7307850e9fa51d90d7613f9a46b0be187ab956fd))
+* **npm:** a grep for an indexed function names the sites it did not print ([#3701](https://github.com/carrick-tools/carrick/issues/3701)) ([1315a61](https://github.com/carrick-tools/carrick/commit/1315a611c2f93ae7ce94e2660ba976ef49c72825))
+* **npm:** late check --changed answers speak only with a problem (hook audit T3) ([#3686](https://github.com/carrick-tools/carrick/issues/3686)) ([da917f5](https://github.com/carrick-tools/carrick/commit/da917f57f13b6f98830248be045972f414e364bc))
+* **npm:** Stop speaks only with a finding or a named clean result, once per set ([#3685](https://github.com/carrick-tools/carrick/issues/3685)) ([67b8f78](https://github.com/carrick-tools/carrick/commit/67b8f784d054e1f442f70a2b724faa1a36f2b2a1))
+* **resolver:** an alias of an object entry is that entry's value (S4b-2) ([#3649](https://github.com/carrick-tools/carrick/issues/3649)) ([fd30eda](https://github.com/carrick-tools/carrick/commit/fd30edad84d098afac550a82dcd473298d7a5a19))
+* **resolve:** read a key of a factory call or a cached module binding ([#3670](https://github.com/carrick-tools/carrick/issues/3670)) ([#3710](https://github.com/carrick-tools/carrick/issues/3710)) ([352add0](https://github.com/carrick-tools/carrick/commit/352add0ba628719a32c006240bc827e1d6ca0072))
+* **sidecar:** list an instance receiver's procedure properties ([#3696](https://github.com/carrick-tools/carrick/issues/3696)) ([#3705](https://github.com/carrick-tools/carrick/issues/3705)) ([650503e](https://github.com/carrick-tools/carrick/commit/650503edb4957e2b858dd84ac05d1ab278650238))
+
+
+### Bug Fixes
+
+* a removal in a file this scan could not read is named, not listed ([#3660](https://github.com/carrick-tools/carrick/issues/3660)) ([25df360](https://github.com/carrick-tools/carrick/commit/25df36057f737a4bb0298dac676a21f3ca1b59ea))
+* **graphql:** a service's GraphQL walk leaves its nested services' directories out ([#3668](https://github.com/carrick-tools/carrick/issues/3668)) ([1e7b2d3](https://github.com/carrick-tools/carrick/commit/1e7b2d3ce66964a9766b796569ad80364cf8c365))
+* **npm:** hooks no longer say run carrick init when this carrick is newer than the files ([#3661](https://github.com/carrick-tools/carrick/issues/3661)) ([767b1e0](https://github.com/carrick-tools/carrick/commit/767b1e0b30ab5a71a3e0a119846213b9005047db))
+* **orchestrator:** a late-summary row states its base ([#3666](https://github.com/carrick-tools/carrick/issues/3666)) ([c2d57d8](https://github.com/carrick-tools/carrick/commit/c2d57d8aae9f233fc16e1cfb7f6972938106f98d))
+* **pr-delta:** name the files whose operation changes the delta cannot list ([#3233](https://github.com/carrick-tools/carrick/issues/3233)) ([#3617](https://github.com/carrick-tools/carrick/issues/3617)) ([080b85c](https://github.com/carrick-tools/carrick/commit/080b85c99ff88db1ea5e4a26e254114e1980e349))
+* **request-summary:** a caller-placed row keeps its route when its URL reads a value off a construction or a base built by a call ([#3669](https://github.com/carrick-tools/carrick/issues/3669)) ([423fd37](https://github.com/carrick-tools/carrick/commit/423fd3723f65639fdae74ffac1105cd1c6a736a8))
+* **request-summary:** a class field initialiser that is not a function is a body the readers read ([#3667](https://github.com/carrick-tools/carrick/issues/3667)) ([b626b78](https://github.com/carrick-tools/carrick/commit/b626b78b223e305a56b0dbecec8c9e4b5c9dade4))
+* **resolve:** a && b lowers to its right side ([#3665](https://github.com/carrick-tools/carrick/issues/3665)) ([6470d05](https://github.com/carrick-tools/carrick/commit/6470d0592e233e04b3890fd7e7c34e31c57aabe0))
+* **resolve:** a declaration that reads itself is a hole, not a RefCell panic ([#3671](https://github.com/carrick-tools/carrick/issues/3671)) ([37e9dac](https://github.com/carrick-tools/carrick/commit/37e9dacf46dc3d8b1135e041b13e49097fc140d6))
+* **scanner:** a route path held in a binding with a literal default is served there ([#3191](https://github.com/carrick-tools/carrick/issues/3191)) ([#3607](https://github.com/carrick-tools/carrick/issues/3607)) ([cdca45b](https://github.com/carrick-tools/carrick/commit/cdca45b8f0c29a4944ca07757b83a6ac6e6b2c12))
+
+## [0.3.151](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.150...carrick-v0.3.151) (2026-11-09)
+
+
+### Features
+
+* **graphql:** decorated root fields are GraphQL producers (SB1) ([#3579](https://github.com/carrick-tools/carrick/issues/3579)) ([b98a115](https://github.com/carrick-tools/carrick/commit/b98a1155189370799895b53ab5d55e9870d66dae))
+* **npm:** an existing global carrick upgrades itself at session start (S5) ([#3588](https://github.com/carrick-tools/carrick/issues/3588)) ([118f8e7](https://github.com/carrick-tools/carrick/commit/118f8e784860921d04cc2ede827930924574907a))
+* **resolve:** an omitted argument is the parameter's default ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2b-2) ([#3565](https://github.com/carrick-tools/carrick/issues/3565)) ([7987222](https://github.com/carrick-tools/carrick/commit/7987222e08b28dae80ad0a2c1c3e708fae66b990))
+* **resolve:** bound arguments of a bind fill the leading parameters ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S4d-b) ([#3612](https://github.com/carrick-tools/carrick/issues/3612)) ([f24b1b8](https://github.com/carrick-tools/carrick/commit/f24b1b8d9fe9f13a6750520f11729023f47fa169))
+* **resolver:** ??= and ||= are placed writes; a written let reads every value ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2b-4) ([#3580](https://github.com/carrick-tools/carrick/issues/3580)) ([3bce0d7](https://github.com/carrick-tools/carrick/commit/3bce0d75fe2d04e8eeb04d8c75cf3d600b288eb8))
+* **resolver:** a callee read off a kept object's entry is that entry's value ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S4b) ([#3626](https://github.com/carrick-tools/carrick/issues/3626)) ([3c6153b](https://github.com/carrick-tools/carrick/commit/3c6153bb4ccf4d8c3a310338bc49d0e7187cb7ec))
+* **resolver:** a destructuring assignment is a placed write of its key's value ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2b-5) ([#3602](https://github.com/carrick-tools/carrick/issues/3602)) ([c3f6a68](https://github.com/carrick-tools/carrick/commit/c3f6a68ad828742e70c86270c9b387302abb4173))
+* **resolver:** a getter names the value it returns ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2b-7) ([#3583](https://github.com/carrick-tools/carrick/issues/3583)) ([154108d](https://github.com/carrick-tools/carrick/commit/154108da06bc559d80048d013b4ea718c0bdde45))
+* **resolver:** a member call on an object a factory returns enters the function at that key ([#2448](https://github.com/carrick-tools/carrick/issues/2448) T0, T1) ([#3604](https://github.com/carrick-tools/carrick/issues/3604)) ([aa27f9b](https://github.com/carrick-tools/carrick/commit/aa27f9be1032ca38a248b8b193e113a28dbfad78))
+* **resolver:** a method a maker call binds is the site's method; a function a local factory returns is read ([#2448](https://github.com/carrick-tools/carrick/issues/2448) T2) ([#3627](https://github.com/carrick-tools/carrick/issues/3627)) ([4c2add1](https://github.com/carrick-tools/carrick/commit/4c2add160aaf768f34add9e541b0e7782296b1af))
+* **resolver:** a send through a value typed as a labelled export reaches that export ([#2448](https://github.com/carrick-tools/carrick/issues/2448) T3b) ([#3615](https://github.com/carrick-tools/carrick/issues/3615)) ([3f66171](https://github.com/carrick-tools/carrick/commit/3f66171ac8b9b78509eb18922468e4ee4c84e4fc))
+* **resolver:** several stated names write one fact row each ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2b-8) ([#3601](https://github.com/carrick-tools/carrick/issues/3601)) ([04ff8c6](https://github.com/carrick-tools/carrick/commit/04ff8c682852a02bbac47ccf62fff39c6a810684))
+* **resolve:** the language's call and apply shift the parameters ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S4d) ([#3584](https://github.com/carrick-tools/carrick/issues/3584)) ([bc44f04](https://github.com/carrick-tools/carrick/commit/bc44f0481ccd48f307a98ccda3d9309269a0dcc5))
+* **rpc:** a call through a const alias of a verified router member collects its procedures ([#3639](https://github.com/carrick-tools/carrick/issues/3639)) ([feab99b](https://github.com/carrick-tools/carrick/commit/feab99b4d9a9c2537fb055f4f0beed04ba780145))
+* **rpc:** a verified merges scope serves each argument's procedures at the caller's level (ZR2-S) ([#3647](https://github.com/carrick-tools/carrick/issues/3647)) ([6bd608a](https://github.com/carrick-tools/carrick/commit/6bd608a91db98a296b14af3a71a4483d2c40ca7e))
+* **scanner:** a client's base is read through the value resolver ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S5a) ([#3632](https://github.com/carrick-tools/carrick/issues/3632)) ([5c5b538](https://github.com/carrick-tools/carrick/commit/5c5b5381f8e11607a368529d5a99fcec6abcdfee))
+* **scanner:** a walk root's base follows the reader's agreement ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S5b) ([#3645](https://github.com/carrick-tools/carrick/issues/3645)) ([ed7b52f](https://github.com/carrick-tools/carrick/commit/ed7b52fff2a614aeac10509aff4f3679a2e58dab))
+* **scanner:** mark a request for a file the service serves statically ([#1989](https://github.com/carrick-tools/carrick/issues/1989)) ([#3593](https://github.com/carrick-tools/carrick/issues/3593)) ([bd4aebf](https://github.com/carrick-tools/carrick/commit/bd4aebff064f9c15636ef2cd8186f4bdea016a71))
+* **sidecar:** a declared unknown on the receiving side is an open member (A2-1) ([#3302](https://github.com/carrick-tools/carrick/issues/3302)) ([aab9bcd](https://github.com/carrick-tools/carrick/commit/aab9bcd8dbcdc54c2c9cdd51a799ea6f680ed20f))
+
+
+### Bug Fixes
+
+* a jsconfig beside a tsconfig that does not list the file governs it ([#3618](https://github.com/carrick-tools/carrick/issues/3618)) ([73e0da0](https://github.com/carrick-tools/carrick/commit/73e0da0f746559c9a5d442b76b349c0889291522))
+* a literal route registration keeps its row over a loop template of the same path ([#3619](https://github.com/carrick-tools/carrick/issues/3619)) ([5ed452d](https://github.com/carrick-tools/carrick/commit/5ed452dc73bddcca1d6b456130e128db6983b6ab))
+* a name declared again at the same spec moves only its own service's detection ([#3622](https://github.com/carrick-tools/carrick/issues/3622)) ([#3644](https://github.com/carrick-tools/carrick/issues/3644)) ([175a22e](https://github.com/carrick-tools/carrick/commit/175a22eb3c13afd70cf65a08c47e2db2f373e780))
+* an added workspace package moves only the services that load it ([#3630](https://github.com/carrick-tools/carrick/issues/3630)) ([d0adb12](https://github.com/carrick-tools/carrick/commit/d0adb12ee3dbe2db4f9c92d3e36bb7c0c69909d1))
+* **call-graph:** a bare call the resolver cannot place asks the compiler (carrick[#3446](https://github.com/carrick-tools/carrick/issues/3446) 2b) ([#3613](https://github.com/carrick-tools/carrick/issues/3613)) ([b9ea41f](https://github.com/carrick-tools/carrick/commit/b9ea41fdbd70c21fbc128b9764e366389a159b1f))
+* **call-through:** a hook's model row gives way to the leaf row inside its callback ([#3638](https://github.com/carrick-tools/carrick/issues/3638)) ([dd00fa6](https://github.com/carrick-tools/carrick/commit/dd00fa687c98db6df661eb885caf9b91f758e5c6))
+* **call-through:** the leaf row wins over a model row at the enclosing call with the exact path ([#3640](https://github.com/carrick-tools/carrick/issues/3640)) ([#3646](https://github.com/carrick-tools/carrick/issues/3646)) ([d61fb3b](https://github.com/carrick-tools/carrick/commit/d61fb3b7beff2c38b64bfd39cf26edd51a02a6a1))
+* **ci:** the wiring check reads each shard's targets as --test pairs, so a glued name fails it ([#3621](https://github.com/carrick-tools/carrick/issues/3621)) ([f03185d](https://github.com/carrick-tools/carrick/commit/f03185d3a1908bcbf7aa39f67069259d606020b8))
+* **graphql:** a document file whose compiled declaration its service holds writes no consumer row (FS-G3) ([#3614](https://github.com/carrick-tools/carrick/issues/3614)) ([8e66d09](https://github.com/carrick-tools/carrick/commit/8e66d099d39a69ca1c2417ca6fecc3b670e2fd41))
+* **handler-span:** place a trace or library-fact row's handler from the call at its line ([#3655](https://github.com/carrick-tools/carrick/issues/3655)) ([#3657](https://github.com/carrick-tools/carrick/issues/3657)) ([6020408](https://github.com/carrick-tools/carrick/commit/6020408922a7a141b8333468f111ae91ef2941d5))
+* **hook:** drop removed-worktree files from Stop's change list ([#3595](https://github.com/carrick-tools/carrick/issues/3595) A) ([#3596](https://github.com/carrick-tools/carrick/issues/3596)) ([a820280](https://github.com/carrick-tools/carrick/commit/a8202800bffda2fcf9a57cd6977feec980a9c0f0))
+* **join:** a call to a host no service declares internal never pairs by path ([#3468](https://github.com/carrick-tools/carrick/issues/3468)) ([#3625](https://github.com/carrick-tools/carrick/issues/3625)) ([c71aec0](https://github.com/carrick-tools/carrick/commit/c71aec022e2e69d26c5c42fb384c832b29a08ce3))
+* **library-sites:** a module or imported client is read beside a name a scope below declares again ([#3559](https://github.com/carrick-tools/carrick/issues/3559)) ([#3624](https://github.com/carrick-tools/carrick/issues/3624)) ([d3783f8](https://github.com/carrick-tools/carrick/commit/d3783f8310c5e3003655447c81c3d058a38c0971))
+* **library-store:** read a linked package through the install that linked it ([#3574](https://github.com/carrick-tools/carrick/issues/3574)) ([e4466af](https://github.com/carrick-tools/carrick/commit/e4466af2c6c4013280aa47413ac4b1183718e070))
+* **local:** check a worktree file as its repo's file, read from the worktree ([#3595](https://github.com/carrick-tools/carrick/issues/3595)) ([#3598](https://github.com/carrick-tools/carrick/issues/3598)) ([f8f356b](https://github.com/carrick-tools/carrick/commit/f8f356b450aee152bffccb80f3aaab280ffe3a23))
+* **plugin:** key the settings stamp per file so a second repo is not skipped (self-update S2) ([#3589](https://github.com/carrick-tools/carrick/issues/3589)) ([6a89243](https://github.com/carrick-tools/carrick/commit/6a8924380b8510e9275d7fe16530d3f2561ffc8d))
+* **plugin:** session start never writes a tracked file; it names it instead (self-update S1) ([#3591](https://github.com/carrick-tools/carrick/issues/3591)) ([767fe87](https://github.com/carrick-tools/carrick/commit/767fe87ba585eea9552105f4c2f7b89c86b9b9a1))
+* **pr-delta:** a handler path only documentation still states is removed ([#3252](https://github.com/carrick-tools/carrick/issues/3252)) ([#3610](https://github.com/carrick-tools/carrick/issues/3610)) ([4979183](https://github.com/carrick-tools/carrick/commit/4979183ecb6623433be28f075a8562ecad47cb1d))
+* **preflight:** know bun.lock and bun.lockb ([#3289](https://github.com/carrick-tools/carrick/issues/3289), bun half) ([#3585](https://github.com/carrick-tools/carrick/issues/3585)) ([fc61300](https://github.com/carrick-tools/carrick/commit/fc6130071ab0119ae4d4da3a42c9f3bc9a4d1b82))
+* read a parameter a nested callback captures where its owner declares it (K3d) ([#3586](https://github.com/carrick-tools/carrick/issues/3586)) ([06cced8](https://github.com/carrick-tools/carrick/commit/06cced8652af68aa572d70342b80365889470cd0))
+* **resolver:** a hop the rows resolve is placed where the call graph has none (S4b-3b) ([#3648](https://github.com/carrick-tools/carrick/issues/3648)) ([28ab034](https://github.com/carrick-tools/carrick/commit/28ab0340677e083733848d96bb0935924ce5a580))
+* **resolver:** a module-private object is read whatever the service's exports are (S4b-3a) ([#3634](https://github.com/carrick-tools/carrick/issues/3634)) ([6ae7bb8](https://github.com/carrick-tools/carrick/commit/6ae7bb8a4a9fc0c68043970fe03cc11fcf817627))
+* **resolver:** a written options object reads as unread, not a hole (S5a regression) ([#3650](https://github.com/carrick-tools/carrick/issues/3650)) ([bf474b6](https://github.com/carrick-tools/carrick/commit/bf474b6529d7f1e03c09e8740f10d1b46aa5562c))
+* **scanner:** a local receiver reads only its own binding's uses ([#3547](https://github.com/carrick-tools/carrick/issues/3547) S2) ([#3582](https://github.com/carrick-tools/carrick/issues/3582)) ([0f2b92d](https://github.com/carrick-tools/carrick/commit/0f2b92d7e1a98a920dab394cdbc5aef30c13d6e1))
+* **scanner:** a standing candidate with no reader row joins the graph ([#3609](https://github.com/carrick-tools/carrick/issues/3609)) ([9bee84c](https://github.com/carrick-tools/carrick/commit/9bee84cc6cfee800022fafe10130b83295260848))
+* **scanner:** place declared operations at their handler and type them there ([#2076](https://github.com/carrick-tools/carrick/issues/2076)) ([#3590](https://github.com/carrick-tools/carrick/issues/3590)) ([439dce6](https://github.com/carrick-tools/carrick/commit/439dce6261be7400b8892f83db340696a3207177))
+* **scanner:** server-framework calls leave request members by span start (SPAN-1) ([#3600](https://github.com/carrick-tools/carrick/issues/3600)) ([1cdffa6](https://github.com/carrick-tools/carrick/commit/1cdffa6bc70c77b8ea1d5caf49665ccf678a63b3))
+* **scanner:** the instance walk reads a sibling service's files ([#3527](https://github.com/carrick-tools/carrick/issues/3527) S5) ([#3581](https://github.com/carrick-tools/carrick/issues/3581)) ([ab9d428](https://github.com/carrick-tools/carrick/commit/ab9d428df825c30b407bbc4baf5049516856ccfb))
+* **sidecar:** outside-root anchor source_file resolves absolute (A2-0a) ([#3309](https://github.com/carrick-tools/carrick/issues/3309)) ([72b804b](https://github.com/carrick-tools/carrick/commit/72b804b512986476119eaed97d9b77b5bc6c62e7))
+* **sidecar:** self-check resolves a sibling package's own dependencies from its source ([#3633](https://github.com/carrick-tools/carrick/issues/3633)) ([c856735](https://github.com/carrick-tools/carrick/commit/c85673519988ea661d8f56211643dc41c61e2066))
+
+
+### Refactoring
+
+* **guards:** the dispatch chains read the one shared caller index ([#3628](https://github.com/carrick-tools/carrick/issues/3628)) ([0724edb](https://github.com/carrick-tools/carrick/commit/0724edb481f98b226714a8009fbf789d034145bc))
+
+## [0.3.150](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.149...carrick-v0.3.150) (2026-11-08)
+
+
+### Features
+
+* **compiler-engine:** decorated and first names for GraphQL decorator ops (SB0-S) ([#3575](https://github.com/carrick-tools/carrick/issues/3575)) ([6af7173](https://github.com/carrick-tools/carrick/commit/6af717357e015d73696354eff53efb2d2a8f11a4))
+* **resolve:** GraphQL document sites read through the value resolver ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S9) ([#3569](https://github.com/carrick-tools/carrick/issues/3569)) ([123e34e](https://github.com/carrick-tools/carrick/commit/123e34e9de5467520eea1234916f615a401899f1))
+* **resolver:** a static class field names its value ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2b-6) ([#3578](https://github.com/carrick-tools/carrick/issues/3578)) ([4562381](https://github.com/carrick-tools/carrick/commit/4562381e66e873be4a4806c082d9d996dace48e2))
+* **scanner:** read a maker-bound name at the maker and join it to each send ([#3527](https://github.com/carrick-tools/carrick/issues/3527) S4) ([#3566](https://github.com/carrick-tools/carrick/issues/3566)) ([f042b39](https://github.com/carrick-tools/carrick/commit/f042b3977ffa26a7b9408e7377bf5927dd2e2161))
+
+
+### Bug Fixes
+
+* **discovery:** S2 relanded; a call that hands its callee a function it keeps is not finished ([#3527](https://github.com/carrick-tools/carrick/issues/3527)) ([#3570](https://github.com/carrick-tools/carrick/issues/3570)) ([d20661a](https://github.com/carrick-tools/carrick/commit/d20661a151240a34fb89d95cee6fc63fa19538c7))
+* **library-store:** ask an npm alias under its real package and version ([#3571](https://github.com/carrick-tools/carrick/issues/3571)) ([5f66e2f](https://github.com/carrick-tools/carrick/commit/5f66e2f160bdc5c8a3cffbbbda74787f3827a806))
+* **library-store:** read bun.lock for the provenance rule; name bun.lockb as unreadable ([#3573](https://github.com/carrick-tools/carrick/issues/3573)) ([3f1264d](https://github.com/carrick-tools/carrick/commit/3f1264db4d6eed5795e603a18453ff5d18f117e4))
+* **npm:** Stop hook ignores other worktrees and stops repeating answered gaps ([#3577](https://github.com/carrick-tools/carrick/issues/3577)) ([abda8d9](https://github.com/carrick-tools/carrick/commit/abda8d923ce9a5d716a68829ed7f2b063ce883d1)), closes [#3543](https://github.com/carrick-tools/carrick/issues/3543)
+* the method a value-hop call writes fills the returned function's own parameter ([#3572](https://github.com/carrick-tools/carrick/issues/3572)) ([4def2bd](https://github.com/carrick-tools/carrick/commit/4def2bd87ec81f885418471e58de0bf2ce1662ad))
+
+## [0.3.149](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.148...carrick-v0.3.149) (2026-11-08)
+
+
+### Features
+
+* a method decorator written as an op is a listener ([#3043](https://github.com/carrick-tools/carrick/issues/3043), socket) ([#3557](https://github.com/carrick-tools/carrick/issues/3557)) ([bf84b66](https://github.com/carrick-tools/carrick/commit/bf84b666065bbb934f786432055c979e270760cb))
+* **resolve:** ?: ?? || names read through the resolver ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2b-1) ([#3563](https://github.com/carrick-tools/carrick/issues/3563)) ([75ded76](https://github.com/carrick-tools/carrick/commit/75ded762d5945d64295e782ce5183936e65af147))
+* **resolve:** a destructured declaration names its key's value ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2b-3) ([#3561](https://github.com/carrick-tools/carrick/issues/3561)) ([405fd66](https://github.com/carrick-tools/carrick/commit/405fd6617faf392abdfa3effbb4b2a8fe56ad544))
+* **resolve:** a library member held as a value reaches its op ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S4a) ([#3564](https://github.com/carrick-tools/carrick/issues/3564)) ([43a610f](https://github.com/carrick-tools/carrick/commit/43a610f1e2eeeddec660ef327bcbe9ea5da70ee4))
+* **resolve:** a receiver an own function returns is what the function returns ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S3c) ([#3546](https://github.com/carrick-tools/carrick/issues/3546)) ([6736ee7](https://github.com/carrick-tools/carrick/commit/6736ee7c8e2c7410f95e6a0f8f9c02783bd4faef))
+* **resolve:** names onto the value resolver; the name fold deleted ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S2) ([#3542](https://github.com/carrick-tools/carrick/issues/3542)) ([f0f6496](https://github.com/carrick-tools/carrick/commit/f0f6496d50f63f394aeeab4fdcbfc5a7e224cc8d))
+* **resolver:** a closure reads its factory's parameters from the call that made it ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S0b) ([#3556](https://github.com/carrick-tools/carrick/issues/3556)) ([9fe7bd0](https://github.com/carrick-tools/carrick/commit/9fe7bd0c5bf26988d2f7fc0874bf2128c4ed0421))
+* **scanner:** read constructor bodies and reach them from new and super ([#3527](https://github.com/carrick-tools/carrick/issues/3527) S2) ([#3544](https://github.com/carrick-tools/carrick/issues/3544)) ([6ff44af](https://github.com/carrick-tools/carrick/commit/6ff44af63a6da8a123e290b3e7334ebed4fca68d))
+* **sidecar:** typed_decl row for a call through a value typed as a function ([#2448](https://github.com/carrick-tools/carrick/issues/2448) T3a) ([#3549](https://github.com/carrick-tools/carrick/issues/3549)) ([63aa26a](https://github.com/carrick-tools/carrick/commit/63aa26a3cceac1e7c29dbab5264f896d74b592bc))
+
+
+### Bug Fixes
+
+* **discovery:** read an inherited listener under the class its receiver holds ([#3554](https://github.com/carrick-tools/carrick/issues/3554)) ([416a71f](https://github.com/carrick-tools/carrick/commit/416a71f1633cdfb5c9b4d05e2c396c06de6ec230)), closes [#3390](https://github.com/carrick-tools/carrick/issues/3390)
+* **graphql:** a declaration holding document text in a property is a document ([#3555](https://github.com/carrick-tools/carrick/issues/3555)) ([caf523f](https://github.com/carrick-tools/carrick/commit/caf523fec86b81c61fcd0dddb6d33dfefd1bd9e8))
+* **resolve:** the nearest config that lists a file governs it, in the scanner and the sidecar ([#3497](https://github.com/carrick-tools/carrick/issues/3497) S2) ([#3533](https://github.com/carrick-tools/carrick/issues/3533)) ([347e64e](https://github.com/carrick-tools/carrick/commit/347e64e3ccfebe1201d31a8f2540ebe20a515787))
+* **scanner:** a const-bound class expression is read as that class ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S4e) ([#3562](https://github.com/carrick-tools/carrick/issues/3562)) ([6222332](https://github.com/carrick-tools/carrick/commit/62223320b921d153a7ca2547643eb548b60daef6))
+* **sidecar:** read a receive in the new form (S-3139b) ([#3548](https://github.com/carrick-tools/carrick/issues/3548)) ([6482960](https://github.com/carrick-tools/carrick/commit/6482960f00eb8be185dee6c0ebf458cb2a3b5715))
+* **site-rows:** a fact socket row takes its site only from a socket-pass row of the same operation ([#3567](https://github.com/carrick-tools/carrick/issues/3567)) ([08102d0](https://github.com/carrick-tools/carrick/commit/08102d076284aaebe11ea3c5e0764bfc4107db8c))
+
+
+### Refactoring
+
+* **resolver:** the receiver walk reads the value lowering ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S3a) ([#3552](https://github.com/carrick-tools/carrick/issues/3552)) ([1023a94](https://github.com/carrick-tools/carrick/commit/1023a9452c554ec44ed6ca82c8f9a4915a2b54df))
+
+
+### CI/CD
+
+* Deno and cargo tools without GitHub release downloads ([#3545](https://github.com/carrick-tools/carrick/issues/3545)) ([f500b8a](https://github.com/carrick-tools/carrick/commit/f500b8a8083e28eedb1c1c21db7d00587c5ff48b))
+
+## [0.3.148](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.147...carrick-v0.3.148) (2026-11-08)
+
+
+### Features
+
+* **resolve:** a function's own reassigned let reads through the binding table ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S1b) ([#3524](https://github.com/carrick-tools/carrick/issues/3524)) ([de32696](https://github.com/carrick-tools/carrick/commit/de3269668d0f8d4c7891cb9351b3034e846a0fdb))
+* **resolve:** one binding table and write census; module const and let read every write ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S1) ([#3521](https://github.com/carrick-tools/carrick/issues/3521)) ([dc6a134](https://github.com/carrick-tools/carrick/commit/dc6a134f649de74bd3984d82804ca3c878416a52))
+* **scanner:** a returned request in an uncalled builder is a candidate call row ([#3470](https://github.com/carrick-tools/carrick/issues/3470)) ([#3525](https://github.com/carrick-tools/carrick/issues/3525)) ([37daff0](https://github.com/carrick-tools/carrick/commit/37daff0b54c5b5509d815c3bd564bdbf79b223a9))
+
+
+### Bug Fixes
+
+* **check:** the type check carries each non-HTTP row's name scope into its pool ([#3520](https://github.com/carrick-tools/carrick/issues/3520)) ([#3526](https://github.com/carrick-tools/carrick/issues/3526)) ([461bcea](https://github.com/carrick-tools/carrick/commit/461bcead543bffd2837dc422bf9257e44fc7e457))
+* **local:** a route whose only callers are built requests is not "nothing type-checked" ([#3532](https://github.com/carrick-tools/carrick/issues/3532)) ([#3537](https://github.com/carrick-tools/carrick/issues/3537)) ([c3de04e](https://github.com/carrick-tools/carrick/commit/c3de04edad915b629fb47cc363c0fa0e0f8e6094))
+* **scanner:** store route paths in canonical form ([#3522](https://github.com/carrick-tools/carrick/issues/3522)) ([#3535](https://github.com/carrick-tools/carrick/issues/3535)) ([d464dff](https://github.com/carrick-tools/carrick/commit/d464dff5e4dcd27996baa43b5b45dd567c085db0))
+* **sidecar:** a repo failure helper's argument is not the success body ([#3523](https://github.com/carrick-tools/carrick/issues/3523)) ([#3528](https://github.com/carrick-tools/carrick/issues/3528)) ([fbb9fa1](https://github.com/carrick-tools/carrick/commit/fbb9fa113e3dd1c3eaac8a1d1df70f26d52cc584))
+
+
+### Refactoring
+
+* **check:** the type check pairs through PairingPool ([#3496](https://github.com/carrick-tools/carrick/issues/3496) slice 3) ([#3519](https://github.com/carrick-tools/carrick/issues/3519)) ([6e92553](https://github.com/carrick-tools/carrick/commit/6e925532b2d3650a553e6f32ba391f5fdc735dde))
+* **match:** identity readers use route_identity, clean_path uses canonical_path ([#3496](https://github.com/carrick-tools/carrick/issues/3496) slice 2b) ([#3517](https://github.com/carrick-tools/carrick/issues/3517)) ([27190d1](https://github.com/carrick-tools/carrick/commit/27190d13f36fd15409baa77a9b166e9a912ba021))
+* **scanner:** one message row-key function for both row writers ([#3498](https://github.com/carrick-tools/carrick/issues/3498)) ([#3531](https://github.com/carrick-tools/carrick/issues/3531)) ([65b9895](https://github.com/carrick-tools/carrick/commit/65b9895078ed0122d251e541a112d7f3769d4750))
+* **sidecar:** one helper for the function body a call runs ([#3500](https://github.com/carrick-tools/carrick/issues/3500) step 1) ([#3529](https://github.com/carrick-tools/carrick/issues/3529)) ([a0167f4](https://github.com/carrick-tools/carrick/commit/a0167f432f05f79e1269d9b32600c160d3807055))
+* **sidecar:** share toPosix, constituentsOf, packageNameOf and expandOriginOf instead of copies (reuse audit 13, 14, 15, 17) ([#3534](https://github.com/carrick-tools/carrick/issues/3534)) ([b7458c0](https://github.com/carrick-tools/carrick/commit/b7458c0c863e63496251e8993466fe17e07b4ead))
+
+## [0.3.147](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.146...carrick-v0.3.147) (2026-11-07)
+
+
+### Features
+
+* **hooks:** Stop states the session's contract check from the per-file re-checks ([#3466](https://github.com/carrick-tools/carrick/issues/3466)) ([#3474](https://github.com/carrick-tools/carrick/issues/3474)) ([3704f36](https://github.com/carrick-tools/carrick/commit/3704f360a1d2c2c209c69c8eb9af39eddc465b0e))
+* **index:** store a traced route's address chain in the blob (address chain S1) ([#3462](https://github.com/carrick-tools/carrick/issues/3462)) ([cd83e2a](https://github.com/carrick-tools/carrick/commit/cd83e2a98405185e51fd0aca1e2fac225e45dde4))
+* **match:** one pairing function for every protocol, with pinned vectors ([#3496](https://github.com/carrick-tools/carrick/issues/3496) slice 1) ([#3508](https://github.com/carrick-tools/carrick/issues/3508)) ([386a7c8](https://github.com/carrick-tools/carrick/commit/386a7c8159da2f8864e31dc4cf9137d67c3899bc))
+
+
+### Bug Fixes
+
+* **derive:** derived carrick.json names the governing config ([#3497](https://github.com/carrick-tools/carrick/issues/3497) S1) ([#3507](https://github.com/carrick-tools/carrick/issues/3507)) ([3a4af1d](https://github.com/carrick-tools/carrick/commit/3a4af1de2c207624de2aa6a979d19a0bef70b515))
+* **discovery:** an export label and a type label on one declaration are one op ([#3044](https://github.com/carrick-tools/carrick/issues/3044) S2) ([#3487](https://github.com/carrick-tools/carrick/issues/3487)) ([df75afb](https://github.com/carrick-tools/carrick/commit/df75afb258484ab9e8e68e14d27ae88dfa97d503))
+* **graphql:** document passes resolve aliases under the service's tsconfig ([#3497](https://github.com/carrick-tools/carrick/issues/3497) S3) ([#3505](https://github.com/carrick-tools/carrick/issues/3505)) ([f8eeb8b](https://github.com/carrick-tools/carrick/commit/f8eeb8bc4834b6ba789fcac844d1aa335f1fc4a6))
+* **instances:** a client's base comes from its instance's maker wherever the walk ends there ([#3488](https://github.com/carrick-tools/carrick/issues/3488)) ([#3492](https://github.com/carrick-tools/carrick/issues/3492)) ([946b8d1](https://github.com/carrick-tools/carrick/commit/946b8d193b4a069dea0a59a33728e5cee190fa19))
+* **instances:** a field holding a maker's instance is that instance ([#3489](https://github.com/carrick-tools/carrick/issues/3489) W1) ([#3491](https://github.com/carrick-tools/carrick/issues/3491)) ([3d79509](https://github.com/carrick-tools/carrick/commit/3d79509bf2129533374318a257ed5b9cb993dfa7))
+* **instances:** a getter holds what it returns ([#3489](https://github.com/carrick-tools/carrick/issues/3489) W4) ([#3512](https://github.com/carrick-tools/carrick/issues/3512)) ([560471d](https://github.com/carrick-tools/carrick/commit/560471d8654d36ff7b75c2837f777415779cded4))
+* **instances:** a module alias or destructured key holds its source instance ([#3489](https://github.com/carrick-tools/carrick/issues/3489) W2) ([#3495](https://github.com/carrick-tools/carrick/issues/3495)) ([e655ff2](https://github.com/carrick-tools/carrick/commit/e655ff237595f8462db7eea7602a9c33e3cd33c9))
+* **names:** fold names stated through let, enum members, constant keys and string built-ins ([#3484](https://github.com/carrick-tools/carrick/issues/3484)) ([339772a](https://github.com/carrick-tools/carrick/commit/339772ae5006014b17155e79ec3ec1c3863c4870))
+* **recheck:** root files no service reads leave other services un-stale ([#3465](https://github.com/carrick-tools/carrick/issues/3465)) ([#3475](https://github.com/carrick-tools/carrick/issues/3475)) ([a51d3ed](https://github.com/carrick-tools/carrick/commit/a51d3ed3bd02f901cffc9f9cbd8c4bb43cc954b2))
+* **sidecar:** an HTTP client op under the 1564 rules names its member declaration ([#3044](https://github.com/carrick-tools/carrick/issues/3044) S1) ([#3486](https://github.com/carrick-tools/carrick/issues/3486)) ([53205bc](https://github.com/carrick-tools/carrick/commit/53205bc7ec740a4291d42a22b3001897b22370b2))
+* **sidecar:** service-root names include jsconfig.json ([#3497](https://github.com/carrick-tools/carrick/issues/3497) S0) ([#3506](https://github.com/carrick-tools/carrick/issues/3506)) ([c094492](https://github.com/carrick-tools/carrick/commit/c0944923306e048642f24a50959875986d6ccef8))
+* **site-record:** an optional call keeps the record its plain twin has ([#3044](https://github.com/carrick-tools/carrick/issues/3044) S3) ([#3490](https://github.com/carrick-tools/carrick/issues/3490)) ([4ed077a](https://github.com/carrick-tools/carrick/commit/4ed077a500351bc214076c14047e170b596d9b56))
+* **tests:** end two local-mode flakes: log before record, private TMPDIR ([#3494](https://github.com/carrick-tools/carrick/issues/3494)) ([01b87e4](https://github.com/carrick-tools/carrick/commit/01b87e415a65ca27286d4835711d07dd32854c42)), closes [#3456](https://github.com/carrick-tools/carrick/issues/3456)
+
+
+### Refactoring
+
+* **match:** the scanner pairs calls through pair_winners ([#3496](https://github.com/carrick-tools/carrick/issues/3496) slice 2) ([#3514](https://github.com/carrick-tools/carrick/issues/3514)) ([f99b922](https://github.com/carrick-tools/carrick/commit/f99b9222125f9b4fbc30e3d8d8966320696555c5))
+* **resolve:** one value resolver, lifted from discovery's value walk ([#3504](https://github.com/carrick-tools/carrick/issues/3504) S0) ([#3513](https://github.com/carrick-tools/carrick/issues/3513)) ([8ca69c1](https://github.com/carrick-tools/carrick/commit/8ca69c12de68a70d5479e8e8f45234070b125784))
+
+## [0.3.146](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.145...carrick-v0.3.146) (2026-11-06)
+
+
+### Features
+
+* a command-object send is a publisher row ([#3439](https://github.com/carrick-tools/carrick/issues/3439) T1) ([#3472](https://github.com/carrick-tools/carrick/issues/3472)) ([7586d69](https://github.com/carrick-tools/carrick/commit/7586d69f454d20676640c4222ea940dad0829bdc))
+* **hook:** self-update refreshes the Carrick rules section in AGENTS.md ([#3430](https://github.com/carrick-tools/carrick/issues/3430)) ([391256a](https://github.com/carrick-tools/carrick/commit/391256a5a8801fb6c426f960ba7a17f0a5f2ab7a))
+* **init:** rule 5 asks for check --changed only where another service reads the change ([#3457](https://github.com/carrick-tools/carrick/issues/3457)) ([eb4b133](https://github.com/carrick-tools/carrick/commit/eb4b133729c6220ec52519b4f4bf1e1fb347e557))
+* **scan:** every scan runs the fact layer; delete its five switches ([#3283](https://github.com/carrick-tools/carrick/issues/3283) F1) ([#3395](https://github.com/carrick-tools/carrick/issues/3395)) ([20f96f4](https://github.com/carrick-tools/carrick/commit/20f96f4e3f53ec7c95cc5f8db60a7de5414a376d))
+* **session-start:** name the hosted index the MCP answers from, and a copy HEAD holds back ([#3461](https://github.com/carrick-tools/carrick/issues/3461)) ([1a8dc87](https://github.com/carrick-tools/carrick/commit/1a8dc873dcb2cd959237996f99b102b5dd8d3f15))
+
+
+### Bug Fixes
+
+* **hooks:** Stop hook stops printing the reuse nudge, keeps the re-check wait ([#3436](https://github.com/carrick-tools/carrick/issues/3436)) ([#3460](https://github.com/carrick-tools/carrick/issues/3460)) ([921953f](https://github.com/carrick-tools/carrick/commit/921953fc4db16ecf2bbdf2e654e36b9761820001))
+* **npm:** Codex session start refreshes the AGENTS.md rules section and skills ([#3458](https://github.com/carrick-tools/carrick/issues/3458)) ([f8ef343](https://github.com/carrick-tools/carrick/commit/f8ef343d7226f379fc290c27d6292db08324ecd3)), closes [#3435](https://github.com/carrick-tools/carrick/issues/3435)
+* **scan:** a default-exported object's members are functions of the module ([#3370](https://github.com/carrick-tools/carrick/issues/3370)) ([#3409](https://github.com/carrick-tools/carrick/issues/3409)) ([14f5107](https://github.com/carrick-tools/carrick/commit/14f5107307a4e98286b13abf573a2f98d9a12521))
+* **scan:** a helper's caller states the helper's request, and no response type for a mapped copy (C12) ([#3350](https://github.com/carrick-tools/carrick/issues/3350)) ([906f59b](https://github.com/carrick-tools/carrick/commit/906f59b0cec43f71aa436fdbc009c61ea1151a14))
+* **scanner:** an optional call is a library site and a placed call ([#3399](https://github.com/carrick-tools/carrick/issues/3399)) ([cc280e0](https://github.com/carrick-tools/carrick/commit/cc280e0be685242e36c88ccc34677a06cb272209))
+* **scan:** object-form and template-literal controller prefixes read as decorator routes ([#3426](https://github.com/carrick-tools/carrick/issues/3426)) ([3250706](https://github.com/carrick-tools/carrick/commit/3250706ce68d033459cdf55376ffe1efc190b9b4))
+* **sidecar:** a model-located body behind an unresolved callee is a lead, not a type (N34) ([#3405](https://github.com/carrick-tools/carrick/issues/3405)) ([b0610ef](https://github.com/carrick-tools/carrick/commit/b0610ef7b74a27bde5d637b2a8bc9f8f374912d2))
+* **sidecar:** platform body reads are decided by the receiver's declaration (N33) ([#3407](https://github.com/carrick-tools/carrick/issues/3407)) ([6e97664](https://github.com/carrick-tools/carrick/commit/6e97664e7401d4a43c8e2da5d76ea8682be42d4d))
+* **trace:** fold a route path over nested template constants from other packages through the compiler ([#3455](https://github.com/carrick-tools/carrick/issues/3455)) ([19d7473](https://github.com/carrick-tools/carrick/commit/19d7473aa69522f72feb29ac80ec72439324723c))
+
+
+### Refactoring
+
+* **match:** internal-domain rule into carrick-match, wasm-exported ([#3441](https://github.com/carrick-tools/carrick/issues/3441)) ([#3467](https://github.com/carrick-tools/carrick/issues/3467)) ([05ac2a4](https://github.com/carrick-tools/carrick/commit/05ac2a42eab022ef65d076a8b1ef64057c3fb8b4))
+* **npm:** one copy each of defaultExists, readStdin, isRecord, realPath and the snapshot repos reader ([#3445](https://github.com/carrick-tools/carrick/issues/3445)) ([6160527](https://github.com/carrick-tools/carrick/commit/6160527263c630c428948cc79c66140895607cf8))
+* **router:** select file-routing conventions by declared dependency only (N7a) ([#3383](https://github.com/carrick-tools/carrick/issues/3383)) ([3c1c182](https://github.com/carrick-tools/carrick/commit/3c1c1825146a98a1fba4bcbb37a9d3cb23f2932f))
+* **sidecar:** the compiler relates a consumer call's model symbol and stated root (N27 i, N30) ([#3406](https://github.com/carrick-tools/carrick/issues/3406)) ([72b676e](https://github.com/carrick-tools/carrick/commit/72b676ee36ce522f64599568bc3cb1705fe270d7))
+* **url:** key an injected base on the base a row states (N14b) ([#3396](https://github.com/carrick-tools/carrick/issues/3396)) ([87890c0](https://github.com/carrick-tools/carrick/commit/87890c052c670bea8ea2d1eb5a548e8a87ac4ea2))
+
+## [0.3.145](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.144...carrick-v0.3.145) (2026-11-06)
+
+
+### Features
+
+* **hook:** reuse message tells the agent to swap in the existing function ([#3346](https://github.com/carrick-tools/carrick/issues/3346)) ([aedd3a8](https://github.com/carrick-tools/carrick/commit/aedd3a82637f661dcb0131af34fc978868110969))
+* **init:** write the measured Carrick rules block (carrick-cloud[#2991](https://github.com/carrick-tools/carrick/issues/2991)) ([#3415](https://github.com/carrick-tools/carrick/issues/3415)) ([b786ca5](https://github.com/carrick-tools/carrick/commit/b786ca55718f1364e7edf6c1a7dceba5a20b11ea))
+
+
+### Bug Fixes
+
+* **check:** a mount edit that re-keys an unchanged route file's routes names the calls it strands ([#3420](https://github.com/carrick-tools/carrick/issues/3420)) ([e69296d](https://github.com/carrick-tools/carrick/commit/e69296d5e750c0aed16e0c57dd3dc032fed22b72))
+* **check:** an untouched call is no route only when its old producer's file changed ([#3416](https://github.com/carrick-tools/carrick/issues/3416)) ([eb00272](https://github.com/carrick-tools/carrick/commit/eb002723e1a9220323905673c9b69fd00d825001))
+* **init:** rule 5 asks for check --changed when a change touches a contract ([#3428](https://github.com/carrick-tools/carrick/issues/3428)) ([587469b](https://github.com/carrick-tools/carrick/commit/587469b0011a9a20a34f2335497fb07df6a327af))
+* **recheck:** the per-edit re-check applies the answers_lost guard ([#3418](https://github.com/carrick-tools/carrick/issues/3418)) ([641b60b](https://github.com/carrick-tools/carrick/commit/641b60bc1b0d7dd62733f038c09a964d9282fe3b))
+
+## [0.3.144](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.143...carrick-v0.3.144) (2026-11-05)
+
+
+### Features
+
+* **check:** --no-rescan probe and per-budget re-check misses (B3-R) ([#3294](https://github.com/carrick-tools/carrick/issues/3294)) ([0da87eb](https://github.com/carrick-tools/carrick/commit/0da87ebf2f1a6c9993f6bdeb1e8ebac4906500ea))
+* **discovery:** follow a call through an interface member into its implementations (refs [#2432](https://github.com/carrick-tools/carrick/issues/2432)) ([#3347](https://github.com/carrick-tools/carrick/issues/3347)) ([7045b64](https://github.com/carrick-tools/carrick/commit/7045b64edcd44edd79cf5daae1027b7041e71451))
+* **init:** stop naming the scaffold tool in the laptop closing ([#3300](https://github.com/carrick-tools/carrick/issues/3300)) ([#3305](https://github.com/carrick-tools/carrick/issues/3305)) ([fe59711](https://github.com/carrick-tools/carrick/commit/fe597115c70a19d0aa83819a9c6645e10cb87a6e))
+* **local-mode:** a re-check names the rows outside the edited file that the edit moved ([#1049](https://github.com/carrick-tools/carrick/issues/1049)) ([#3280](https://github.com/carrick-tools/carrick/issues/3280)) ([d3f5c75](https://github.com/carrick-tools/carrick/commit/d3f5c75055732471e2e2b551b7232c8431e245bf))
+* **local-mode:** list the rows a change moved outside the changed files on a plain check ([#2998](https://github.com/carrick-tools/carrick/issues/2998)) ([#3308](https://github.com/carrick-tools/carrick/issues/3308)) ([2e0b239](https://github.com/carrick-tools/carrick/commit/2e0b239602164c2dfbb3a897ceeb5da728ff3349))
+* **local-mode:** state whether the index was type-checked ([#3204](https://github.com/carrick-tools/carrick/issues/3204)) ([#3217](https://github.com/carrick-tools/carrick/issues/3217)) ([e4bbaf6](https://github.com/carrick-tools/carrick/commit/e4bbaf6645a7fff012c8ca502920c5a7b7741400))
+* **npm:** background re-check queue and its runner (B3-N1) ([#3293](https://github.com/carrick-tools/carrick/issues/3293)) ([e9bae1d](https://github.com/carrick-tools/carrick/commit/e9bae1d4ac413e3ccf5d264e5297b9b2bc492840))
+* **npm:** post-edit queues re-checks that need a re-scan and delivers answers late (B3-N2a) ([#3296](https://github.com/carrick-tools/carrick/issues/3296)) ([8852755](https://github.com/carrick-tools/carrick/commit/8852755c01b30fcfe8e5abf1a5d34f352a7fb5f0))
+* **npm:** session start brings Carrick's hook entries and task skills up to date (B3-N3) ([#3292](https://github.com/carrick-tools/carrick/issues/3292)) ([7401865](https://github.com/carrick-tools/carrick/commit/7401865225678ac5ce2b10ea462ccfd9f08cde08))
+* **npm:** Stop waits for the background re-check of the last edit (B3-N2b) ([#3295](https://github.com/carrick-tools/carrick/issues/3295)) ([0e4e683](https://github.com/carrick-tools/carrick/commit/0e4e683c50e80bea8492497e16d8f50e3aa2af7a))
+* **scanner:** a call's result request takes the store's result label ([#2910](https://github.com/carrick-tools/carrick/issues/2910) slice 1) ([#2988](https://github.com/carrick-tools/carrick/issues/2988)) ([7c316fe](https://github.com/carrick-tools/carrick/commit/7c316fe2e02a711ede8dfcfe0d2a66d741faa993))
+
+
+### Bug Fixes
+
+* **call-through:** a leaf row states the path the wrapper filled in ([#3322](https://github.com/carrick-tools/carrick/issues/3322)) ([a02f9f5](https://github.com/carrick-tools/carrick/commit/a02f9f5c8f245f32e24979c8e5a62366b18340d0))
+* **check:** the per-edit re-check states the edited file's no-route call ([#3352](https://github.com/carrick-tools/carrick/issues/3352)) ([b60abed](https://github.com/carrick-tools/carrick/commit/b60abed342e63a6e2296a1cb7568b5359c106a5c))
+* derive skips a workspace pattern that matches no package ([#3319](https://github.com/carrick-tools/carrick/issues/3319)) ([7944b4e](https://github.com/carrick-tools/carrick/commit/7944b4ef8991d7bf1b5b5e8889d307d5b0af83d6))
+* **dispatch:** a startsWith prefix tested with a method states a route (moves row R4) ([#3344](https://github.com/carrick-tools/carrick/issues/3344)) ([a1c3a2c](https://github.com/carrick-tools/carrick/commit/a1c3a2c1ecd9d9c6684b5b5d39a1ec6a6dd5c64f))
+* **hooks:** drop the "run check --changed" clause once one ran after the last edit ([#3363](https://github.com/carrick-tools/carrick/issues/3363)) ([c1c0559](https://github.com/carrick-tools/carrick/commit/c1c055936ae4d0e882f0861b9ba9b6f2778e0c9d))
+* **hook:** the post-edit line and the Stop nudge claim only what ran ([#3203](https://github.com/carrick-tools/carrick/issues/3203)) ([32c9dae](https://github.com/carrick-tools/carrick/commit/32c9daee674c05385fd720f97a12f128278733ac))
+* **init:** remove the laptop lane; config comes only from Carrick ([#3361](https://github.com/carrick-tools/carrick/issues/3361)) ([#3368](https://github.com/carrick-tools/carrick/issues/3368)) ([a834e92](https://github.com/carrick-tools/carrick/commit/a834e92f1944842ec3b97344aaa86889d0dc54aa))
+* **local:** the join reads its first repo's previous generation ([#3366](https://github.com/carrick-tools/carrick/issues/3366)) ([#3380](https://github.com/carrick-tools/carrick/issues/3380)) ([0ce1dd8](https://github.com/carrick-tools/carrick/commit/0ce1dd8310c7a391132818354548a0b02358323b))
+* **mock:** the mock reader numbers source lines as the source does ([#3320](https://github.com/carrick-tools/carrick/issues/3320)) ([3accd0c](https://github.com/carrick-tools/carrick/commit/3accd0cf6b7de3ae21f75344d87e6d44c041b214))
+* **npm:** ask for check --changed only when the change touches a contract ([#3402](https://github.com/carrick-tools/carrick/issues/3402)) ([#3403](https://github.com/carrick-tools/carrick/issues/3403)) ([2f7f15b](https://github.com/carrick-tools/carrick/commit/2f7f15ba5b1a755388eb51f57ef52c4d0fb1bfd7))
+* **npm:** post-edit headline says when pairs were compared but none resolved ([#3349](https://github.com/carrick-tools/carrick/issues/3349)) ([f09e84d](https://github.com/carrick-tools/carrick/commit/f09e84deb47770fb899d10a61ce2382ea4256f3f))
+* **scan:** a model call takes the verb the helper it reaches settles (C9, [#2676](https://github.com/carrick-tools/carrick/issues/2676)) ([#3354](https://github.com/carrick-tools/carrick/issues/3354)) ([893e203](https://github.com/carrick-tools/carrick/commit/893e203aba0916311c8ea6648568dc3c7bb6a35c))
+* **scan:** on-path defects from the switch census (B11, B14) ([#3310](https://github.com/carrick-tools/carrick/issues/3310)) ([3a1dfba](https://github.com/carrick-tools/carrick/commit/3a1dfbacda052e82053075144b52ffc98670c9f3))
+* **scan:** request summaries read a constant object's member functions ([#3356](https://github.com/carrick-tools/carrick/issues/3356)) ([#3369](https://github.com/carrick-tools/carrick/issues/3369)) ([9de7bc9](https://github.com/carrick-tools/carrick/commit/9de7bc92f686a7f3d44899bf5194ceb4c006c1cd))
+* **sidecar:** decide framework machinery by declaration, not name (N8) ([#3324](https://github.com/carrick-tools/carrick/issues/3324)) ([476a82d](https://github.com/carrick-tools/carrick/commit/476a82d65dffd288878c22dd960990af9cd83989))
+* **sidecar:** name the Deno cache folder from the workspace-relative path (cloud[#2928](https://github.com/carrick-tools/carrick/issues/2928)) ([#3353](https://github.com/carrick-tools/carrick/issues/3353)) ([f0e0f02](https://github.com/carrick-tools/carrick/commit/f0e0f0256f0eb4e0794410887767147fbf71351a))
+* **sidecar:** no_payload_evidence detail names what the code decides now (carrick[#2472](https://github.com/carrick-tools/carrick/issues/2472) S7) ([#3303](https://github.com/carrick-tools/carrick/issues/3303)) ([b7691f6](https://github.com/carrick-tools/carrick/commit/b7691f632679e833954a216534a23177ea80136f))
+* **sidecar:** no-tsconfig defaults resolve extensionless relative imports ([#3313](https://github.com/carrick-tools/carrick/issues/3313)) ([#3316](https://github.com/carrick-tools/carrick/issues/3316)) ([973eae8](https://github.com/carrick-tools/carrick/commit/973eae8d1e05c98e5178ad27532a5a45fe86f93d))
+* **site-rows:** a fact site row replaces an old-path row at its call (refs [#3283](https://github.com/carrick-tools/carrick/issues/3283)) ([#3312](https://github.com/carrick-tools/carrick/issues/3312)) ([98d52c7](https://github.com/carrick-tools/carrick/commit/98d52c71bfd29eda3bb2ea2489d7e3754bde1780))
+
+
+### Refactoring
+
+* **analyzer:** delete the name-keyed body readers (N9) ([#3385](https://github.com/carrick-tools/carrick/issues/3385)) ([36941a5](https://github.com/carrick-tools/carrick/commit/36941a515fd6cfcdf1f065628b84f27be98bce0e))
+* **analyzer:** read an env-var base off DataCall.base, delete the text recognisers (N14a) ([#3388](https://github.com/carrick-tools/carrick/issues/3388)) ([3b0a066](https://github.com/carrick-tools/carrick/commit/3b0a066f0f5171e517c083a377cdfd72879746a2))
+* **scanner:** delete the unreachable call-site extractor (N23) ([#3382](https://github.com/carrick-tools/carrick/issues/3382)) ([05528cf](https://github.com/carrick-tools/carrick/commit/05528cf64f363a1fe35666aa4146b5e8e6dfe6d7))
+
+
+### Performance
+
+* **recheck:** one change listing shared by every service's reader check ([#3291](https://github.com/carrick-tools/carrick/issues/3291)) ([885d404](https://github.com/carrick-tools/carrick/commit/885d404c86f53dec73b85e5368c130ba9a0617c1))
+
+
+### Documentation
+
+* **site-rows:** module doc says a by-origin socket side is read from the instance (refs [#2439](https://github.com/carrick-tools/carrick/issues/2439)) ([#3298](https://github.com/carrick-tools/carrick/issues/3298)) ([3b11b4a](https://github.com/carrick-tools/carrick/commit/3b11b4a0a55f400c82ba4810f6bd5dd4729262fc))
+
+
+### CI/CD
+
+* auto-release workflow, off behind AUTO_RELEASE_ENABLED (T15) ([#3270](https://github.com/carrick-tools/carrick/issues/3270)) ([8f637d3](https://github.com/carrick-tools/carrick/commit/8f637d382c7f76fabbec9654c9380984d1b380d7))
+* dispatch main's check when a push to main changes the scanner key ([#3271](https://github.com/carrick-tools/carrick/issues/3271)) ([2f6c05d](https://github.com/carrick-tools/carrick/commit/2f6c05dca610a6725020f7b5586b65b9c5589887))
+* one build path (build.yml builds every PR head and merge-queue commit) ([#3269](https://github.com/carrick-tools/carrick/issues/3269)) ([ba63d40](https://github.com/carrick-tools/carrick/commit/ba63d40f16905be099dad7ba236932b85f20ea6f))
+* same-key commits on main inherit the release-check verdict (carrick-cloud[#2916](https://github.com/carrick-tools/carrick/issues/2916) B) ([#3272](https://github.com/carrick-tools/carrick/issues/3272)) ([cd6f1e6](https://github.com/carrick-tools/carrick/commit/cd6f1e6b7f7630897b5c270bb55e0d6924c1755c))
+* scanner key and version-only release-diff check (T12) ([#3268](https://github.com/carrick-tools/carrick/issues/3268)) ([12a3e55](https://github.com/carrick-tools/carrick/commit/12a3e55f70c67368fb5ecee61d87b57d44fb13cf))
+
+## [0.3.143](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.142...carrick-v0.3.143) (2026-11-04)
+
+
+### Features
+
+* **local-mode:** a check keeps the walks of carried services it had to do (carrick[#3245](https://github.com/carrick-tools/carrick/issues/3245) T2) ([#3256](https://github.com/carrick-tools/carrick/issues/3256)) ([7bb1cd6](https://github.com/carrick-tools/carrick/commit/7bb1cd67e41b2dacef7f73d72a04bc434129a696))
+* **local-mode:** a check where nothing the scan reads moved starts no re-scan ([#3260](https://github.com/carrick-tools/carrick/issues/3260)) ([8c05263](https://github.com/carrick-tools/carrick/commit/8c052635a7abd9df94b71ea6d2aa687afb289ef0))
+* **local-mode:** the after-edit re-check reads the edited file's service and remembers a miss per service ([#3219](https://github.com/carrick-tools/carrick/issues/3219)) ([8c05263](https://github.com/carrick-tools/carrick/commit/8c052635a7abd9df94b71ea6d2aa687afb289ef0))
+
+
+### Bug Fixes
+
+* a killed check leaves no surface entry, and one left behind moves no scope ([#3250](https://github.com/carrick-tools/carrick/issues/3250)) ([7de27e9](https://github.com/carrick-tools/carrick/commit/7de27e93d327f005f5d2f6899f1b9939d139474a))
+* **check:** report rows outside the changed files that the change broke ([#3257](https://github.com/carrick-tools/carrick/issues/3257)) ([8c05263](https://github.com/carrick-tools/carrick/commit/8c052635a7abd9df94b71ea6d2aa687afb289ef0))
+* **local-mode:** a check on a machine that is not signed in says so instead of passing ([#3259](https://github.com/carrick-tools/carrick/issues/3259)) ([8c05263](https://github.com/carrick-tools/carrick/commit/8c052635a7abd9df94b71ea6d2aa687afb289ef0))
+* **local-mode:** name a call whose handler moved and only documentation still serves ([#3258](https://github.com/carrick-tools/carrick/issues/3258)) ([8c05263](https://github.com/carrick-tools/carrick/commit/8c052635a7abd9df94b71ea6d2aa687afb289ef0))
+* **pubsub:** library-stated pub/sub rows get a type manifest entry ([#3089](https://github.com/carrick-tools/carrick/issues/3089)) ([#3243](https://github.com/carrick-tools/carrick/issues/3243)) ([75fa683](https://github.com/carrick-tools/carrick/commit/75fa683f67df51b66acee670776cf9e69530dd25))
+* **socket:** read inline socket payloads where they are written ([#3094](https://github.com/carrick-tools/carrick/issues/3094)) ([#3242](https://github.com/carrick-tools/carrick/issues/3242)) ([25c10a6](https://github.com/carrick-tools/carrick/commit/25c10a60137d06e146724284d45679cf17866c65))
+
+
+### CI/CD
+
+* slice pr_on_main_test across four shards ([#3265](https://github.com/carrick-tools/carrick/issues/3265)) ([8d872a2](https://github.com/carrick-tools/carrick/commit/8d872a2c2599cc7aa85a7a74d14c7ece33e2ec13))
+
+## [0.3.142](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.141...carrick-v0.3.142) (2026-11-03)
+
+
+### Features
+
+* **call-graph:** every member call the resolver left without a target asks the compiler's call row ([#3210](https://github.com/carrick-tools/carrick/issues/3210)) ([39d066e](https://github.com/carrick-tools/carrick/commit/39d066ee8ebb5f072e24c4ed3e4338ec466db98b))
+* **call-graph:** write the member calls the scan could not follow ([#3218](https://github.com/carrick-tools/carrick/issues/3218)) ([0e69acb](https://github.com/carrick-tools/carrick/commit/0e69acb56b8d92bdeb16ff9208cf5fded134574b))
+* **pr-baseline:** mark the rows of a pairing a PR removed in the real run (part of [#3092](https://github.com/carrick-tools/carrick/issues/3092), S-B) ([#3214](https://github.com/carrick-tools/carrick/issues/3214)) ([1869c03](https://github.com/carrick-tools/carrick/commit/1869c03e5b43e8ec5ac270da43d5732bfcbb3554))
+* **pr-delta:** the same-place passes list nothing for a service whose non-source inputs the PR changes ([#1712](https://github.com/carrick-tools/carrick/issues/1712)) ([#3227](https://github.com/carrick-tools/carrick/issues/3227)) ([3135012](https://github.com/carrick-tools/carrick/commit/3135012e7867ec2466c875c0b693ad8b538ca3a9))
+* **pr-result:** every endpoint-delta row carries edge_source ([#3206](https://github.com/carrick-tools/carrick/issues/3206)) ([12727f1](https://github.com/carrick-tools/carrick/commit/12727f10379f8fc578f2fa11e0b3a11e227070b1))
+
+
+### Bug Fixes
+
+* a route path that writes its first segment keeps the reader's row ([#3237](https://github.com/carrick-tools/carrick/issues/3237)) ([#3238](https://github.com/carrick-tools/carrick/issues/3238)) ([e97d94f](https://github.com/carrick-tools/carrick/commit/e97d94fd2ba1a8552499233854a49414c0714fe3))
+* **cli:** lsp and templates answer --help; check help states what a re-check sends ([#3241](https://github.com/carrick-tools/carrick/issues/3241)) ([11a009f](https://github.com/carrick-tools/carrick/commit/11a009f84f88920bbccb1197722e66ede2d1b2ee))
+* **graphql:** read an operation's selection against its served schema ([#3201](https://github.com/carrick-tools/carrick/issues/3201)) ([55a0b83](https://github.com/carrick-tools/carrick/commit/55a0b83a8272541dbb9355151d954c5e26a9a507))
+* **library-store:** ask about a package a service reaches only through its types ([#2588](https://github.com/carrick-tools/carrick/issues/2588)) ([#3208](https://github.com/carrick-tools/carrick/issues/3208)) ([3a6b5a7](https://github.com/carrick-tools/carrick/commit/3a6b5a7c99b6b16de556cd09deed1704666a6395))
+* **pr-delta:** a removal the PR's rewrite leaves unread is a candidate, not a fact ([#3222](https://github.com/carrick-tools/carrick/issues/3222)) ([#3228](https://github.com/carrick-tools/carrick/issues/3228)) ([7c0c7a9](https://github.com/carrick-tools/carrick/commit/7c0c7a9ccae25e52ca078dc09ee33e89d2960d7c))
+* **trace:** one rule decides which scope labels apply to a host call's receiver ends ([#3207](https://github.com/carrick-tools/carrick/issues/3207)) ([#3212](https://github.com/carrick-tools/carrick/issues/3212)) ([340cdfd](https://github.com/carrick-tools/carrick/commit/340cdfd9ef3cb23683cbb3821bb3b9212eaa05cc))
+
+
+### Documentation
+
+* **hosted:** use a neutral example name in the service-key comment ([#3239](https://github.com/carrick-tools/carrick/issues/3239)) ([7887837](https://github.com/carrick-tools/carrick/commit/788783734b7f0231b798eacd9df74a5e51131023))
+
+## [0.3.141](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.140...carrick-v0.3.141) (2026-11-02)
+
+
+### Features
+
+* **findings:** mark pairings a PR removed that another service still uses (part of [#3092](https://github.com/carrick-tools/carrick/issues/3092), S-A) ([#3193](https://github.com/carrick-tools/carrick/issues/3193)) ([d81bca9](https://github.com/carrick-tools/carrick/commit/d81bca97c0894030285c3df7eaf0db7c0e3a0390))
+
+
+### Bug Fixes
+
+* **change-scope:** a copy carried across a version-only bump is current for a PR that edits a manifest ([#3176](https://github.com/carrick-tools/carrick/issues/3176)) ([#3194](https://github.com/carrick-tools/carrick/issues/3194)) ([d6ae308](https://github.com/carrick-tools/carrick/commit/d6ae308a2326b1a466c11e588ac717da5dc478eb))
+* display labels and stated sources for GraphQL, socket and bus rows ([#3090](https://github.com/carrick-tools/carrick/issues/3090), [#3091](https://github.com/carrick-tools/carrick/issues/3091)) ([#3179](https://github.com/carrick-tools/carrick/issues/3179)) ([4ac2ad4](https://github.com/carrick-tools/carrick/commit/4ac2ad4f91c869942cc40d0d7c68a9e2feca98e8))
+* **library-store,trace:** read pnpm 11+ installs and route paths written through a conditional ([#2386](https://github.com/carrick-tools/carrick/issues/2386)) ([#3182](https://github.com/carrick-tools/carrick/issues/3182)) ([0b90359](https://github.com/carrick-tools/carrick/commit/0b90359841ce87e2ffe9c92326c0b53ae94aeed7))
+* **pr-baseline:** a risk sited only in files the PR did not change is on main ([#3178](https://github.com/carrick-tools/carrick/issues/3178)) ([52a62c0](https://github.com/carrick-tools/carrick/commit/52a62c093ecaef941c216a6908b0e882a561a0d0))
+* **sidecar:** narrow a shared executor's response by the arguments each route passes it ([#2372](https://github.com/carrick-tools/carrick/issues/2372)) ([#3175](https://github.com/carrick-tools/carrick/issues/3175)) ([af2f628](https://github.com/carrick-tools/carrick/commit/af2f6288413f13443b77a7d2a3b7c0332281b569))
+* **skills:** the reuse skill's audit call passes audit: true ([#3202](https://github.com/carrick-tools/carrick/issues/3202)) ([6f50133](https://github.com/carrick-tools/carrick/commit/6f501332ccc717903000b3b546dc77638345ddef))
+* **trace:** guessed route paths drop to possible calls; trace wins over a disagreeing model row ([#3195](https://github.com/carrick-tools/carrick/issues/3195)) ([aa06d1f](https://github.com/carrick-tools/carrick/commit/aa06d1f05c297ac48e552357cc952750a5623268))
+* **trace:** read plugin routes when a package's factory is labelled under two names ([#3185](https://github.com/carrick-tools/carrick/issues/3185)) ([#3189](https://github.com/carrick-tools/carrick/issues/3189)) ([161cd70](https://github.com/carrick-tools/carrick/commit/161cd70ff855313c4d316b0f10511b9d95d8de97))
+* **types:** type a loop-registered route for its own element ([#1029](https://github.com/carrick-tools/carrick/issues/1029)) ([#3187](https://github.com/carrick-tools/carrick/issues/3187)) ([80b7d60](https://github.com/carrick-tools/carrick/commit/80b7d607e8505e33dcfce7e76b7e3c5adf27ca50))
+
+## [0.3.140](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.139...carrick-v0.3.140) (2026-11-02)
+
+
+### Features
+
+* **settle:** settle a reached pair whose judge input is main's ([#3135](https://github.com/carrick-tools/carrick/issues/3135)) ([#3157](https://github.com/carrick-tools/carrick/issues/3157)) ([0690790](https://github.com/carrick-tools/carrick/commit/06907906f6db2cb65be2bf49a44ba531625cff86))
+* **type-reach:** keep reach through version bumps and plan rulings ([#3126](https://github.com/carrick-tools/carrick/issues/3126), [#2568](https://github.com/carrick-tools/carrick/issues/2568)) ([#3160](https://github.com/carrick-tools/carrick/issues/3160)) ([778f59b](https://github.com/carrick-tools/carrick/commit/778f59b1b380f96ac4c3822b49d6d5666b5dfd14))
+
+
+### Bug Fixes
+
+* **engine:** a stored setup matches the legacy or the new manifest hash ([#2568](https://github.com/carrick-tools/carrick/issues/2568)) ([#3169](https://github.com/carrick-tools/carrick/issues/3169)) ([0de259a](https://github.com/carrick-tools/carrick/commit/0de259afd75ac2d02253e044a2eff33e0bbfa230))
+* **sidecar:** pin each program's roots and keep an edited file's module format ([#3146](https://github.com/carrick-tools/carrick/issues/3146)) ([#3162](https://github.com/carrick-tools/carrick/issues/3162)) ([4251db7](https://github.com/carrick-tools/carrick/commit/4251db72389ea86ebd91a6b7d6a9616418e6bc24))
+
+
+### Performance
+
+* **retype:** decide "does not reach" before the rewrite for a selector-only type argument ([#3164](https://github.com/carrick-tools/carrick/issues/3164)) ([f995066](https://github.com/carrick-tools/carrick/commit/f9950663edec6cb81a34a281bce16b10555cb25e))
+* **retype:** decide a deferred result's "does not reach" before the rewrite when the producer text has no top-level undefined ([#3165](https://github.com/carrick-tools/carrick/issues/3165)) ([#3168](https://github.com/carrick-tools/carrick/issues/3168)) ([b86dec2](https://github.com/carrick-tools/carrick/commit/b86dec2e66ea50648b1587f47aa952b1e59d2b1a))
+
+## [0.3.139](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.138...carrick-v0.3.139) (2026-11-01)
+
+
+### Features
+
+* **check:** a pair whose sides no change reaches takes main's stored outcome ([#3104](https://github.com/carrick-tools/carrick/issues/3104)) ([#3129](https://github.com/carrick-tools/carrick/issues/3129)) ([f892e84](https://github.com/carrick-tools/carrick/commit/f892e8433a1e99a308dded60fb089b8a8de5fd4e))
+* **check:** main's side of a PR scan takes main's stored pair outcomes ([#3127](https://github.com/carrick-tools/carrick/issues/3127)) ([#3144](https://github.com/carrick-tools/carrick/issues/3144)) ([c40cc5a](https://github.com/carrick-tools/carrick/commit/c40cc5a6a0f930dc99c71ed4cd106e9a504e2b6f))
+* **scan:** a pull request scan decides which aliases its change can reach, per service ([#3102](https://github.com/carrick-tools/carrick/issues/3102)) ([#3125](https://github.com/carrick-tools/carrick/issues/3125)) ([1b5ff38](https://github.com/carrick-tools/carrick/commit/1b5ff38b6b6cf7133b585e0addcb419ba7235161))
+* **scan:** a service no change reaches keeps main's types in a PR scan ([#3103](https://github.com/carrick-tools/carrick/issues/3103)) ([#3128](https://github.com/carrick-tools/carrick/issues/3128)) ([23b978a](https://github.com/carrick-tools/carrick/commit/23b978adb81bf6b9486e26c64aab26133ffc7aea))
+* **scan:** ask each service's file-reader answers while the service before it is analysed ([#3131](https://github.com/carrick-tools/carrick/issues/3131)) ([#3145](https://github.com/carrick-tools/carrick/issues/3145)) ([ad7ac30](https://github.com/carrick-tools/carrick/commit/ad7ac300cb01d14004f71c25c374fafbe0d6ca4d))
+* **scan:** size the analysis width from each service's stored memory peak ([#3110](https://github.com/carrick-tools/carrick/issues/3110)) ([a423f3f](https://github.com/carrick-tools/carrick/commit/a423f3f7baaacbc926e3d59af26aac375d03923b))
+* **scan:** start each service's analysis once the walks it reads have ended ([#3085](https://github.com/carrick-tools/carrick/issues/3085)) ([#3136](https://github.com/carrick-tools/carrick/issues/3136)) ([59972c2](https://github.com/carrick-tools/carrick/commit/59972c211c4b2dc42123b94c935827c5aa593ee7))
+* **scan:** store each service's measured memory peaks in its blob ([#3099](https://github.com/carrick-tools/carrick/issues/3099)) ([5c5d9ae](https://github.com/carrick-tools/carrick/commit/5c5d9ae8241361737e5c8d61c1799f49bcf36bea))
+* **scan:** store each service's type-reach record beside its index ([#3101](https://github.com/carrick-tools/carrick/issues/3101)) ([#3111](https://github.com/carrick-tools/carrick/issues/3111)) ([e02fb43](https://github.com/carrick-tools/carrick/commit/e02fb43676ac7d6298bcb99cc92ad78defe00f89))
+* **sidecar:** decide the retype's pre-rewrite abstentions in the consumer's own analysis ([#3132](https://github.com/carrick-tools/carrick/issues/3132)) ([#3138](https://github.com/carrick-tools/carrick/issues/3138)) ([1bc2956](https://github.com/carrick-tools/carrick/commit/1bc2956bf728a12414d2df01ba9fed4e08c06591))
+* **sidecar:** reach_graph and reach actions, the affected-set walk with four fixes and stems ([#3100](https://github.com/carrick-tools/carrick/issues/3100)) ([#3107](https://github.com/carrick-tools/carrick/issues/3107)) ([a53f537](https://github.com/carrick-tools/carrick/commit/a53f537aa70e54357da2a659384e77d722458a4c))
+
+
+### Bug Fixes
+
+* **scan:** owner-approved wording for the type-reach warnings; document CARRICK_ANSWERS_AHEAD ([#3161](https://github.com/carrick-tools/carrick/issues/3161)) ([910c97c](https://github.com/carrick-tools/carrick/commit/910c97c6687e1881381bdfa818640dc98c4e8b4c))
+* **sidecar:** one program per declaration file when naming a renamed export ([#3117](https://github.com/carrick-tools/carrick/issues/3117)) ([#3119](https://github.com/carrick-tools/carrick/issues/3119)) ([463a1ed](https://github.com/carrick-tools/carrick/commit/463a1edb15c64e9eba640429c90a941af02aad60))
+* **type-reach:** a service with nothing to type reads no_types, not types_degraded ([#3156](https://github.com/carrick-tools/carrick/issues/3156)) ([836a5eb](https://github.com/carrick-tools/carrick/commit/836a5eb2705a0c952c07683cd357801683451410))
+
+
+### Performance
+
+* **capture:** run the literal backfill inside the first capture request ([#2041](https://github.com/carrick-tools/carrick/issues/2041)) ([#3142](https://github.com/carrick-tools/carrick/issues/3142)) ([18c5e9b](https://github.com/carrick-tools/carrick/commit/18c5e9b4cf1ac4fe03077e09c232b0eba3e00480))
+* **retype:** split one file's calls across the pool's idle processes ([#3147](https://github.com/carrick-tools/carrick/issues/3147)) ([#3150](https://github.com/carrick-tools/carrick/issues/3150)) ([3e23881](https://github.com/carrick-tools/carrick/commit/3e2388131b04f38ab4b5b1971af73df1424aa437))
+* **scope:** a .gitignore edit re-analyses only services an untracked file could move ([#3113](https://github.com/carrick-tools/carrick/issues/3113)) ([#3118](https://github.com/carrick-tools/carrick/issues/3118)) ([6cd6566](https://github.com/carrick-tools/carrick/commit/6cd656631b650d8184bf49098a5c3892c913c025))
+* **scope:** a dependency-only manifest or lockfile move re-analyses only services that load a moved package ([#3121](https://github.com/carrick-tools/carrick/issues/3121)) ([fefc1f9](https://github.com/carrick-tools/carrick/commit/fefc1f973c660205338ce6dbc94887e5b806462f))
+* **scope:** docs, data and same-import test edits no longer re-analyse a service ([#3120](https://github.com/carrick-tools/carrick/issues/3120)) ([e062ce6](https://github.com/carrick-tools/carrick/commit/e062ce62b6eff5bb02ea9d7b2c3e5fba8a6c01ea))
+* **sidecar:** keep a tsconfig project's package.json reads across program rebuilds ([#3149](https://github.com/carrick-tools/carrick/issues/3149)) ([df6c1b7](https://github.com/carrick-tools/carrick/commit/df6c1b7f34e5091eb40315719db8536406b8b2e3))
+
+## [0.3.138](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.137...carrick-v0.3.138) (2026-10-31)
+
+
+### Features
+
+* **engine:** log analysis width, walk-lane width and sidecar peak at info ([#3077](https://github.com/carrick-tools/carrick/issues/3077)) ([3fc2a88](https://github.com/carrick-tools/carrick/commit/3fc2a881290371486fa5ae49607d1da9b0a68fd0))
+* **engine:** PR endpoint delta lists only rows the PR's diff places ([#3087](https://github.com/carrick-tools/carrick/issues/3087)) ([d43f9f1](https://github.com/carrick-tools/carrick/commit/d43f9f12265fe17655d2210c355e321fe179e0e2))
+
+
+### Bug Fixes
+
+* **engine:** PR delta compares routes by identity, not parameter spelling ([#3081](https://github.com/carrick-tools/carrick/issues/3081)) ([cd696eb](https://github.com/carrick-tools/carrick/commit/cd696eb9f41f54f39acf4ccce4e571f986b1ae3b))
+* **pr:** read a partial clone's copies instead of refusing it ([#2285](https://github.com/carrick-tools/carrick/issues/2285)) ([#3096](https://github.com/carrick-tools/carrick/issues/3096)) ([f99af95](https://github.com/carrick-tools/carrick/commit/f99af9558c10cb6746e5b78b960b538c3e798719))
+* **scan:** ignore CARRICK_SKIP_SIGNATURES in a run that uploads ([#3098](https://github.com/carrick-tools/carrick/issues/3098)) ([b37f515](https://github.com/carrick-tools/carrick/commit/b37f515899e90f070aed5ab640eae9f2b2b44a2d))
+* **scanner:** read a handler-less table of method/path records as routes only when it declares them ([#3088](https://github.com/carrick-tools/carrick/issues/3088)) ([0694f7b](https://github.com/carrick-tools/carrick/commit/0694f7b677ea5c166d0ebb7e17ff0ed5e13b5e13)), closes [#3082](https://github.com/carrick-tools/carrick/issues/3082)
+
+## [0.3.137](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.136...carrick-v0.3.137) (2026-10-30)
+
+
+### Features
+
+* a field set from one constructor parameter carries that parameter's origin ([#1670](https://github.com/carrick-tools/carrick/issues/1670) T3) ([#3036](https://github.com/carrick-tools/carrick/issues/3036)) ([c4dfcd2](https://github.com/carrick-tools/carrick/commit/c4dfcd26351bb5d728cc9d4544ad8454eb936dc2))
+* **library:** lower type: receivers onto walked receiver ids from receiver_types (carrick[#3049](https://github.com/carrick-tools/carrick/issues/3049)) ([#3055](https://github.com/carrick-tools/carrick/issues/3055)) ([48381d3](https://github.com/carrick-tools/carrick/commit/48381d34013ec342053c40a448b4e77f34748aed))
+* **local:** no-model passes read the library store, start no build, and run the fact layer ([#2907](https://github.com/carrick-tools/carrick/issues/2907)) ([#2909](https://github.com/carrick-tools/carrick/issues/2909)) ([3535b72](https://github.com/carrick-tools/carrick/commit/3535b72eba06207ad08de4609973ecc0f4dfe74f))
+* origin decides a by_origin socket's side at a decided site ([#1670](https://github.com/carrick-tools/carrick/issues/1670)) ([#3034](https://github.com/carrick-tools/carrick/issues/3034)) ([548806e](https://github.com/carrick-tools/carrick/commit/548806eaa2e770b7625581d749025984f0000785))
+* **scan:** a pass that carries a service uses the rows an earlier pass kept ([#3027](https://github.com/carrick-tools/carrick/issues/3027)) ([#3030](https://github.com/carrick-tools/carrick/issues/3030)) ([5921bb1](https://github.com/carrick-tools/carrick/commit/5921bb149a412ac2c5cdb9c5da6a86e0be51586d))
+* **sidecar:** a handler's reply set by assignment is read from its set label (carrick[#3052](https://github.com/carrick-tools/carrick/issues/3052)) ([#3064](https://github.com/carrick-tools/carrick/issues/3064)) ([6c87287](https://github.com/carrick-tools/carrick/commit/6c872871c85dfe89b6b1cb0a1c5c5633bc31ef7a))
+* **sidecar:** amendment 7 claims grammar; unjudged parts answer part_unbuilt (H1, carrick[#3045](https://github.com/carrick-tools/carrick/issues/3045)) ([#3058](https://github.com/carrick-tools/carrick/issues/3058)) ([870e2a7](https://github.com/carrick-tools/carrick/commit/870e2a7b75ab812bfea524a9e1f7781a0b9d8328))
+* **sidecar:** handler-type table and the type receiver ([#2977](https://github.com/carrick-tools/carrick/issues/2977) A+B) ([#3025](https://github.com/carrick-tools/carrick/issues/3025)) ([86d19cc](https://github.com/carrick-tools/carrick/commit/86d19cca3baf565aa96469bc31326aaed0cd3fed))
+* **sidecar:** handlers returning a labelled new or static reply type the reply from the label (carrick[#3053](https://github.com/carrick-tools/carrick/issues/3053)) ([#3066](https://github.com/carrick-tools/carrick/issues/3066)) ([cb39430](https://github.com/carrick-tools/carrick/commit/cb39430a82b990abccfbb4da6caa2d5a9767e2c1))
+* **sidecar:** labelled sends answer send vs setter in the response-site walk ([#3024](https://github.com/carrick-tools/carrick/issues/3024)) ([4badcb2](https://github.com/carrick-tools/carrick/commit/4badcb2151b41a774a618433eeb4d49b38f74e64))
+* **sidecar:** runtime emitter event names are a built-in fact the lister marks and the verifier accepts ([#3032](https://github.com/carrick-tools/carrick/issues/3032)) ([#3033](https://github.com/carrick-tools/carrick/issues/3033)) ([993c27f](https://github.com/carrick-tools/carrick/commit/993c27f2d08bf51d57ce300575206f2fc0992a78))
+* **sidecar:** the lister lists receiver_types under types: true (carrick[#3051](https://github.com/carrick-tools/carrick/issues/3051)) ([#3057](https://github.com/carrick-tools/carrick/issues/3057)) ([acd368b](https://github.com/carrick-tools/carrick/commit/acd368b41db09a1e833c666088b22b3046f7f187))
+* **sidecar:** the reader takes a route's reply from the returns field on its receive op (carrick[#3054](https://github.com/carrick-tools/carrick/issues/3054)) ([#3065](https://github.com/carrick-tools/carrick/issues/3065)) ([478cce7](https://github.com/carrick-tools/carrick/commit/478cce7a345c3c8b09a9d17be6d2a42626382926))
+* **sidecar:** the verifier judges protocol, its method words and the path, export, literal, document and ref names (carrick[#3048](https://github.com/carrick-tools/carrick/issues/3048)) ([#3063](https://github.com/carrick-tools/carrick/issues/3063)) ([39e5b5a](https://github.com/carrick-tools/carrick/commit/39e5b5ac330cd7a3a37dc27bedf4749d520f40cb))
+* **sidecar:** the verifier judges set, new and decorate forms and the returns field (carrick[#3047](https://github.com/carrick-tools/carrick/issues/3047)) ([#3062](https://github.com/carrick-tools/carrick/issues/3062)) ([de6d58e](https://github.com/carrick-tools/carrick/commit/de6d58e347d3fefde4088b145e0c3f34740872ab))
+* **sidecar:** type receiver paths, R2, bases, bound by type, yields.package (carrick[#3046](https://github.com/carrick-tools/carrick/issues/3046)) ([#3061](https://github.com/carrick-tools/carrick/issues/3061)) ([96ae1f5](https://github.com/carrick-tools/carrick/commit/96ae1f58d55d5d8ce274e54dc2a48ae786e2340c))
+* **types:** a pub/sub payload a site slot types takes no reader locator or symbol ([#3026](https://github.com/carrick-tools/carrick/issues/3026)) ([9c62926](https://github.com/carrick-tools/carrick/commit/9c62926569b6cbbbaa3c260aa3784c3ab33fe93d))
+
+
+### Bug Fixes
+
+* a by_origin export's stated side is never read as its side ([#3011](https://github.com/carrick-tools/carrick/issues/3011)) ([#3013](https://github.com/carrick-tools/carrick/issues/3013)) ([10d27ce](https://github.com/carrick-tools/carrick/commit/10d27ce50b874ebb256999e22fe149b2b679472b))
+* a member whose helper is handed its origin is base injected, not relative ([#3029](https://github.com/carrick-tools/carrick/issues/3029)) ([9fbccb3](https://github.com/carrick-tools/carrick/commit/9fbccb31807d976b74ab35dbfe4b0500fba7fda3))
+* event-bus rows and model pub/sub twins give way to every socket row ([#1670](https://github.com/carrick-tools/carrick/issues/1670) T4) ([#3014](https://github.com/carrick-tools/carrick/issues/3014)) ([89ef398](https://github.com/carrick-tools/carrick/commit/89ef398c7cf226772ddd404dacf8d8ad34a439d1))
+* **install:** retry a failed frozen install once behind a runner switch and print the head of failed logs (carrick[#3069](https://github.com/carrick-tools/carrick/issues/3069)) ([#3071](https://github.com/carrick-tools/carrick/issues/3071)) ([1412d4e](https://github.com/carrick-tools/carrick/commit/1412d4ed4acac5f08b147dbea1329a381f32fafd))
+* **scan:** lowercase the fallback tally's register count and add the model-only counts ([#3068](https://github.com/carrick-tools/carrick/issues/3068)) ([1178758](https://github.com/carrick-tools/carrick/commit/117875867a14ae4a5e3089409e49fbcd2b8920c6))
+* **sidecar:** bound the check install and name why it stopped ([#3021](https://github.com/carrick-tools/carrick/issues/3021)) ([#3023](https://github.com/carrick-tools/carrick/issues/3023)) ([9644c30](https://github.com/carrick-tools/carrick/commit/9644c3071d57e8e05176e0a0919c6414d48c351e))
+
+
+### Refactoring
+
+* **sidecar:** delete T7, calleesProvenSerialiser (carrick[#2472](https://github.com/carrick-tools/carrick/issues/2472) C6d) ([#3019](https://github.com/carrick-tools/carrick/issues/3019)) ([a063be0](https://github.com/carrick-tools/carrick/commit/a063be01e2fbf4cf445c90414ce77434e990c607))
+
+
+### Performance
+
+* test-only file set computed once per scan ([#2786](https://github.com/carrick-tools/carrick/issues/2786) T1) ([#3028](https://github.com/carrick-tools/carrick/issues/3028)) ([a661187](https://github.com/carrick-tools/carrick/commit/a661187caf6c337a4be2bc928ca3a8896ed4c2d9))
+
+## [0.3.136](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.135...carrick-v0.3.136) (2026-10-29)
+
+
+### Features
+
+* **discovery:** a function written as a parameter's default is read as the value ([#2813](https://github.com/carrick-tools/carrick/issues/2813) S2) ([#2869](https://github.com/carrick-tools/carrick/issues/2869)) ([6bec8a2](https://github.com/carrick-tools/carrick/commit/6bec8a24dfbefeaefe2207d7e7455c5f2307f33f))
+
+
+### Bug Fixes
+
+* a capture reads a tree as bare when a declared dependency does not resolve ([#3015](https://github.com/carrick-tools/carrick/issues/3015)) ([9f5ad1d](https://github.com/carrick-tools/carrick/commit/9f5ad1d8f8bdddcfae04bf9d7f27ecb7bb37298f))
+* a site row's HTTP send payload is asked as a request body ([#3009](https://github.com/carrick-tools/carrick/issues/3009)) ([#3010](https://github.com/carrick-tools/carrick/issues/3010)) ([50b4e1e](https://github.com/carrick-tools/carrick/commit/50b4e1e3f49765e10bc3d9acd60fcf5b468afa82))
+* bound the handler members one surface listing lists ([#3016](https://github.com/carrick-tools/carrick/issues/3016)) ([#3018](https://github.com/carrick-tools/carrick/issues/3018)) ([e8136c0](https://github.com/carrick-tools/carrick/commit/e8136c0eb4fd0713ca7ab74c01d667ab64f2cca6))
+* check --changed names pairs it could not type-check ([#3012](https://github.com/carrick-tools/carrick/issues/3012)) ([#3017](https://github.com/carrick-tools/carrick/issues/3017)) ([8331750](https://github.com/carrick-tools/carrick/commit/83317506e006b3bf363a45e0850919e0552600a1))
+* **check:** a lost model replay exits 2, and the indexed commit is fetched by hash ([#3000](https://github.com/carrick-tools/carrick/issues/3000) F1, F2) ([#3002](https://github.com/carrick-tools/carrick/issues/3002)) ([98fa1ab](https://github.com/carrick-tools/carrick/commit/98fa1abbb8e053d11a5ed4be80e1a58f3fba65c7))
+* **sidecar:** a chain callback's return is never a consumer's body ([#3004](https://github.com/carrick-tools/carrick/issues/3004)) ([#3005](https://github.com/carrick-tools/carrick/issues/3005)) ([4dc9830](https://github.com/carrick-tools/carrick/commit/4dc9830e9ef65eda16bdfc6593074804c950b025))
+* **sidecar:** bound the unwidened reading by work, not wall-clock time ([#2629](https://github.com/carrick-tools/carrick/issues/2629)) ([#3008](https://github.com/carrick-tools/carrick/issues/3008)) ([e8a358b](https://github.com/carrick-tools/carrick/commit/e8a358b412088b9a3e8f400a8016f315668f39c7))
+* the site fold writes its call-side facts into the mount graph ([#2795](https://github.com/carrick-tools/carrick/issues/2795)) ([#2987](https://github.com/carrick-tools/carrick/issues/2987)) ([41a7be3](https://github.com/carrick-tools/carrick/commit/41a7be3df5cc83f09291a45ff24ba6c49cd89c3a))
+
+
 ## [0.3.135](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.134...carrick-v0.3.135) (2026-10-28)
 
 

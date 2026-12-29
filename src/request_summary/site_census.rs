@@ -19,8 +19,8 @@
 //!
 //! With a scan's blobs dir, a `routes` section reads the route sites against
 //! that scan's endpoint rows (carrick#2474 R1): by what holds the receiver
-//! and how discovery reached them (a sites file from `discovery_census` with
-//! `CARRICK_RECEIVER_TRACE=1` names both), recall, extras, and the
+//! and how discovery reached them (a sites file from `discovery_census`
+//! names both), recall, extras, and the
 //! mount-shaped sites apart. It also counts the route sites by where their
 //! instance walks end, a labelled maker's result or a hole by its reason,
 //! and by how many ends each has, one per caller that hands an instance in
@@ -49,6 +49,10 @@ struct RepoCensus {
     walked: usize,
     buckets: BTreeMap<String, usize>,
     lead_reasons: BTreeMap<String, usize>,
+    /// Records whose name the code states as several values, one row each
+    /// (carrick#3504 S2b-8), and the names they state.
+    several_names: usize,
+    several_names_rows: usize,
     state_bytes_p50: usize,
     state_bytes_p90: usize,
     state_bytes_max: usize,
@@ -234,8 +238,10 @@ fn census_boundaries(
 
 /// An instance end's kind: `root`, or the hole's reason.
 fn end_kind(end: &InstanceEnd) -> String {
-    if matches!(end.end, InstanceAt::Scope { .. }) {
-        return "scope".to_string();
+    match end.end {
+        InstanceAt::Scope { .. } => return "scope".to_string(),
+        InstanceAt::Handed { .. } => return "handed".to_string(),
+        InstanceAt::Root { .. } | InstanceAt::Hole { .. } => {}
     }
     match end.hole() {
         None => "root".to_string(),
@@ -338,6 +344,7 @@ fn census_routes(records: &[Routed], blobs: &Path) -> RoutesCensus {
             census.method_unstated += 1;
         }
         let name = forced(Slot::Name)
+            .or_else(|| (!record.names.is_empty()).then(|| record.names.join("|")))
             .or_else(|| routed.written.clone())
             .unwrap_or_default();
         census
@@ -366,6 +373,7 @@ fn census_routes(records: &[Routed], blobs: &Path) -> RoutesCensus {
             let what = match &end.end {
                 InstanceAt::Root { file, line, .. } => format!("root {file}:{line}"),
                 InstanceAt::Scope { file, line, .. } => format!("scope {file}:{line}"),
+                InstanceAt::Handed { file, line, .. } => format!("handed {file}:{line}"),
                 InstanceAt::Hole { text, .. } => match text {
                     Some(text) => format!("{} {text}", end_kind(end)),
                     None => end_kind(end),
@@ -388,7 +396,7 @@ fn census_routes(records: &[Routed], blobs: &Path) -> RoutesCensus {
             census.composed.push(format!(
                 "{at} {method} {} <- {}",
                 composed_text(composed),
-                composed.edges.join(" > ")
+                composed.edges().join(" > ")
             ));
         }
         let site = (method, name, at);
@@ -562,16 +570,22 @@ fn census_repo(
             .filter(|site| files.contains(&site.file))
             .cloned()
             .collect();
-        let declarations =
-            super::fixture_walk::census_declarations(&script, &root, service, &inputs, &exports);
-        let scopes = ScopeLabel::from_exports(&exports, &declarations.verified_scopes);
-        census.scopes_verified += declarations.verified_scopes.len();
+        let declarations = super::fixture_walk::census_declarations(
+            &script,
+            &root,
+            service,
+            &inputs,
+            &[],
+            &exports,
+        );
+        let scopes = ScopeLabel::from_exports(&exports, &declarations.scope_answers);
+        census.scopes_verified += declarations.scope_answers.len();
         // Traced: each site also names its instance (carrick#2474 R2a),
         // which only the routes section reads.
         let started = std::time::Instant::now();
         let procedures = super::decided_sites::ProcedureLabels::from_exports(
             &exports,
-            &declarations.verified_scopes,
+            &declarations.scope_answers,
         );
         let decided = decided_sites_traced(
             &inputs,
@@ -594,7 +608,7 @@ fn census_repo(
                 .unwrap_or_default();
             *census.leads.entry(reason).or_default() += 1;
         }
-        let records = site_records(&inputs, &root, &decided, &labels);
+        let records = site_records(&inputs, &[], &root, &decided, &labels);
         // How discovery reached each record's labelled call, and the
         // instance it is made on, as the decided site at the record's call
         // says.
@@ -635,6 +649,10 @@ fn census_repo(
             *census.buckets.entry(bucket.to_string()).or_default() += 1;
             if let Some(reason) = record.lead {
                 *census.lead_reasons.entry(reason.to_string()).or_default() += 1;
+            }
+            if !record.names.is_empty() {
+                census.several_names += 1;
+                census.several_names_rows += record.names.len();
             }
             bytes.push(record.state_bytes());
             let state = serde_json::to_string(&record.state).unwrap_or_default();

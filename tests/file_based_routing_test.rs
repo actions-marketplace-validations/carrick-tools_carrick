@@ -9,7 +9,7 @@
 //! gate is caught with files that look like a user's repository.
 
 use carrick::agents::file_orchestrator::FileOrchestrator;
-use carrick::file_based_router::{RoutingConvention, builtin_conventions};
+use carrick::file_based_router::{RoutingConvention, builtin_conventions, conventions_for_service};
 use carrick::swc_scanner::SwcScanner;
 use std::collections::BTreeSet;
 use std::fs;
@@ -100,10 +100,7 @@ fn synthesized_rows(
 
 #[test]
 fn nextjs_app_router_fixture_derives_expected_routes() {
-    let routes = synthesized_routes(
-        "nextjs-app",
-        &builtin_conventions(&["Next.js".to_string()], &[]),
-    );
+    let routes = synthesized_routes("nextjs-app", &builtin_conventions(&["next".to_string()]));
 
     let expected: BTreeSet<String> = [
         "GET /users",
@@ -134,7 +131,7 @@ fn nextjs_app_router_fixture_derives_expected_routes() {
 /// derives nothing).
 #[test]
 fn nextjs_app_router_monorepo_derives_routes_relative_to_service_root() {
-    let conventions = builtin_conventions(&["Next.js".to_string()], &[]);
+    let conventions = builtin_conventions(&["next".to_string()]);
 
     let repo_root_relative = synthesized_routes("nextjs-app-monorepo", &conventions);
     assert!(
@@ -162,7 +159,7 @@ fn nextjs_app_router_monorepo_derives_routes_relative_to_service_root() {
 
 #[test]
 fn astro_fixture_derives_expected_routes() {
-    let routes = synthesized_routes("astro", &builtin_conventions(&["Astro".to_string()], &[]));
+    let routes = synthesized_routes("astro", &builtin_conventions(&["astro".to_string()]));
 
     let expected: BTreeSet<String> = [
         "GET /api/users",
@@ -200,10 +197,7 @@ fn astro_fixture_derives_expected_routes() {
 /// builder module itself.
 #[test]
 fn flat_routes_fixture_derives_expected_routes() {
-    let routes = synthesized_routes(
-        "remix-flat",
-        &builtin_conventions(&["Remix".to_string()], &[]),
-    );
+    let routes = synthesized_routes("remix-flat", &builtin_conventions(&["remix".to_string()]));
 
     let expected: BTreeSet<String> = [
         // Call-expression export, dot-separated path, `$param` -> `:param`.
@@ -253,10 +247,7 @@ fn flat_routes_fixture_derives_expected_routes() {
 /// cannot tell them apart.
 #[test]
 fn flat_routes_fixture_marks_view_modules() {
-    let rows = synthesized_rows(
-        "remix-flat",
-        &builtin_conventions(&["Remix".to_string()], &[]),
-    );
+    let rows = synthesized_rows("remix-flat", &builtin_conventions(&["remix".to_string()]));
     let view_module_of = |file: &str, method: &str| -> bool {
         let found: Vec<&(String, String, String, bool)> = rows
             .iter()
@@ -304,24 +295,19 @@ fn flat_routes_fixture_marks_view_modules() {
 /// scheme is without asking a model anything.
 #[test]
 fn declared_dependencies_alone_open_the_flat_route_gate() {
-    let detected_server = vec!["express".to_string()];
-
-    let dark = synthesized_routes("remix-flat", &builtin_conventions(&detected_server, &[]));
+    let dark = synthesized_routes("remix-flat", &builtin_conventions(&[]));
     assert!(
         dark.is_empty(),
-        "framework labels alone cannot open the gate here, got {dark:?}"
+        "no declared dependency leaves the gate shut, got {dark:?}"
     );
 
     let lit = synthesized_routes(
         "remix-flat",
-        &builtin_conventions(&detected_server, &["@remix-run/node".to_string()]),
+        &builtin_conventions(&["@remix-run/node".to_string()]),
     );
     assert_eq!(
         lit,
-        synthesized_routes(
-            "remix-flat",
-            &builtin_conventions(&["Remix".to_string()], &[])
-        ),
+        synthesized_routes("remix-flat", &builtin_conventions(&["remix".to_string()])),
         "a declared dependency must derive exactly the routes the framework label does"
     );
     assert!(!lit.is_empty(), "fixture should yield routes");
@@ -332,7 +318,7 @@ fn flat_route_convention_rejects_a_non_flat_layout() {
     // The convention must be scoped by its own root and grammar, not merely by
     // the framework gate: run a non-empty flat convention over the app-router
     // and astro trees and expect nothing.
-    let conventions = builtin_conventions(&["Remix".to_string()], &[]);
+    let conventions = builtin_conventions(&["remix".to_string()]);
     for fixture in ["nextjs-app", "astro"] {
         let routes = synthesized_routes(fixture, &conventions);
         assert!(
@@ -347,11 +333,9 @@ fn other_conventions_reject_the_flat_route_layout() {
     // The reverse containment: the app-router/astro conventions must not claim
     // flat-route files, so adding this convention cannot re-interpret a repo
     // that another convention already covers.
-    for framework in ["Next.js", "Astro"] {
-        let routes = synthesized_routes(
-            "remix-flat",
-            &builtin_conventions(&[framework.to_string()], &[]),
-        );
+    for framework in ["next", "astro"] {
+        let routes =
+            synthesized_routes("remix-flat", &builtin_conventions(&[framework.to_string()]));
         assert!(
             routes.is_empty(),
             "{framework} conventions must not match flat-route files, got {routes:?}"
@@ -359,11 +343,33 @@ fn other_conventions_reject_the_flat_route_layout() {
     }
 }
 
+/// Blueprint row N7a (carrick#3383): conventions are chosen by the declared
+/// package name, matched by exact equality. The deleted rule matched a
+/// substring of detection's free-text label, so a name that merely contained
+/// "next", "astro" or "remix" claimed a convention.
+#[test]
+fn a_package_name_that_only_contains_a_framework_word_opens_no_convention() {
+    let lookalikes: Vec<String> = ["nextra", "my-next-thing", "astro-icon", "remix-utils"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert!(
+        builtin_conventions(&lookalikes).is_empty(),
+        "a substring of a framework name is not a declared framework"
+    );
+
+    let declared = builtin_conventions(&["Next".to_string()]);
+    assert!(
+        !declared.is_empty(),
+        "the exact package name opens its convention, whatever its case"
+    );
+}
+
 #[test]
 fn file_based_pass_is_noop_without_matching_framework() {
     // No convention-bearing framework detected → empty conventions → no routes,
     // regardless of what's on disk.
-    let routes = synthesized_routes("astro", &builtin_conventions(&["express".to_string()], &[]));
+    let routes = synthesized_routes("astro", &builtin_conventions(&[]));
     assert!(
         routes.is_empty(),
         "no endpoints expected when no file-based framework is detected, got {routes:?}"
@@ -377,10 +383,7 @@ fn astro_convention_rejects_a_non_astro_layout() {
     // The matcher must reject every file via strip_root/raw_segments and yield
     // nothing — proving the convention is correctly scoped, not just that an
     // empty slice produces nothing.
-    let routes = synthesized_routes(
-        "nextjs-app",
-        &builtin_conventions(&["Astro".to_string()], &[]),
-    );
+    let routes = synthesized_routes("nextjs-app", &builtin_conventions(&["astro".to_string()]));
     assert!(
         routes.is_empty(),
         "astro conventions must not match app-router files, got {routes:?}"
@@ -403,7 +406,7 @@ fn astro_convention_rejects_a_non_astro_layout() {
 fn a_declared_method_option_replaces_the_convention_default_verb() {
     let routes = synthesized_routes(
         "flat-routes-declared-method",
-        &builtin_conventions(&["Remix".to_string()], &[]),
+        &builtin_conventions(&["remix".to_string()]),
     );
 
     let expected: BTreeSet<String> = [
@@ -451,7 +454,7 @@ fn a_declared_method_option_replaces_the_convention_default_verb() {
 fn a_compared_request_method_narrows_a_role_named_export() {
     let routes = synthesized_routes(
         "flat-routes-method-guard",
-        &builtin_conventions(&["Remix".to_string()], &[]),
+        &builtin_conventions(&["remix".to_string()]),
     );
 
     let expected: BTreeSet<String> = [
@@ -503,4 +506,291 @@ fn a_compared_request_method_narrows_a_role_named_export() {
         "a method-guarded handler should yield exactly the guarded verb and no \
          phantom default-verb row"
     );
+}
+
+/// One stated row of a folder-named function: (repo-relative file, method,
+/// path, handler, line, convention).
+type FunctionRow = (String, String, String, String, i32, String);
+
+/// A route whose handler was not located: (repo-relative file, line, what
+/// the serving call was handed).
+type Unplaced = (String, u32, Option<String>);
+
+/// The `handler_name` of a row whose handler was not located.
+const NOT_LOCATED: &str = "__handler_not_located__";
+
+/// What the file-based pass states for every file under `service_root` of
+/// `repo`, with the conventions that service runs under
+/// ([`conventions_for_service`], the selection every caller reads): the rows,
+/// and where a convention stated a route and located no handler.
+fn service_function_rows(
+    repo: &Path,
+    service_root: &Path,
+    conventions: &[RoutingConvention],
+) -> (BTreeSet<FunctionRow>, BTreeSet<Unplaced>) {
+    let scanner = SwcScanner::new();
+    let mut files = Vec::new();
+    walk(service_root, &mut files);
+    let mut rows = BTreeSet::new();
+    let mut unplaced = BTreeSet::new();
+    for file in &files {
+        let rel = file.strip_prefix(service_root).expect("file under service");
+        let in_repo = file
+            .strip_prefix(repo)
+            .expect("file under repo")
+            .to_string_lossy()
+            .to_string();
+        let Ok(content) = fs::read_to_string(file) else {
+            continue;
+        };
+        let derivation =
+            FileOrchestrator::file_based_endpoints(&scanner, rel, file, &content, conventions);
+        if let Some(at) = &derivation.handler_not_located {
+            unplaced.insert((in_repo.clone(), at.line, at.passed.clone()));
+        }
+        assert_eq!(
+            derivation.claimed,
+            !derivation.endpoints.is_empty(),
+            "{in_repo}: a stated route claims the module, and only then"
+        );
+        for ep in derivation.endpoints {
+            assert_eq!(ep.owner_node, "__file_based_route__", "{in_repo}");
+            let located = ep.handler_name != NOT_LOCATED;
+            assert_eq!(
+                located,
+                derivation.handler_not_located.is_none(),
+                "{in_repo}"
+            );
+            if located {
+                assert!(ep.call_expression_span_start.is_some(), "{in_repo}");
+                assert_eq!(
+                    ep.handler_declaration_line,
+                    Some(ep.line_number as u32),
+                    "{in_repo}"
+                );
+            } else {
+                assert_eq!(ep.handler_declaration_line, None, "{in_repo}");
+            }
+            rows.insert((
+                in_repo.clone(),
+                ep.method,
+                ep.path,
+                ep.handler_name,
+                ep.line_number,
+                ep.pattern_matched,
+            ));
+        }
+    }
+    (rows, unplaced)
+}
+
+fn function_rows_expected() -> BTreeSet<FunctionRow> {
+    [
+        (
+            "supabase/functions/price-quote/index.ts",
+            "/functions/v1/price-quote",
+            "anonymous",
+            8,
+        ),
+        (
+            "supabase/functions/team-digest/index.ts",
+            "/functions/v1/team-digest",
+            "anonymous",
+            1,
+        ),
+        (
+            "supabase/functions/purge-sessions/index.ts",
+            "/functions/v1/purge-sessions",
+            "purgeSessions",
+            3,
+        ),
+        // An imported handler: the route is stated, the handler is not.
+        (
+            "supabase/functions/send-invite/index.ts",
+            "/functions/v1/send-invite",
+            NOT_LOCATED,
+            4,
+        ),
+        // No serving call at all: still the folder's route, with no handler.
+        (
+            "supabase/functions/report-export/index.ts",
+            "/functions/v1/report-export",
+            NOT_LOCATED,
+            1,
+        ),
+    ]
+    .into_iter()
+    .map(|(file, path, handler, line)| {
+        (
+            file.to_string(),
+            "ALL".to_string(),
+            path.to_string(),
+            handler.to_string(),
+            line,
+            "supabase-functions".to_string(),
+        )
+    })
+    .collect()
+}
+
+/// A function served by its folder (`supabase/functions/<name>/index.ts`) is
+/// one row at `ALL /functions/v1/<name>`, its handler the function the module
+/// hands to its one top-level call, whether that call is `serve` from a URL
+/// import or `Deno.serve`, and whether the function is inline or named. An
+/// entry file whose handler is not located (an imported handler, no serving
+/// call) still states its one row, with no handler, and is an unplaced
+/// handler naming what the call was handed. Only entry files make rows: the
+/// shared `_` folder and a helper module beside an entry state nothing. The
+/// same rows come out whether the folder is its own service or sits inside
+/// one at the repository root.
+#[test]
+fn a_folder_named_function_states_one_any_method_route() {
+    let repo = fixture_root("hosted-functions");
+    let unplaced_expected = BTreeSet::from([
+        (
+            "supabase/functions/send-invite/index.ts".to_string(),
+            4,
+            Some("handleInvite".to_string()),
+        ),
+        (
+            "supabase/functions/report-export/index.ts".to_string(),
+            1,
+            None,
+        ),
+    ]);
+    for service_root in [repo.clone(), repo.join("supabase/functions")] {
+        let conventions =
+            conventions_for_service(&["@supabase/supabase-js".to_string()], &repo, &service_root);
+        let (rows, unplaced) = service_function_rows(&repo, &service_root, &conventions);
+        assert_eq!(rows, function_rows_expected(), "{}", service_root.display());
+        assert_eq!(unplaced, unplaced_expected, "{}", service_root.display());
+    }
+    // A service elsewhere in the repository holds none of the folder.
+    let elsewhere = conventions_for_service(&[], &repo, &repo.join("src"));
+    assert!(
+        elsewhere.is_empty(),
+        "{:?}",
+        elsewhere.iter().map(|c| &c.name).collect::<Vec<_>>()
+    );
+}
+
+/// The derivation of one fixture file under the root service.
+fn derive_function_file(rel: &str) -> carrick::agents::file_orchestrator::FileRouteDerivation {
+    let repo = fixture_root("hosted-functions");
+    let conventions = conventions_for_service(&[], &repo, &repo);
+    let file = repo.join(rel);
+    let content = fs::read_to_string(&file).unwrap();
+    FileOrchestrator::file_based_endpoints(
+        &SwcScanner::new(),
+        Path::new(rel),
+        &file,
+        &content,
+        &conventions,
+    )
+}
+
+/// `serve(importedHandler)`: the layout states the route, so the entry file
+/// is one claimed row at its real address with no handler, and the unread
+/// site names what `serve` was handed.
+#[test]
+fn an_imported_handler_states_the_route_with_no_handler() {
+    let derivation = derive_function_file("supabase/functions/send-invite/index.ts");
+    assert!(derivation.claimed);
+    let rows: Vec<_> = derivation
+        .endpoints
+        .iter()
+        .map(|ep| {
+            (
+                ep.method.as_str(),
+                ep.path.as_str(),
+                ep.handler_name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![("ALL", "/functions/v1/send-invite", NOT_LOCATED)]
+    );
+    let at = derivation.handler_not_located.expect("an unread site");
+    assert_eq!((at.line, at.passed.as_deref()), (4, Some("handleInvite")));
+}
+
+/// A helper module in a `_` folder, or beside an entry file, is never a
+/// function: no row, no claim, no unread site.
+#[test]
+fn a_helper_file_states_nothing() {
+    for rel in [
+        "supabase/functions/_shared/cors.ts",
+        "supabase/functions/_shared/index.ts",
+        "supabase/functions/send-invite/handler.ts",
+    ] {
+        let derivation = derive_function_file(rel);
+        assert!(derivation.endpoints.is_empty(), "{rel}");
+        assert!(!derivation.claimed, "{rel}");
+        assert!(derivation.handler_not_located.is_none(), "{rel}");
+    }
+}
+
+/// Copy `src` to `dst`, leaving out the repository-relative `skip`.
+fn copy_tree(src: &Path, dst: &Path, root: &Path, skip: &str) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.strip_prefix(root).unwrap() == Path::new(skip) {
+            continue;
+        }
+        let to = dst.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &to, root, skip);
+        } else {
+            fs::copy(&path, &to).unwrap();
+        }
+    }
+}
+
+/// The platform's config file is what selects the layout: the same tree
+/// without it states no function row and saves no unplaced handler.
+#[test]
+fn no_marker_file_states_no_function_route() {
+    let fixture = fixture_root("hosted-functions");
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    copy_tree(&fixture, &repo, &fixture, "supabase/config.toml");
+    assert!(
+        repo.join("supabase/functions/price-quote/index.ts")
+            .is_file()
+    );
+    let conventions = conventions_for_service(&["@supabase/supabase-js".to_string()], &repo, &repo);
+    assert!(conventions.is_empty());
+    let (rows, unplaced) = service_function_rows(&repo, &repo, &conventions);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(unplaced.is_empty(), "{unplaced:?}");
+}
+
+/// A second layout of the same kind is data only: another root, another
+/// marker, another prefix, through the same executor.
+#[test]
+fn a_second_folder_layout_is_a_convention_entry_of_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("edge/handlers/ping")).unwrap();
+    fs::write(repo.join("edge.toml"), "").unwrap();
+    fs::write(
+        repo.join("edge/handlers/ping/index.ts"),
+        "addHandler(async () => new Response(\"pong\"));\n",
+    )
+    .unwrap();
+    let invented = RoutingConvention {
+        name: "invented-edge".to_string(),
+        root_globs: vec!["edge/handlers".to_string()],
+        path_prefix: "/fn".to_string(),
+        marker_files: vec!["edge.toml".to_string()],
+        ..RoutingConvention::supabase_functions()
+    };
+    let (rows, _) = service_function_rows(repo, repo, &[invented]);
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|(file, method, path, ..)| format!("{file} {method} {path}"))
+        .collect();
+    assert_eq!(rows, vec!["edge/handlers/ping/index.ts ALL /fn/ping"]);
 }

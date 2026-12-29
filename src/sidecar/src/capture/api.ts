@@ -9,6 +9,7 @@
  */
 
 import type { ResultLabel } from './result-label.js';
+import type TypeReasons from './type-reasons.json';
 
 export type { ResultLabel };
 
@@ -25,7 +26,14 @@ export type AnchorOrigin =
   /** No type request reached capture for a manifest alias, so the driver sent
    * an `unknown` placeholder: the surface carries every alias the check will
    * probe, and the check's IsUnknown gate answers for it (cloud#1184). */
-  | 'manifest-placeholder';
+  | 'manifest-placeholder'
+  /** A literal the scanner printed from a GraphQL schema and the operation's
+   * document, for a call whose generated module is not on the scanned tree
+   * (carrick#5500). */
+  | 'graphql-schema'
+  /** The type the scanner read at a place a model found for the side
+   * (model-built index T3): a stated type. */
+  | 'model-place';
 
 /**
  * Serialization tier of a captured alias (design doc, Capture step 5):
@@ -111,6 +119,11 @@ export interface LiteralAnchorRequest {
    * reads it.
    */
   absent_body_tolerated?: true;
+  /**
+   * carrick#3995: why the text is a placeholder, when the driver knows.
+   * Copied onto the alias's record; no verdict reads it.
+   */
+  unread_cause?: TypeProvenanceReason;
 }
 
 /**
@@ -188,6 +201,21 @@ export interface InferAnchorRequest {
    * after the awaited unwrap; absent means the type is taken as it stands.
    */
   result?: ResultLabel;
+  /**
+   * carrick#4232: the kind of the inference request this anchor carries. A
+   * `call_result` anchor reads a call's result, so a locator that lands on no
+   * call abstains (`callNamedBy`, the rule the inferrer applies too). The
+   * value is the request's `InferKind` (validated in `validators.ts`); it is
+   * typed as a string here because the capture bundle imports only itself.
+   */
+  infer_kind?: string;
+  /**
+   * Stale-position T2: the lines of the handler this route anchor is for. A node
+   * the text or line locator finds outside them, or (for a `function_return`)
+   * in a function that is neither the handler nor on its return path,
+   * abstains rather than publish that node's type.
+   */
+  handler_lines?: { start_line: number; end_line: number };
 }
 
 export type CaptureAnchorRequest =
@@ -208,8 +236,8 @@ export type SelfCheckOutcome = 'ok' | 'allowlisted_external' | 'decayed_internal
  * honest value is `not_recorded` — never a guess.
  *
  *  - `declared`: the captured declaration states `any`/`unknown` at this
- *    position, and the producer's own program had a type there too: an author
- *    annotation, not a failed resolution.
+ *    position, and the producer's own program had a type there too: stated by
+ *    the code or a library it uses, not a failed resolution.
  *  - `unresolved_import`: the position is `any` in the emitted text because the
  *    producer's program could not resolve the type there — an import of a
  *    dependency that is not installed, or of a generated module that was never
@@ -220,8 +248,8 @@ export type SelfCheckOutcome = 'ok' | 'allowlisted_external' | 'decayed_internal
  *    capture walk's budget, so it is reported unverified rather than clean.
  *  - `no_payload_evidence`: a handler returned a call whose callee has no
  *    resolvable declaration, and nothing in the handler states what the callee
- *    is — no returned sibling call hands it a body plus a status, and the
- *    argument carries no `satisfies`/`as` annotation. Reading its argument
+ *    is — the compiler cannot resolve the callee, no labelled response send
+ *    names the payload, and the argument carries no `satisfies`/`as` annotation. Reading its argument
  *    anyway would publish a query or a parameter bag as the endpoint's
  *    contract.
  *  - `machinery_envelope`: the return resolved to transport (a
@@ -244,6 +272,10 @@ export type SelfCheckOutcome = 'ok' | 'allowlisted_external' | 'decayed_internal
  *    located argument is a call's request config and does not set the member
  *    the call takes its body from, so the call sends no body
  *    (carrick-cloud#1366).
+ *  - `reply_state`: the located request read is a member of the server's reply
+ *    object (its locals), state the server's own code keeps there and not what
+ *    a caller sends, so no request body contract is published
+ *    (carrick#4690).
  *  - `projected_value_only`: every read of a call's result takes a member out
  *    of it and none reads the value itself, so the site states a part of a
  *    payload rather than the payload a caller receives (carrick#1375).
@@ -255,29 +287,60 @@ export type SelfCheckOutcome = 'ok' | 'allowlisted_external' | 'decayed_internal
  *    into a function that builds the request body from it, and the body that
  *    function builds cannot be typed, so the argument is not the body and no
  *    contract is published (carrick#2628).
- *  - `reshaped_by_callback`: a consumer call's untyped result is handed
- *    unread to a callback in its chain (`.mapOk`, `.then`, `.andThen`, any
- *    name) that builds a new value from it, and nothing in the chain states
- *    the body, so the value the chain ends in is not the response the call
- *    receives and no contract is published (carrick#3004).
+ *  - `reshaped_by_callback`: a callback in a consumer call's chain
+ *    (`.mapOk`, `.then`, `.andThen`, any name) builds a new value from the
+ *    request's result, and the compiler engine could not read the request's
+ *    own result apart from it (the result is untyped, holds the transport
+ *    response, or the located call is the chain's end), so the value the
+ *    chain ends in is not the response the call receives and no contract is
+ *    published (carrick#3004, carrick#5604).
+ *  - `bound_by_callers`: the type here is still an open type parameter of a
+ *    generic function, which only that function's callers set, so the site
+ *    states no type of its own: a body or payload read with no call that binds
+ *    the parameter, or at a call that leaves it open (carrick#4128,
+ *    carrick#4164), and a response, call result, return or variable read
+ *    inside the generic function itself (carrick#4201).
+ *  - `body_member_undecided`: the call's result is an object that holds the
+ *    transport response beside other members, and the called function's code
+ *    does not settle which member holds the parsed body.
+ *  - `not_located`: the scan found no value in the code for this payload, so
+ *    no type was read for it: no request located one, or the only locator was
+ *    a line (carrick#3995) or a route's registration call that the handler
+ *    gave no body read for (carrick#4079, carrick#4204).
+ *  - `not_typescript_source`: the end sits in a file the compiler engine does
+ *    not read (a SQL file, a config file, a declaration file), so no type was
+ *    asked for there. A decided word: there is no contract to state.
+ *  - `several_sites_on_line`: the line holds more than one call the pair could
+ *    name and nothing says which, so no type was read.
+ *  - `protocol_not_read`: the pair's protocol is one the scan does not yet read
+ *    types for on a model-found pair, so no type was asked for at either end.
+ *  - `site_unreadable`: the scan located the site, but the compiler could not
+ *    read a type at it (carrick#3995).
+ *  - `unplaced_top_type`: the printed shape holds a top type at a member no
+ *    layer placed (carrick#3995). Stamped at the entry's root.
  *  - `not_recorded`: the position carries a top type and this layer has no
  *    cause for it.
+ *
+ * The words are the keys of `./type-reasons.json`, the one list of reasons
+ * (carrick#4231): each word's reader sentence and whether it means the scan
+ * DECIDED there is no contract (`always`, `at_call_result`, `never`). The
+ * engine's decided set and the Rust driver's `reason_decided` both read that
+ * file. A word stays in it while any stored index can still carry it.
  */
-export type TypeProvenanceReason =
-  | 'declared'
-  | 'unresolved_import'
-  | 'budget_exhausted'
-  | 'no_payload_evidence'
-  | 'machinery_envelope'
-  | 'coerced_input'
-  | 'no_success_payload'
-  | 'no_request_body'
-  | 'projected_value_only'
-  | 'serialised_body_unread'
-  | 'body_built_by_callee'
-  | 'reshaped_by_callback'
-  | 'result_member_missing'
-  | 'not_recorded';
+export type TypeProvenanceReason = keyof typeof TypeReasons;
+
+/**
+ * When a root `unknown` with this reason is a decision rather than a failed
+ * read: at every site, only at a consumer call's result, or never.
+ */
+export type ReasonDecided = 'always' | 'at_call_result' | 'never';
+
+/** One word's row in `./type-reasons.json`. */
+export interface TypeReason {
+  /** What a reader is told the word means. */
+  sentence: string;
+  decided: ReasonDecided;
+}
 
 /**
  * One `any`/`unknown` finding inside a captured or inferred type, with its
@@ -393,6 +456,25 @@ export interface CaptureAliasRecord {
    * type alone.
    */
   absent_body_tolerated?: true;
+  /**
+   * carrick#3995: why the alias is untyped. A literal anchor's own
+   * `unread_cause` when the driver sent one, otherwise the cause the capture
+   * decided at the anchor (`machinery_envelope`, `site_unreadable`,
+   * `not_located`). Read only to say why the entry is untyped: never a
+   * verdict input, never in `surface_hash`.
+   */
+  unread_cause?: TypeProvenanceReason;
+  /**
+   * carrick#3135: lowercase hex SHA-256 of everything the judge reads for
+   * this alias from its own stub: the alias's `export type` statement, every
+   * tree file its closure reaches, every tree file in global scope (a script,
+   * an augmentation, a reference directive), the stub's pinned externals and
+   * recorded dependency edges, and the record fields the check reads. Equal
+   * hashes on one build mean the judge reads the same input for this alias.
+   * Absent on a demoted alias, whose surface line is `unknown` by
+   * construction.
+   */
+  surface_hash?: string;
 }
 
 /** Aggregate fidelity metric, emitted per capture (one service). */
@@ -400,7 +482,12 @@ export interface CaptureFidelity {
   total_aliases: number;
   by_serialization: Record<SerializationTier, number>;
   by_self_check: Record<SelfCheckOutcome, number>;
-  by_anchor_origin: Record<AnchorOrigin, number>;
+  /** Every origin but `model-place` is always present; `model-place` only
+   * when an alias has it, so a capture with none writes what it did before
+   * the origin existed. */
+  by_anchor_origin: Record<Exclude<AnchorOrigin, 'model-place'>, number> & {
+    'model-place'?: number;
+  };
   /** Aliases whose capture is usable at check time (self_check ok or
    * allowlisted_external) over total. */
   usable_rate: number;
@@ -432,6 +519,26 @@ export interface CaptureStubResult {
   unresolved_dependencies: string[];
   ts_version: string;
   errors: string[];
+  /**
+   * How much of the first stub's tree its surface reaches. Counts only: never
+   * written to the manifest, never in a hash. Absent on the backfill's stub.
+   */
+  surface_reach?: { files: number; tree_files: number; bytes: number; tree_bytes: number };
+  /**
+   * carrick#2041: the stub captured again with the demoted aliases the
+   * scanner holds a literal text for re-anchored on that text, written to
+   * `backfillOutDir`. Absent when no alias qualified or the second surface
+   * could not be written. The scanner keeps one of the two stubs.
+   */
+  backfill?: CaptureBackfillResult;
+}
+
+/** The second stub of a capture with a literal backfill (carrick#2041). */
+export interface CaptureBackfillResult {
+  /** The aliases re-anchored as literals at `anchor-backfill` origin, in anchor order. */
+  backfilled: string[];
+  /** The second stub, as a capture of the re-anchored set would answer it. */
+  result: CaptureStubResult;
 }
 
 /**
@@ -464,6 +571,15 @@ export interface CaptureStubOptions {
    * reporting. It changes nothing the capture writes.
    */
   onProgress?: (phase: CapturePhase, message: string) => void;
+  /**
+   * carrick#2041: alias -> literal type text the scanner can stand behind.
+   * An alias the capture demotes that has a text here is captured a second
+   * time, in the same request, re-anchored on the text, into
+   * `backfillOutDir`.
+   */
+  backfillTexts?: Record<string, string>;
+  /** Where the backfilled stub is written; required with `backfillTexts`. */
+  backfillOutDir?: string;
 }
 
 // ===========================================================================
@@ -486,12 +602,69 @@ export type ProbeProtocol = 'http' | 'graphql' | 'socket' | 'pubsub';
  */
 export type ProbeTypeKind = 'request' | 'response' | 'both';
 
+/**
+ * The representation a type is printed in.
+ *
+ * `'declared'` prints the type the source declares. `'json'` prints what a
+ * JSON serialiser puts on the wire for a value of that type (carrick#1163):
+ * `JSON.stringify` calls a value's `toJSON()` and serialises its RESULT, so a
+ * `Date` travels as the string its `toJSON` returns, and so does any other
+ * type that declares one. The mapping is read from the compiler's own
+ * signature, never from a list of type names. `'unknown'` is a payload whose
+ * form is not a known fact (an RPC procedure, carrick#4402): it prints as
+ * declared, and the judge abstains where the declared and JSON readings
+ * disagree. Which payloads travel in which form is `wireFormFor`
+ * (check-probe.ts), the one rule.
+ */
+export type WireFormat = 'declared' | 'json' | 'graphql_scalars' | 'unknown';
+
+/**
+ * A field's output type as the SDL declares it (carrick#4403): a built-in or
+ * custom scalar by name, an enum, a list or non-null wrapper around another
+ * leaf, or a reference to an object, interface or union type in the
+ * service's `GraphqlTypes` table.
+ */
+export type GraphqlLeaf =
+  | { scalar: string }
+  | { enum: string }
+  | { list: GraphqlLeaf }
+  | { non_null: GraphqlLeaf }
+  | { type: string };
+
+/** One SDL output type: an object or interface's fields, or a union's members. */
+export type GraphqlTypeDef = { fields: { [field: string]: GraphqlLeaf } } | { members: string[] };
+
+/**
+ * A service's SDL output types by name (carrick#4403): one table per
+ * service, which the engine stamps on the service record and carries here.
+ */
+export type GraphqlTypes = { [typeName: string]: GraphqlTypeDef };
+
+/** The root field a GraphQL producer response answers (`Query.invoice`). */
+export interface GraphqlRoot {
+  type: string;
+  field: string;
+}
+
+/**
+ * The facts besides protocol, kind and side that decide a payload's wire form
+ * (`wireFormFor`). An absent fact reads as unknown, never as a default.
+ */
+export interface WireFacts {
+  /** The producer is an RPC router procedure (carrick#4402): its form is unknown. */
+  procedure?: boolean;
+  /** The producer service's SDL types and the root field this response answers. */
+  graphql?: { types: GraphqlTypes; root: GraphqlRoot };
+}
+
 /** One capture stub package to assemble into the check workspace. */
 export interface CheckStubInput {
   /** Service name (used for scrub labels + pair endpoints). */
   service_name: string;
   /** Absolute path to the capture stub dir (package.json + types/ tree). */
   stub_dir: string;
+  /** The service's SDL output types (carrick#4403), when it serves a schema. */
+  graphql_types?: GraphqlTypes;
 }
 
 /** One side of a matched pair: a service + the surface alias to probe. */
@@ -519,6 +692,18 @@ export interface CheckPairSpec {
    * is the whole message from a side that is its payload.
    */
   topic?: string;
+  /**
+   * The producer is a procedure of an RPC router (tRPC and similar), and only
+   * then (carrick#4402). Its router's transformer, not JSON, decides the form
+   * the payload travels in, so the judge reads neither form alone.
+   */
+  procedure?: true;
+  /**
+   * The root field a GraphQL producer response answers (carrick#4403), and
+   * only of one. With the producer stub's `graphql_types`, `wireFormFor`
+   * compares each built-in scalar leaf in the type that scalar sends.
+   */
+  graphql_root?: GraphqlRoot;
 }
 
 /**
@@ -609,6 +794,13 @@ export interface CheckVerdict {
    * observation as a verdict.
    */
   notes: string[];
+  /**
+   * On a `foreign:<side>` verdict only (carrick#1047 J1-1): why that side
+   * could not be judged. `hit`: its type reads another service's
+   * declaration. `budget`: the walk ran out of budget before it could rule
+   * one out. `no_program`: no program could be built to walk it in.
+   */
+  foreign_kind?: 'hit' | 'budget' | 'no_program';
 }
 
 /**
@@ -634,7 +826,7 @@ export interface CheckResult {
   install_ok: boolean;
   /** The judge compiler's version. */
   ts_version: string;
-  /** Which compiler judged, in words: `TypeScript 7.0.2 (native)`, or
+  /** Which compiler judged, in words: `TypeScript 7.1.2 (native)`, or
    * `TypeScript 6.0.2 (native compiler not installed)` where the host's
    * native executable is missing. */
   judge: string;
@@ -646,6 +838,20 @@ export interface CheckResult {
    * signal, or a non-zero exit with no parseable diagnostics): every pair is then
    * unverifiable, and this says whether it died of memory (carrick#2209). */
   compiler_end?: CompilerEnd;
+  /** Wall time of each phase of a check that ran to its end, in whole
+   * milliseconds. For the scanner's log only: no verdict reads it. Absent on
+   * every early return (carrick#1047). */
+  phase_ms?: CheckPhaseMs;
+}
+
+/** Where a check's time went (carrick#1047). */
+export interface CheckPhaseMs {
+  assemble: number;
+  probes: number;
+  install: number;
+  tsc: number;
+  probe_program: number;
+  classify: number;
 }
 
 /** How the check's compiler process ended. */
@@ -675,6 +881,17 @@ export interface CheckOptions {
    * 7's native tsc (`judgeTscPath`). Tests inject a stand-in to pin the
    * abnormal-termination path. */
   tscPath?: string;
+  /** Total time cap for the workspace install, in ms (default 1800000, or
+   * `CARRICK_CHECK_INSTALL_TIMEOUT_MS`). Past it the install is killed and
+   * every pair reads unverifiable with gate `install:timeout` (carrick#3021). */
+  installTimeoutMs?: number;
+  /** Silence limit for the workspace install, in ms (default 120000): an
+   * install that prints nothing for this long is killed the same way. */
+  installIdleTimeoutMs?: number;
+  /** How long the compiler may take over one answer to the walks, in ms
+   * (default 60000). Past it the compiler is killed and every probed pair
+   * reads unverifiable with gate `walk:timeout`. */
+  walkAnswerLimitMs?: number;
   /** Delete the scratch workspace before returning (default true). Tests that
    * inspect the assembled tree pass false. */
   cleanup?: boolean;

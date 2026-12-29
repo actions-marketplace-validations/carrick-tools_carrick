@@ -70,10 +70,8 @@ fn scan() -> serde_json::Value {
         .env("CARRICK_SKIP_INTENTS", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
-        )
-        .env("CARRICK_POSITION_ROWS", "1")
-        .env("CARRICK_SITE_QUESTIONS", "1");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
+        );
     for var in [
         "GITHUB_REPOSITORY",
         "GITHUB_REF",
@@ -85,7 +83,6 @@ fn scan() -> serde_json::Value {
         "CI",
         "CARRICK_NO_MODEL",
         "CARRICK_ALLOW_MISSING_TYPES",
-        "CARRICK_FACT_FILES",
     ] {
         cmd.env_remove(var);
     }
@@ -124,7 +121,8 @@ fn call_rows(blob: &serde_json::Value) -> Vec<String> {
 
 #[test]
 fn a_class_client_reads_what_its_constructions_pass() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists() {
         assert!(
             std::env::var("CI").is_err(),

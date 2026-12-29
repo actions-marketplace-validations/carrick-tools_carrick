@@ -196,6 +196,10 @@
           "type": "string",
           "description": "Why the re-check did not run. Present only when ran is none."
         },
+        "deferred": {
+          "const": true,
+          "description": "Present, and true, only when ran is none because the call was `--recheck --no-rescan` and the edit was not answered without a re-scan. The items are the indexed ones."
+        },
         "new_functions": {
           "type": "array",
           "description": "Functions the re-extracted file declares that the index does not hold under that name (carrick#1330). Absent when ran is none, which extracted nothing to compare, and absent when the edit added no function. At most 20. A NAME comparison against index_commit: the index holds no body hash, so a renamed function reads as new.",
@@ -210,7 +214,50 @@
               "line": {
                 "type": "integer",
                 "description": "Where the function starts in the working tree."
+              },
+              "similar": {
+                "type": "array",
+                "description": "Indexed functions this one may already exist as, best first, at most 6 (carrick-cloud#3490). Absent when no indexed function shares a word with it.",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "repo", "file", "line", "end_line", "score", "exported", "called_from"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "file": { "type": "string" },
+                    "line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "score": { "type": "number" },
+                    "signature": { "type": "string" },
+                    "exported": { "type": "boolean" },
+                    "called_from": { "type": "integer", "description": "How many other files hold an indexed call that names it." },
+                    "intent": { "type": "string" }
+                  },
+                  "additionalProperties": true
+                }
               }
+            },
+            "additionalProperties": true
+          }
+        },
+        "moved": {
+          "type": "array",
+          "description": "Rows outside the edited file whose state this edit moved: a pair that agreed in the index and now mismatches, and a call the index matched that now reaches no route. Absent when the edit moved nothing.",
+          "items": {
+            "type": "object",
+            "required": ["file", "role", "method", "path", "before", "after", "counterparts", "reason", "not_judged_before"],
+            "properties": {
+              "file": { "type": "string", "description": "Relative to the workspace root." },
+              "line": { "type": "integer" },
+              "role": { "type": "string", "enum": ["route", "call"] },
+              "method": { "type": "string" },
+              "path": { "type": "string" },
+              "before": { "type": "string", "enum": ["compatible", "matched", "not_judged"] },
+              "after": { "type": "string", "enum": ["type_mismatch", "method_mismatch", "no_route"] },
+              "counterparts": { "type": "array", "items": { "type": "string" }, "description": "The other side, as `service file:line`. Empty on no_route." },
+              "reason": { "type": "string" },
+              "not_judged_before": { "type": "boolean" },
+              "other_build": { "type": "boolean", "description": "The index was written by another carrick build, so the verdict may have moved because the build changed, not because of the edit. Absent when false." }
             },
             "additionalProperties": true
           }
@@ -238,7 +285,7 @@
         "col": { "type": ["integer", "null"], "minimum": 1 },
         "source": {
           "enum": ["fact", "candidate", "not_stated"],
-          "description": "fact = a deterministic pass stated it; candidate = the model stated the row (resolution_source model, or inline_literal: a model row whose path is a literal in the source). Candidate rows are model answers from the scan that built the index, or replayed hosted model answers on unchanged files. not_stated = the row recorded no source."
+          "description": "fact = a deterministic pass stated it; candidate = the model stated the row (resolution_source model, or inline_literal: a model row whose path is a literal in the source), or the code builds a request it does not send (resolution_source request_descriptor: a function nothing in its service calls returns { url, method, ... }). Model candidates are answers from the scan that built the index, or replayed hosted model answers on unchanged files. not_stated = the row recorded no source."
         },
         "resolution_source": {
           "type": ["string", "null"],

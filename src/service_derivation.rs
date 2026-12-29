@@ -18,13 +18,13 @@ pub struct ServiceDerivation {
     pub members: Vec<MemberFacts>,
     /// The exact proposal init may create with exclusive-create semantics.
     pub config: serde_json::Value,
-    /// What THIS derivation found that the reader has to act on. Printed by
-    /// `carrick init`, one line each, so anything here has to be a fact about
-    /// this workspace rather than advice that holds for every workspace.
+    /// What THIS derivation found that the reader has to act on, one line
+    /// each, so anything here has to be a fact about this workspace rather
+    /// than advice that holds for every workspace.
     pub warnings: Vec<String>,
     /// Standing advice about a proposal of this shape: true of every Deno
     /// repo, or every workspace with more than one member, whatever this run
-    /// found. It rides in `.carrick/proposal.json` and the quickstart, and the
+    /// found. It rides in the derive document and the quickstart, and the
     /// terminal never prints it — printed, it was a warning marker on a first
     /// run that had raised no warning at all (carrick#1032).
     pub notes: Vec<String>,
@@ -33,6 +33,17 @@ pub struct ServiceDerivation {
     /// its closing lines; the derive document carries them in `notes`.
     #[serde(skip)]
     pub without_source: Vec<String>,
+    /// Workspace patterns that matched no package and were skipped
+    /// (carrick#3318). The derive document carries them as `skipped_patterns`.
+    #[serde(skip)]
+    pub skipped_patterns: Vec<SkippedPattern>,
+}
+
+/// A workspace pattern derive left out, and why.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct SkippedPattern {
+    pub pattern: String,
+    pub reason: String,
 }
 
 /// The manifest facts that decide application from library.
@@ -151,6 +162,81 @@ pub fn workspace_patterns(root: &Path) -> Result<Vec<(String, Vec<String>)>, Str
     Ok(sources)
 }
 
+/// The workspace globs [`workspace_patterns`] reads, compiled: which
+/// directories, relative to the root that declares them, are members.
+pub struct WorkspaceGlobs {
+    /// Each positive pattern as written, with its compiled form.
+    positive: Vec<(String, glob::Pattern)>,
+    /// The `!` patterns, which leave a matched directory out.
+    negative: Vec<glob::Pattern>,
+}
+
+const WORKSPACE_MATCH: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: true,
+};
+
+impl WorkspaceGlobs {
+    /// `Err` on a pattern this rule does not read: absolute, outside the
+    /// root, or using braces or backslashes.
+    pub fn compile(sources: &[(String, Vec<String>)]) -> Result<Self, String> {
+        let mut globs = WorkspaceGlobs {
+            positive: Vec::new(),
+            negative: Vec::new(),
+        };
+        for (_, patterns) in sources {
+            for raw in patterns {
+                let pattern = raw
+                    .strip_prefix('!')
+                    .unwrap_or(raw)
+                    .trim_start_matches("./")
+                    .trim_end_matches('/');
+                if pattern.is_empty()
+                    || Path::new(pattern).is_absolute()
+                    || pattern.contains(['{', '}', '\\'])
+                    || Path::new(pattern)
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+                {
+                    return Err(format!(
+                        "Unsupported workspace pattern '{raw}'; use repository-relative glob paths or an explicit carrick.json."
+                    ));
+                }
+                let compiled = glob::Pattern::new(pattern)
+                    .map_err(|e| format!("Invalid workspace pattern '{raw}': {e}"))?;
+                if raw.starts_with('!') {
+                    globs.negative.push(compiled);
+                } else {
+                    globs.positive.push((raw.clone(), compiled));
+                }
+            }
+        }
+        Ok(globs)
+    }
+
+    /// The index of each positive pattern that matches `relative`.
+    pub fn matching<'a>(&'a self, relative: &'a Path) -> impl Iterator<Item = usize> + 'a {
+        self.positive
+            .iter()
+            .enumerate()
+            .filter(move |(_, (_, pattern))| pattern.matches_path_with(relative, WORKSPACE_MATCH))
+            .map(|(index, _)| index)
+    }
+
+    /// Whether a `!` pattern leaves `relative` out.
+    pub fn excludes(&self, relative: &Path) -> bool {
+        self.negative
+            .iter()
+            .any(|pattern| pattern.matches_path_with(relative, WORKSPACE_MATCH))
+    }
+
+    /// Whether the directory `relative` is a workspace member.
+    pub fn holds(&self, relative: &Path) -> bool {
+        self.matching(relative).next().is_some() && !self.excludes(relative)
+    }
+}
+
 /// The services a scan of `root` reads (carrick#2221): the ones in the tree's
 /// `carrick.json`, or, for a no-model re-read of a repo without one, the
 /// configs its hosted index was written with.
@@ -199,7 +285,16 @@ fn resolve_gated(
     } else {
         None
     };
-    scan_services_with_hosted(root, hosted.as_deref())
+    let configs = hosted.as_deref().map(config_jsons);
+    scan_services_with_hosted(root, configs.as_deref())
+}
+
+/// The `config_json` of each blob, in order, for [`scan_services_with_hosted`].
+fn config_jsons(blobs: &[crate::cloud_storage::CloudRepoData]) -> Vec<Option<&str>> {
+    blobs
+        .iter()
+        .map(|blob| blob.config_json.as_deref())
+        .collect()
 }
 
 /// [`resolve_for_scan`] with the hosted blobs handed in, for a caller that
@@ -213,15 +308,27 @@ pub fn resolve_with_hosted(
     root: &Path,
     hosted: Option<&[crate::cloud_storage::CloudRepoData]>,
 ) -> Result<Vec<Config>, String> {
-    scan_services_with_hosted(root, hosted).map(|scan| scan.services)
+    let configs = hosted.map(config_jsons);
+    resolve_with_configs(root, configs.as_deref())
+}
+
+/// [`resolve_with_hosted`] for a caller that holds the hosted blobs and
+/// should not copy them: it hands in each blob's `config_json`, in blob
+/// order, and the rules are the same ones.
+pub fn resolve_with_configs(
+    root: &Path,
+    configs: Option<&[Option<&str>]>,
+) -> Result<Vec<Config>, String> {
+    scan_services_with_hosted(root, configs).map(|scan| scan.services)
 }
 
 fn scan_services_with_hosted(
     root: &Path,
-    hosted: Option<&[crate::cloud_storage::CloudRepoData]>,
+    configs: Option<&[Option<&str>]>,
 ) -> Result<ScanServices, String> {
     let declared = has_root_config(root)?;
-    if !declared && let Some(services) = hosted.and_then(|blobs| hosted_services(root, blobs)) {
+    if !declared && let Some(services) = configs.and_then(|configs| hosted_services(root, configs))
+    {
         tracing::debug!(
             "Services for {}: the hosted index's configs ({})",
             root.display(),
@@ -252,16 +359,13 @@ fn has_root_config(root: &Path) -> Result<bool, String> {
     }
 }
 
-fn hosted_services(
-    root: &Path,
-    blobs: &[crate::cloud_storage::CloudRepoData],
-) -> Option<Vec<Config>> {
-    if blobs.is_empty() {
+fn hosted_services(root: &Path, configs: &[Option<&str>]) -> Option<Vec<Config>> {
+    if configs.is_empty() {
         return None;
     }
-    let mut services = blobs
+    let mut services = configs
         .iter()
-        .map(|blob| serde_json::from_str::<Config>(blob.config_json.as_deref()?).ok())
+        .map(|config| serde_json::from_str::<Config>((*config)?).ok())
         .collect::<Option<Vec<_>>>()?;
     services.sort_by(|a, b| a.service_name.cmp(&b.service_name));
     validate(root, &services).ok()?;
@@ -276,13 +380,27 @@ pub fn resolve(root: &Path) -> Result<ServiceDerivation, String> {
     // mistaken for permission to infer and replace an explicit declaration.
     match std::fs::symlink_metadata(&config_path) {
         Ok(_) => {
-            let services = Config::load_services(vec![config_path.clone()]).map_err(|e| {
+            let mut services = Config::load_services(vec![config_path.clone()]).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::InvalidInput {
                     e.to_string()
                 } else {
                     format!("Failed to parse {}: {e}", config_path.display())
                 }
             })?;
+            // A line in an untracked file points at nothing the repo states
+            // (a generated config), so only a tracked `carrick.json` keeps its
+            // lines. No git, or a git error, drops them too.
+            let tracked = crate::git_state::tracked_paths(root, &["carrick.json"])
+                .is_ok_and(|paths| paths.iter().any(|path| path == "carrick.json"));
+            if !tracked {
+                for service in services.iter_mut() {
+                    for block in service.declared_operations.iter_mut() {
+                        for operation in block.operations.iter_mut() {
+                            operation.line = None;
+                        }
+                    }
+                }
+            }
             validate(root, &services)?;
             let members = member_facts(root, &services);
             return Ok(ServiceDerivation {
@@ -293,6 +411,7 @@ pub fn resolve(root: &Path) -> Result<ServiceDerivation, String> {
                 warnings: Vec::new(),
                 notes: Vec::new(),
                 without_source: Vec::new(),
+                skipped_patterns: Vec::new(),
             });
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -301,98 +420,20 @@ pub fn resolve(root: &Path) -> Result<ServiceDerivation, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let sources = workspace_patterns(&root)?;
     let mut members: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut skipped_patterns: Vec<SkippedPattern> = Vec::new();
     let mut reasons = sources
         .iter()
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
+    let mut glob_deno_members = false;
     if !sources.is_empty() {
-        let options = glob::MatchOptions {
-            case_sensitive: true,
-            require_literal_separator: true,
-            require_literal_leading_dot: true,
-        };
-        let mut positive = Vec::new();
-        let mut negative = Vec::new();
-        for (_, patterns) in &sources {
-            for raw in patterns {
-                let pattern = raw
-                    .strip_prefix('!')
-                    .unwrap_or(raw)
-                    .trim_start_matches("./")
-                    .trim_end_matches('/');
-                if pattern.is_empty()
-                    || Path::new(pattern).is_absolute()
-                    || pattern.contains(['{', '}', '\\'])
-                    || Path::new(pattern)
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-                {
-                    return Err(format!(
-                        "Unsupported workspace pattern '{raw}'; use repository-relative glob paths or an explicit carrick.json."
-                    ));
-                }
-                let compiled = glob::Pattern::new(pattern)
-                    .map_err(|e| format!("Invalid workspace pattern '{raw}': {e}"))?;
-                if raw.starts_with('!') {
-                    negative.push(compiled);
-                } else {
-                    positive.push((raw, compiled, false));
-                }
-            }
-        }
-        let walker = walkdir::WalkDir::new(&root)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|entry| {
-                entry.depth() == 0
-                    || !entry.file_type().is_dir()
-                    || entry.file_name().to_str().is_some_and(|name| {
-                        !name.starts_with('.')
-                            && !MANIFEST_SKIP_DIRS.contains(&name)
-                            && !["target", "out", "coverage"].contains(&name)
-                    })
-                    // A checkout of its own inside the repository is no
-                    // member of this workspace: a linked worktree holds a
-                    // copy of every member (carrick#1902).
-                    && crate::file_finder::git_boundary(entry).is_none()
-            });
-        for entry in walker {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().is_file() || entry.file_name() != "package.json" {
-                continue;
-            }
-            let directory = entry.path().parent().expect("manifest parent");
-            let relative = directory.strip_prefix(&root).map_err(|e| e.to_string())?;
-            let relative = if relative.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                relative
-            };
-            let mut matched = false;
-            for (_, pattern, seen) in &mut positive {
-                if pattern.matches_path_with(relative, options) {
-                    *seen = true;
-                    matched = true;
-                }
-            }
-            if matched
-                && !negative
-                    .iter()
-                    .any(|p| p.matches_path_with(relative, options))
-            {
-                members.insert(directory.to_path_buf(), entry.path().to_path_buf());
-            }
-        }
-        for (raw, _, seen) in positive {
-            if !seen {
-                return Err(format!(
-                    "Workspace pattern '{raw}' matched no package manifests; correct it or declare services in carrick.json."
-                ));
-            }
-        }
+        let globs = WorkspaceGlobs::compile(&sources)?;
+        let mut seen = vec![false; globs.positive.len()];
+        glob_deno_members = glob_members(&root, &globs, &mut members, &mut seen)?;
+        skip_unmatched(&globs, &seen, "", &mut skipped_patterns);
     }
     let deno = deno_workspace_manifest_paths(&root).map_err(|e| e.to_string())?;
-    let has_deno = !deno.is_empty();
+    let mut has_deno = !deno.is_empty() || glob_deno_members;
     if has_deno {
         reasons.push("Deno manifests".into());
         for manifest in deno {
@@ -407,6 +448,15 @@ pub fn resolve(root: &Path) -> Result<ServiceDerivation, String> {
                 continue;
             }
             members.entry(directory).or_insert(manifest);
+        }
+    }
+    // The root's own workspace is known: read the workspace roots below it.
+    if !sources.is_empty() || members.keys().any(|directory| *directory != root) {
+        let nested_deno =
+            nested_workspace_members(&root, &mut members, &mut skipped_patterns, &mut reasons);
+        if nested_deno && !has_deno {
+            has_deno = true;
+            reasons.push("Deno manifests".into());
         }
     }
     let without_source = leave_out_members_without_source(&root, &mut members);
@@ -452,7 +502,15 @@ pub fn resolve(root: &Path) -> Result<ServiceDerivation, String> {
         {
             None
         } else {
-            nearest_tsconfig(&root, &directory)
+            // A lone root `jsconfig.json` is named too, so the derived entry
+            // states the config explicitly; both sides then read every file
+            // of the service under it (carrick#3497).
+            crate::module_aliases::service_config(&root, relative, None)
+                .or_else(|| {
+                    let jsconfig = relative.join("jsconfig.json");
+                    root.join(&jsconfig).is_file().then_some(jsconfig)
+                })
+                .map(|config| relative_to_directory(&config, relative))
         };
         services.push(Config {
             service_name: name,
@@ -471,7 +529,15 @@ pub fn resolve(root: &Path) -> Result<ServiceDerivation, String> {
     // something this run found, so they are notes rather than warnings: they
     // belong to the document the agent reads and to the quickstart, not to a
     // terminal line with a warning marker on it (carrick#1032).
-    let warnings = Vec::new();
+    let warnings: Vec<String> = skipped_patterns
+        .iter()
+        .map(|skipped| {
+            format!(
+                "Workspace pattern '{}' {}, so Carrick skips it.",
+                skipped.pattern, skipped.reason
+            )
+        })
+        .collect();
     let mut notes = Vec::new();
     if services.len() > 1 {
         notes.push("Workspace packages are proposed as services. Review service boundaries and shared source includes in carrick.json.".into());
@@ -497,7 +563,254 @@ pub fn resolve(root: &Path) -> Result<ServiceDerivation, String> {
         warnings,
         notes,
         without_source,
+        skipped_patterns,
     })
+}
+
+/// Whether a walk for workspace members enters `entry`: not a dependency,
+/// build or dot folder, and not a checkout of its own inside the repository
+/// (a linked worktree holds a copy of every member, carrick#1902).
+fn walks_into(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() == 0
+        || !entry.file_type().is_dir()
+        || entry.file_name().to_str().is_some_and(|name| {
+            !name.starts_with('.')
+                && !MANIFEST_SKIP_DIRS.contains(&name)
+                && !["target", "out", "coverage"].contains(&name)
+        }) && crate::file_finder::git_boundary(entry).is_none()
+}
+
+/// Add to `members` every directory under `base` that `globs` (relative to
+/// `base`) holds and that has a `package.json`, plus the Deno apps the globs
+/// hold ([`deno_apps_under_globs`]). Marks each pattern that matched in
+/// `seen`; true when a Deno app was added.
+fn glob_members(
+    base: &Path,
+    globs: &WorkspaceGlobs,
+    members: &mut BTreeMap<PathBuf, PathBuf>,
+    seen: &mut [bool],
+) -> Result<bool, String> {
+    let walker = walkdir::WalkDir::new(base)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(walks_into);
+    let mut deno_configs: Vec<PathBuf> = Vec::new();
+    for entry in walker {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_type().is_file()
+            && (entry.file_name() == "deno.json" || entry.file_name() == "deno.jsonc")
+        {
+            deno_configs.push(entry.path().to_path_buf());
+            continue;
+        }
+        if !entry.file_type().is_file() || entry.file_name() != "package.json" {
+            continue;
+        }
+        let directory = entry.path().parent().expect("manifest parent");
+        let relative = directory.strip_prefix(base).map_err(|e| e.to_string())?;
+        let relative = if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        };
+        let mut matched = false;
+        for index in globs.matching(relative) {
+            seen[index] = true;
+            matched = true;
+        }
+        // A member already found keeps the manifest it was found by: a nested
+        // root above it never changes its service.
+        if matched && !globs.excludes(relative) {
+            members
+                .entry(directory.to_path_buf())
+                .or_insert_with(|| entry.path().to_path_buf());
+        }
+    }
+    let mut glob_deno = false;
+    for manifest in deno_apps_under_globs(base, globs, members, &deno_configs, seen)? {
+        let directory = manifest.parent().expect("manifest parent").to_path_buf();
+        members.entry(directory).or_insert(manifest);
+        glob_deno = true;
+    }
+    Ok(glob_deno)
+}
+
+/// Name each pattern of `globs` that matched nothing in `skipped`. A folder
+/// emptied or optional in a real monorepo has nothing to propose, which is no
+/// reason to refuse the rest. `prefix` is the directory (with its `/`) of a
+/// nested file, or empty for the root's.
+fn skip_unmatched(
+    globs: &WorkspaceGlobs,
+    seen: &[bool],
+    prefix: &str,
+    skipped: &mut Vec<SkippedPattern>,
+) {
+    for ((raw, _), seen) in globs.positive.iter().zip(seen) {
+        let pattern = format!("{prefix}{}", raw.trim_start_matches("./"));
+        if !seen && !skipped.iter().any(|skipped| skipped.pattern == pattern) {
+            skipped.push(SkippedPattern {
+                pattern,
+                reason: "matches no package".into(),
+            });
+        }
+    }
+}
+
+/// The members of the workspace roots that sit below the repo root (a
+/// directory with its own `pnpm-workspace.yaml`, or a `package.json` with
+/// `workspaces`), which no list at the root names. Returns true when one of
+/// them added a Deno app.
+///
+/// Not read: a root at or inside a member already found (the root's own, or
+/// one a nested root added just before), one in a skipped or dot folder, and
+/// one across a git boundary. A nested root is a service only when its own
+/// patterns hold it, as the repo root is. A nested file that does not parse,
+/// and a nested pattern that matches nothing, are skipped patterns and never
+/// an error: a first index that works without them must not fail for them.
+fn nested_workspace_members(
+    root: &Path,
+    members: &mut BTreeMap<PathBuf, PathBuf>,
+    skipped: &mut Vec<SkippedPattern>,
+    reasons: &mut Vec<String>,
+) -> bool {
+    let inside_member = |members: &BTreeMap<PathBuf, PathBuf>, directory: &Path| {
+        members
+            .keys()
+            .any(|member| member != root && directory.starts_with(member))
+    };
+    let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
+    let walker = walkdir::WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            walks_into(entry)
+                && !(entry.depth() > 0
+                    && entry.file_type().is_dir()
+                    && inside_member(members, entry.path()))
+        });
+    for entry in walker.flatten() {
+        let directory = entry.path().parent().expect("file parent");
+        if !entry.file_type().is_file() || directory == root {
+            continue;
+        }
+        let declares = match entry.file_name().to_str() {
+            Some("pnpm-workspace.yaml") => true,
+            Some("package.json") => std::fs::read_to_string(entry.path())
+                .is_ok_and(|text| text.contains("\"workspaces\"")),
+            _ => false,
+        };
+        if declares {
+            candidates.insert(directory.to_path_buf());
+        }
+    }
+    let mut deno = false;
+    for directory in candidates {
+        if inside_member(members, &directory) {
+            continue;
+        }
+        let relative = directory
+            .strip_prefix(root)
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let unreadable = |file: &str| SkippedPattern {
+            pattern: format!("{relative}/{file}"),
+            reason: "is not a workspace file Carrick can read".into(),
+        };
+        let sources = match workspace_patterns(&directory) {
+            Ok(sources) if !sources.is_empty() => sources,
+            Ok(_) => continue,
+            Err(error) => {
+                let file = if error.contains("pnpm-workspace.yaml") {
+                    "pnpm-workspace.yaml"
+                } else {
+                    "package.json"
+                };
+                skipped.push(unreadable(file));
+                continue;
+            }
+        };
+        let Ok(globs) = WorkspaceGlobs::compile(&sources) else {
+            skipped.push(unreadable("pnpm-workspace.yaml"));
+            continue;
+        };
+        let mut seen = vec![false; globs.positive.len()];
+        let before = members.len();
+        match glob_members(&directory, &globs, members, &mut seen) {
+            Ok(found_deno) => deno |= found_deno,
+            Err(_) => {
+                skipped.push(unreadable("pnpm-workspace.yaml"));
+                continue;
+            }
+        }
+        skip_unmatched(&globs, &seen, &format!("{relative}/"), skipped);
+        if members.len() > before {
+            reasons.extend(
+                sources
+                    .iter()
+                    .map(|(name, _)| format!("{name} in {relative}")),
+            );
+        }
+    }
+    deno
+}
+
+/// The Deno apps a Node workspace glob holds without a `package.json`
+/// (carrick#3969): a pnpm or npm glob names a folder (`apps/*` holds
+/// `apps/edge`) whose app is a Deno project, configured by its own
+/// `deno.json`/`deno.jsonc` at that folder or below it, with no root Deno
+/// workspace listing it. The package manager never sees it, so the
+/// `package.json` walk does not either.
+///
+/// The marker is the Deno config file alone, because it is what
+/// [`crate::deno_support::service_manifest`] reads to scan the service as
+/// Deno. Each config counts when it sits inside no `package.json` member,
+/// some folder from it up to the root is held by a glob, it is under no test
+/// folder, and no other such config sits above it: the nearest config is the
+/// app, and one nested inside it is the app's own. A folder with no Deno
+/// config stays out, as before.
+fn deno_apps_under_globs(
+    root: &Path,
+    globs: &WorkspaceGlobs,
+    members: &BTreeMap<PathBuf, PathBuf>,
+    deno_configs: &[PathBuf],
+    seen: &mut [bool],
+) -> Result<Vec<PathBuf>, String> {
+    let mut apps: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for config in deno_configs {
+        let directory = config.parent().expect("config parent");
+        if directory.join("package.json").is_file()
+            || members.keys().any(|member| directory.starts_with(member))
+            || crate::file_finder::is_under_test_dir(config, root)
+        {
+            continue;
+        }
+        let relative = directory.strip_prefix(root).map_err(|e| e.to_string())?;
+        let held: Vec<usize> = relative
+            .ancestors()
+            .filter(|folder| !folder.as_os_str().is_empty() && !globs.excludes(folder))
+            .flat_map(|folder| globs.matching(folder).collect::<Vec<_>>())
+            .collect();
+        if held.is_empty() {
+            continue;
+        }
+        for index in held {
+            seen[index] = true;
+        }
+        // `deno.json` and `deno.jsonc` in one folder: the one Deno reads.
+        if let Some(manifest) = crate::deno_support::manifest_at(directory) {
+            apps.insert(directory.to_path_buf(), manifest);
+        }
+    }
+    let directories: Vec<PathBuf> = apps.keys().cloned().collect();
+    Ok(apps
+        .into_iter()
+        .filter(|(directory, _)| {
+            !directories
+                .iter()
+                .any(|other| other != directory && directory.starts_with(other))
+        })
+        .map(|(_, manifest)| manifest)
+        .collect())
 }
 
 /// Take out of `members` every workspace member that holds no source file,
@@ -767,23 +1080,23 @@ fn imported_members(
     found
 }
 
-fn nearest_tsconfig(root: &Path, directory: &Path) -> Option<String> {
-    let mut prefix = PathBuf::new();
-    for ancestor in directory.ancestors() {
-        if !ancestor.starts_with(root) {
-            break;
-        }
-        if ancestor.join("tsconfig.json").is_file() {
-            return Some(
-                prefix
-                    .join("tsconfig.json")
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
-        }
-        prefix.push("..");
+/// `config`, a repo-relative file, written as a path from `directory`, the
+/// repo-relative service directory: `..` for each directory of `directory` the
+/// file is not under, then the rest of the file's path.
+fn relative_to_directory(config: &Path, directory: &Path) -> String {
+    let shared = config
+        .components()
+        .zip(directory.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = PathBuf::new();
+    for _ in shared..directory.components().count() {
+        out.push("..");
     }
-    None
+    for part in config.components().skip(shared) {
+        out.push(part);
+    }
+    out.to_string_lossy().replace('\\', "/")
 }
 
 /// Whether a path `carrick.json` names, relative to the repository root,
@@ -1035,5 +1348,61 @@ mod tests {
             .services;
         assert_eq!(names(&services), ["a", "root"]);
         assert_eq!(services[1].nested_directories, ["packages/a"]);
+    }
+
+    fn git_in(repo: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn operation_lines(derivation: &ServiceDerivation) -> Vec<Option<u32>> {
+        derivation
+            .services
+            .iter()
+            .flat_map(|service| &service.declared_operations)
+            .flat_map(|block| &block.operations)
+            .map(|operation| operation.line)
+            .collect()
+    }
+
+    /// carrick-cloud#3422 S2: only a tracked `carrick.json` keeps the lines of
+    /// its declared operations; an untracked (generated) one points at nothing
+    /// the repo states.
+    #[test]
+    fn declared_operation_lines_need_a_tracked_carrick_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        git_in(repo, &["init", "-q"]);
+        std::fs::write(
+            repo.join("carrick.json"),
+            r#"{
+  "services": [{ "name": "rpc", "directory": "." }],
+  "operations": [
+    {
+      "service": "rpc",
+      "route": "POST /rpc",
+      "dispatch": { "location": "body", "field": "kind" },
+      "operations": [{ "value": "a" }]
+    }
+  ]
+}
+"#,
+        )
+        .unwrap();
+
+        let untracked = resolve(repo).unwrap();
+        assert_eq!(operation_lines(&untracked), vec![None]);
+
+        git_in(repo, &["add", "carrick.json"]);
+        let tracked = resolve(repo).unwrap();
+        assert_eq!(operation_lines(&tracked), vec![Some(8)]);
     }
 }

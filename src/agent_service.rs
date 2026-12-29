@@ -99,9 +99,39 @@ fn request_counts_map() -> &'static Mutex<RequestCounts> {
     REQUEST_COUNTS.get_or_init(|| Mutex::new(RequestCounts::default()))
 }
 
+/// Every request recorded while a test asks for them ([`log_requests`]):
+/// its route, the service it was made for, and when it was counted.
+type RequestLog = Vec<(String, Option<String>, std::time::Instant)>;
+static REQUEST_LOG: Mutex<Option<RequestLog>> = Mutex::new(None);
+
+/// Start (`true`) or stop keeping [`take_request_log`]'s record of each
+/// request. For tests that order a scan's requests in time; off in a scan.
+pub fn log_requests(on: bool) {
+    *REQUEST_LOG.lock().unwrap() = on.then(Vec::new);
+}
+
+/// The requests kept since [`log_requests`] was turned on, taken. Under
+/// `CARRICK_MOCK_ALL` a request is counted once its mock latency
+/// ([`set_mock_latency`]) has passed.
+pub fn take_request_log() -> RequestLog {
+    REQUEST_LOG
+        .lock()
+        .unwrap()
+        .as_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
 fn record_request(path: &str) {
     // Read before the lock: it is the running task's own.
     let service = crate::current_service::working_for();
+    if let Some(log) = REQUEST_LOG.lock().unwrap().as_mut() {
+        log.push((
+            path.to_string(),
+            service.clone().flatten(),
+            std::time::Instant::now(),
+        ));
+    }
     let mut counts = request_counts_map().lock().unwrap();
     *counts.issued.entry(path.to_string()).or_insert(0) += 1;
     if let Some(service) = service {
@@ -1078,6 +1108,11 @@ impl AgentService {
         self
     }
 
+    /// The policy this service's calls retry under.
+    pub fn retry_policy(&self) -> RetryPolicy {
+        self.retry
+    }
+
     /// Per-task lambda call where the lambda just needs a user_message +
     /// schema (e.g. file-analyzer). The lambda owns the system prompt.
     /// `task_path` is the API Gateway route, e.g. "/analyze-file".
@@ -1141,6 +1176,21 @@ impl AgentService {
             let injected = take_mock_override(task_path, body);
             if !matches!(&injected, Some(Err(error)) if error.code == NOT_ASKED_CODE) {
                 record_request(task_path);
+            }
+            // A fixture directory can make one task fail, as a store that
+            // cannot be reached does: a file `<dir>/<task>/unreachable.txt`
+            // holds the message of a call that got no answer. It is how an
+            // integration test, which runs the binary as a child process,
+            // stands in for a network that is down (carrick#3249).
+            if injected.is_none()
+                && let Some(message) = mock_unreachable(task_path)
+            {
+                return Err(AgentCallError::permanent("unreachable", message));
+            }
+            if injected.is_none()
+                && let Some(message) = mock_panics_when_asked_ahead(task_path)
+            {
+                panic!("{}", message.trim());
             }
             if let Some(outcome) = injected {
                 return outcome.map(|text| LambdaOutcome {
@@ -1880,7 +1930,8 @@ impl AgentService {
             .timeout(self.timeout_for(path))
             .header("X-Carrick-Scanner-Version", env!("CARGO_PKG_VERSION"))
             .header("X-Carrick-Run-Id", crate::logging::run_id())
-            .header(ATTEMPT_HEADER, lambda_attempt.to_string());
+            .header(ATTEMPT_HEADER, lambda_attempt.to_string())
+            .header(crate::invoker::HEADER, crate::invoker::current());
         // Which tree of a monorepo is spending. Log-only on the cloud
         // side: it is read where `ctx` is built and reaches no cache key,
         // so two services asking about the same file still share one
@@ -2173,7 +2224,6 @@ fn mock_latency(task_path: &str) -> Option<Duration> {
 /// as a real one takes time, so a test can hold two calls in flight at once.
 /// `None` makes them answer at once again. Honoured only under
 /// `CARRICK_MOCK_ALL`.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn set_mock_latency(task_path: &str, latency: Option<Duration>) {
     let mut latencies = mock_latencies().lock().unwrap();
     match latency {
@@ -2185,7 +2235,6 @@ pub fn set_mock_latency(task_path: &str, latency: Option<Duration>) {
 /// Make the next `times` offline calls to `task_path` whose serialized body
 /// contains `body_contains` answer `text` instead of the mock response.
 /// Honoured only under `CARRICK_MOCK_ALL`, as [`inject_mock_failure`] is.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_answer(task_path: &str, body_contains: &str, times: usize, text: &str) {
     push_mock_override(task_path, body_contains, times, Ok(text.to_string()));
 }
@@ -2198,7 +2247,6 @@ pub fn inject_mock_answer(task_path: &str, body_contains: &str, times: usize, te
 /// and matched on the body so a test can fail one service's call and not its
 /// siblings' (framework detection is the same route for every service). The
 /// retry loop is not run: the error is what that loop returns once it is spent.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_failure(task_path: &str, body_contains: &str, times: usize) {
     push_mock_override(
         task_path,
@@ -2219,7 +2267,6 @@ pub fn inject_mock_failure(task_path: &str, body_contains: &str, times: usize) {
 /// The retry loop is not run offline, so nothing here decides that the call
 /// is not sent; `refusals.rs` and its tests do. This is for what a run then
 /// makes of such a call.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_not_asked(task_path: &str, body_contains: &str, times: usize) {
     push_mock_override(task_path, body_contains, times, Err(not_asked(task_path)));
 }
@@ -2230,7 +2277,6 @@ pub fn inject_mock_not_asked(task_path: &str, body_contains: &str, times: usize)
 /// refusal the cloud sends does to the scan (carrick-cloud#401).
 ///
 /// Panics on a body that is not a failed envelope: it is a test's fixture.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_envelope(task_path: &str, body_contains: &str, times: usize, envelope: &str) {
     let parsed: AgentResponse =
         serde_json::from_str(envelope).expect("an injected envelope parses");
@@ -2248,7 +2294,6 @@ pub fn inject_mock_envelope(task_path: &str, body_contains: &str, times: usize, 
 /// the cloud's own `error.message`. For the tests that pin what a refused
 /// service does to the scan (carrick-cloud#892) and what the run prints about
 /// it (carrick#1413).
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_budget_refusal(
     task_path: &str,
     body_contains: &str,
@@ -2260,6 +2305,33 @@ pub fn inject_mock_budget_refusal(
         "error": { "code": LLM_DISABLED_CODE, "message": message, "retriable": false },
     });
     inject_mock_envelope(task_path, body_contains, times, &envelope.to_string());
+}
+
+/// The message of the failure `CARRICK_MOCK_FIXTURE_DIR` stands in for `task_path`
+/// when its fixture directory holds one.
+fn mock_unreachable(task_path: &str) -> Option<String> {
+    let dir = env::var("CARRICK_MOCK_FIXTURE_DIR").ok()?;
+    std::fs::read_to_string(
+        std::path::Path::new(&dir)
+            .join(task_path.trim_start_matches('/'))
+            .join("unreachable.txt"),
+    )
+    .ok()
+}
+
+/// The message a call to `task_path` panics with when it is made while asking
+/// ahead for a service, when `CARRICK_MOCK_FIXTURE_DIR` holds
+/// `<task>/panics_when_asked_ahead.txt`. It is how an integration test makes
+/// the lane's own ask panic and not the analysis's (carrick#3869).
+fn mock_panics_when_asked_ahead(task_path: &str) -> Option<String> {
+    crate::current_service::asked_ahead()?;
+    let dir = env::var("CARRICK_MOCK_FIXTURE_DIR").ok()?;
+    std::fs::read_to_string(
+        std::path::Path::new(&dir)
+            .join(task_path.trim_start_matches('/'))
+            .join("panics_when_asked_ahead.txt"),
+    )
+    .ok()
 }
 
 fn take_mock_override<B: Serialize + ?Sized>(
@@ -2737,7 +2809,16 @@ fn generate_mock_file_analysis_response(prompt: &str) -> String {
 
     let content_section = &prompt[file_content_start..];
     let content_to_analyze = if let Some(fence_start) = content_section.find("```") {
+        // Source line 1 starts after the fence line's own newline; without
+        // this the empty remainder of the fence line counts as line 1 and
+        // every mock row lands one line low (#3314).
+        // Source line 1 starts after the fence line's own newline; without
+        // this the empty remainder of the fence line counts as line 1 and
+        // every mock row lands one line low (#3314).
         let after_fence = &content_section[fence_start + 3..];
+        let after_fence = after_fence
+            .split_once('\n')
+            .map_or(after_fence, |(_, body)| body);
         if let Some(fence_end) = after_fence.find("```") {
             &after_fence[..fence_end]
         } else {
@@ -3597,6 +3678,40 @@ pub(crate) mod tests {
     /// replay keys each answer by a trailing part of its path. The longest
     /// part with an answer wins, and a file with none falls back to the stem
     /// key, as before.
+    /// The mock reader's line numbers are the source's. A route on source
+    /// line 2 comes back at line 2, and takes the candidate stated at line 2,
+    /// not the one on line 3 (#3314).
+    #[test]
+    fn the_mock_reader_numbers_source_lines_as_the_source_does() {
+        let candidate = |id: &str, line: u32, snippet: &str| {
+            format!(
+                "{{\"candidate_id\":\"{id}\",\"line_number\":{line},\"code_snippet\":\"{snippet}\"}}"
+            )
+        };
+        let prompt = format!(
+            "{}\n{}\n### FILE CONTENT (Path: main.ts)\nLines are prefixed with line numbers.\n```\nconst x = 1;\napp.get('/health', h);\napp.get('/other', h);\n```\n\nAnalyze this file\n",
+            candidate("c-health", 2, "app.get('/health', h)"),
+            candidate("c-other", 3, "app.get('/other', h)"),
+        );
+        let answer: serde_json::Value =
+            serde_json::from_str(&generate_mock_file_analysis_response(&prompt)).unwrap();
+        let rows: Vec<(i64, String)> = answer["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["line_number"].as_i64().unwrap(),
+                    e["candidate_id"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(2, "c-health".to_string()), (3, "c-other".to_string())]
+        );
+    }
+
     #[test]
     fn a_mock_answer_keyed_by_path_tells_two_files_of_one_stem_apart() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4722,6 +4837,7 @@ pub(crate) mod tests {
             );
             assert!(header_of(request, "x-carrick-scanner-version").is_some());
             assert!(header_of(request, "x-carrick-attempt").is_some());
+            assert!(header_of(request, crate::invoker::HEADER).is_some());
         }
 
         let plain = runner_service(None, None);

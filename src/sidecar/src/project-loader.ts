@@ -18,16 +18,18 @@ import type { TsconfigSnapshot, PinnedDependencySnapshot } from './types.js';
 import {
   DenoProject,
   findDenoConfig,
-  fileConfigPath,
   findServiceTsconfig,
+  GoverningConfigs,
   referenceRedirectOf,
-  serviceConfigPath,
   sidecarCompilerOptions,
   untrustedReadBound,
+  workspaceSourceRedirectOf,
   type ReadBound,
 } from './capture/index.js';
 import { moduleFormatResolutionHost } from './module-format.js';
 import { ExternalImports, registerExternalImports } from './origin.js';
+import { formatProgramBuilt, onFirstProgramBuilt, pinProgramRoots, type ProgramBuildTimes } from './program-files.js';
+import { defaultLibraryOptions } from './default-library.js';
 
 /**
  * Options for ProjectLoader construction
@@ -47,6 +49,12 @@ export interface ProjectLoaderOptions {
   tsconfigSnapshot?: TsconfigSnapshot;
   /** Optional pinned dependencies for this repo */
   pinnedDependencies?: PinnedDependencySnapshot;
+  /**
+   * The position rows' process only (carrick#1910): every program also reads
+   * the workspace packages the install links into the checkout from their
+   * source (`workspaceSourceRedirectOf`). Off for every other process.
+   */
+  workspaceSource?: boolean;
 }
 
 /**
@@ -73,12 +81,19 @@ const DEFAULT_SOURCE_PATTERNS = [
 ];
 
 /**
- * Default compiler options used when no tsconfig.json is found
+ * Default compiler options used when no tsconfig.json is found.
+ *
+ * Resolution is `Bundler` (carrick#3313), as capture's synthesized defaults
+ * are: a relative import without an extension (`./config`) or naming a
+ * directory (`./lib`) resolves, `exports` maps are honoured, and `.js`
+ * specifiers still reach their `.ts` source. `NodeNext` read every `import`
+ * as ESM and resolved none of the first two (and TypeScript 6 rejects it
+ * beside `module: ESNext`, TS5110).
  */
 const DEFAULT_COMPILER_OPTIONS: CompilerOptions = {
   target: 99, // ESNext
   module: 99, // ESNext
-  moduleResolution: 99, // NodeNext
+  moduleResolution: 100, // Bundler
   strict: true,
   esModuleInterop: true,
   skipLibCheck: true,
@@ -190,25 +205,24 @@ export class ProjectLoader {
    * build, so it is there from the first `getProject()` onwards.
    */
   private denoProject: DenoProject | undefined;
+  /** A Deno config was found at init: known before any program is built, unlike `denoProject`. */
+  private denoConfigured = false;
   /** The tsconfig the service names, when the project is built from one. */
   private namedTsconfigPath: string | undefined;
   /**
-   * Set when the service has no config at or above its root: each file is then
-   * typed under the nearest `tsconfig.json`/`jsconfig.json` on its way up to
-   * the service root (carrick#1604), and the default project holds the rest.
+   * The config each file is typed under (carrick#1604, carrick#3497): set for
+   * a service built from a tsconfig, with it as the fallback, and for one
+   * with no config at or above its root, with none. Unset (a snapshot or a
+   * Deno project), every file is the default project's.
    */
-  private inferredService = false;
-  /** The per-directory answers of `fileConfigPath` for this service. */
-  private readonly fileConfigs = new Map<string, string | undefined>();
-  /** The reference owner rule of each config a file was found under. */
-  private readonly ownerRules = new Map<string, (file?: string) => string>();
-  /** Each file's owning config (carrick#1604), resolved on first use. */
-  private configPathFor: ((file?: string) => string) | undefined;
+  private governing: GoverningConfigs | undefined;
   /** Programs built for owning projects other than the named tsconfig. */
   private readonly ownerProjects = new Map<string, Project>();
   private readonly repoRoot: string;
   private readonly tsconfigPath: string | undefined;
   private readonly scanRoot: string | undefined;
+  /** `ProjectLoaderOptions.workspaceSource`. */
+  private readonly workspaceSource: boolean;
   private readonly tsconfigSnapshot: TsconfigSnapshot | undefined;
   private readonly pinnedDependencies: PinnedDependencySnapshot | undefined;
   private initialized: boolean = false;
@@ -229,6 +243,7 @@ export class ProjectLoader {
     }
 
     this.scanRoot = options.scanRoot;
+    this.workspaceSource = options.workspaceSource === true;
 
     // Store snapshot if provided
     this.tsconfigSnapshot = options.tsconfigSnapshot;
@@ -272,6 +287,7 @@ export class ProjectLoader {
             compilerOptions: sidecarCompilerOptions(optionsFor(kind, this.snapshotToCompilerOptions(snapshot))),
             skipAddingFilesFromTsConfig: true,
           });
+          pinProgramRoots(project, []);
           if (kind === 'listed') this.addDefaultSourceFiles(project);
           return project;
         };
@@ -280,17 +296,23 @@ export class ProjectLoader {
       else {
         const tsconfigPath = this.findTsConfig();
         const denoConfig = findDenoConfig(this.repoRoot, this.tsconfigPath);
+        this.denoConfigured = denoConfig !== undefined;
 
         if (denoConfig) {
           this.log(`Project will load with Deno config: ${denoConfig.configPath}`);
           this.buildProject = (kind) => {
             const deno = new DenoProject(denoConfig, this.repoRoot);
             this.denoProject = deno;
+            // Under CARRICK_UNTRUSTED_TREE the bound also admits the npm
+            // packages this graph resolved, and the resolver and the root
+            // list below hand the compiler nothing it refuses (carrick#4076).
+            const bound = untrustedReadBound(this.repoRoot, deno.readRoots);
+            deno.bindReadBound(bound);
             // The graph's external-library verdicts, kept past the program
             // rebuilds that drop them (carrick#1731).
             const imports = new ExternalImports();
             const project = new Project({
-              ...this.fileSystemOption(),
+              ...this.fileSystemOption(bound),
               compilerOptions: sidecarCompilerOptions(optionsFor(kind, deno.parsed.options as CompilerOptions)),
               skipAddingFilesFromTsConfig: true,
               resolutionHost: imports.recording((host, getOptions) => ({
@@ -302,8 +324,13 @@ export class ProjectLoader {
               })),
             });
             registerExternalImports(project, imports);
+            pinProgramRoots(project, []);
             if (kind === 'listed') {
-              for (const file of deno.parsed.fileNames) project.addSourceFileAtPath(file);
+              // A listed file or a `types` root the bound refuses (a tracked
+              // link out, an outside path) is skipped, read as missing.
+              for (const file of deno.parsed.fileNames) {
+                if (!bound || bound.allows(file)) project.addSourceFileAtPath(file);
+              }
               for (const diagnostic of deno.diagnostics) this.logError(diagnostic);
             }
             return project;
@@ -311,16 +338,18 @@ export class ProjectLoader {
         } else if (tsconfigPath) {
           this.log(`Project will load with tsconfig: ${tsconfigPath}`);
           this.namedTsconfigPath = tsconfigPath;
+          this.governing = new GoverningConfigs(this.repoRoot, tsconfigPath, (d) => this.logError(d));
           this.buildProject = (kind) => this.projectFromConfig(tsconfigPath, kind);
         } else {
           this.log('No tsconfig.json found, using default compiler options');
-          this.inferredService = true;
+          this.governing = new GoverningConfigs(this.repoRoot, undefined, (d) => this.logError(d));
           this.buildProject = (kind) => {
             const project = new Project({
               ...this.fileSystemOption(),
               compilerOptions: sidecarCompilerOptions(optionsFor(kind, DEFAULT_COMPILER_OPTIONS)),
               skipAddingFilesFromTsConfig: true,
             });
+            pinProgramRoots(project, []);
             // Add source files from common locations
             if (kind === 'listed') this.addDefaultSourceFiles(project, (file) => this.projectKeyFor(file) === '');
             return project;
@@ -417,13 +446,14 @@ export class ProjectLoader {
   }
 
   /**
-   * Under CARRICK_UNTRUSTED_TREE, the file system every project reads
-   * through: nothing whose real path is outside the checkout (carrick#2230).
-   * Nothing at all otherwise, so a project is built as it always was.
+   * The file system every project reads through: the default library from
+   * the compiler's own files (carrick#3509) and, under CARRICK_UNTRUSTED_TREE,
+   * nothing whose real path is outside the checkout (carrick#2230).
    */
-  private fileSystemOption(): { fileSystem?: FileSystemHost } {
-    const bound = untrustedReadBound(this.repoRoot);
-    return bound ? { fileSystem: boundedFileSystem(bound) } : {};
+  private fileSystemOption(
+    bound: ReadBound | undefined = untrustedReadBound(this.repoRoot)
+  ): { libFolderPath: string; fileSystem: FileSystemHost } {
+    return defaultLibraryOptions(bound ? boundedFileSystem(bound) : undefined);
   }
 
   /**
@@ -436,7 +466,7 @@ export class ProjectLoader {
     // TypeScript reads a `jsconfig.json` with an implicit depth of 2, which
     // loads the JavaScript sources of installed packages; every other program
     // here reads 0. A depth the config states is kept (carrick#1604).
-    if (this.inferredService && path.basename(configPath) === 'jsconfig.json' && !statesJsDepth(configPath)) {
+    if (configPath !== this.namedTsconfigPath && path.basename(configPath) === 'jsconfig.json' && !statesJsDepth(configPath)) {
       options.maxNodeModuleJsDepth = 0;
     }
     const project = new Project({
@@ -445,50 +475,42 @@ export class ProjectLoader {
       // Over the tsconfig's own options: ts-morph lays these on top.
       compilerOptions: sidecarCompilerOptions(optionsFor(kind, options)),
       skipAddingFilesFromTsConfig: kind === 'scripts',
+      // The dependency pass is run below, so the files it marks in-project
+      // can be kept out of the program's roots (carrick#3146).
+      skipFileDependencyResolution: true,
       // Each import resolves in its file's own module format (carrick#1619),
       // a referenced project's unbuilt output reads as its source, under its
       // own options (carrick#2418), and every external-library answer is kept
       // past the program rebuilds that drop it (carrick#1731).
-      resolutionHost: imports.recording(moduleFormatResolutionHost(referenceRedirectOf(configPath, this.repoRoot))),
+      // In the position rows' process, a workspace package it does not
+      // reference reads as its source too (carrick#1910).
+      resolutionHost: imports.recording(
+        moduleFormatResolutionHost(
+          this.workspaceSource
+            ? workspaceSourceRedirectOf(configPath, this.repoRoot)
+            : referenceRedirectOf(configPath, this.repoRoot)
+        )
+      ),
     });
+    const resolved = kind === 'listed' ? project.resolveSourceFileDependencies() : [];
     registerExternalImports(project, imports);
+    pinProgramRoots(project, resolved);
     return project;
   }
 
   /**
-   * Which project types `file` (carrick#1604): the key of its owning
-   * project's program, or `''` for the default one. In a tsconfig that
-   * references other projects, a file belongs to the first project in search
-   * order (the named config, then its references depth-first, in declared
-   * order) that lists it while none of its own references does (carrick#2418),
-   * and is typed under that project's options. A file no project includes, and every request that
-   * names no file, uses the default project, built from the named tsconfig
-   * as before.
+   * Which project types `file` (carrick#1604, carrick#3497): the key of its
+   * owning project's program, or `''` for the default one. The owner is the
+   * config `GoverningConfigs` picks: the nearest config inside the service
+   * whose program, or a project it references (carrick#2418's search order),
+   * lists the file, else the service's tsconfig. The service's own tsconfig,
+   * every request that names no file, and a file no config governs use the
+   * default project.
    */
   projectKeyFor(file?: string): string {
-    if (this.inferredService) return this.inferredKeyFor(file);
-    if (!this.namedTsconfigPath || file === undefined) return '';
-    this.configPathFor ??= serviceConfigPath(this.namedTsconfigPath, (d) => this.logError(d));
-    const config = this.configPathFor(path.resolve(this.repoRoot, file));
-    return config === this.namedTsconfigPath ? '' : config;
-  }
-
-  /**
-   * `projectKeyFor` for a service with no config at its root: the owner of the
-   * nearest config on the file's way up to the service root, or `''` (the
-   * default project, under the inferred options) for a file with none.
-   */
-  private inferredKeyFor(file?: string): string {
-    if (file === undefined) return '';
-    const absolute = path.resolve(this.repoRoot, file);
-    const config = fileConfigPath(absolute, this.repoRoot, this.fileConfigs);
-    if (config === undefined) return '';
-    let owner = this.ownerRules.get(config);
-    if (!owner) {
-      owner = serviceConfigPath(config, (d) => this.logError(d));
-      this.ownerRules.set(config, owner);
-    }
-    return owner(absolute);
+    if (file === undefined || this.governing === undefined) return '';
+    const config = this.governing.configFor(path.resolve(this.repoRoot, file));
+    return config === undefined || config === this.namedTsconfigPath ? '' : config;
   }
 
   /**
@@ -502,10 +524,7 @@ export class ProjectLoader {
       const startTime = performance.now();
       project = this.projectFromConfig(key);
       this.ownerProjects.set(key, project);
-      this.log(
-        `Project for ${key}, the project that owns the requested files, built in ` +
-          `${Math.round(performance.now() - startTime)}ms (${project.getSourceFiles().length} source files)`
-      );
+      this.logProgramBuilt(project, Math.round(performance.now() - startTime), `, owner ${key}`);
     }
     return project;
   }
@@ -539,6 +558,15 @@ export class ProjectLoader {
   }
 
   /**
+   * Drop every program this loader has built; the next request builds each
+   * again from disk.
+   */
+  releaseAllProjects(): void {
+    this.project = null;
+    this.ownerProjects.clear();
+  }
+
+  /**
    * Get the ts-morph Project, building it on first call.
    *
    * @returns The Project instance
@@ -553,13 +581,44 @@ export class ProjectLoader {
     if (!this.project) {
       const startTime = performance.now();
       this.project = this.buildProject('listed');
-      const buildTimeMs = Math.round(performance.now() - startTime);
-      this.log(
-        `Project built in ${buildTimeMs}ms ` +
-          `(${this.project.getSourceFiles().length} source files)`
-      );
+      this.logProgramBuilt(this.project, Math.round(performance.now() - startTime), '');
     }
     return this.project;
+  }
+
+  /**
+   * Log what a program cost once its checker first exists: the whole build,
+   * the ts-morph project (`projectMs`), the compiler program and the checker
+   * (the last two are built on first use, so they are timed where that
+   * happens; carrick#5365).
+   */
+  private logProgramBuilt(project: Project, projectMs: number, suffix: string): void {
+    onFirstProgramBuilt(project, (times) => {
+      this.log(formatProgramBuilt(times, projectMs, suffix));
+    });
+  }
+
+  /**
+   * Log the language-service program the `implementations` action builds, in
+   * the `program built in` shape: its build is the compiler program and the
+   * checker, and `askMs` is the time answering the questions took after it.
+   */
+  logImplementationsProgram(times: ProgramBuildTimes, askMs: number, key: string): void {
+    this.log(formatProgramBuilt(times, 0, `, implementations program ${key === '' ? 'root' : `owner ${key}`}, ask ${askMs} ms`));
+  }
+
+  /**
+   * What the implementations ask did, as counts only (carrick#3374): questions,
+   * distinct declarations searched, reference searches made, searches the memo
+   * saved, and declarations answered over the cap.
+   */
+  logImplementationsCounts(
+    counts: { questions: number; declarations: number; searches: number; saved: number; overCap: number },
+    key: string
+  ): void {
+    this.log(
+      `implementations walk${key === '' ? ' root' : ` owner ${key}`}: questions ${counts.questions}, declarations ${counts.declarations}, searches ${counts.searches}, saved by memo ${counts.saved}, over cap ${counts.overCap}`
+    );
   }
 
   /**
@@ -568,6 +627,11 @@ export class ProjectLoader {
    */
   isBuilt(key: string): boolean {
     return key === '' ? this.project !== null : this.ownerProjects.has(key);
+  }
+
+  /** Whether init found a Deno config, so the project will resolve through the Deno module graph once built. */
+  isDenoProject(): boolean {
+    return this.denoConfigured;
   }
 
   /**
@@ -585,6 +649,19 @@ export class ProjectLoader {
    */
   builtProject(): Project | undefined {
     return this.project ?? undefined;
+  }
+
+  /**
+   * Every program a request has built: the default project and each owning
+   * project's (carrick#1604), without building any (carrick#3100).
+   */
+  builtProjects(): Project[] {
+    return [...(this.project ? [this.project] : []), ...this.ownerProjects.values()];
+  }
+
+  /** The scanned repo's root when init named one, else the service root. */
+  getScanRoot(): string {
+    return this.scanRoot ?? this.repoRoot;
   }
 
   /**

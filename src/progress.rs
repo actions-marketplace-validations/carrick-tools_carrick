@@ -11,7 +11,9 @@
 //! `@carrick-progress {json}`, one object per update. It is written only when
 //! the parent asks for it by setting [`PROGRESS_ENV`], so a CI log is
 //! unchanged, and it goes to stderr beside the log lines rather than to stdout,
-//! which carries the report.
+//! which carries the report. The one exception is `@carrick-answered {}`: it
+//! goes on stdout because it separates two kinds of stdout line (the command's
+//! answer, then the map), which a reader of two pipes cannot do by timing.
 //!
 //! Updates are throttled to one every [`MIN_GAP`], with the last update of a
 //! phase always sent: a file loop that ticks thousands of times must not turn
@@ -19,7 +21,7 @@
 //! on the screen.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -288,83 +290,42 @@ pub fn parse_type_check(line: &str) -> Option<crate::local_mode::JoinTypeCheck> 
     serde_json::from_str(payload).ok()
 }
 
-/// The prefix a dispatched scan names its job on.
-const DISPATCHED_MARKER: &str = "@carrick-dispatched ";
-
-/// State, for the parent, that this repo's prompts went to Carrick Cloud as a
-/// job rather than being answered here (carrick#1229).
-///
-/// The scan writes no index when it dispatches, so without this line the
-/// indexer would look for a blob that was never going to exist.
-pub fn report_dispatched(dispatched: &crate::analysis_job::Dispatched) {
-    if !enabled() {
-        return;
-    }
-    if let Ok(payload) = serde_json::to_string(dispatched) {
-        crate::errln!("{DISPATCHED_MARKER}{payload}");
-    }
-}
-
-/// Read a dispatch out of a line of a scan's stderr.
-pub fn parse_dispatched(line: &str) -> Option<crate::analysis_job::Dispatched> {
-    let payload = line.trim_start().strip_prefix(DISPATCHED_MARKER)?;
-    serde_json::from_str(payload).ok()
-}
-
-/// The prefix a scan states a dispatch that was asked for and did not happen
-/// on.
-const NOT_DISPATCHED_MARKER: &str = "@carrick-not-dispatched ";
-
-/// Why a scan that was asked to dispatch analysed the repo here instead
-/// (carrick#1251).
-///
-/// Both are ordinary states rather than failures, and the run that hits one
-/// exits 0 with an index — which is exactly why it has to say so. `--dispatch`
-/// that hands nothing over is otherwise indistinguishable from a flag that was
-/// ignored, misspelled or broken.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum NotDispatched {
-    /// This Carrick Cloud does not run analysis jobs.
-    CloudDeclined,
-    /// No prompt was built, so there was nothing to hand over.
-    NothingToAnalyse,
-}
-
-impl NotDispatched {
-    /// The half-sentence a reader is told, after the repo has been named.
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::CloudDeclined => "Carrick Cloud is not running analysis jobs yet",
-            Self::NothingToAnalyse => "nothing in it needed the analyzer",
-        }
-    }
-}
-
-/// State, for the parent, that this repo was NOT handed over after all.
-///
-/// The scan writes an index in this case, so unlike [`report_dispatched`]
-/// nothing downstream breaks without it — which is the whole reason the
-/// silence lasted (carrick#1251).
-pub fn report_not_dispatched(reason: NotDispatched) {
-    if !enabled() {
-        return;
-    }
-    if let Ok(payload) = serde_json::to_string(&reason) {
-        crate::errln!("{NOT_DISPATCHED_MARKER}{payload}");
-    }
-}
-
-/// Read a declined dispatch out of a line of a scan's stderr.
-pub fn parse_not_dispatched(line: &str) -> Option<NotDispatched> {
-    let payload = line.trim_start().strip_prefix(NOT_DISPATCHED_MARKER)?;
-    serde_json::from_str(payload).ok()
-}
-
 /// Read one update out of a line of a scan's stderr, if that is what it is.
 pub fn parse(line: &str) -> Option<Update> {
     let payload = line.trim_start().strip_prefix(MARKER)?;
     serde_json::from_str(payload).ok()
+}
+
+/// The prefix of the one marker that goes on stdout: the line that closes the
+/// command's own answer (carrick#4357).
+///
+/// The npm wrapper reads the two pipes separately and cannot tell which line
+/// arrived first, so the answer (stdout before this line) and the map (stdout
+/// after it) are told apart on the pipe they share, not by the phase markers on
+/// the other one. Written once, just before the first phase or summary marker,
+/// and only when [`PROGRESS_ENV`] is set; the wrapper never draws it.
+const ANSWERED_MARKER: &str = "@carrick-answered ";
+
+/// Whether the boundary has been written by this process.
+static ANSWERED: AtomicBool = AtomicBool::new(false);
+
+/// Close the command's answer on stdout, the first time only.
+///
+/// Called from [`report_phase`] and [`report_summary`] after their
+/// `enabled()` check and from nowhere else, so it is written exactly when the
+/// phase markers are: a parent set [`PROGRESS_ENV`]. A run nobody reads, a
+/// person at a terminal and the Action never see it.
+fn close_answer() {
+    if !ANSWERED.swap(true, Ordering::SeqCst) {
+        crate::outln!("{ANSWERED_MARKER}{{}}");
+    }
+}
+
+/// Read the answer's boundary out of a line of a build's stdout.
+pub fn parse_answered(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix(ANSWERED_MARKER)
+        .is_some_and(|payload| payload.trim() == "{}")
 }
 
 /// The prefix a build names the phase it is entering or leaving on.
@@ -409,12 +370,12 @@ pub fn report_phase(label: &str, state: PhaseState) {
         state,
     };
     if let Ok(line) = serde_json::to_string(&update) {
+        close_answer();
         crate::errln!("{PHASE_MARKER}{line}");
     }
 }
 
 /// Read a phase out of a line of a build's stderr, if that is what it is.
-#[allow(dead_code)] // Read by tests through the library. The renderer that
 // consumes the line is the npm wrapper's, and the round-trip test below is
 // what holds this half to the shape that one parses.
 pub fn parse_phase(line: &str) -> Option<PhaseUpdate> {
@@ -460,9 +421,8 @@ pub struct ServiceSummary {
 pub struct Summary {
     pub services: Vec<ServiceSummary>,
     pub elapsed_secs: f64,
-    /// The sentences this build owes the reader beyond its counts: where a
-    /// dispatched repo is being analysed, what a pending scan still owes,
-    /// what a time limit that ran out cost.
+    /// The sentences this build owes the reader beyond its counts: what a
+    /// pending scan still owes, what a time limit that ran out cost.
     /// Empty on the ordinary run, whose next step is the renderer's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
@@ -480,12 +440,12 @@ pub fn report_summary(summary: &Summary) {
         return;
     }
     if let Ok(line) = serde_json::to_string(summary) {
+        close_answer();
         crate::errln!("{SUMMARY_MARKER}{line}");
     }
 }
 
 /// Read a summary out of a line of a build's stderr, if that is what it is.
-#[allow(dead_code)] // As [`parse_phase`]: the renderer is the npm wrapper's.
 pub fn parse_summary(line: &str) -> Option<Summary> {
     let payload = line.trim_start().strip_prefix(SUMMARY_MARKER)?;
     serde_json::from_str(payload).ok()
@@ -712,6 +672,27 @@ mod tests {
         assert!(parse("").is_none());
     }
 
+    /// The boundary is its own marker: no other family reads it, and it reads
+    /// none of theirs (carrick#4357).
+    #[test]
+    fn the_answer_boundary_is_not_another_marker() {
+        let line = format!("{ANSWERED_MARKER}{{}}");
+        assert!(parse_answered(&line));
+        assert!(parse_phase(&line).is_none());
+        assert!(parse_summary(&line).is_none());
+        assert!(parse_notice(&line).is_none());
+        assert!(parse(&line).is_none());
+        for other in [
+            r#"@carrick-phase {"label":"indexing api","state":"started"}"#,
+            r#"@carrick-notice {"text":"x"}"#,
+            "@carrick-progress {}",
+            "@carrick-summary {}",
+            "indexed 2 repo(s)",
+        ] {
+            assert!(!parse_answered(other), "{other}");
+        }
+    }
+
     #[test]
     fn an_update_survives_the_round_trip() {
         let update = Update {
@@ -780,30 +761,6 @@ mod tests {
             NoticeLine::Shown("model busy".to_string()).apply(Some(waiting.to_string())),
             Some("model busy".to_string())
         );
-    }
-
-    /// A dispatch that did not happen crosses the process boundary the same
-    /// way a dispatch that did — and is not mistaken for one, which is the
-    /// whole risk of a marker whose prefix contains another's word
-    /// (carrick#1251).
-    #[test]
-    fn a_declined_dispatch_survives_the_round_trip_and_is_not_a_dispatch() {
-        for reason in [
-            NotDispatched::CloudDeclined,
-            NotDispatched::NothingToAnalyse,
-        ] {
-            let line = format!(
-                "{NOT_DISPATCHED_MARKER}{}",
-                serde_json::to_string(&reason).unwrap()
-            );
-            assert_eq!(parse_not_dispatched(&line), Some(reason));
-            assert!(parse_dispatched(&line).is_none());
-            assert!(parse(&line).is_none());
-            assert!(parse_notice(&line).is_none());
-            assert!(!reason.reason().is_empty());
-        }
-        assert!(parse_not_dispatched("@carrick-dispatched {}").is_none());
-        assert!(parse_not_dispatched("@carrick-not-dispatched not json").is_none());
     }
 
     /// The reason is the error's leading sentence, and it survives the

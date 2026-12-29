@@ -31,6 +31,10 @@ pub struct EvalProjection {
     pub cross_repo_matches: Vec<CrossRepoMatch>,
     /// Dependency version conflicts across the scanned repos (contract §4).
     pub dependency_conflicts: Vec<EvalDependencyConflict>,
+    /// The sites the scan could not read, the same three keys the blob
+    /// carries (carrick#3958), set by the engine from the scanned blobs.
+    #[serde(flatten, default)]
+    pub unread: crate::unread_sites::UnreadSiteKeys,
 }
 
 /// One extracted operation (endpoint or call), flattened for scoring.
@@ -113,6 +117,10 @@ pub struct EvalOp {
     /// "where is this type defined".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_in: Option<crate::cloud_storage::TypeHome>,
+    /// The type above was read at a place a model found (model-built index
+    /// T3): a stated type. Absent on every other op.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub type_read_at_model_place: bool,
 }
 
 /// A structured producer→consumer edge (contract §2 FROZEN field set).
@@ -262,6 +270,7 @@ impl EvalProjection {
                 .collect(),
             cross_repo_matches,
             dependency_conflicts,
+            unread: Default::default(),
         }
     }
 
@@ -324,6 +333,8 @@ struct ManifestFields {
     /// Where the anchor symbol is DECLARED (carrick#649), as opposed to
     /// `file`/`line` on the op, which are where it is used.
     defined_in: Option<crate::cloud_storage::TypeHome>,
+    /// The definition was read at a place a model found (T3).
+    read_at_model_place: bool,
 }
 
 /// One manifest entry, kept whole (kind + site discriminators intact) so the
@@ -339,6 +350,7 @@ struct ManifestRecord {
     is_explicit: bool,
     primary_type_symbol: Option<String>,
     defined_in: Option<crate::cloud_storage::TypeHome>,
+    read_at_model_place: bool,
 }
 
 impl ManifestRecord {
@@ -388,6 +400,7 @@ impl ManifestIndex {
                     is_explicit: entry.is_explicit,
                     primary_type_symbol: entry.primary_type_symbol.clone(),
                     defined_in: entry.defined_in.clone(),
+                    read_at_model_place: entry.read_at_model_place(),
                 });
         }
         Self { by_key }
@@ -453,6 +466,7 @@ impl ManifestIndex {
             .or_else(|| site.iter().find_map(|r| r.defined_in.clone()));
         Some(ManifestFields {
             defined_in,
+            read_at_model_place: definition_record.read_at_model_place,
             type_alias: Some(definition_record.type_alias.clone()),
             type_state: Some(definition_record.type_state.clone()),
             resolved_definition: definition_record.resolved_definition.clone(),
@@ -545,7 +559,8 @@ impl EvalOp {
             // Where that anchor is DECLARED (carrick#649). `file`/`line` above
             // are the operation's site; a reader answering "where is this type
             // defined" from them answers wrongly.
-            defined_in: fields.and_then(|f| f.defined_in.clone()),
+            defined_in: fields.as_ref().and_then(|f| f.defined_in.clone()),
+            type_read_at_model_place: fields.is_some_and(|f| f.read_at_model_place),
         }
     }
 }
@@ -693,6 +708,7 @@ mod tests {
                 },
                 is_explicit,
                 type_state,
+                value_spans: Vec::new(),
             },
             resolved_definition: resolved.map(String::from),
             expanded_definition: None,
@@ -703,57 +719,27 @@ mod tests {
             unwidened_out_of_budget: false,
             response_modes: None,
             stated_values: Default::default(),
-            v1_state_before_demotion: None,
+            graphql_root: None,
+            v1_before_demotion: None,
+            anchor_origin: None,
         }
     }
 
     fn endpoint(method: &str, path: &str, file_line: &str) -> ApiEndpointDetails {
         ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http(method, path.to_string()),
-            params: vec![],
-            request_body: None,
-            response_body: None,
             handler_name: Some("getOrder".to_string()),
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from(file_line),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         }
     }
 
     fn pubsub_op(topic: &str, file_line: &str, repo: &str) -> ApiEndpointDetails {
         ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::pubsub(topic),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from(file_line),
             repo_name: Some(repo.to_string()),
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         }
     }
 
@@ -804,9 +790,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
 
         let projection = EvalProjection::from_results(
@@ -873,9 +862,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
 
         let projection = EvalProjection::from_results(
@@ -983,9 +975,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: matches,
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
 
         let manifest = vec![manifest_entry(
@@ -1076,9 +1071,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
 
         let projection = EvalProjection::from_results(
@@ -1113,6 +1111,53 @@ mod tests {
         assert_eq!(json["dependency_conflicts"].as_array().unwrap().len(), 0);
     }
 
+    /// Model-built index T3: an op whose type was read at a place a model
+    /// found carries the mark beside the type; any other op writes no key.
+    #[test]
+    fn a_type_read_at_a_model_place_is_marked_on_the_op() {
+        let key = OperationKey::http("GET", "/orders/:param");
+        let project = |placed: bool| -> Value {
+            let mut entry = manifest_entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeState::Implicit,
+                false,
+                Some("{ id: string }"),
+                None,
+            );
+            entry.anchor_origin =
+                placed.then_some(crate::cloud_storage::ManifestAnchorOrigin::ModelPlace);
+            let result = ApiAnalysisResult {
+                endpoints: vec![endpoint("GET", "/orders/:param", "src/orders.ts:12")],
+                calls: vec![],
+                findings: vec![],
+                dependency_conflicts: vec![],
+                verified_endpoints: vec![],
+                sdk_edges: Vec::new(),
+                sdk_unresolved: Vec::new(),
+                unread_files: Vec::new(),
+                detected_graphql_libraries: vec![],
+                graphql_operations_indexed: false,
+                cross_repo_matches: vec![],
+                unpaired_calls: vec![],
+                unpaired_producers: vec![],
+            };
+            let projection = EvalProjection::from_results(
+                &result,
+                &[entry],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+            );
+            serde_json::to_value(&projection).unwrap()["endpoints"][0].clone()
+        };
+        let placed = project(true);
+        assert_eq!(placed["resolved_definition"], "{ id: string }");
+        assert_eq!(placed["type_read_at_model_place"], true);
+        assert!(project(false).get("type_read_at_model_place").is_none());
+    }
+
     /// carrick#1926: the projection carries the own-route mark the persisted
     /// row carries, joined by the call's key and site, and spells it the same
     /// way: `"own_route":true` on a call a route of its own service matches,
@@ -1131,9 +1176,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
         let own_routes: HashSet<(String, String)> = [(
             "http|GET|/api/items".to_string(),
@@ -1180,26 +1228,9 @@ mod tests {
         let socket_key = OperationKey::socket("payment:settled", SocketDirection::ServerToClient);
         // A socket emitter lands on `calls` (consumer side).
         let call = ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: socket_key.clone(),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from("src/socket.ts:12"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         };
 
         let result = ApiAnalysisResult {
@@ -1210,9 +1241,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
 
         // A socket emitter is a consumer, so its manifest entry carries the
@@ -1269,35 +1303,22 @@ mod tests {
             // SAME canonical key, the collapse trap.
             endpoints: vec![endpoint("GET", "/orders/:param", "src/orders.ts:12")],
             calls: vec![ApiEndpointDetails {
-                view_module: false,
-                owner: None,
                 key: shared_key.clone(),
-                params: vec![],
-                request_body: None,
-                response_body: None,
                 handler_name: Some("fetchOrder".to_string()),
-                request_type: None,
-                response_type: None,
                 file_path: PathBuf::from("web/src/orders.ts:7"),
-                repo_name: None,
-                service_name: None,
-                provenance: Default::default(),
-                resolution_source: None,
-                dispatch: None,
-                schema_binding: None,
-                handler_span: None,
-                name_scope: None,
-                library_semantics: Vec::new(),
-                inference: None,
+                ..Default::default()
             }],
             findings: vec![],
             dependency_conflicts: vec![],
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
 
         // Two manifest entries on the SAME canonical key, distinguished only by
@@ -1373,9 +1394,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
         // Request entry FIRST (the manifest order that used to win).
         let manifest = vec![
@@ -1433,26 +1457,9 @@ mod tests {
     fn request_only_op_still_surfaces_request_definition() {
         let key = OperationKey::http("POST", "/billing/charge");
         let call = ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: key.clone(),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from("src/billing.client.ts:19"),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         };
         let result = ApiAnalysisResult {
             endpoints: vec![],
@@ -1462,9 +1469,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
         let manifest = vec![manifest_entry_at(
             key,
@@ -1510,26 +1520,9 @@ mod tests {
     fn fan_in_consumer_calls_join_their_own_site_records() {
         let key = OperationKey::pubsub("order.placed");
         let call_at = |file_line: &str| ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: key.clone(),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: PathBuf::from(file_line),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         };
         let result = ApiAnalysisResult {
             endpoints: vec![],
@@ -1542,9 +1535,12 @@ mod tests {
             verified_endpoints: vec![],
             sdk_edges: Vec::new(),
             sdk_unresolved: Vec::new(),
+            unread_files: Vec::new(),
             detected_graphql_libraries: vec![],
             graphql_operations_indexed: false,
             cross_repo_matches: vec![],
+            unpaired_calls: vec![],
+            unpaired_producers: vec![],
         };
         let manifest = vec![
             manifest_entry_at(

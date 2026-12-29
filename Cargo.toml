@@ -1,6 +1,6 @@
 [package]
 name = "carrick"
-version = "0.3.135"
+version = "0.3.237"
 edition = "2024"
 
 # Non-virtual workspace on purpose: release-please's rust strategy edits this
@@ -34,7 +34,6 @@ ignore = "0.4"
 indicatif = "0.17"
 libc = "0.2"
 
-matchit = "0.8.6"
 percent-encoding = "2"
 regex = "1.11.1"
 # `gzip` is load-bearing, not an optimisation. The cloud's `get-cross-repo-data`
@@ -82,3 +81,9 @@ tokio = { version = "1", features = ["test-util"] }
 # dir by about a quarter (carrick#2155). CI sets no profile env of its own.
 [profile.dev]
 debug = "line-tables-only"
+
+# The engine stamp re-hashes the engine's sources on every spawn from a source
+# checkout (carrick#4133). Unoptimised sha2 takes hundreds of milliseconds for
+# them; optimised it takes a few.
+[profile.dev.package.sha2]
+opt-level = 3

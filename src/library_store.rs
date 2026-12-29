@@ -37,20 +37,20 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::agent_service::AgentCallError;
-use crate::library_claims::{CallClaim, ExportClaims, Side, SideRule};
+use crate::library_claims::{CallClaim, ExportClaims, Side, SideRule, lower_type_receivers};
 use crate::services::type_sidecar::{LibraryClaim, LibraryRole};
 
 /// The roles this scanner reads rows for: the store spends nothing on others.
 pub const ROLES: [&str; 3] = ["broker", "socket", "in_process_bus"];
 
-/// Every network role the store answers (carrick-cloud#2377), asked when
-/// site questions are on ([`crate::site_questions::enabled`], carrick#2436):
-/// discovery and the site labels read all of them. The message roles come
+/// Every network role the store answers (carrick-cloud#2377), asked by
+/// every scan (carrick#2436, carrick#3283): discovery and the site labels
+/// read all of them. The message roles come
 /// first, in [`ROLES`]' order. Library rows still read the message roles
 /// only ([`crate::library_claims::read`]), so a claim of another role feeds
 /// discovery and the site rows and states no library row.
@@ -62,16 +62,6 @@ pub const NETWORK_ROLES: [&str; 6] = [
     "graphql_client",
     "server_framework",
 ];
-
-/// The roles a scan asks the store for: every network role with site
-/// questions on, the message roles alone with them off.
-pub fn roles_for(site_questions: bool) -> &'static [&'static str] {
-    if site_questions {
-        &NETWORK_ROLES
-    } else {
-        &ROLES
-    }
-}
 
 /// The store's route.
 pub const ROUTE: &str = "/library-claims";
@@ -112,12 +102,15 @@ const PUBLIC_REGISTRIES: [&str; 2] = ["registry.npmjs.org", "registry.yarnpkg.co
 pub(crate) const RUNTIME_TYPES: &str = "@types/node";
 
 /// The lockfiles an install writes.
-const LOCKFILES: [&str; 5] = [
+const LOCKFILES: [&str; 7] = [
     "package-lock.json",
     "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
     "yarn.lock",
     "deno.lock",
+    "bun.lock",
+    // Binary and never read: its presence alone makes the ask blind.
+    "bun.lockb",
 ];
 
 /// A request to the store (contract section 2). `workspace_packages` is
@@ -161,6 +154,12 @@ pub struct Install<'a> {
     /// `NPM_CONFIG_REGISTRY`, the default registry Deno installs from when
     /// it is set.
     pub npm_registry_env: Option<&'a str>,
+    /// `BUN_CONFIG_REGISTRY`, the default registry Bun installs from when it
+    /// is set.
+    pub bun_registry_env: Option<&'a str>,
+    /// `XDG_CONFIG_HOME`, which pnpm 11 and later reads its global config
+    /// from (`$XDG_CONFIG_HOME/pnpm/rc`) before the home directory's.
+    pub xdg_config_home: Option<&'a Path>,
 }
 
 /// What a service asks, and how to read the answer back onto its imports.
@@ -171,6 +170,21 @@ pub struct Asked {
     /// the service imports it by (`events`, `node:events`): the store answers
     /// its exports under the `node:` form only.
     spellings: BTreeMap<String, BTreeSet<String>>,
+    /// Every specifier asked about a package (runtime modules apart), by the
+    /// specifier the store is asked under (`socket.io-client`,
+    /// `socket.io-client/dist/x`): the spellings the service imports it by,
+    /// the package's own name among them when it imports it bare. An npm
+    /// alias (`socket.io-client-v4`, installed as
+    /// `npm:socket.io-client@4.x`) and a Deno `npm:` specifier
+    /// (`npm:hono@4`, carrick#4070) are spellings of the real package. The
+    /// store knows the real package only.
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    /// The real packages asked on an alias's account: their exports are kept
+    /// only under a specifier in `aliases`.
+    aliased: BTreeSet<String>,
+    /// The packages the service wanted to ask about and left out at the
+    /// [`MAX_PACKAGES`] cap, so no answer can hold them (carrick#3992).
+    capped: BTreeSet<String>,
 }
 
 impl Asked {
@@ -198,6 +212,9 @@ impl Asked {
                     .collect(),
             },
             spellings: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            aliased: BTreeSet::new(),
+            capped: BTreeSet::new(),
         }
     }
 
@@ -217,6 +234,9 @@ impl Asked {
                 packages: Vec::new(),
             },
             spellings: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            aliased: BTreeSet::new(),
+            capped: BTreeSet::new(),
         });
         let room = MAX_PACKAGES.saturating_sub(asked.request.packages.len());
         asked
@@ -266,12 +286,24 @@ impl Asked {
                     None if asked.request.packages.len() < MAX_PACKAGES => {
                         asked.request.packages.push(package);
                     }
-                    None => dropped += 1,
+                    None => {
+                        dropped += 1;
+                        asked.capped.insert(package.package);
+                    }
                 }
             }
+            asked.capped.extend(other.capped);
             for (module, spellings) in other.spellings {
                 asked.spellings.entry(module).or_default().extend(spellings);
             }
+            for (specifier, spellings) in other.aliases {
+                asked
+                    .aliases
+                    .entry(specifier)
+                    .or_default()
+                    .extend(spellings);
+            }
+            asked.aliased.extend(other.aliased);
         }
         (merged, dropped)
     }
@@ -298,6 +330,31 @@ impl Asked {
         })
     }
 
+    /// Every package the scan asked the store about, as the store keys it.
+    pub fn packages(&self) -> BTreeSet<String> {
+        every_asked(self)
+    }
+
+    /// The packages this scan ends without a store answer for, beyond those
+    /// the answer names as pending or failed (carrick#3992): the asked
+    /// packages `answer` holds no entry for, and those left out at the cap.
+    /// An entry of any status is an answer: a package skipped for a stated
+    /// reason keeps that reading.
+    fn without_entry(&self, answer: &LibraryAnswer) -> BTreeSet<String> {
+        let asked = every_asked(self);
+        let capped: Vec<String> = self
+            .capped
+            .iter()
+            .filter(|package| !asked.contains(*package))
+            .cloned()
+            .collect();
+        asked
+            .into_iter()
+            .filter(|package| !answer.named.contains(package))
+            .chain(capped)
+            .collect()
+    }
+
     /// The exports of `answered` the service can use: those of a package at
     /// the version it asked about, a runtime module's stated once per
     /// spelling the service imports it by. Anything else names something
@@ -309,6 +366,18 @@ impl Asked {
                 package.package == export.package && package.version == export.version
             });
             if !asked {
+                continue;
+            }
+            if self.aliased.contains(&export.package) {
+                match self.aliases.get(&export.specifier) {
+                    Some(spellings) => {
+                        claims.extend(spellings.iter().map(|spelling| ExportClaims {
+                            specifier: spelling.clone(),
+                            ..export.clone()
+                        }))
+                    }
+                    None => claims.push(export),
+                }
                 continue;
             }
             match self.spellings.get(&export.package) {
@@ -357,25 +426,52 @@ pub fn request(specifiers: &BTreeSet<String>, install: &Install<'_>) -> Option<A
     let runtime = installed(RUNTIME_TYPES, install);
     let mut by_package: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
     let mut spellings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut aliased: BTreeSet<String> = BTreeSet::new();
     for specifier in specifiers {
         let Some(asked) = asked_as(specifier, &declared, runtime.as_ref(), install) else {
             continue;
         };
         let wire = if asked.runtime {
+            asked.package.clone()
+        } else if asked.imported_as.is_some() {
+            // An npm alias, a Deno `npm:` specifier or an import-map entry
+            // for one: the store is asked under the real package, and the
+            // answer read back onto the spelling imported.
+            format!("{}{}", asked.package, asked.subpath)
+        } else {
+            specifier.clone()
+        };
+        // One entry per package at one version: an alias installed at another
+        // version than the package itself is left unasked (fail closed), and
+        // no answer is read back onto it.
+        if by_package
+            .get(&asked.package)
+            .is_some_and(|(version, _)| *version != asked.version)
+        {
+            continue;
+        }
+        if asked.runtime {
             spellings
                 .entry(asked.package.clone())
                 .or_default()
                 .insert(specifier.clone());
-            asked.package.clone()
         } else {
-            specifier.clone()
-        };
+            aliases
+                .entry(wire.clone())
+                .or_default()
+                .insert(specifier.clone());
+            if asked.imported_as.is_some() {
+                aliased.insert(asked.package.clone());
+            }
+        }
         by_package
             .entry(asked.package)
             .or_insert_with(|| (asked.version, BTreeSet::new()))
             .1
             .insert(wire);
     }
+    let capped: BTreeSet<String> = by_package.keys().skip(MAX_PACKAGES).cloned().collect();
     let packages: Vec<RegistryPackage> = by_package
         .into_iter()
         .take(MAX_PACKAGES)
@@ -392,7 +488,25 @@ pub fn request(specifiers: &BTreeSet<String>, install: &Install<'_>) -> Option<A
             packages,
         },
         spellings,
+        aliases,
+        aliased,
+        capped,
     })
+}
+
+/// [`request`] for packages a service reaches only through their types
+/// (carrick#2588, [`crate::request_summary::discovery::called_packages`]):
+/// only those its manifest or the repo root's declares, so a package
+/// installed as another package's dependency, whose types a call reaches
+/// through that package, is never asked on its account.
+pub fn request_declared(packages: &BTreeSet<String>, install: &Install<'_>) -> Option<Asked> {
+    let declared = declared_names(install.service_root, install.repo_root);
+    let packages: BTreeSet<String> = packages
+        .iter()
+        .filter(|package| declared.contains(package.as_str()))
+        .cloned()
+        .collect();
+    request(&packages, install)
 }
 
 /// The language's own library as the store is asked about it (carrick#2504):
@@ -443,11 +557,149 @@ pub fn runtime_global_packages(
         .collect()
 }
 
+/// What a service's ask leaves out of what it installed (carrick#2386): a
+/// lockfile the install wrote that does not read keeps every package it
+/// lists from the store, and nothing else says so. Counted, never sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AskHealth {
+    /// Installed registry packages the service's library calls go through
+    /// (runtime modules apart).
+    pub installed: usize,
+    /// Of those, the ones asked about.
+    pub sent: usize,
+    /// Lockfiles beside those packages' installs that do not read, as
+    /// [`from_public_registry`] reads them.
+    pub unreadable_lockfiles: BTreeSet<PathBuf>,
+}
+
+impl AskHealth {
+    /// The counts as fallback-tally keys.
+    pub fn counts(&self) -> Vec<(String, usize)> {
+        vec![
+            ("library_ask_npm_installed".to_string(), self.installed),
+            ("library_ask_npm_sent".to_string(), self.sent),
+            (
+                "library_ask_lockfile_unreadable".to_string(),
+                self.unreadable_lockfiles.len(),
+            ),
+        ]
+    }
+
+    /// Whether the ask is blind: packages installed and none asked about,
+    /// or a lockfile that does not read.
+    pub fn is_blind(&self) -> bool {
+        (self.installed > 0 && self.sent == 0) || !self.unreadable_lockfiles.is_empty()
+    }
+}
+
+/// [`AskHealth`] for the `specifiers` a service's library calls go through.
+pub fn ask_health(specifiers: &BTreeSet<String>, install: &Install<'_>) -> AskHealth {
+    let declared = declared_names(install.service_root, install.repo_root);
+    let runtime = installed(RUNTIME_TYPES, install);
+    let mut installed_names: BTreeMap<String, Installed> = BTreeMap::new();
+    let mut sent: BTreeSet<String> = BTreeSet::new();
+    // Where a Deno `npm:` specifier's install record is looked for: read
+    // even when it resolves nothing, so a lock that does not read is named.
+    let mut deno_lock_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for specifier in specifiers {
+        if specifier.starts_with("node:") {
+            continue;
+        }
+        if let Some(asked) = asked_as(specifier, &declared, runtime.as_ref(), install) {
+            if asked.runtime {
+                continue;
+            }
+            sent.insert(asked.package);
+        }
+        if npm_specifier(specifier).is_some() {
+            deno_lock_dirs.extend(deno_lock_location(install).map(|(_, dir)| dir));
+        }
+        if let Some((package, resolved)) = located(specifier, install) {
+            installed_names.insert(
+                crate::request_summary::package_name(&resolved).to_string(),
+                package,
+            );
+        }
+    }
+    let lock_dirs: BTreeSet<PathBuf> = installed_names
+        .values()
+        .filter_map(|package| lock_dir(&package.install_root, install.repo_root))
+        .chain(deno_lock_dirs)
+        .collect();
+    let mut unreadable_lockfiles = BTreeSet::new();
+    for lock_dir in &lock_dirs {
+        let deno = deno_lock_file(lock_dir, install);
+        unreadable_lockfiles.extend(unreadable_in(lock_dir, deno.as_deref()));
+    }
+    AskHealth {
+        installed: installed_names.len(),
+        sent: sent.len(),
+        unreadable_lockfiles,
+    }
+}
+
+/// The lockfiles in `lock_dir`, and pnpm's install record beside its
+/// lockfile, that do not parse as their reader parses them.
+fn unreadable_in(lock_dir: &Path, deno: Option<&Path>) -> Vec<PathBuf> {
+    let json = |path: &Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some()
+    };
+    let mut out = Vec::new();
+    for name in ["package-lock.json", "npm-shrinkwrap.json"] {
+        let path = lock_dir.join(name);
+        if path.is_file() && !json(&path) {
+            out.push(path);
+        }
+    }
+    let bun = lock_dir.join("bun.lock");
+    if bun.is_file() {
+        if crate::packages::read_jsonc_config(&bun).is_err() {
+            out.push(bun);
+        }
+    } else {
+        // Bun's binary lockfile is not read; name it rather than stay silent.
+        let binary = lock_dir.join("bun.lockb");
+        if binary.is_file() {
+            out.push(binary);
+        }
+    }
+    // A `deno.lock` that does not parse, or of a format this scanner does
+    // not read (format 1, with no `version`, holds no npm package and is
+    // read as such).
+    if let Some(deno) = deno
+        && deno.is_file()
+        && read_json(deno)
+            .is_none_or(|lock| lock.get("version").is_some() && deno_lock_sections(&lock).is_none())
+    {
+        out.push(deno.to_path_buf());
+    }
+    let pnpm = lock_dir.join("pnpm-lock.yaml");
+    if pnpm.is_file() {
+        if read_yaml_documents(&pnpm).is_none() {
+            out.push(pnpm);
+        }
+        let modules = lock_dir.join("node_modules").join(".modules.yaml");
+        if read_yaml(&modules).is_none() {
+            out.push(modules);
+        }
+    }
+    out
+}
+
 /// The entry one specifier is asked under.
 struct AskedAs {
     package: String,
     version: String,
     runtime: bool,
+    /// The package name the service imports it by, when that is an npm alias
+    /// for `package`.
+    imported_as: Option<String>,
+    /// What follows the package in the specifier the install resolved (`/jsx`
+    /// of `npm:hono@4/jsx`): the wire's subpath for an alias.
+    subpath: String,
 }
 
 /// The package and version `specifier` is asked about, if it is asked about
@@ -467,6 +719,8 @@ fn asked_as(
             package: format!("node:{module}"),
             version: runtime.version.clone(),
             runtime: true,
+            imported_as: None,
+            subpath: String::new(),
         })
     };
     // `node:events`: the runtime's module, at its types package's version.
@@ -480,13 +734,134 @@ fn asked_as(
     {
         return Some(asked);
     }
-    let name = crate::request_summary::package_name(specifier);
-    let package = installed(name, install)?;
+    let (package, resolved) = located(specifier, install)?;
+    let name = crate::request_summary::package_name(&resolved);
+    let spelling = crate::request_summary::package_spelling(&resolved);
     from_public_registry(name, &package, install).then(|| AskedAs {
-        package: name.to_string(),
+        // An npm alias (`npm:<real>@<range>`) is asked under the real name its
+        // installed manifest states, and a Deno `npm:` specifier under the
+        // name its lock resolves, never the spelling (the store serves only
+        // names npm does).
+        imported_as: (package.name != spelling).then(|| spelling.to_string()),
+        subpath: resolved[spelling.len()..].to_string(),
+        package: package.name,
         version: package.version,
         runtime: false,
     })
+}
+
+/// A Deno `npm:` specifier (`npm:hono@4/jsx`), when `specifier` is one that
+/// names a package.
+fn npm_specifier(specifier: &str) -> Option<crate::request_summary::RegistrySpecifier<'_>> {
+    crate::request_summary::registry_specifier(specifier, "npm:").filter(|npm| !npm.name.is_empty())
+}
+
+/// The installed package `specifier` resolves to. A Deno `npm:` specifier
+/// resolves through the `deno.lock` of the nearest directory holding a
+/// lockfile, from the service root up to the repo root (carrick#4070,
+/// carrick#1722): what Deno's install recorded for that request, whether or
+/// not it wrote a `node_modules`. Any other specifier resolves to its
+/// installed copy ([`installed`]); with none, a bare specifier the nearest
+/// Deno import map sends to an `npm:` package resolves as that package.
+/// Alongside the copy, the specifier it was resolved as (the `npm:` target of
+/// an import-map entry, else `specifier` itself).
+fn located(specifier: &str, install: &Install<'_>) -> Option<(Installed, String)> {
+    let Some(npm) = npm_specifier(specifier) else {
+        if let Some(package) = installed(crate::request_summary::package_name(specifier), install) {
+            return Some((package, specifier.to_string()));
+        }
+        let mapped = import_mapped_npm(specifier, install)?;
+        let npm = npm_specifier(&mapped)?;
+        return Some((locked(&npm, install)?, mapped));
+    };
+    Some((locked(&npm, install)?, specifier.to_string()))
+}
+
+/// The copy a `deno.lock` records for `npm`.
+fn locked(
+    npm: &crate::request_summary::RegistrySpecifier<'_>,
+    install: &Install<'_>,
+) -> Option<Installed> {
+    let (file, dir) = deno_lock_location(install)?;
+    let (name, version) = deno_lock_resolve(&file, npm)?;
+    Some(Installed {
+        dir: dir.clone(),
+        name,
+        version,
+        install_root: dir,
+    })
+}
+
+/// The `npm:` specifier the nearest Deno config's import map sends the bare
+/// `specifier` to: an exact key, else the longest key ending in `/` that
+/// prefixes it, with the rest of the specifier appended to the target.
+fn import_mapped_npm(specifier: &str, install: &Install<'_>) -> Option<String> {
+    let facts = roots(install.service_root, install.repo_root)
+        .into_iter()
+        .find_map(|dir| crate::deno_support::manifest_at(&dir))
+        .and_then(|config| crate::packages::read_manifest(&config).ok())?;
+    let exact = facts
+        .npm_imports
+        .iter()
+        .find(|(key, _)| key == specifier)
+        .map(|(_, target)| target.clone());
+    exact.or_else(|| {
+        facts
+            .npm_imports
+            .iter()
+            .filter(|(key, _)| key.ends_with('/') && specifier.starts_with(key.as_str()))
+            .max_by_key(|(key, _)| key.len())
+            .map(|(key, target)| format!("{target}{}", &specifier[key.len()..]))
+    })
+}
+
+/// The `deno.lock` a Deno `npm:` specifier of the service resolves through,
+/// and the directory holding it. The nearest Deno config naming a `lock`
+/// (from the service root up to the repo root) decides: its path, or none at
+/// all for `"lock": false`. With no config naming one, `deno.lock` in the
+/// nearest directory holding a lockfile.
+fn deno_lock_location(install: &Install<'_>) -> Option<(PathBuf, PathBuf)> {
+    match configured_deno_lock(install) {
+        Some(file) => {
+            let file = file?;
+            let dir = file.parent()?.to_path_buf();
+            Some((file, dir))
+        }
+        None => {
+            let dir = lock_dir(install.service_root, install.repo_root)?;
+            Some((dir.join("deno.lock"), dir))
+        }
+    }
+}
+
+/// What the nearest Deno config naming a `lock` says about it: `None` when
+/// no config does, `Some(None)` for `"lock": false`, else the path.
+fn configured_deno_lock(install: &Install<'_>) -> Option<Option<PathBuf>> {
+    roots(install.service_root, install.repo_root)
+        .into_iter()
+        .filter_map(|dir| crate::deno_support::manifest_at(&dir))
+        .find_map(|config| {
+            let json = crate::packages::read_json_config(&config).ok()?;
+            json.get("lock")?;
+            Some(crate::deno_support::lock_path(&config, &json))
+        })
+}
+
+/// The `deno.lock` to read for `lock_dir` (the default's directory), or
+/// `None` when the service's config turns the lock off.
+fn deno_lock_file(lock_dir: &Path, install: &Install<'_>) -> Option<PathBuf> {
+    match configured_deno_lock(install) {
+        Some(file) => file,
+        None => Some(lock_dir.join("deno.lock")),
+    }
+}
+
+/// The nearest directory holding a lockfile, from `from` up to the repo
+/// root: where an install there recorded what it installed.
+fn lock_dir(from: &Path, repo_root: &Path) -> Option<PathBuf> {
+    roots(from, repo_root)
+        .into_iter()
+        .find(|dir| LOCKFILES.iter().any(|lock| dir.join(lock).is_file()))
 }
 
 /// A package's installed copy: its directory and the version its manifest
@@ -494,6 +869,9 @@ fn asked_as(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Installed {
     dir: PathBuf,
+    /// The name its manifest states: differs from the directory's for an npm
+    /// alias.
+    name: String,
     version: String,
     /// The directory whose `node_modules` holds it: where its install ran.
     install_root: PathBuf,
@@ -510,12 +888,80 @@ fn installed(name: &str, install: &Install<'_>) -> Option<Installed> {
             let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
             let manifest: Value = serde_json::from_str(&text).ok()?;
             let version = manifest.get("version")?.as_str()?.to_string();
+            let real = manifest
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(name)
+                .to_string();
+            let install_root = linked_install_root(&dir, &root, install.repo_root).unwrap_or(root);
             Some(Installed {
                 dir,
+                name: real,
                 version,
-                install_root: root,
+                install_root,
             })
         })
+}
+
+/// The dependencies each of `packages` states in its installed manifest
+/// (`dependencies`, `peerDependencies` and `optionalDependencies`, as the
+/// compiler engine's `declaredDependencies` reads them), by package name,
+/// read from the copy the service resolves ([`installed`], carrick#4878). A
+/// package with
+/// no readable installed manifest is absent: nothing is known of what it
+/// can re-export.
+pub fn installed_dependencies(
+    packages: &BTreeSet<String>,
+    service_root: &Path,
+    repo_root: &Path,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let install = Install {
+        service_root,
+        repo_root,
+        home: None,
+        yarn_registry_env: None,
+        npm_registry_env: None,
+        bun_registry_env: None,
+        xdg_config_home: None,
+    };
+    packages
+        .iter()
+        .filter_map(|name| {
+            let copy = installed(name, &install)?;
+            let text = std::fs::read_to_string(copy.dir.join("package.json")).ok()?;
+            let manifest: Value = serde_json::from_str(&text).ok()?;
+            let names = ["dependencies", "peerDependencies", "optionalDependencies"]
+                .into_iter()
+                .filter_map(|list| manifest.get(list)?.as_object())
+                .flat_map(|deps| deps.keys().cloned())
+                .collect();
+            Some((name.clone(), names))
+        })
+        .collect()
+}
+
+/// The directory whose install a linked copy belongs to. A workspace member
+/// installed by the root's install holds `node_modules/<name>` as a link into
+/// the root's store (`<R>/node_modules/.pnpm/<key>/node_modules/<name>`, or a
+/// `.bun` store): the install record is `<R>`'s, not the member directory's
+/// (which may hold a stale lockfile of its own). `<R>` is named by the
+/// outermost `node_modules` segment of the copy's real path, inside the repo
+/// root. `None` when the copy is not a link, or its real path holds no
+/// `node_modules` segment inside the repo (an npm workspace link to
+/// `packages/<name>`), so the install stays where the copy was found.
+fn linked_install_root(dir: &Path, found_in: &Path, repo_root: &Path) -> Option<PathBuf> {
+    let real = dir.canonicalize().ok()?;
+    let real_found_in = found_in.canonicalize().ok()?;
+    if real == real_found_in.join(dir.strip_prefix(found_in).ok()?) {
+        return None;
+    }
+    let real_repo = repo_root.canonicalize().ok()?;
+    let inside = real.strip_prefix(&real_repo).ok()?;
+    let at = inside
+        .components()
+        .position(|part| part.as_os_str() == "node_modules")?;
+    let relative: PathBuf = inside.components().take(at).collect();
+    Some(repo_root.join(relative))
 }
 
 /// The directories from `from` up to `repo_root`, both included; only `from`
@@ -573,18 +1019,18 @@ fn from_public_registry(name: &str, package: &Installed, install: &Install<'_>) 
     {
         return false;
     }
-    let Some(lock_dir) = roots(&package.install_root, install.repo_root)
-        .into_iter()
-        .find(|dir| LOCKFILES.iter().any(|lock| dir.join(lock).is_file()))
+    let Some(lock_dir) = lock_dir(&package.install_root, install.repo_root)
+        .or_else(|| deno_lock_location(install).map(|(_, dir)| dir))
     else {
         return false;
     };
     let answers: Vec<bool> = [
         npm_lock(name, package, &lock_dir, NpmLock::Hidden),
         npm_lock(name, package, &lock_dir, NpmLock::Committed),
-        pnpm_lock(name, package, &lock_dir),
+        pnpm_lock(&package.name, package, &lock_dir, install),
         yarn_lock(name, package, &lock_dir, install),
         deno_lock(name, package, &lock_dir, install),
+        bun_lock(name, package, &lock_dir, install),
     ]
     .into_iter()
     .flatten()
@@ -696,6 +1142,18 @@ fn read_yaml(path: &Path) -> Option<serde_yaml_ng::Value> {
     serde_yaml_ng::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
+/// Every document of one YAML file, parsed, or `None` when it is absent or
+/// any document is unreadable. pnpm 11 and later write a lockfile of two
+/// documents: the package manager's own, then the project's (carrick#2386).
+fn read_yaml_documents(path: &Path) -> Option<Vec<serde_yaml_ng::Value>> {
+    use serde::Deserialize as _;
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_yaml_ng::Deserializer::from_str(&text)
+        .map(serde_yaml_ng::Value::deserialize)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+}
+
 /// pnpm's answer from `pnpm-lock.yaml` and the install's
 /// `node_modules/.modules.yaml`, or `None` when the lockfile is absent. The
 /// registry pnpm recorded for the package's scope (or its default) must be
@@ -704,7 +1162,18 @@ fn read_yaml(path: &Path) -> Option<serde_yaml_ng::Value> {
 /// written with `lockfile-include-tarball-url=true` records one for every
 /// package (carrick#1721). A `tarball` elsewhere, a `type` (git, directory),
 /// a `directory` or a `repo` names another source.
-fn pnpm_lock(name: &str, package: &Installed, lock_dir: &Path) -> Option<bool> {
+///
+/// pnpm 11 and later record no `registries` in `.modules.yaml`. There the
+/// registry is read from the configuration pnpm reads, as for Yarn Berry
+/// ([`pnpm_configured_registry_is_public`]); the `.npmrc` files are read by
+/// the caller for every lockfile. Every lockfile document's `packages` is
+/// searched (carrick#2386).
+fn pnpm_lock(
+    name: &str,
+    package: &Installed,
+    lock_dir: &Path,
+    install: &Install<'_>,
+) -> Option<bool> {
     let lock_path = lock_dir.join("pnpm-lock.yaml");
     if !lock_path.is_file() {
         return None;
@@ -712,17 +1181,18 @@ fn pnpm_lock(name: &str, package: &Installed, lock_dir: &Path) -> Option<bool> {
     let Some(modules) = read_yaml(&lock_dir.join("node_modules").join(".modules.yaml")) else {
         return Some(false);
     };
-    let registries = modules.get("registries");
-    let registry = scope_of(name)
-        .and_then(|scope| registries?.get(scope))
-        .or_else(|| registries?.get("default"))
-        .and_then(serde_yaml_ng::Value::as_str);
-    if !registry.is_some_and(is_public_url) {
+    let public = match modules.get("registries") {
+        Some(registries) => scope_of(name)
+            .and_then(|scope| registries.get(scope))
+            .or_else(|| registries.get("default"))
+            .and_then(serde_yaml_ng::Value::as_str)
+            .is_some_and(is_public_url),
+        None => pnpm_configured_registry_is_public(name, lock_dir, install),
+    };
+    if !public {
         return Some(false);
     }
-    let Some(serde_yaml_ng::Value::Mapping(packages)) =
-        read_yaml(&lock_path).and_then(|lock| lock.get("packages").cloned())
-    else {
+    let Some(documents) = read_yaml_documents(&lock_path) else {
         return Some(false);
     };
     // `name@1.2.3` and `name@1.2.3(peer@2.0.0)` (v9), `/name@1.2.3` (v6),
@@ -731,11 +1201,18 @@ fn pnpm_lock(name: &str, package: &Installed, lock_dir: &Path) -> Option<bool> {
         format!("{name}@{}", package.version),
         format!("{name}/{}", package.version),
     ];
-    let entry = packages.iter().find_map(|(key, entry)| {
-        let key = key.as_str()?.trim_start_matches('/');
-        let bare = key.split('(').next().unwrap_or_default();
-        wanted.iter().any(|wanted| wanted == bare).then_some(entry)
-    });
+    let entry = documents
+        .iter()
+        .filter_map(|document| match document.get("packages") {
+            Some(serde_yaml_ng::Value::Mapping(packages)) => Some(packages),
+            _ => None,
+        })
+        .flat_map(|packages| packages.iter())
+        .find_map(|(key, entry)| {
+            let key = key.as_str()?.trim_start_matches('/');
+            let bare = key.split('(').next().unwrap_or_default();
+            wanted.iter().any(|wanted| wanted == bare).then_some(entry)
+        });
     let Some(resolution) = entry.and_then(|entry| entry.get("resolution")) else {
         return Some(false);
     };
@@ -748,6 +1225,57 @@ fn pnpm_lock(name: &str, package: &Installed, lock_dir: &Path) -> Option<bool> {
                 .iter()
                 .all(|field| resolution.get(*field).is_none()),
     )
+}
+
+/// Whether the registry pnpm is configured to install `name` from is the
+/// public one, for an install that recorded none (pnpm 11 and later). Read
+/// where pnpm reads it besides `.npmrc`: every `pnpm-workspace.yaml` from the
+/// lockfile's directory up to the repo root (`registry`, `'@scope:registry'`,
+/// and a `registries` map by scope or `default`), the home directory's
+/// `.config/pnpm/config.yaml` and `.config/pnpm/rc`, the same two files under
+/// `$XDG_CONFIG_HOME/pnpm`, and `NPM_CONFIG_REGISTRY`. Any of them naming another registry for the
+/// package's scope or the default sends nothing; none configured is the
+/// public default, as for Yarn Berry (carrick#2386).
+fn pnpm_configured_registry_is_public(name: &str, lock_dir: &Path, install: &Install<'_>) -> bool {
+    let scope = scope_of(name);
+    let scoped_key = scope.map(|scope| format!("{scope}:registry"));
+    let mut configs: Vec<serde_yaml_ng::Value> = roots(lock_dir, install.repo_root)
+        .into_iter()
+        .filter_map(|dir| read_yaml(&dir.join("pnpm-workspace.yaml")))
+        .collect();
+    // pnpm 11 reads its global config from `$XDG_CONFIG_HOME/pnpm`, else
+    // `~/.config/pnpm`. Which one wins does not matter here: a private
+    // registry named in either sends nothing, so both are read.
+    let global_dirs = install
+        .xdg_config_home
+        .map(|xdg| xdg.join("pnpm"))
+        .into_iter()
+        .chain(install.home.map(|home| home.join(".config").join("pnpm")));
+    for pnpm in global_dirs {
+        if npmrc_maps_elsewhere(&pnpm.join("rc"), name) {
+            return false;
+        }
+        configs.extend(read_yaml(&pnpm.join("config.yaml")));
+    }
+    let text = |value: Option<&serde_yaml_ng::Value>| {
+        value
+            .and_then(serde_yaml_ng::Value::as_str)
+            .map(str::to_string)
+    };
+    let mut configured: Vec<String> = install
+        .npm_registry_env
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    for config in &configs {
+        configured.extend(text(config.get("registry")));
+        configured.extend(text(scoped_key.as_deref().and_then(|key| config.get(key))));
+        if let Some(registries) = config.get("registries") {
+            configured.extend(text(registries.get("default")));
+            configured.extend(text(scope.and_then(|scope| registries.get(scope))));
+        }
+    }
+    configured.iter().all(|registry| is_public_url(registry))
 }
 
 /// Yarn's answer from `yarn.lock`, or `None` when it is absent. A classic
@@ -828,12 +1356,22 @@ fn yarn_berry(
     let Ok(serde_yaml_ng::Value::Mapping(entries)) = serde_yaml_ng::from_str(text) else {
         return false;
     };
-    let wanted = format!("{name}@npm:{}", package.version);
-    let resolved_by_npm = entries.iter().any(|(_, entry)| {
+    // The resolution names the real package (`<real>@npm:<version>`). An npm
+    // alias is told apart by its entry's key (`<alias>@npm:<real>@<range>`,
+    // several joined by `, `): without it a plain package of the real name
+    // could be mistaken for the alias.
+    let wanted = format!("{}@npm:{}", package.name, package.version);
+    let alias_key = format!("{name}@npm:{}@", package.name);
+    let resolved_by_npm = entries.iter().any(|(key, entry)| {
         entry
             .get("resolution")
             .and_then(serde_yaml_ng::Value::as_str)
-            == Some(wanted.as_str())
+            .is_some_and(|resolution| resolution == wanted)
+            && (package.name == name
+                || key.as_str().is_some_and(|key| {
+                    key.split(',')
+                        .any(|spec| spec.trim().trim_matches('"').starts_with(&alias_key))
+                }))
     });
     if !resolved_by_npm {
         return false;
@@ -867,6 +1405,152 @@ fn yarn_berry(
         .all(|registry| is_public_url(&registry))
 }
 
+/// Bun's answer from the text `bun.lock` (JSONC), or `None` when it is
+/// absent. Every `packages` entry whose identity is exactly
+/// `name@<installed version>` and whose key is `name` or ends `/name` (a
+/// nested copy; any other key is an alias) must carry a sha integrity and a
+/// public registry: a URL in the second element is held to
+/// [`is_public_url`], and `""` (Bun's mark for whatever default registry is
+/// configured, public or not) to [`bun_configured_registry_is_public`]. A
+/// workspace, git, file, link or URL identity never equals an installed
+/// version, so it finds no entry. At least one entry must exist.
+fn bun_lock(
+    name: &str,
+    package: &Installed,
+    lock_dir: &Path,
+    install: &Install<'_>,
+) -> Option<bool> {
+    let path = lock_dir.join("bun.lock");
+    if !path.is_file() {
+        return None;
+    }
+    let Ok(lock) = crate::packages::read_jsonc_config(&path) else {
+        return Some(false);
+    };
+    let Some(Value::Object(packages)) = lock.get("packages") else {
+        return Some(false);
+    };
+    let suffix = format!("/{name}");
+    let mut found = false;
+    for (key, entry) in packages {
+        let Some(ident) = entry.get(0).and_then(Value::as_str) else {
+            continue;
+        };
+        // `name@1.2.3`, split at the last `@` after the first character.
+        let Some(at) = ident
+            .char_indices()
+            .rev()
+            .find(|(i, c)| *i > 0 && *c == '@')
+            .map(|(i, _)| i)
+        else {
+            continue;
+        };
+        if &ident[..at] != name || ident[at + 1..] != package.version {
+            continue;
+        }
+        if key != name && !key.ends_with(&suffix) {
+            return Some(false);
+        }
+        found = true;
+        let registry_public = match entry.get(1).and_then(Value::as_str) {
+            Some("") => bun_configured_registry_is_public(name, lock_dir, install),
+            Some(url) => is_public_url(url),
+            None => false,
+        };
+        let integrity = entry
+            .get(3)
+            .and_then(Value::as_str)
+            .is_some_and(|integrity| integrity.starts_with("sha"));
+        if !registry_public || !integrity {
+            return Some(false);
+        }
+    }
+    Some(found)
+}
+
+/// Whether the registry Bun is configured to install `name` from is the
+/// public one. Bun records `""` for the default registry whatever it is, so
+/// it is read where Bun reads it: every `bunfig.toml` from the lockfile's
+/// directory up to the repo root, `$XDG_CONFIG_HOME/.bunfig.toml`,
+/// `~/.bunfig.toml`, `BUN_CONFIG_REGISTRY` and `NPM_CONFIG_REGISTRY`. A
+/// scope mapped in `[install.scopes]` is held to that mapping; otherwise
+/// every default registry named must be public, and none named is the public
+/// default. Any line under those tables that cannot be read is not public.
+fn bun_configured_registry_is_public(name: &str, lock_dir: &Path, install: &Install<'_>) -> bool {
+    let scope = scope_of(name).map(|scope| scope.trim_start_matches('@'));
+    let mut files: Vec<PathBuf> = roots(lock_dir, install.repo_root)
+        .into_iter()
+        .map(|dir| dir.join("bunfig.toml"))
+        .collect();
+    files.extend(install.xdg_config_home.map(|xdg| xdg.join(".bunfig.toml")));
+    files.extend(install.home.map(|home| home.join(".bunfig.toml")));
+    let mut scoped: Vec<String> = Vec::new();
+    let mut default: Vec<String> = install
+        .bun_registry_env
+        .into_iter()
+        .chain(install.npm_registry_env)
+        .map(str::to_string)
+        .collect();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let mut section = "";
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                section = line.trim_matches(['[', ']', ' ']);
+                // A per-scope table is a form this reader does not take.
+                if section.starts_with("install.scopes.") {
+                    return false;
+                }
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().trim_matches('"');
+            match section {
+                "install" if key == "registry" => match bunfig_url(value) {
+                    Some(url) => default.push(url),
+                    None => return false,
+                },
+                "install.scopes" => match bunfig_url(value) {
+                    Some(url) => {
+                        if Some(key.trim_start_matches('@')) == scope {
+                            scoped.push(url);
+                        }
+                    }
+                    None => return false,
+                },
+                _ => {}
+            }
+        }
+    }
+    default.iter().all(|registry| is_public_url(registry))
+        && scoped.iter().all(|registry| is_public_url(registry))
+}
+
+/// The registry URL a bunfig value names: a string, or an inline table with
+/// a `url`. `None` for any other form.
+fn bunfig_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    let quoted = |text: &str| -> Option<String> {
+        let rest = text.trim_start().strip_prefix('"')?;
+        Some(rest[..rest.find('"')?].to_string())
+    };
+    if let Some(table) = value.strip_prefix('{') {
+        let url = table
+            .split(',')
+            .find_map(|part| part.trim().strip_prefix("url"))?;
+        return quoted(url.trim_start().strip_prefix('=')?);
+    }
+    quoted(value)
+}
+
 /// Deno's answer from `deno.lock`, or `None` when it is absent
 /// (carrick#1720). The lockfile's npm section must list the installed
 /// version with its integrity, and the lockfile must take the name from
@@ -887,31 +1571,23 @@ fn deno_lock(
     lock_dir: &Path,
     install: &Install<'_>,
 ) -> Option<bool> {
-    let path = lock_dir.join("deno.lock");
+    let path = deno_lock_file(lock_dir, install)?;
     if !path.is_file() {
         return None;
     }
     if !install.npm_registry_env.is_none_or(is_public_url) {
         return Some(false);
     }
-    let Some(lock) = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    else {
+    let Some(lock) = read_json(&path) else {
         return Some(false);
     };
-    let (npm, jsr) = match lock.get("version").and_then(Value::as_str) {
-        Some("2") => (lock.pointer("/npm/packages"), None),
-        Some("3") => (lock.pointer("/packages/npm"), lock.pointer("/packages/jsr")),
-        Some("4" | "5") => (lock.get("npm"), lock.get("jsr")),
-        version => {
-            debug!(
-                ?version,
-                path = %path.display(),
-                "library store: a deno.lock format this scanner does not read; nothing sent from it"
-            );
-            return Some(false);
-        }
+    let Some(DenoLockSections { npm, jsr, .. }) = deno_lock_sections(&lock) else {
+        debug!(
+            version = ?lock.get("version"),
+            path = %path.display(),
+            "library store: a deno.lock format this scanner does not read; nothing sent from it"
+        );
+        return Some(false);
     };
     // A link is keyed with its protocol: `npm:name@1.2.3`.
     let linked = ["/workspace/links", "/workspace/patches"]
@@ -949,12 +1625,120 @@ fn deno_lock(
     )
 }
 
+/// A JSON file, parsed; `None` when it does not read or parse.
+fn read_json(path: &Path) -> Option<Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+}
+
+/// The format of a `deno.lock` this scanner reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenoLockFormat {
+    /// Format 2: `npm.specifiers` keys `name@range` to `name@version`.
+    V2,
+    /// Format 3: `packages.specifiers` keys `npm:name@range` to
+    /// `npm:name@version`.
+    V3,
+    /// Formats 4 and 5: `specifiers` keys `npm:name@range` to `version`.
+    V4,
+}
+
+/// The sections of a `deno.lock` this scanner reads, wherever its format
+/// keeps them.
+struct DenoLockSections<'a> {
+    format: DenoLockFormat,
+    /// What each request resolved to.
+    specifiers: Option<&'a Value>,
+    /// The npm packages installed, keyed `name@version[_peers]`.
+    npm: Option<&'a Value>,
+    /// The JSR packages installed.
+    jsr: Option<&'a Value>,
+}
+
+/// The sections of `lock`, read as Deno's own `deno_lockfile` crate
+/// (0.61.0) states each format. `None` for a format this scanner does not
+/// read, format 1 (no npm package) among them.
+fn deno_lock_sections(lock: &Value) -> Option<DenoLockSections<'_>> {
+    Some(match lock.get("version").and_then(Value::as_str)? {
+        "2" => DenoLockSections {
+            format: DenoLockFormat::V2,
+            specifiers: lock.pointer("/npm/specifiers"),
+            npm: lock.pointer("/npm/packages"),
+            jsr: None,
+        },
+        "3" => DenoLockSections {
+            format: DenoLockFormat::V3,
+            specifiers: lock.pointer("/packages/specifiers"),
+            npm: lock.pointer("/packages/npm"),
+            jsr: lock.pointer("/packages/jsr"),
+        },
+        "4" | "5" => DenoLockSections {
+            format: DenoLockFormat::V4,
+            specifiers: lock.get("specifiers"),
+            npm: lock.get("npm"),
+            jsr: lock.get("jsr"),
+        },
+        _ => return None,
+    })
+}
+
+/// The package and version the `deno.lock` at `path` resolved the Deno
+/// `npm:` request `npm` to (carrick#4070): its `specifiers` entry for the
+/// name and range (`*` when none is written, as Deno records it). `None`
+/// when the lock does not read, is of a format this scanner does not read,
+/// or resolved no such request.
+fn deno_lock_resolve(
+    path: &Path,
+    npm: &crate::request_summary::RegistrySpecifier<'_>,
+) -> Option<(String, String)> {
+    let lock = read_json(path)?;
+    let sections = deno_lock_sections(&lock)?;
+    let specifiers = sections.specifiers?.as_object()?;
+    let range = npm.range.filter(|range| !range.is_empty()).unwrap_or("*");
+    let request = format!("{}@{range}", npm.name);
+    let key = match sections.format {
+        DenoLockFormat::V2 => request,
+        DenoLockFormat::V3 | DenoLockFormat::V4 => format!("npm:{request}"),
+    };
+    let resolved = specifiers.get(&key)?.as_str()?;
+    let (name, version) = match sections.format {
+        DenoLockFormat::V2 => deno_lock_key(resolved)?,
+        DenoLockFormat::V3 => deno_lock_key(resolved.strip_prefix("npm:")?)?,
+        DenoLockFormat::V4 => (npm.name, resolved.split('_').next()?),
+    };
+    (!name.is_empty() && !version.is_empty()).then(|| (name.to_string(), version.to_string()))
+}
+
 /// The package name a `deno.lock` package key names: `@scope/name` of
 /// `@scope/name@1.2.3`.
 fn deno_lock_name(key: &str) -> &str {
     key.get(1..)
         .and_then(|rest| rest.find('@'))
         .map_or(key, |at| &key[..at + 1])
+}
+
+/// The body one ask sends: the request itself, or, for a pass that may not
+/// start work (carrick#2907), the request under `read_only` and nothing
+/// beside it. The store answers a read from its rows as they stand and starts
+/// no build; a store that predates the mode finds no top-level `roles` and
+/// refuses the body before it reads a package.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum AskBody<'a> {
+    Build(&'a LibraryClaimsRequest),
+    ReadOnly { read_only: &'a LibraryClaimsRequest },
+}
+
+impl<'a> AskBody<'a> {
+    /// The body for `request`, read-only when `read_only`.
+    pub fn of(request: &'a LibraryClaimsRequest, read_only: bool) -> Self {
+        if read_only {
+            Self::ReadOnly { read_only: request }
+        } else {
+            Self::Build(request)
+        }
+    }
 }
 
 /// The name and version a `deno.lock` package key names: `name@1.2.3`, or
@@ -973,6 +1757,8 @@ pub struct LibraryAnswer {
     pub exports: Vec<ExportClaims>,
     /// Every package the store answered, with or without an export.
     pub answered_packages: BTreeSet<String>,
+    /// Every package any entry of the answer names, whatever its status.
+    pub named: BTreeSet<String>,
     /// Every package the store answered, with the version it answered.
     pub answered_versions: BTreeSet<(String, String)>,
     /// The packages the store has not finished (`pending`).
@@ -982,12 +1768,18 @@ pub struct LibraryAnswer {
     /// The packages answered `skipped` with `build_failed`: named, never
     /// waited on (carrick#2496).
     pub build_failed: BTreeSet<String>,
+    /// The reason the store gave each `pending` package (an empty string when
+    /// it sent none), for the run log only.
+    pub pending_reasons: BTreeMap<String, String>,
     /// Entries answered, for the log.
     pub answered: usize,
     /// Entries skipped, for the log.
     pub skipped: usize,
     /// Elements that failed to parse and were dropped.
     pub dropped: usize,
+    /// Copies the `receiver_types` lowering did not add because the row (or an
+    /// earlier copy) already held the claim id (debug log only).
+    pub lowering_shadowed: usize,
 }
 
 /// The store's answer, read one element at a time (contract section 2): an
@@ -1007,6 +1799,9 @@ pub fn parse_answer(text: &str) -> LibraryAnswer {
     for entry in entries {
         let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
         let package = entry.get("package").and_then(Value::as_str);
+        if let Some(package) = package {
+            answer.named.insert(package.to_string());
+        }
         match status {
             "answered" => {
                 answer.answered += 1;
@@ -1018,6 +1813,9 @@ pub fn parse_answer(text: &str) -> LibraryAnswer {
                 if let Some(package) = package {
                     answer.pending.insert(package.to_string());
                     let reason = entry.get("reason").and_then(Value::as_str);
+                    answer
+                        .pending_reasons
+                        .insert(package.to_string(), reason.unwrap_or("").to_string());
                     if reason.is_some_and(|reason| WAITED_REASONS.contains(&reason)) {
                         answer.building.insert(package.to_string());
                     }
@@ -1073,6 +1871,7 @@ pub fn parse_answer(text: &str) -> LibraryAnswer {
                 &type_packages,
                 export,
                 &mut answer.dropped,
+                &mut answer.lowering_shadowed,
             ) {
                 Some(claims) => answer.exports.push(claims),
                 None => answer.dropped += 1,
@@ -1090,6 +1889,7 @@ fn parse_export(
     type_packages: &[String],
     export: &Value,
     dropped: &mut usize,
+    lowering_shadowed: &mut usize,
 ) -> Option<ExportClaims> {
     let specifier = export.get("specifier")?.as_str()?.to_string();
     let name = export.get("export")?.as_str()?.to_string();
@@ -1138,16 +1938,23 @@ fn parse_export(
             });
             let parsed = tagged
                 .and_then(|()| serde_json::from_value::<LibraryClaim>(element).ok())
-                // A scope names a prefix or collects procedures (#2474 R6a);
-                // one that does neither is out of shape.
+                // A scope names a prefix, collects procedures (#2474 R6a),
+                // merges collections (amendment 9), passes its receiver
+                // through, or binds with no prefix (`mounts`, or `runs` with
+                // `yields`: K1); one that does none is out of shape.
                 .filter(|claim| {
                     !matches!(
                         claim,
                         LibraryClaim::Scope {
                             name: None,
                             collects: None,
+                            merges: None,
+                            passes: false,
+                            runs,
+                            yields,
+                            mounts: None,
                             ..
-                        }
+                        } if runs.is_none() || yields.is_none()
                     )
                 });
             match parsed {
@@ -1156,6 +1963,39 @@ fn parse_export(
             }
         }
     }
+    // Amendment 7: the `type:` ids each receiver holds. A value that is not a
+    // list of strings is skipped and counted.
+    let mut receiver_types: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    match export.get("receiver_types") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (receiver, types) in map {
+                let list: Option<Vec<String>> = types.as_array().and_then(|types| {
+                    types
+                        .iter()
+                        .map(|name| name.as_str().map(str::to_string))
+                        .collect()
+                });
+                match list {
+                    Some(list) => {
+                        receiver_types.insert(receiver.clone(), list);
+                    }
+                    None => *dropped += 1,
+                }
+            }
+        }
+        Some(_) => *dropped += 1,
+    }
+    let shadowed = lower_type_receivers(&mut claims, &receiver_types);
+    if shadowed > 0 {
+        debug!(
+            package,
+            export = %name,
+            shadowed,
+            "library store: type-receiver copies not added, the row states them"
+        );
+    }
+    *lowering_shadowed += shadowed;
     let mut calls: Vec<CallClaim> = Vec::new();
     for element in elements("calls") {
         match serde_json::from_value::<CallClaim>(element) {
@@ -1180,6 +2020,7 @@ fn parse_export(
         claims,
         calls,
         patterns,
+        receiver_types,
     })
 }
 
@@ -1206,6 +2047,24 @@ where
         .unwrap_or_default()
 }
 
+/// The code of the error `send` gives when this machine holds no usable
+/// credential (`agent_service` `post_to_lambda_keyed`: no `carrick login`, no
+/// Actions OIDC, or a credential file that is not valid). The store did not
+/// refuse the ask; it was never sent (carrick#3249).
+const NOT_SIGNED_IN_CODE: &str = "oidc_unavailable";
+
+/// Why an ask had no answer (carrick#3249): the machine holds no usable
+/// credential, so nothing was sent, or the store could not be reached or
+/// refused (a network error, a timeout, a 5xx). Neither is the store's answer
+/// that a package labels nothing, so a reader of the scan must not take the
+/// missing library rows for that answer.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AskFailure {
+    NotSignedIn,
+    Unreachable,
+}
+
 /// [`ask`], saying when there was no answer (a refusal, an error, a timeout
 /// of `limit`) instead of reading it as an answer naming nothing.
 async fn try_ask<G, GateFut, S, Fut>(
@@ -1213,7 +2072,7 @@ async fn try_ask<G, GateFut, S, Fut>(
     gate: G,
     send: S,
     limit: Duration,
-) -> Option<LibraryAnswer>
+) -> Result<LibraryAnswer, AskFailure>
 where
     G: FnOnce(&LibraryClaimsRequest) -> GateFut,
     GateFut: Future,
@@ -1222,16 +2081,31 @@ where
 {
     let _turn = gate(&request).await;
     match tokio::time::timeout(limit, send(request)).await {
-        Ok(Ok(text)) => Some(parse_answer(&text)),
+        Ok(Ok(text)) => Ok(parse_answer(&text)),
         Ok(Err(error)) => {
             warn!(%error, "library store: no claims this scan");
-            None
+            Err(if error.code == NOT_SIGNED_IN_CODE {
+                AskFailure::NotSignedIn
+            } else {
+                AskFailure::Unreachable
+            })
         }
         Err(_) => {
             warn!("library store: no answer in time; no claims this scan");
-            None
+            Err(AskFailure::Unreachable)
         }
     }
+}
+
+/// Every package the request names: what a scan ends without when its ask
+/// got no answer.
+fn every_asked(asked: &Asked) -> BTreeSet<String> {
+    asked
+        .request
+        .packages
+        .iter()
+        .map(|package| package.package.clone())
+        .collect()
 }
 
 /// What the store gave a scan once it stopped asking.
@@ -1244,8 +2118,20 @@ pub struct Settled {
     pub pending: BTreeSet<String>,
     /// The packages the store answered `skipped` with `build_failed`.
     pub build_failed: BTreeSet<String>,
+    /// The packages the scan ends without, decided once here: `pending` and
+    /// `build_failed`, the packages asked that the answer holds no entry for,
+    /// and those left out at the cap (carrick#3992), or every package asked
+    /// when the first ask failed. A package skipped for a stated reason other
+    /// than `build_failed` keeps that reading.
+    pub unanswered: BTreeSet<String>,
+    /// The last reason the store gave each package in `pending`, for the run
+    /// log only.
+    pub pending_reasons: BTreeMap<String, String>,
     /// Whether the store was asked at all.
     pub asked: bool,
+    /// Why the first ask went unanswered (carrick#3249). `None` for an answer,
+    /// including one that names nothing.
+    pub failure: Option<AskFailure>,
 }
 
 /// The store's first answer to a scan, sent the moment it arrives while the
@@ -1289,26 +2175,63 @@ where
     S: Fn(LibraryClaimsRequest) -> Fut,
     Fut: Future<Output = Result<String, AgentCallError>>,
 {
+    settle_within(asked, gate, send, early, WAIT_CAP).await
+}
+
+/// The store's answer for `asked` from one read-only ask (carrick#2907): the
+/// rows as they stand, waiting on nothing. `send` sends the read-only body
+/// ([`AskBody`]). A package pending for any reason ends the pass without
+/// claims, and a refusal (a store that predates the mode) ends it with none:
+/// a read is never asked again in the form that can start a build.
+pub async fn read_settled<G, GateFut, S, Fut>(
+    asked: &Asked,
+    gate: G,
+    send: S,
+    early: Option<tokio::sync::oneshot::Sender<FirstAnswer>>,
+) -> Settled
+where
+    G: Fn(&LibraryClaimsRequest) -> GateFut,
+    GateFut: Future,
+    S: Fn(LibraryClaimsRequest) -> Fut,
+    Fut: Future<Output = Result<String, AgentCallError>>,
+{
+    settle_within(asked, gate, send, early, Duration::ZERO).await
+}
+
+/// [`ask_until_settled`], waiting at most `wait` from the first ask.
+async fn settle_within<G, GateFut, S, Fut>(
+    asked: &Asked,
+    gate: G,
+    send: S,
+    early: Option<tokio::sync::oneshot::Sender<FirstAnswer>>,
+    wait: Duration,
+) -> Settled
+where
+    G: Fn(&LibraryClaimsRequest) -> GateFut,
+    GateFut: Future,
+    S: Fn(LibraryClaimsRequest) -> Fut,
+    Fut: Future<Output = Result<String, AgentCallError>>,
+{
     let started = tokio::time::Instant::now();
-    let deadline = started + WAIT_CAP;
-    let Some(first) = try_ask(asked.request.clone(), &gate, &send, ASK_TIMEOUT).await else {
-        if let Some(early) = early {
-            let _ = early.send(FirstAnswer {
-                exports: Vec::new(),
-                unanswered: asked
-                    .request
-                    .packages
-                    .iter()
-                    .map(|package| package.package.clone())
-                    .collect(),
-                answered: BTreeSet::new(),
-                ask_failed: true,
-            });
+    let deadline = started + wait;
+    let first = match try_ask(asked.request.clone(), &gate, &send, ASK_TIMEOUT).await {
+        Ok(first) => first,
+        Err(failed) => {
+            if let Some(early) = early {
+                let _ = early.send(FirstAnswer {
+                    exports: Vec::new(),
+                    unanswered: every_asked(asked),
+                    answered: BTreeSet::new(),
+                    ask_failed: true,
+                });
+            }
+            return Settled {
+                unanswered: every_asked(asked).union(&asked.capped).cloned().collect(),
+                asked: true,
+                failure: Some(failed),
+                ..Settled::default()
+            };
         }
-        return Settled {
-            asked: true,
-            ..Settled::default()
-        };
     };
     if let Some(early) = early {
         let _ = early.send(FirstAnswer {
@@ -1318,11 +2241,13 @@ where
             ask_failed: false,
         });
     }
+    let without_entry = asked.without_entry(&first);
     let mut exports = first.exports;
     let mut pending: BTreeSet<String> =
         first.pending.difference(&first.building).cloned().collect();
     let mut building = first.building;
     let mut build_failed = first.build_failed;
+    let mut pending_reasons = first.pending_reasons;
     let mut polls = 0usize;
     while !building.is_empty() {
         let next = tokio::time::Instant::now() + POLL_INTERVAL;
@@ -1335,15 +2260,21 @@ where
         };
         let limit = ASK_TIMEOUT.min(deadline - tokio::time::Instant::now());
         polls += 1;
-        let Some(second) = try_ask(again, &gate, &send, limit).await else {
+        let Ok(second) = try_ask(again, &gate, &send, limit).await else {
             break;
         };
         exports.extend(second.exports);
         pending.extend(second.pending.difference(&second.building).cloned());
         build_failed.extend(second.build_failed);
+        pending_reasons.extend(second.pending_reasons);
         building = second.building;
     }
     pending.extend(building);
+    pending_reasons.retain(|package, _| pending.contains(package));
+    let mut pending_by_reason: BTreeMap<&str, usize> = BTreeMap::new();
+    for reason in pending_reasons.values() {
+        *pending_by_reason.entry(reason.as_str()).or_default() += 1;
+    }
     debug!(
         answered = first.answered,
         skipped = first.skipped,
@@ -1351,13 +2282,29 @@ where
         polls,
         waited_s = started.elapsed().as_secs(),
         pending = pending.len(),
+        ?pending_by_reason,
         "library store: answered"
     );
+    // Only what this scan asked: a store's answer may name more (an
+    // offline answer is the whole cassette), and a package the scan never
+    // asked about is no failure of its own (carrick#3992).
+    let every = every_asked(asked);
+    pending.retain(|package| every.contains(package));
+    build_failed.retain(|package| every.contains(package));
+    pending_reasons.retain(|package, _| pending.contains(package));
+    let unanswered = pending
+        .union(&build_failed)
+        .cloned()
+        .chain(without_entry)
+        .collect();
     Settled {
         exports: asked.claims(exports),
         pending,
         build_failed,
+        unanswered,
+        pending_reasons,
         asked: true,
+        failure: None,
     }
 }
 
@@ -1434,6 +2381,8 @@ mod tests {
             home: None,
             yarn_registry_env: None,
             npm_registry_env: None,
+            bun_registry_env: None,
+            xdg_config_home: None,
         }
     }
 
@@ -1475,6 +2424,32 @@ mod tests {
         assert_eq!(asked(request), one("lib", "1.0.0", &["lib", "lib/sub"]));
     }
 
+    /// carrick#2588: a package reached only through its types is asked when
+    /// the service or the repo root declares it, and never when it is only
+    /// installed as another package's dependency.
+    #[test]
+    fn a_package_reached_through_its_types_is_asked_only_when_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        install_package(dir.path(), "framework", "2.0.0");
+        install_package(dir.path(), "logger", "1.0.0");
+        npm_lockfile(
+            dir.path(),
+            &[("framework", PUBLIC_TGZ), ("logger", PUBLIC_TGZ)],
+        );
+        write(
+            &dir.path().join("package.json"),
+            r#"{"name":"svc","dependencies":{"framework":"^2.0.0"}}"#,
+        );
+        assert_eq!(
+            asked(request_declared(
+                &specifiers(&["framework", "logger"]),
+                &install_at(dir.path())
+            )),
+            one("framework", "2.0.0", &["framework"])
+        );
+        assert!(request_declared(&specifiers(&["logger"]), &install_at(dir.path())).is_none());
+    }
+
     #[test]
     fn the_request_names_the_message_roles_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -1492,22 +2467,15 @@ mod tests {
         );
     }
 
-    /// carrick#2436: with site questions off the request is today's, byte for
-    /// byte. On, it asks every network role the store answers for the same
-    /// packages, and so does the re-ask of a package still being built.
+    /// carrick#2436: the scan asks every network role the store answers for
+    /// its packages, and so does the re-ask of a package still being built.
     #[test]
-    fn the_request_asks_every_network_role_only_with_site_questions_on() {
+    fn the_request_asks_every_network_role() {
         let dir = tempfile::tempdir().unwrap();
         install_package(dir.path(), "lib", "1.0.0");
         npm_lockfile(dir.path(), &[("lib", PUBLIC_TGZ)]);
         let asked = request(&specifiers(&["lib"]), &install_at(dir.path())).unwrap();
-        let off = asked.clone().with_roles(roles_for(false));
-        assert_eq!(off, asked);
-        assert_eq!(
-            serde_json::to_string(&off.request).unwrap(),
-            r#"{"roles":["broker","socket","in_process_bus"],"packages":[{"package":"lib","version":"1.0.0","specifiers":["lib"]}]}"#
-        );
-        let on = asked.with_roles(roles_for(true));
+        let on = asked.with_roles(&NETWORK_ROLES);
         assert_eq!(
             serde_json::to_string(&on.request).unwrap(),
             r#"{"roles":["broker","socket","in_process_bus","http_client","graphql_client","server_framework"],"packages":[{"package":"lib","version":"1.0.0","specifiers":["lib"]}]}"#
@@ -1642,6 +2610,131 @@ mod tests {
         );
     }
 
+    /// A pnpm install at `root` whose store holds `x@1.0.0`, with the
+    /// install record (`.modules.yaml`, `pnpm-lock.yaml`) beside it.
+    fn pnpm_root_store(root: &Path) -> PathBuf {
+        let store = root
+            .join("node_modules")
+            .join(".pnpm")
+            .join("x@1.0.0")
+            .join("node_modules")
+            .join("x");
+        write(
+            &store.join("package.json"),
+            r#"{"name":"x","version":"1.0.0"}"#,
+        );
+        write(
+            &root.join("node_modules").join(".modules.yaml"),
+            "layoutVersion: 5\nregistries:\n  default: https://registry.npmjs.org/\n",
+        );
+        write(
+            &root.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\npackages:\n  x@1.0.0:\n    resolution: {integrity: sha512-abc}\n",
+        );
+        store
+    }
+
+    fn install_in<'a>(service: &'a Path, repo: &'a Path) -> Install<'a> {
+        Install {
+            service_root: service,
+            repo_root: repo,
+            ..install_at(repo)
+        }
+    }
+
+    /// carrick#4878: the three dependency lists the compiler engine reads,
+    /// an empty set for a manifest with none, nothing for a package with no
+    /// installed copy.
+    #[test]
+    fn installed_dependencies_read_each_installed_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("node_modules/kit/package.json"),
+            r#"{"name":"kit","version":"1.0.0","dependencies":{"core":"1"},
+                "peerDependencies":{"peer":"1"},"optionalDependencies":{"extra":"1"},
+                "devDependencies":{"dev":"1"}}"#,
+        );
+        install_package(dir.path(), "bare", "1.0.0");
+        let packages: BTreeSet<String> = ["kit", "bare", "gone"].map(String::from).into();
+        let got = installed_dependencies(&packages, dir.path(), dir.path());
+        let want: BTreeMap<String, BTreeSet<String>> = [
+            ("bare".to_string(), BTreeSet::new()),
+            (
+                "kit".to_string(),
+                ["core", "extra", "peer"].map(String::from).into(),
+            ),
+        ]
+        .into();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_package_linked_from_the_workspace_root_store_reads_the_root_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = pnpm_root_store(root);
+        let member = root.join("packages").join("a");
+        // A stale lockfile of the member's own, and no install record there.
+        write(
+            &member.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\npackages: {}\n",
+        );
+        fs::create_dir_all(member.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(&store, member.join("node_modules").join("x")).unwrap();
+        let install = install_in(&member, root);
+        assert_eq!(
+            asked(request(&specifiers(&["x"]), &install)),
+            one("x", "1.0.0", &["x"])
+        );
+        let health = ask_health(&specifiers(&["x"]), &install);
+        assert!(health.unreadable_lockfiles.is_empty(), "{health:?}");
+        assert!(!health.is_blind(), "{health:?}");
+    }
+
+    #[test]
+    fn a_package_installed_by_the_nested_dirs_own_install_reads_that_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        pnpm_root_store(root);
+        let member = root.join("packages").join("a");
+        // The member ran its own install: its copy is a link into its own
+        // store, and its own lockfile does not list the package.
+        let own = pnpm_root_store(&member);
+        write(
+            &member.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\npackages: {}\n",
+        );
+        std::os::unix::fs::symlink(&own, member.join("node_modules").join("x")).unwrap();
+        // The root install lists it; the member's own record is the one read.
+        assert_eq!(
+            asked(request(&specifiers(&["x"]), &install_in(&member, root))),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn a_linked_npm_workspace_member_is_still_read_where_it_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member = root.join("packages").join("x");
+        write(
+            &member.join("package.json"),
+            r#"{"name":"x","version":"1.0.0"}"#,
+        );
+        write(
+            &root.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/x":{"resolved":"packages/x","link":true}}}"#,
+        );
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(&member, root.join("node_modules").join("x")).unwrap();
+        let found = installed("x", &install_in(root, root)).unwrap();
+        assert_eq!(found.install_root, root);
+        assert_eq!(
+            asked(request(&specifiers(&["x"]), &install_in(root, root))),
+            vec![]
+        );
+    }
+
     #[test]
     fn no_lockfile_sends_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1693,6 +2786,8 @@ mod tests {
             home: None,
             yarn_registry_env: None,
             npm_registry_env: None,
+            bun_registry_env: None,
+            xdg_config_home: None,
         };
         assert_eq!(
             asked(request(&specifiers(&["lib"]), &install)),
@@ -1790,6 +2885,170 @@ mod tests {
             asked(request(&specifiers(&["lib"]), &install_at(private.path()))),
             vec![]
         );
+    }
+
+    /// A pnpm 11+ install: `.modules.yaml` is JSON and records no
+    /// registries, and the lockfile is two YAML documents, the first the
+    /// package manager's own (carrick#2386).
+    fn pnpm_two_document_install(root: &Path, name: &str) {
+        install_package(root, name, "1.0.0");
+        write(
+            &root.join("node_modules").join(".modules.yaml"),
+            "{\n  \"layoutVersion\": 5,\n  \"nodeLinker\": \"isolated\"\n}\n",
+        );
+        write(
+            &root.join("pnpm-lock.yaml"),
+            &format!(
+                "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n\npackages:\n\n  'pm@12.0.0':\n    resolution: {{integrity: sha512-pm}}\n\n---\nlockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n\npackages:\n\n  '{name}@1.0.0':\n    resolution: {{integrity: sha512-abc}}\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn a_pnpm_install_with_a_two_document_lockfile_and_no_recorded_registry_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        pnpm_two_document_install(dir.path(), "lib");
+        assert_eq!(
+            asked(request(&specifiers(&["lib"]), &install_at(dir.path()))),
+            one("lib", "1.0.0", &["lib"])
+        );
+    }
+
+    #[test]
+    fn a_pnpm_install_with_no_recorded_registry_reads_the_registry_pnpm_is_configured_with() {
+        // The workspace file's default, its scope key, its `registries`
+        // map, the home config, and `NPM_CONFIG_REGISTRY`: each mapped off
+        // the public registry sends nothing.
+        for (name, workspace) in [
+            ("lib", "registry: https://npm.acme.dev/\n"),
+            ("@acme/lib", "'@acme:registry': https://npm.acme.dev/\n"),
+            ("lib", "registries:\n  default: https://npm.acme.dev/\n"),
+            (
+                "@acme/lib",
+                "registries:\n  '@acme': https://npm.acme.dev/\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            pnpm_two_document_install(dir.path(), name);
+            write(
+                &dir.path().join("pnpm-workspace.yaml"),
+                &format!("packages:\n  - 'apps/*'\n{workspace}"),
+            );
+            assert_eq!(
+                asked(request(&specifiers(&[name]), &install_at(dir.path()))),
+                vec![],
+                "{workspace}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        pnpm_two_document_install(dir.path(), "lib");
+        write(
+            &home.path().join(".config").join("pnpm").join("config.yaml"),
+            "registry: https://npm.acme.dev/\n",
+        );
+        let at_home = Install {
+            home: Some(home.path()),
+            ..install_at(dir.path())
+        };
+        assert_eq!(asked(request(&specifiers(&["lib"]), &at_home)), vec![]);
+        // `$XDG_CONFIG_HOME/pnpm/rc` and `config.yaml`, where pnpm 11 reads
+        // its global config; the home directory's is read as well.
+        for (file, text) in [
+            ("rc", "registry=https://npm.acme.dev/\n"),
+            ("config.yaml", "registry: https://npm.acme.dev/\n"),
+        ] {
+            let xdg = tempfile::tempdir().unwrap();
+            write(&xdg.path().join("pnpm").join(file), text);
+            let at_xdg = Install {
+                xdg_config_home: Some(xdg.path()),
+                ..install_at(dir.path())
+            };
+            assert_eq!(
+                asked(request(&specifiers(&["lib"]), &at_xdg)),
+                vec![],
+                "{file}"
+            );
+        }
+        let scoped = tempfile::tempdir().unwrap();
+        pnpm_two_document_install(scoped.path(), "@acme/lib");
+        let xdg = tempfile::tempdir().unwrap();
+        write(
+            &xdg.path().join("pnpm").join("rc"),
+            "@acme:registry=https://npm.acme.dev/\n",
+        );
+        let at_xdg = Install {
+            xdg_config_home: Some(xdg.path()),
+            ..install_at(scoped.path())
+        };
+        assert_eq!(asked(request(&specifiers(&["@acme/lib"]), &at_xdg)), vec![]);
+        // A public registry there is the same as none.
+        let xdg = tempfile::tempdir().unwrap();
+        write(
+            &xdg.path().join("pnpm").join("rc"),
+            "registry=https://registry.npmjs.org/\n",
+        );
+        let at_xdg = Install {
+            xdg_config_home: Some(xdg.path()),
+            ..install_at(dir.path())
+        };
+        assert_eq!(
+            asked(request(&specifiers(&["lib"]), &at_xdg)),
+            one("lib", "1.0.0", &["lib"])
+        );
+        let env = Install {
+            npm_registry_env: Some("https://npm.acme.dev/"),
+            ..install_at(dir.path())
+        };
+        assert_eq!(asked(request(&specifiers(&["lib"]), &env)), vec![]);
+        // A public registry configured is the same as none.
+        let public = tempfile::tempdir().unwrap();
+        pnpm_two_document_install(public.path(), "lib");
+        write(
+            &public.path().join("pnpm-workspace.yaml"),
+            "registry: https://registry.npmjs.org/\n",
+        );
+        assert_eq!(
+            asked(request(&specifiers(&["lib"]), &install_at(public.path()))),
+            one("lib", "1.0.0", &["lib"])
+        );
+    }
+
+    /// carrick#2386: an install whose lockfile does not read sends nothing,
+    /// and the ask says so.
+    #[test]
+    fn an_ask_that_sends_none_of_what_is_installed_is_blind() {
+        let healthy = tempfile::tempdir().unwrap();
+        pnpm_two_document_install(healthy.path(), "lib");
+        let health = ask_health(&specifiers(&["lib"]), &install_at(healthy.path()));
+        assert_eq!((health.installed, health.sent), (1, 1));
+        assert!(!health.is_blind(), "{health:?}");
+
+        let broken = tempfile::tempdir().unwrap();
+        pnpm_two_document_install(broken.path(), "lib");
+        write(
+            &broken.path().join("pnpm-lock.yaml"),
+            "packages: [unclosed\n",
+        );
+        let health = ask_health(&specifiers(&["lib"]), &install_at(broken.path()));
+        assert_eq!((health.installed, health.sent), (1, 0));
+        assert_eq!(
+            health.unreadable_lockfiles,
+            BTreeSet::from([broken.path().join("pnpm-lock.yaml")])
+        );
+        assert!(health.is_blind());
+        assert_eq!(
+            health.counts(),
+            vec![
+                ("library_ask_npm_installed".to_string(), 1),
+                ("library_ask_npm_sent".to_string(), 0),
+                ("library_ask_lockfile_unreadable".to_string(), 1),
+            ]
+        );
+
+        // A service whose calls go through no installed package is not.
+        let none = ask_health(&specifiers(&["node:http"]), &install_at(healthy.path()));
+        assert_eq!(none, AskHealth::default());
     }
 
     #[test]
@@ -1896,6 +3155,110 @@ mod tests {
         );
     }
 
+    /// A pnpm 9.15 install of `"lib-v4": "npm:lib@4.8.1"`, as pnpm wrote it
+    /// (`.modules.yaml` and `pnpm-lock.yaml` generated locally with pnpm
+    /// 9.15.4 over a public package, the name changed): the importer maps the
+    /// alias to `lib@4.8.1`, and `packages` is keyed by the real name.
+    fn pnpm_alias_install(root: &Path, packages_key: &str) {
+        install_alias(root, "lib-v4", "lib", "4.8.1");
+        write(
+            &root.join("node_modules").join(".modules.yaml"),
+            "hoistPattern:\n  - '*'\nlayoutVersion: 5\nnodeLinker: isolated\nregistries:\n  default: https://registry.npmjs.org/\n",
+        );
+        write(
+            &root.join("pnpm-lock.yaml"),
+            &format!(
+                "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      lib-v4:\n        specifier: npm:lib@4.8.1\n        version: lib@4.8.1\n\npackages:\n\n  {packages_key}:\n    resolution: {{integrity: sha512-abc}}\n\nsnapshots:\n\n  {packages_key}: {{}}\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn a_pnpm_alias_is_asked_under_its_real_name() {
+        let dir = tempfile::tempdir().unwrap();
+        pnpm_alias_install(dir.path(), "lib@4.8.1");
+        assert_eq!(
+            asked(request(&specifiers(&["lib-v4"]), &install_at(dir.path()))),
+            one("lib", "4.8.1", &["lib"])
+        );
+    }
+
+    #[test]
+    fn a_pnpm_alias_whose_packages_entry_is_not_the_real_name_at_the_version_is_left_unasked() {
+        // The alias's own name as the key (a form pnpm does not write for an
+        // alias), and a different version than the installed one.
+        for key in ["lib-v4@4.8.1", "lib@4.8.0"] {
+            let dir = tempfile::tempdir().unwrap();
+            pnpm_alias_install(dir.path(), key);
+            assert_eq!(
+                asked(request(&specifiers(&["lib-v4"]), &install_at(dir.path()))),
+                vec![],
+                "{key}"
+            );
+        }
+    }
+
+    /// A Yarn Berry 4.18 install of `"lib-v4": "npm:lib@4.8.1"`, as Yarn
+    /// wrote it (`yarn.lock` generated locally with Yarn 4.18.1 over a public
+    /// package, the name changed): the key is `<alias>@npm:<real>@<range>` and
+    /// the resolution names the real package.
+    fn berry_alias_install(root: &Path, key: &str, resolution: &str) {
+        install_alias(root, "lib-v4", "lib", "4.8.1");
+        write(
+            &root.join("yarn.lock"),
+            &format!(
+                "__metadata:\n  version: 10\n  cacheKey: 10c0\n\n\"{key}\":\n  version: 4.8.1\n  resolution: \"{resolution}\"\n  checksum: 10c0/abc\n  languageName: node\n  linkType: hard\n\n\"t@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"t@workspace:.\"\n  dependencies:\n    lib-v4: \"npm:lib@4.8.1\"\n  languageName: unknown\n  linkType: soft\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn a_yarn_berry_alias_is_asked_under_its_real_name() {
+        let dir = tempfile::tempdir().unwrap();
+        berry_alias_install(dir.path(), "lib-v4@npm:lib@4.8.1", "lib@npm:4.8.1");
+        assert_eq!(
+            asked(request(&specifiers(&["lib-v4"]), &install_at(dir.path()))),
+            one("lib", "4.8.1", &["lib"])
+        );
+        // Several ranges resolving to the one entry join in its key.
+        let joined = tempfile::tempdir().unwrap();
+        berry_alias_install(
+            joined.path(),
+            "lib-v4@npm:lib@4.8.1, lib-v4@npm:lib@4.x",
+            "lib@npm:4.8.1",
+        );
+        assert_eq!(
+            asked(request(
+                &specifiers(&["lib-v4"]),
+                &install_at(joined.path())
+            )),
+            one("lib", "4.8.1", &["lib"])
+        );
+    }
+
+    #[test]
+    fn a_yarn_berry_alias_in_a_form_this_scanner_cannot_read_is_left_unasked() {
+        // Resolved by another protocol; keyed as a plain package of the real
+        // name (no alias entry); an alias of another package than the one
+        // installed.
+        for (key, resolution) in [
+            (
+                "lib-v4@npm:lib@4.8.1",
+                "lib@patch:lib@npm%3A4.8.1#./p.patch::version=4.8.1",
+            ),
+            ("lib@npm:4.8.1", "lib@npm:4.8.1"),
+            ("lib-v4@npm:other@4.8.1", "lib@npm:4.8.1"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            berry_alias_install(dir.path(), key, resolution);
+            assert_eq!(
+                asked(request(&specifiers(&["lib-v4"]), &install_at(dir.path()))),
+                vec![],
+                "{key} {resolution}"
+            );
+        }
+    }
+
     /// The Deno lockfiles of `tests/fixtures/deno-lock` (carrick#1720): each
     /// lists `chalk` 5.3.0 from npm, and from format 3 `@std/path` from JSR.
     const DENO_V2: &str = include_str!("../tests/fixtures/deno-lock/v2.lock");
@@ -1928,6 +3291,177 @@ mod tests {
             .unwrap()
             .insert(key.to_string(), entry);
         lock.to_string()
+    }
+
+    /// `lib@1.0.0` installed in `root` with a `bun.lock` of `packages` (the
+    /// text between the braces) and, when given, a `bunfig.toml`.
+    fn bun_install(root: &Path, packages: &str, bunfig: Option<&str>) {
+        install_package(root, "lib", "1.0.0");
+        write(
+            &root.join("bun.lock"),
+            &format!("{{\n  \"lockfileVersion\": 1,\n  \"packages\": {{\n{packages}\n  }},\n}}\n"),
+        );
+        if let Some(bunfig) = bunfig {
+            write(&root.join("bunfig.toml"), bunfig);
+        }
+    }
+
+    const BUN_LIB: &str = r#"    "lib": ["lib@1.0.0", "", {}, "sha512-abc"],"#;
+
+    #[test]
+    fn a_bun_package_from_the_default_public_registry_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        bun_install(dir.path(), BUN_LIB, None);
+        assert_eq!(
+            asked(request(&specifiers(&["lib"]), &install_at(dir.path()))),
+            one("lib", "1.0.0", &["lib"])
+        );
+        // A public registry named in bunfig is the same as none.
+        let named = tempfile::tempdir().unwrap();
+        bun_install(
+            named.path(),
+            BUN_LIB,
+            Some("[install]\nregistry = \"https://registry.npmjs.org/\"\n"),
+        );
+        assert_eq!(
+            asked(request(&specifiers(&["lib"]), &install_at(named.path()))),
+            one("lib", "1.0.0", &["lib"])
+        );
+    }
+
+    #[test]
+    fn a_bun_package_under_a_private_default_registry_in_bunfig_is_not_sent() {
+        for bunfig in [
+            "[install]\nregistry = \"https://npm.acme.dev/\"\n",
+            "[install]\nregistry = { url = \"https://npm.acme.dev/\", token = \"t\" }\n",
+            // A form this reader does not take fails closed.
+            "[install]\nregistry = {\n  url = \"https://registry.npmjs.org/\"\n}\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            bun_install(dir.path(), BUN_LIB, Some(bunfig));
+            assert_eq!(
+                asked(request(&specifiers(&["lib"]), &install_at(dir.path()))),
+                vec![],
+                "{bunfig}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bun_scope_mapped_off_the_public_registry_is_not_sent() {
+        // The URL in the second element.
+        let dir = tempfile::tempdir().unwrap();
+        bun_install(
+            dir.path(),
+            r#"    "lib": ["lib@1.0.0", "https://npm.acme.dev/lib/-/lib-1.0.0.tgz", {}, "sha512-abc"],"#,
+            None,
+        );
+        assert_eq!(
+            asked(request(&specifiers(&["lib"]), &install_at(dir.path()))),
+            vec![]
+        );
+        // A public URL there is sent.
+        let public = tempfile::tempdir().unwrap();
+        bun_install(
+            public.path(),
+            r#"    "lib": ["lib@1.0.0", "https://registry.npmjs.org/lib/-/lib-1.0.0.tgz", {}, "sha512-abc"],"#,
+            None,
+        );
+        assert_eq!(
+            asked(request(&specifiers(&["lib"]), &install_at(public.path()))),
+            one("lib", "1.0.0", &["lib"])
+        );
+        // The scope's mapping in bunfig, for a scoped `""` entry.
+        let scoped = tempfile::tempdir().unwrap();
+        install_package(scoped.path(), "@acme/lib", "1.0.0");
+        write(
+            &scoped.path().join("bun.lock"),
+            r#"{"lockfileVersion":1,"packages":{"@acme/lib":["@acme/lib@1.0.0","",{},"sha512-abc"]}}"#,
+        );
+        write(
+            &scoped.path().join("bunfig.toml"),
+            "[install.scopes]\n\"@acme\" = { url = \"https://npm.acme.dev/\" }\n",
+        );
+        assert_eq!(
+            asked(request(
+                &specifiers(&["@acme/lib"]),
+                &install_at(scoped.path())
+            )),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn a_bun_workspace_git_tarball_or_alias_entry_is_not_sent() {
+        for entry in [
+            r#"    "lib": ["lib@workspace:packages/lib"],"#,
+            r#"    "lib": ["lib@github:acme/lib#abc123", {}, "acme-lib-abc123"],"#,
+            r#"    "lib": ["lib@https://example.com/lib-1.0.0.tgz", {}, "sha512-abc"],"#,
+            // The key is another name: an alias.
+            r#"    "other": ["lib@1.0.0", "", {}, "sha512-abc"],"#,
+            // No integrity.
+            r#"    "lib": ["lib@1.0.0", "", {}],"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            bun_install(dir.path(), entry, None);
+            assert_eq!(
+                asked(request(&specifiers(&["lib"]), &install_at(dir.path()))),
+                vec![],
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bun_lock_with_trailing_commas_and_a_nested_copy_reads_by_name_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        // The root copy is another version; the installed one is the nested
+        // copy, keyed `parent/lib`. Comments and trailing commas are JSONC.
+        bun_install(
+            dir.path(),
+            r#"    // the root copy
+    "lib": ["lib@2.0.0", "", {}, "sha512-root",],
+    "parent/lib": ["lib@1.0.0", "", {}, "sha512-nested",],"#,
+            None,
+        );
+        assert_eq!(
+            asked(request(&specifiers(&["lib"]), &install_at(dir.path()))),
+            one("lib", "1.0.0", &["lib"])
+        );
+    }
+
+    #[test]
+    fn an_unreadable_bun_lock_or_a_lone_bun_lockb_makes_the_ask_blind() {
+        let broken = tempfile::tempdir().unwrap();
+        install_package(broken.path(), "lib", "1.0.0");
+        write(
+            &broken.path().join("bun.lock"),
+            "{ \"packages\": [unclosed\n",
+        );
+        let health = ask_health(&specifiers(&["lib"]), &install_at(broken.path()));
+        assert_eq!((health.installed, health.sent), (1, 0));
+        assert_eq!(
+            health.unreadable_lockfiles,
+            BTreeSet::from([broken.path().join("bun.lock")])
+        );
+        assert!(health.is_blind());
+
+        let binary = tempfile::tempdir().unwrap();
+        install_package(binary.path(), "lib", "1.0.0");
+        write(&binary.path().join("bun.lockb"), "binary");
+        let health = ask_health(&specifiers(&["lib"]), &install_at(binary.path()));
+        assert_eq!(
+            health.unreadable_lockfiles,
+            BTreeSet::from([binary.path().join("bun.lockb")])
+        );
+        assert!(health.is_blind());
+
+        // A text lockfile beside it is read, and the binary one is not named.
+        let both = tempfile::tempdir().unwrap();
+        bun_install(both.path(), BUN_LIB, None);
+        write(&both.path().join("bun.lockb"), "binary");
+        let health = ask_health(&specifiers(&["lib"]), &install_at(both.path()));
+        assert!(!health.is_blind(), "{health:?}");
     }
 
     #[test]
@@ -2007,6 +3541,293 @@ mod tests {
         assert_eq!(
             asked(request(&specifiers(&["chalk"]), &install_at(dir.path()))),
             vec![]
+        );
+    }
+
+    /// What a service importing `imports` asks, with `lock` as its
+    /// `deno.lock` and no `node_modules` (Deno's default install, and the
+    /// Action's: carrick#1722).
+    fn deno_lock_only_asked(lock: &str, imports: &[&str]) -> Vec<(String, String, Vec<String>)> {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("deno.lock"), lock);
+        asked(request(&specifiers(imports), &install_at(dir.path())))
+    }
+
+    /// A format 5 `deno.lock` resolving each `(request, version)` of the
+    /// package `name` from the default registry.
+    fn deno_v5_lock(name: &str, resolved: &[(&str, &str)]) -> String {
+        let specifiers: serde_json::Map<String, Value> = resolved
+            .iter()
+            .map(|(request, version)| (format!("npm:{name}@{request}"), Value::from(*version)))
+            .collect();
+        let npm: serde_json::Map<String, Value> = resolved
+            .iter()
+            .map(|(_, version)| {
+                (
+                    format!("{name}@{version}"),
+                    serde_json::json!({"integrity": "sha512-x"}),
+                )
+            })
+            .collect();
+        serde_json::json!({"version": "5", "specifiers": specifiers, "npm": npm}).to_string()
+    }
+
+    /// The specifiers `asked` reads the store's exports of `package` at
+    /// `version` back onto (one export per specifier asked).
+    fn read_back(asked: &Asked, package: &str, version: &str) -> Vec<String> {
+        let exports: Vec<Value> = asked
+            .request
+            .packages
+            .iter()
+            .filter(|asked| asked.package == package)
+            .flat_map(|asked| asked.specifiers.iter())
+            .map(|specifier| {
+                serde_json::json!({"specifier": specifier, "export": "App",
+                    "role": "server_framework", "side": null, "ops": []})
+            })
+            .collect();
+        let answered = parse_answer(
+            &serde_json::json!({"library_claims": [{"package": package, "version": version,
+                "status": "answered", "exports": exports}]})
+            .to_string(),
+        );
+        let mut spellings: Vec<String> = asked
+            .claims(answered.exports)
+            .into_iter()
+            .map(|export| export.specifier)
+            .collect();
+        spellings.sort();
+        spellings
+    }
+
+    /// carrick#4070 T1b: a bare import the Deno import map sends to an `npm:`
+    /// package is asked as that package when no `node_modules` holds it.
+    #[test]
+    fn a_bare_import_mapped_to_npm_without_node_modules_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("deno.lock"), DENO_V5);
+        write(
+            &dir.path().join("deno.json"),
+            r#"{"imports": {"c": "npm:chalk@5.3.0", "c/": "npm:chalk@5.3.0/", "other": "jsr:@std/path@1"}}"#,
+        );
+        let imports = ["c", "c/sub", "other"];
+        let ask = request(&specifiers(&imports), &install_at(dir.path())).unwrap();
+        assert_eq!(read_back(&ask, "chalk", "5.3.0"), vec!["c", "c/sub"]);
+        assert_eq!(
+            asked(Some(ask)),
+            one("chalk", "5.3.0", &["chalk", "chalk/sub"])
+        );
+        // An installed copy still outranks the map.
+        write(
+            &dir.path().join("deno.json"),
+            r#"{"imports": {"chalk": "npm:elsewhere@1"}}"#,
+        );
+        install_package(dir.path(), "chalk", "5.3.0");
+        assert_eq!(
+            asked(request(&specifiers(&["chalk"]), &install_at(dir.path()))),
+            one("chalk", "5.3.0", &["chalk"])
+        );
+    }
+
+    /// carrick#4070: a Deno `npm:` specifier is asked under the package its
+    /// `deno.lock` resolved it to, in every format, with no `node_modules`.
+    #[test]
+    fn a_deno_npm_specifier_without_node_modules_is_asked_under_its_real_name() {
+        for (format, lock) in [
+            ("2", DENO_V2),
+            ("3", DENO_V3),
+            ("4", DENO_V4),
+            ("5", DENO_V5),
+        ] {
+            assert_eq!(
+                deno_lock_only_asked(lock, &["npm:chalk@5.3.0", "npm:chalk@5.3.0/sub"]),
+                one("chalk", "5.3.0", &["chalk", "chalk/sub"]),
+                "format {format}"
+            );
+        }
+        // Deno reads `npm:/<name>` as `npm:<name>`, and records a request
+        // with no range as `@*`.
+        assert_eq!(
+            deno_lock_only_asked(&deno_v5_lock("hono", &[("*", "4.6.0")]), &["npm:/hono"]),
+            one("hono", "4.6.0", &["hono"])
+        );
+        assert_eq!(
+            deno_lock_only_asked(
+                &deno_v5_lock("@fixture/kit", &[("^1", "1.2.0_peer@2.0.0")]),
+                &["npm:@fixture/kit@^1/server"]
+            ),
+            one("@fixture/kit", "1.2.0", &["@fixture/kit/server"])
+        );
+    }
+
+    /// carrick#4070: the store's answer for the real package reaches every
+    /// spelling the service imports it by, the bare name too, whichever
+    /// sorts first.
+    #[test]
+    fn a_deno_npm_specifier_reads_the_answer_back_onto_its_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("deno.lock"), DENO_V5);
+        let asked = request(
+            &specifiers(&["npm:chalk@5.3.0", "npm:chalk@5.3.0/sub"]),
+            &install_at(dir.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            read_back(&asked, "chalk", "5.3.0"),
+            vec!["npm:chalk@5.3.0", "npm:chalk@5.3.0/sub"]
+        );
+        // A bare import beside it (`nodeModulesDir: auto`): `chalk` sorts
+        // before `npm:`, `zod` after.
+        for (name, request_range, version) in [("chalk", "5.3.0", "5.3.0"), ("zod", "4", "4.0.0")] {
+            let dir = tempfile::tempdir().unwrap();
+            install_package(dir.path(), name, version);
+            write(
+                &dir.path().join("deno.lock"),
+                &deno_v5_lock(name, &[(request_range, version)]),
+            );
+            let spelled = format!("npm:{name}@{request_range}");
+            let asked = self::request(
+                &specifiers(&[name, spelled.as_str()]),
+                &install_at(dir.path()),
+            )
+            .unwrap();
+            assert_eq!(
+                self::asked(Some(asked.clone())),
+                one(name, version, &[name])
+            );
+            let mut want = vec![name.to_string(), spelled.clone()];
+            want.sort();
+            assert_eq!(read_back(&asked, name, version), want, "{name}");
+        }
+    }
+
+    /// carrick#4070: two requests the lock resolves to two versions ask one
+    /// (fail closed), and the answer for it is never read back onto the
+    /// other's spelling.
+    #[test]
+    fn a_deno_npm_specifier_at_another_version_gets_no_answer_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("deno.lock"),
+            &deno_v5_lock("zod", &[("3", "3.25.0"), ("4", "4.0.0")]),
+        );
+        let asked = request(
+            &specifiers(&["npm:zod@3", "npm:zod@4"]),
+            &install_at(dir.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            self::asked(Some(asked.clone())),
+            one("zod", "3.25.0", &["zod"])
+        );
+        assert_eq!(read_back(&asked, "zod", "3.25.0"), vec!["npm:zod@3"]);
+    }
+
+    /// carrick#4070: a request the lock does not resolve, a package fetched
+    /// from another registry, a service with no `deno.lock`, and a `jsr:`
+    /// import are not asked.
+    #[test]
+    fn a_deno_npm_specifier_the_lock_does_not_resolve_is_not_asked() {
+        assert_eq!(deno_lock_only_asked(DENO_V5, &["npm:chalk@4"]), vec![]);
+        assert_eq!(deno_lock_only_asked(DENO_V5, &["npm:other@5.3.0"]), vec![]);
+        assert_eq!(
+            deno_lock_only_asked(DENO_V5_OTHER_REGISTRY, &["npm:chalk@5.3.0"]),
+            vec![]
+        );
+        assert_eq!(deno_lock_only_asked(DENO_V5, &["jsr:@std/path@1"]), vec![]);
+        // No `deno.lock`: another install's lockfile resolves no `npm:`
+        // request, and with none at all there is nothing to read.
+        let dir = tempfile::tempdir().unwrap();
+        npm_lockfile(dir.path(), &[("chalk", PUBLIC_TGZ)]);
+        assert_eq!(
+            asked(request(
+                &specifiers(&["npm:chalk@5.3.0"]),
+                &install_at(dir.path())
+            )),
+            vec![]
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            asked(request(
+                &specifiers(&["npm:chalk@5.3.0"]),
+                &install_at(empty.path())
+            )),
+            vec![]
+        );
+    }
+
+    /// carrick#4070: the ask's health counts a Deno `npm:` specifier the way
+    /// the ask reads it, and names a `deno.lock` that does not read.
+    #[test]
+    fn ask_health_counts_a_deno_npm_specifier_and_names_an_unreadable_deno_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("deno.lock"), DENO_V5);
+        let health = ask_health(&specifiers(&["npm:chalk@5.3.0"]), &install_at(dir.path()));
+        assert_eq!((health.installed, health.sent), (1, 1));
+        assert!(!health.is_blind(), "{health:?}");
+        // Installed but from another registry: counted, not sent.
+        let other = tempfile::tempdir().unwrap();
+        write(&other.path().join("deno.lock"), DENO_V5_OTHER_REGISTRY);
+        let health = ask_health(&specifiers(&["npm:chalk@5.3.0"]), &install_at(other.path()));
+        assert_eq!((health.installed, health.sent), (1, 0));
+        assert!(health.is_blind(), "{health:?}");
+        // A lock that does not parse, or of a format this scanner does not
+        // read, is named; format 1 holds no npm package and is not.
+        let format_6 = DENO_V5.replace(r#""version": "5""#, r#""version": "6""#);
+        let format_1 = r#"{"https://deno.land/std@0.71.0/textproto/mod.ts":"3118"}"#;
+        for (case, lock, named) in [
+            ("not JSON", "{\"version\": \"5\",", true),
+            ("format 6", format_6.as_str(), true),
+            ("format 1", format_1, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write(&dir.path().join("deno.lock"), lock);
+            let health = ask_health(&specifiers(&["npm:chalk@5.3.0"]), &install_at(dir.path()));
+            assert_eq!((health.installed, health.sent), (0, 0), "{case}");
+            assert_eq!(
+                health.unreadable_lockfiles,
+                if named {
+                    BTreeSet::from([dir.path().join("deno.lock")])
+                } else {
+                    BTreeSet::new()
+                },
+                "{case}"
+            );
+        }
+    }
+
+    /// carrick#4070 T1c: the `lock` a Deno config names is the one read, and
+    /// `"lock": false` asks nothing.
+    #[test]
+    fn a_deno_lock_at_a_configured_path_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("locks/deps.lock"), DENO_V5);
+        let ask = |config: &str| {
+            write(&dir.path().join("deno.json"), config);
+            asked(request(
+                &specifiers(&["npm:chalk@5.3.0"]),
+                &install_at(dir.path()),
+            ))
+        };
+        let chalk = one("chalk", "5.3.0", &["chalk"]);
+        assert_eq!(ask(r#"{"lock": "locks/deps.lock"}"#), chalk);
+        assert_eq!(ask(r#"{"lock": {"path": "locks/deps.lock"}}"#), chalk);
+        assert_eq!(ask(r#"{}"#), vec![]);
+        assert_eq!(ask(r#"{"lock": "elsewhere.lock"}"#), vec![]);
+        // Off: the default `deno.lock` is not read either.
+        write(&dir.path().join("deno.lock"), DENO_V5);
+        assert_eq!(ask(r#"{"lock": false}"#), vec![]);
+        assert_eq!(ask(r#"{}"#), chalk);
+        // An unreadable configured lock is named, not the default.
+        write(&dir.path().join("locks/deps.lock"), "{\"version\": \"5\",");
+        write(
+            &dir.path().join("deno.json"),
+            r#"{"lock": "locks/deps.lock"}"#,
+        );
+        let health = ask_health(&specifiers(&["npm:chalk@5.3.0"]), &install_at(dir.path()));
+        assert_eq!(
+            health.unreadable_lockfiles,
+            BTreeSet::from([dir.path().join("locks/deps.lock")])
         );
     }
 
@@ -2183,6 +4004,59 @@ mod tests {
         );
     }
 
+    /// An npm alias installed as `npm:<real>@<range>`: `node_modules/<alias>`
+    /// holds the real package's manifest.
+    fn install_alias(root: &Path, alias: &str, real: &str, version: &str) {
+        write(
+            &root.join("node_modules").join(alias).join("package.json"),
+            &format!(r#"{{"name":"{real}","version":"{version}"}}"#),
+        );
+    }
+
+    #[test]
+    fn an_npm_alias_is_asked_under_its_real_name_and_read_back_on_the_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        install_alias(dir.path(), "lib-v4", "lib", "4.8.1");
+        npm_lockfile(dir.path(), &[("lib-v4", PUBLIC_TGZ)]);
+        let asked = request(
+            &specifiers(&["lib-v4", "lib-v4/dist/x"]),
+            &install_at(dir.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            self::asked(Some(asked.clone())),
+            one("lib", "4.8.1", &["lib", "lib/dist/x"])
+        );
+        let answered = parse_answer(
+            r#"{"library_claims":[{"package":"lib","version":"4.8.1","status":"answered","exports":[
+                {"specifier":"lib","export":"io","role":"socket","side":null,"ops":[]},
+                {"specifier":"lib/dist/x","export":"Manager","role":"socket","side":null,"ops":[]}]}]}"#,
+        );
+        let mut read: Vec<(String, String)> = asked
+            .claims(answered.exports)
+            .into_iter()
+            .map(|export| (export.specifier, export.export))
+            .collect();
+        read.sort();
+        assert_eq!(
+            read,
+            vec![
+                ("lib-v4".to_string(), "io".to_string()),
+                ("lib-v4/dist/x".to_string(), "Manager".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_alias_at_another_version_than_the_package_itself_is_left_unasked() {
+        let dir = tempfile::tempdir().unwrap();
+        install_package(dir.path(), "lib", "2.5.0");
+        install_alias(dir.path(), "lib-v4", "lib", "4.8.1");
+        npm_lockfile(dir.path(), &[("lib", PUBLIC_TGZ), ("lib-v4", PUBLIC_TGZ)]);
+        let request = request(&specifiers(&["lib", "lib-v4"]), &install_at(dir.path()));
+        assert_eq!(asked(request), one("lib", "2.5.0", &["lib"]));
+    }
+
     #[test]
     fn a_runtime_module_s_answer_reaches_every_spelling_the_service_imports() {
         let dir = tempfile::tempdir().unwrap();
@@ -2290,6 +4164,61 @@ mod tests {
         assert_eq!(dropped, 1);
     }
 
+    /// K1 (carrick#2434): a name-less scope that binds (`mounts`, or `runs`
+    /// with `yields`) and a pass-through are kept, with the slot's `handle`
+    /// flag; a scope that binds nothing and carries no name, collection,
+    /// merge or pass-through is dropped, counted.
+    #[test]
+    fn a_name_less_mounts_scope_is_kept_and_a_scope_that_binds_nothing_is_dropped() {
+        use crate::services::type_sidecar::LibraryClaim;
+        let answer = parse_answer(
+            &serde_json::json!({ "library_claims": [{
+                "package": "fixture-mw", "version": "1.0.0", "status": "answered",
+                "exports": [{
+                    "specifier": "fixture-mw", "export": "default",
+                    "role": "server_framework", "side": null,
+                    "makes": [{ "form": "call", "member": null }],
+                    "scopes": [
+                        { "member": "use", "of": "instance:()", "mounts": { "arg": 0, "handle": true } },
+                        { "member": "register", "of": "instance:()", "runs": { "arg": 0 },
+                          "yields": { "param": 0, "export": "App", "side": "server" } },
+                        { "member": "routes", "of": "instance:()", "passes": true },
+                        { "member": "nothing", "of": "instance:()" },
+                        { "member": "half", "of": "instance:()", "runs": { "arg": 0 } }
+                    ],
+                    "ops": [], "reserved": [], "calls": [], "patterns": []
+                }]
+            }]})
+            .to_string(),
+        );
+        assert_eq!(answer.dropped, 2);
+        let kept: Vec<(&str, bool, bool)> = answer.exports[0]
+            .claims
+            .iter()
+            .filter_map(|claim| match claim {
+                LibraryClaim::Scope {
+                    member,
+                    mounts,
+                    passes,
+                    ..
+                } => Some((
+                    member.as_str(),
+                    mounts.as_ref().is_some_and(|slot| slot.handle),
+                    *passes,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                ("use", true, false),
+                ("register", false, false),
+                ("routes", false, true)
+            ]
+        );
+    }
+
     #[test]
     fn the_store_s_answered_body_reads_into_claims() {
         let answer = parse_answer(STORE_ANSWERED);
@@ -2389,6 +4318,31 @@ mod tests {
         );
     }
 
+    /// Amendment 8 of carrick#2434: a GraphQL root-field decorator's ops, named
+    /// by a `first` list or by the decorated member alone, parse whole.
+    #[test]
+    fn an_answer_with_decorated_names_parses_with_nothing_dropped() {
+        let answer = parse_answer(
+            r#"{"library_claims":[{"package":"fixture-graph","version":"1.0.0","status":"answered","exports":[
+                {"specifier":"fixture-graph","export":"Query","role":"server_framework","side":null,"ops":[
+                    {"op":"receive","member":null,"on":"export","form":"decorate","protocol":"graphql",
+                     "method":"QUERY","name":{"first":[{"arg":0},{"arg":1,"key":"name"},{"bound":"decorated"}]},
+                     "key_labels":{"description":"not_name"}}]},
+                {"specifier":"fixture-graph","export":"Mutation","role":"server_framework","side":null,"ops":[
+                    {"op":"receive","member":null,"on":"export","form":"decorate","protocol":"graphql",
+                     "method":"MUTATION","name":{"bound":"decorated"}}]}]}]}"#,
+        );
+        assert_eq!((answer.answered, answer.dropped), (1, 0));
+        assert_eq!(answer.exports.len(), 2);
+        let sent = serde_json::to_value(&answer.exports[0].claims).unwrap();
+        assert_eq!(
+            sent[0]["name"],
+            serde_json::json!({ "first": [{ "arg": 0 }, { "arg": 1, "key": "name" }, { "bound": "decorated" }] })
+        );
+        let sent = serde_json::to_value(&answer.exports[1].claims).unwrap();
+        assert_eq!(sent[0]["name"], serde_json::json!({ "bound": "decorated" }));
+    }
+
     #[test]
     fn the_store_s_label_v2_body_reads_its_label_side_rule_and_type_packages() {
         let answer = parse_answer(STORE_ANSWERED_V2);
@@ -2414,6 +4368,186 @@ mod tests {
                 ("request", Some("request_runner"), None, &types[..]),
             ]
         );
+    }
+
+    /// A routing package's export as the store answers it: today's form
+    /// (ops on instance receivers) and the converted form (the same ops on
+    /// `type:` receivers, with `receiver_types` naming which receiver holds
+    /// which type). Carrick#3049.
+    fn routing_answer(converted: bool) -> String {
+        let receivers = [
+            ("instance:()", "type:core#App"),
+            ("instance:Router", "type:core#Router"),
+            ("instance:()>scope:route", "type:core#Route"),
+            ("instance:Router>scope:route", "type:core#Route"),
+        ];
+        let at = |receiver: &str| -> String {
+            if converted {
+                receivers
+                    .iter()
+                    .find(|(id, _)| *id == receiver)
+                    .map(|(_, ty)| (*ty).to_string())
+                    .expect("a receiver")
+            } else {
+                receiver.to_string()
+            }
+        };
+        let mut scopes = Vec::new();
+        let mut ops = Vec::new();
+        for base in ["instance:()", "instance:Router"] {
+            scopes.push(serde_json::json!({
+                "member": "route", "name": {"arg": 0}, "of": at(base)
+            }));
+            for member in ["get", "post"] {
+                for receiver in [base.to_string(), format!("{base}>scope:route")] {
+                    let op = serde_json::json!({
+                        "op": "receive", "member": member, "of": at(&receiver),
+                        "name": {"arg": 0}, "handler": {"arg": 1}
+                    });
+                    // The converted form states an element once per type.
+                    if !ops.contains(&op) {
+                        ops.push(op);
+                    }
+                }
+            }
+        }
+        let mut export = serde_json::json!({
+            "specifier": "lib", "export": "default", "role": "server_framework",
+            "makes": [
+                {"form": "call", "member": null},
+                {"form": "new", "member": "Router"}
+            ],
+            "scopes": scopes, "ops": ops,
+            "reserved": [
+                {"member": "get", "name": "*", "of": at("instance:()")}
+            ]
+        });
+        if converted {
+            export["receiver_types"] = serde_json::json!({
+                "instance:()": ["type:core#App"],
+                "instance:Router": ["type:core#Router"],
+                "instance:()>scope:route": ["type:core#Route"],
+                "instance:Router>scope:route": ["type:core#Route"],
+            });
+        }
+        serde_json::json!({"library_claims": [{
+            "package": "lib", "version": "1.0.0", "status": "answered",
+            "exports": [export]
+        }]})
+        .to_string()
+    }
+
+    /// Every `(claim id, of)` pair an export states, scopes included.
+    fn id_of_pairs(export: &ExportClaims) -> BTreeSet<(String, Option<String>)> {
+        export
+            .claims_with_scopes_by_id()
+            .into_iter()
+            .map(|(id, claim)| {
+                let of = serde_json::to_value(claim)
+                    .expect("a claim")
+                    .get("of")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                (id, of)
+            })
+            .collect()
+    }
+
+    /// Carrick#3049: the converted form, lowered, states every `(claim id,
+    /// of)` pair today's form states, and nothing besides the `type:`
+    /// originals.
+    #[test]
+    fn a_converted_row_lowers_to_todays_ids() {
+        let today = parse_answer(&routing_answer(false));
+        let converted = parse_answer(&routing_answer(true));
+        assert_eq!((today.dropped, converted.dropped), (0, 0));
+        assert_eq!(converted.lowering_shadowed, 0);
+        let lowered = id_of_pairs(&converted.exports[0]);
+        let today = id_of_pairs(&today.exports[0]);
+        assert!(!today.is_empty());
+        let (types, receivers): (BTreeSet<_>, BTreeSet<_>) = lowered
+            .into_iter()
+            .partition(|(_, of)| of.as_deref().is_some_and(|of| of.starts_with("type:")));
+        assert_eq!(receivers, today);
+        assert!(!types.is_empty(), "the originals stay");
+    }
+
+    /// A receiver whose list does not hold the type gets no copy; a copy the
+    /// row already states, or an earlier copy states, is counted and not
+    /// added; makers are never lowered.
+    #[test]
+    fn lowering_skips_unheld_types_and_counts_shadowed_copies() {
+        let answer = parse_answer(
+            r#"{"library_claims":[{"package":"lib","version":"1.0.0","status":"answered","exports":[
+                {"specifier":"lib","export":"default","role":"server_framework",
+                 "makes":[{"form":"call","member":null,"of":"type:core#App"}],
+                 "ops":[
+                    {"op":"receive","member":"get","of":"type:core#App","name":{"arg":0},"handler":{"arg":1}},
+                    {"op":"receive","member":"get","of":"type:core#Base","name":{"arg":0},"handler":{"arg":1}},
+                    {"op":"receive","member":"get","of":"instance:Own","name":{"arg":0},"handler":{"arg":1}},
+                    {"op":"receive","member":"get","of":"type:core#Own","name":{"arg":0},"handler":{"arg":1}},
+                    {"op":"receive","member":"put","of":"type:core#Other","name":{"arg":0},"handler":{"arg":1}}
+                 ],
+                 "receiver_types":{
+                    "instance:()":["type:core#App","type:core#Base"],
+                    "instance:Own":["type:core#Own"],
+                    "instance:Lone":["type:core#Unrelated"]
+                 }}]}]}"#,
+        );
+        assert_eq!((answer.dropped, answer.lowering_shadowed), (0, 2));
+        let export = &answer.exports[0];
+        let pairs = id_of_pairs(export);
+        let on = |receiver: &str| {
+            pairs
+                .iter()
+                .filter(|(_, of)| of.as_deref() == Some(receiver))
+                .count()
+        };
+        assert_eq!(on("instance:()"), 1, "the earlier element's copy is kept");
+        assert_eq!(
+            on("instance:Own"),
+            1,
+            "the row's own element is not doubled"
+        );
+        assert_eq!(on("instance:Lone"), 0);
+        assert!(
+            export.claims.iter().any(|claim| matches!(
+                claim,
+                LibraryClaim::Op { member, of: Some(of), .. }
+                    if member.as_deref() == Some("get") && of == "type:core#Base"
+            )),
+            "the original stays"
+        );
+        assert_eq!(
+            export
+                .claims
+                .iter()
+                .filter(|claim| matches!(claim, LibraryClaim::Make { .. }))
+                .count(),
+            1,
+            "a maker is never lowered"
+        );
+    }
+
+    /// No `receiver_types`: the export parses as it did before, and a value
+    /// that is not a list of strings is skipped and counted.
+    #[test]
+    fn receiver_types_absent_changes_nothing_and_a_bad_list_is_dropped() {
+        let answer = parse_answer(&routing_answer(false));
+        assert!(answer.exports[0].receiver_types.is_empty());
+        assert_eq!(answer.lowering_shadowed, 0);
+        let bad = parse_answer(
+            r#"{"library_claims":[{"package":"lib","version":"1.0.0","status":"answered","exports":[
+                {"specifier":"lib","export":"default","role":"server_framework",
+                 "ops":[{"op":"receive","member":"get","of":"type:t","name":{"arg":0},"handler":{"arg":1}}],
+                 "receiver_types":{"instance:()":"type:t","instance:A":["type:t",1],"instance:B":["type:t"]}}]}]}"#,
+        );
+        assert_eq!(bad.dropped, 2);
+        assert_eq!(
+            bad.exports[0].receiver_types.keys().collect::<Vec<_>>(),
+            ["instance:B"]
+        );
+        assert_eq!(bad.exports[0].claims.len(), 2, "only instance:B lowered");
     }
 
     /// A v2 field in a shape this build cannot read drops its element and
@@ -2718,6 +4852,20 @@ mod tests {
             .await
         }
 
+        async fn read(self: &std::sync::Arc<Self>, asked: &Asked) -> Settled {
+            let store = self.clone();
+            read_settled(
+                asked,
+                |_| async {},
+                move |request| {
+                    let store = store.clone();
+                    async move { store.send(request).await }
+                },
+                None,
+            )
+            .await
+        }
+
         fn asks(&self) -> usize {
             self.seen.lock().unwrap().len()
         }
@@ -2792,6 +4940,129 @@ mod tests {
         let invalid = r#"{"library_claims":[{"package":"lib","version":"1.0.0","status":"skipped","reason":"invalid_package"}]}"#;
         let settled = FakeStore::new(vec![invalid.to_string()]).run(&asked).await;
         assert!(settled.build_failed.is_empty(), "no other skipped reason");
+    }
+
+    /// carrick#3684: the scan ends without its pending and its build-failed
+    /// packages, decided once, and keeps the store's pending reason.
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_ends_without_its_pending_and_failed_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        install_package(dir.path(), "third", "1.0.0");
+        npm_lockfile(
+            dir.path(),
+            &[
+                ("lib", PUBLIC_TGZ),
+                ("other", PUBLIC_TGZ),
+                ("third", PUBLIC_TGZ),
+            ],
+        );
+        install_package(dir.path(), "lib", "1.0.0");
+        install_package(dir.path(), "other", "1.0.0");
+        let asked = request(
+            &specifiers(&["lib", "other", "third"]),
+            &install_at(dir.path()),
+        )
+        .unwrap();
+        let body = r#"{"library_claims":[
+            {"package":"lib","version":"1.0.0","status":"answered","exports":[]},
+            {"package":"other","version":"1.0.0","status":"pending","reason":"lister_unavailable"},
+            {"package":"third","version":"1.0.0","status":"skipped","reason":"build_failed"}]}"#;
+        let settled = FakeStore::new(vec![body.to_string()]).run(&asked).await;
+        assert_eq!(settled.unanswered, specifiers(&["other", "third"]));
+        assert_eq!(
+            settled.pending_reasons.get("other").map(String::as_str),
+            Some("lister_unavailable"),
+            "the last pending reason is kept"
+        );
+    }
+
+    /// carrick#3992 T0: the settled answer counts only the failures of the
+    /// packages this scan asked about. An offline answer is the whole
+    /// cassette, which names packages no service asked for.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_of_a_package_not_asked_is_not_this_scans() {
+        let asked = Asked::naming(&["lib"]);
+        let body = r#"{"library_claims":[
+            {"package":"lib","version":"1.0.0","status":"answered","exports":[]},
+            {"package":"unasked","version":"1.0.0","status":"skipped","reason":"build_failed"},
+            {"package":"unasked-too","version":"1.0.0","status":"pending","reason":"lister_unavailable"}]}"#;
+        let settled = FakeStore::new(vec![body.to_string()]).run(&asked).await;
+        assert!(
+            settled.build_failed.is_empty(),
+            "{:?}",
+            settled.build_failed
+        );
+        assert!(settled.pending.is_empty(), "{:?}", settled.pending);
+        assert!(settled.pending_reasons.is_empty());
+        assert!(settled.unanswered.is_empty(), "{:?}", settled.unanswered);
+    }
+
+    /// carrick#3992 T2a: a package asked about whose answer holds no entry is
+    /// unanswered, as one pending or failed is. One the answer holds an entry
+    /// for, answered with nothing or skipped for a stated reason, is not.
+    #[tokio::test(start_paused = true)]
+    async fn an_asked_package_the_answer_holds_no_entry_for_is_unanswered() {
+        let asked = Asked::naming(&["lib", "absent", "typeless", "empty"]);
+        let body = r#"{"library_claims":[
+            {"package":"lib","version":"1.0.0","status":"answered","exports":[]},
+            {"package":"empty","version":"1.0.0","status":"answered","exports":[]},
+            {"package":"typeless","version":"1.0.0","status":"skipped","reason":"no_types"},
+            {"package":"unasked","version":"1.0.0","status":"answered","exports":[]}]}"#;
+        let settled = FakeStore::new(vec![body.to_string()]).run(&asked).await;
+        assert_eq!(settled.unanswered, specifiers(&["absent"]));
+        assert!(settled.pending.is_empty() && settled.build_failed.is_empty());
+        let read = FakeStore::new(vec![body.to_string()]).read(&asked).await;
+        assert_eq!(read.unanswered, specifiers(&["absent"]));
+    }
+
+    /// carrick#3992 T2a: a package left out at the 200-package cap is
+    /// unanswered too: no answer can hold it.
+    #[tokio::test(start_paused = true)]
+    async fn a_package_left_out_at_the_cap_is_unanswered() {
+        let names: Vec<String> = (0..MAX_PACKAGES).map(|i| format!("p{i:03}")).collect();
+        let full = Asked::naming(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (asked, dropped) = Asked::merged(Some(full), [Asked::naming(&["extra"])]);
+        assert_eq!(dropped, 1);
+        let entries: Vec<String> = names
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"package":"{name}","version":"1.0.0","status":"answered","exports":[]}}"#
+                )
+            })
+            .collect();
+        let body = format!(r#"{{"library_claims":[{}]}}"#, entries.join(","));
+        let asked = asked.unwrap();
+        let settled = FakeStore::new(vec![body.clone()]).run(&asked).await;
+        assert_eq!(settled.unanswered, specifiers(&["extra"]));
+        let failed = FakeStore::new(vec![String::new()]).run(&asked).await;
+        assert!(failed.unanswered.contains("extra"));
+    }
+
+    /// carrick#3684: a failed first ask ends the scan without every package
+    /// it asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_ask_ends_without_every_package_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = asked_lib_and_other(dir.path());
+        let settled = FakeStore::new(vec![String::new()]).run(&asked).await;
+        assert!(settled.failure.is_some());
+        assert_eq!(settled.unanswered, specifiers(&["lib", "other"]));
+    }
+
+    /// carrick#3684: a package built during the wait is not unanswered.
+    #[tokio::test(start_paused = true)]
+    async fn a_package_built_during_the_wait_is_not_unanswered() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = asked_lib_and_other(dir.path());
+        let store = FakeStore::new(vec![pending_for("building"), STORE_ANSWERED.to_string()]);
+        let settled = store.run(&asked).await;
+        assert!(
+            !settled.unanswered.contains("lib"),
+            "{:?}",
+            settled.unanswered
+        );
+        assert!(!settled.pending_reasons.contains_key("lib"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2900,6 +5171,60 @@ mod tests {
         assert_eq!(answer.unanswered, specifiers(&["lib", "other"]));
     }
 
+    /// carrick#3249: an ask never sent because the machine holds no
+    /// credential is its own outcome, not an answer that labels nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_with_no_credential_settles_as_not_signed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = asked_lib_and_other(dir.path());
+        let settled = ask_until_settled(
+            &asked,
+            |_| async {},
+            |_| async {
+                Err(AgentCallError::permanent(
+                    "oidc_unavailable",
+                    "not signed in".to_string(),
+                ))
+            },
+            None,
+        )
+        .await;
+        assert!(settled.asked);
+        assert_eq!(settled.failure, Some(AskFailure::NotSignedIn));
+        assert!(settled.exports.is_empty());
+    }
+
+    /// carrick#3249: any other failed ask, and an answer naming nothing, are
+    /// not a missing sign-in.
+    #[tokio::test(start_paused = true)]
+    async fn another_failed_ask_is_unreachable_and_an_empty_answer_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = asked_lib_and_other(dir.path());
+        let failed = ask_until_settled(
+            &asked,
+            |_| async {},
+            |_| async {
+                Err(AgentCallError::permanent(
+                    "internal_error",
+                    "boom".to_string(),
+                ))
+            },
+            None,
+        )
+        .await;
+        assert!(failed.asked);
+        assert_eq!(failed.failure, Some(AskFailure::Unreachable));
+        let empty = ask_until_settled(
+            &asked,
+            |_| async {},
+            |_| async { Ok(r#"{"library_claims":[]}"#.to_string()) },
+            None,
+        )
+        .await;
+        assert!(empty.asked);
+        assert_eq!(empty.failure, None);
+    }
+
     /// carrick#2725: the first answer names as answered only the packages
     /// this service asked about, at the version it asked, as its exports
     /// are kept. A package the answer holds for anything else (another
@@ -2945,5 +5270,59 @@ mod tests {
         );
         assert_eq!(answer.pending, specifiers(&["a", "b", "c", "d"]));
         assert_eq!(answer.building, specifiers(&["a", "b"]));
+    }
+
+    /// A read-only ask (carrick#2907) is the request under `read_only`, alone:
+    /// with no top-level `roles`, a store that predates the mode refuses it
+    /// before it reads a package or starts a build.
+    #[test]
+    fn a_read_only_body_is_the_request_under_read_only_alone() {
+        let request = LibraryClaimsRequest {
+            roles: ROLES.to_vec(),
+            packages: vec![RegistryPackage {
+                package: "lib".to_string(),
+                version: "1.0.0".to_string(),
+                specifiers: vec!["lib".to_string()],
+                exports: Vec::new(),
+            }],
+        };
+        let plain = serde_json::to_value(AskBody::of(&request, false)).unwrap();
+        assert_eq!(plain, serde_json::to_value(&request).unwrap());
+        let read = serde_json::to_value(AskBody::of(&request, true)).unwrap();
+        let read = read.as_object().unwrap();
+        assert_eq!(read.keys().collect::<Vec<_>>(), vec!["read_only"]);
+        assert!(read.get("roles").is_none() && read.get("packages").is_none());
+        assert_eq!(read["read_only"], plain);
+    }
+
+    /// A read-only ask is sent once and never waited on: a package another
+    /// scan is building, or one nobody built, ends the pass unanswered.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_only_ask_is_sent_once_and_waits_on_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = asked_lib_and_other(dir.path());
+        for body in [pending_for("in_flight"), pending_for("not_built")] {
+            let store = FakeStore::new(vec![body, STORE_ANSWERED.to_string()]);
+            let settled = store.read(&asked).await;
+            assert_eq!(store.asks(), 1);
+            assert_eq!(settled.pending, specifiers(&["lib"]));
+            assert!(settled.exports.is_empty());
+        }
+        let store = FakeStore::new(vec![STORE_ANSWERED.to_string()]);
+        assert_eq!(store.read(&asked).await.exports.len(), 1);
+    }
+
+    /// A store that refuses the read (one that predates the mode answers
+    /// 400) gives the pass nothing, after one ask: it is never asked again in
+    /// the form that can start a build.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_read_is_one_ask_and_no_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = asked_lib_and_other(dir.path());
+        let store = FakeStore::new(vec![String::new(), STORE_ANSWERED.to_string()]);
+        let settled = store.read(&asked).await;
+        assert_eq!(store.asks(), 1);
+        assert!(settled.exports.is_empty());
+        assert!(settled.asked);
     }
 }

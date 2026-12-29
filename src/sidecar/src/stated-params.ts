@@ -16,11 +16,13 @@
  *   cut to the variants a success-status send through the parameter carries.
  */
 
+import { functionBodyOf } from './function-body.js';
 import {
   Node,
   SyntaxKind,
   ts,
   type ArrowFunction,
+  type BinaryExpression,
   type CallExpression,
   type FunctionDeclaration,
   type FunctionExpression,
@@ -31,7 +33,8 @@ import {
   type Type,
 } from 'ts-morph';
 import { declarationKey, type LabelledMembers } from './library-claims.js';
-import type { ClaimSlot } from './types.js';
+import type { ClaimSlot, ResultShape } from './types.js';
+import type { ReplyStatus } from './capture/index.js';
 
 /** A function a handler can be: what the inferrer follows a registration to. */
 export type HandlerFunction = FunctionDeclaration | ArrowFunction | FunctionExpression | MethodDeclaration;
@@ -44,11 +47,17 @@ export type StatedRequest =
 /** The reply a handler's parameters state: one or more success variants. */
 export interface StatedReply {
   variants: Type[];
-  at: ParameterDeclaration;
+  at: Node;
 }
 
 /** The status a send's own chain states, as the inferrer reads it. */
-export type ChainStatus = (call: CallExpression) => 'success' | 'error' | 'redirect' | 'variable' | 'undecided' | undefined;
+export type ChainStatus = (call: CallExpression) => ReplyStatus | undefined;
+
+/** The status a value states, read as a send's status argument is: `undecided` when it states none. */
+export type ValueStatus = (value: Node) => ReplyStatus;
+
+/** The node a value is read from: `JSON.stringify(x)` is read as `x`. */
+export type PayloadNode = (value: Node) => Node;
 
 /** Type flags of a value that cannot hold a request body: a string, number, boolean and the like. */
 const PLAIN_VALUE_FLAGS =
@@ -81,17 +90,29 @@ export class StatedParams {
     private readonly labels: LabelledMembers,
     /** True for a file the repo declares itself (not a library's or the runtime's). */
     private readonly isRepoFile: (file: Node) => boolean,
-    private readonly chainStatus: ChainStatus
+    private readonly chainStatus: ChainStatus,
+    private readonly valueStatus: ValueStatus,
+    private readonly payloadNode: PayloadNode
   ) {}
 
   /** No label names a member: every reading answers nothing. */
   get isEmpty(): boolean {
-    return this.labels.sends.size === 0 && this.labels.bodies.size === 0;
+    return (
+      this.labels.sends.size === 0 &&
+      this.labels.sets.size === 0 &&
+      this.labels.bodies.size === 0 &&
+      this.labels.returns.size === 0
+    );
   }
 
-  /** Whether some label names a reply's send member. */
+  /** Whether some label names a reply's send member, called or set by assignment. */
   get readsReplies(): boolean {
-    return this.labels.sends.size > 0;
+    return this.labels.sends.size > 0 || this.labels.sets.size > 0;
+  }
+
+  /** Whether some label says a route's handler returns the reply (carrick#3054). */
+  get readsReturns(): boolean {
+    return this.labels.returns.size > 0;
   }
 
   // ===========================================================================
@@ -294,24 +315,7 @@ export class StatedParams {
   private repoFunction(callee: Node): HandlerFunction | undefined {
     let symbol = callee.getSymbol();
     if (symbol?.isAlias()) symbol = symbol.getAliasedSymbol() ?? symbol;
-    for (const declaration of symbol?.getDeclarations() ?? []) {
-      if (!this.isRepoFile(declaration.getSourceFile())) continue;
-      if (
-        Node.isFunctionDeclaration(declaration) ||
-        Node.isMethodDeclaration(declaration) ||
-        Node.isArrowFunction(declaration) ||
-        Node.isFunctionExpression(declaration)
-      ) {
-        return declaration.getBody() ? declaration : undefined;
-      }
-      if (Node.isVariableDeclaration(declaration) || Node.isPropertyAssignment(declaration)) {
-        const initializer = declaration.getInitializer();
-        if (initializer && (Node.isArrowFunction(initializer) || Node.isFunctionExpression(initializer))) {
-          return initializer;
-        }
-      }
-    }
-    return undefined;
+    return functionBodyOf((symbol?.getDeclarations() ?? []).filter((d) => this.isRepoFile(d.getSourceFile())));
   }
 
   // ===========================================================================
@@ -326,11 +330,20 @@ export class StatedParams {
    * success send through the parameter carries.
    */
   reply(handler: HandlerFunction): StatedReply | undefined {
-    if (this.labels.sends.size === 0) return undefined;
+    if (!this.readsReplies) return undefined;
     for (const parameter of handler.getParameters()) {
       const sends = this.sendsThrough(handler, parameter);
-      const stated = this.statedPayload(parameter, new Set(sends.flatMap((send) => send.keys)));
-      if (stated === 'none') continue;
+      const sets = this.setsThrough(handler, parameter);
+      const stated = this.statedPayload(
+        parameter,
+        new Set([...sends, ...sets].flatMap((send) => send.keys))
+      );
+      if (stated === 'none') {
+        const assigned = this.assignedPayloads(sets);
+        if (assigned === 'abstain') return undefined;
+        if (assigned.length > 0) return { variants: assigned, at: parameter };
+        continue;
+      }
       if (stated === 'abstain') return undefined;
       if (stated.isAny() || stated.isUnknown() || stated.isNever()) return undefined;
       const variants = stated.isUnion() ? stated.getUnionTypes().filter((t) => !t.isNull() && !t.isUndefined()) : [stated];
@@ -340,11 +353,103 @@ export class StatedParams {
         const defined = stated.isUnion() ? stated.getUnionTypes().filter((t) => !t.isUndefined()) : [stated];
         return defined.length > 0 ? { variants: defined, at: parameter } : undefined;
       }
-      const carried = this.successPayloads(sends);
+      const assigned = this.assignedPayloads(sets);
+      const carried = [...this.successPayloads(sends), ...(assigned === 'abstain' ? [] : assigned)];
       const kept = variants.filter((variant) => carried.some((sent) => sent.isAssignableTo(variant)));
       return kept.length > 0 ? { variants: kept, at: parameter } : undefined;
     }
     return undefined;
+  }
+
+  /**
+   * The reply a route's handler returns (carrick#3054): the registration
+   * hands the handler in at the slot a `returns` label names on the route
+   * member it calls. The handler's return, awaited, without its `void`,
+   * `undefined`, `null` and `never` parts; with `result`, the part of it
+   * that label names. Undefined when no label names the route, the handler
+   * is not at the slot, nothing is left, a part is `any` or `unknown`, the
+   * named member is missing from a part, or the label reads a parse method
+   * (not read here). The caller reads a labelled send first: a handler that
+   * sends does not also reply by return.
+   */
+  returned(registration: Node, handler: HandlerFunction): StatedReply | undefined {
+    if (this.labels.returns.size === 0 || !Node.isCallExpression(registration)) return undefined;
+    const label = this.returnsLabelOf(registration);
+    if (!label) return undefined;
+    const at = registration.getArguments()[label.handler.arg];
+    if (!at || (at !== handler && this.repoFunction(at) !== handler)) return undefined;
+    const parts: Type[] = [];
+    for (const part of this.settled(handler.getReturnType())) {
+      if (this.isNothing(part)) continue;
+      parts.push(part);
+    }
+    let held = parts;
+    const shape = label.result;
+    if (shape !== undefined) {
+      if ('parse' in shape) return undefined;
+      if ('member' in shape) {
+        held = [];
+        for (const part of parts) {
+          const member = part.getProperty(shape.member[0]);
+          if (!member) return undefined;
+          let type: Type;
+          try {
+            type = member.getTypeAtLocation(handler);
+          } catch {
+            return undefined;
+          }
+          for (const each of this.settled(type)) {
+            if (!this.isNothing(each)) held.push(each);
+          }
+        }
+      }
+    }
+    if (held.length === 0 || held.some((part) => part.isAny() || part.isUnknown())) return undefined;
+    return { variants: held, at: handler };
+  }
+
+  /** The `returns` label of the route member a registration call calls, by its declarations. */
+  private returnsLabelOf(call: CallExpression): { handler: ClaimSlot; result?: ResultShape } | undefined {
+    const declarations: Node[] = [];
+    try {
+      const declaration = call.getProject().getTypeChecker().getResolvedSignature(call)?.getDeclaration();
+      if (declaration) declarations.push(declaration);
+    } catch {
+      // The call resolves no signature: the member's own symbol still names it.
+    }
+    const callee = call.getExpression();
+    const named = Node.isPropertyAccessExpression(callee) ? callee.getNameNode() : callee;
+    declarations.push(...(named.getSymbol()?.getDeclarations() ?? []));
+    for (const declaration of declarations) {
+      const label = this.labels.returns.get(declarationKey(declaration.compilerNode));
+      if (label) return label;
+    }
+    return undefined;
+  }
+
+  private unions(type: Type): Type[] {
+    return type.isUnion() ? type.getUnionTypes() : [type];
+  }
+
+  /** The parts of `type`, each read through its promise. */
+  private settled(type: Type): Type[] {
+    return this.unions(type).flatMap((part) => this.unions(this.awaited(part)));
+  }
+
+  /** A promise read through to what it resolves to, at most four hops. */
+  private awaited(type: Type): Type {
+    let current = type;
+    for (let hop = 0; hop < 4; hop++) {
+      const name = current.getSymbol()?.getName();
+      const inner = current.getTypeArguments()[0];
+      if ((name !== 'Promise' && name !== 'PromiseLike') || !inner) break;
+      current = inner;
+    }
+    return current;
+  }
+
+  private isNothing(type: Type): boolean {
+    return type.isUndefined() || type.isNull() || (type.getFlags() & (ts.TypeFlags.Void | ts.TypeFlags.Never)) !== 0;
   }
 
   /**
@@ -366,7 +471,9 @@ export class StatedParams {
     for (const property of type.getProperties()) {
       const keys = property.getDeclarations().map((d) => declarationKey(d.compilerNode));
       if (!keys.some((key) => called.has(key))) continue;
-      const slot = this.sendSlotOf(property.getDeclarations().map((d) => d.compilerNode));
+      const declarations = property.getDeclarations().map((d) => d.compilerNode);
+      const assigned = this.setSlotOf(declarations);
+      const slot = assigned ?? this.sendSlotOf(declarations);
       if (!slot) continue;
       found = true;
       const through = property
@@ -382,6 +489,14 @@ export class StatedParams {
       try {
         member = property.getTypeAtLocation(parameter);
       } catch {
+        continue;
+      }
+      if (assigned) {
+        // A member set by assignment is its own payload: the type the route
+        // filled, or the declared default when it filled nothing.
+        if (defaults.has(member.compilerType)) continue;
+        if (payload === undefined) payload = member;
+        else if (payload.compilerType !== member.compilerType) return 'abstain';
         continue;
       }
       for (const signature of member.getCallSignatures()) {
@@ -401,10 +516,38 @@ export class StatedParams {
     return payload ?? 'none';
   }
 
+  /**
+   * Whether the type has a member the server labels name as a send or a set:
+   * the shape of a reply object (a response, a context that replies). Read
+   * from declarations, never from names.
+   */
+  holdsReplyMember(type: Type): boolean {
+    if (this.labels.sends.size === 0 && this.labels.sets.size === 0) return false;
+    return type.getProperties().some((property) => {
+      const declarations = (property.getDeclarations() ?? []).map((d) => d.compilerNode);
+      return this.sendSlotOf(declarations) !== undefined || this.setSlotOf(declarations) !== undefined;
+    });
+  }
+
+  /** Whether the symbol is a member the server labels name as a request body. */
+  isBodyMember(symbol: TsSymbol | undefined): boolean {
+    if (!symbol || this.labels.bodies.size === 0) return false;
+    return (symbol.getDeclarations() ?? []).some((d) => this.labels.bodies.has(declarationKey(d.compilerNode)));
+  }
+
   /** The payload slot a labelled send member takes, by any of its declarations. */
   private sendSlotOf(declarations: readonly ts.Node[]): ClaimSlot | undefined {
     for (const declaration of declarations) {
       const slot = this.labels.sends.get(declarationKey(declaration));
+      if (slot) return slot;
+    }
+    return undefined;
+  }
+
+  /** The payload slot a member set by assignment takes, by any of its declarations. */
+  private setSlotOf(declarations: readonly ts.Node[]): ClaimSlot | undefined {
+    for (const declaration of declarations) {
+      const slot = this.labels.sets.get(declarationKey(declaration));
       if (slot) return slot;
     }
     return undefined;
@@ -476,6 +619,75 @@ export class StatedParams {
   }
 
   /**
+   * The called member's declaration is one the labels name a request body
+   * (blueprint row N33): a framework's own `json()` on its request, read as
+   * the body where the store says so. Matched by declaration, never by name.
+   */
+  readsLabelledBody(call: Node): boolean {
+    if (this.labels.bodies.size === 0 || !Node.isCallExpression(call)) return false;
+    const callee = call.getExpression();
+    if (!Node.isPropertyAccessExpression(callee)) return false;
+    return (callee.getNameNode().getSymbol()?.getDeclarations() ?? []).some((d) =>
+      this.labels.bodies.has(declarationKey(d.compilerNode))
+    );
+  }
+
+  /**
+   * What the labels say about one call (carrick#2472 C2): the payload slot
+   * when the called member's declaration is a labelled send; `'setter'` when
+   * the receiver's type has a labelled send member but this member is not
+   * one (a header, cookie or status setter that returns the reply too);
+   * `undefined` when no label speaks, so the caller keeps its own reading.
+   * Matched by declaration, never by name; the receiver's properties are read
+   * as `statedPayload` reads them, so an inherited send counts.
+   */
+  sendAt(call: Node): ClaimSlot | 'setter' | undefined {
+    if (this.labels.sends.size === 0) return undefined;
+    if (Node.isNewExpression(call)) return this.constructSlotOf(call);
+    if (!Node.isCallExpression(call)) return undefined;
+    const callee = call.getExpression();
+    if (!Node.isPropertyAccessExpression(callee)) return undefined;
+    const slot = this.sendSlotOf((callee.getNameNode().getSymbol()?.getDeclarations() ?? []).map((d) => d.compilerNode));
+    if (slot) return slot;
+    let receiver: Type;
+    try {
+      receiver = callee.getExpression().getType().getNonNullableType();
+    } catch {
+      return undefined;
+    }
+    const repliesHere = receiver
+      .getProperties()
+      .some((property) => this.sendSlotOf(property.getDeclarations().map((d) => d.compilerNode)) !== undefined);
+    return repliesHere ? 'setter' : undefined;
+  }
+
+  /**
+   * The payload slot of a labelled `new` send (carrick#3053): the constructed
+   * expression's construct signatures are keyed by the declaration the
+   * verifier read (an inherited constructor is the base's). A signature with
+   * no declaration (a class that writes no constructor and has no base to
+   * borrow one from) has no key; the verifier never labels one with a payload
+   * slot either, so it reads as no label and the structural reading decides.
+   */
+  private constructSlotOf(construct: Node): ClaimSlot | undefined {
+    if (!Node.isNewExpression(construct)) return undefined;
+    let declarations: ts.Node[];
+    try {
+      declarations = construct
+        .getExpression()
+        .getType()
+        .getConstructSignatures()
+        .flatMap((signature) => {
+          const declaration = signature.compilerSignature.getDeclaration();
+          return declaration ? [declaration] : [];
+        });
+    } catch {
+      return undefined;
+    }
+    return this.sendSlotOf(declarations);
+  }
+
+  /**
    * The calls of a labelled send member the handler makes on `parameter`, or
    * on a call chain rooted at it (`res.status(201).json(body)`), each with
    * its payload slot and the keys of the member's declarations.
@@ -499,6 +711,78 @@ export class StatedParams {
       sends.push({ call, slot, keys: declarations.map(declarationKey) });
     }
     return sends;
+  }
+
+  /**
+   * The assignments `<root chain>.<member> = value` the handler makes through
+   * the parameter to a member a `set` label names, each with the keys of the
+   * member's declarations.
+   */
+  private setsThrough(
+    handler: HandlerFunction,
+    parameter: ParameterDeclaration
+  ): Array<{ assignment: BinaryExpression; keys: string[] }> {
+    const name = parameter.getNameNode();
+    const symbol = Node.isIdentifier(name) ? name.getSymbol() : undefined;
+    const body = handler.getBody();
+    if (!symbol || !body || this.labels.sets.size === 0) return [];
+    const sets: Array<{ assignment: BinaryExpression; keys: string[] }> = [];
+    for (const assignment of body.getDescendantsOfKind(SyntaxKind.BinaryExpression)) {
+      if (assignment.getOperatorToken().getKind() !== SyntaxKind.EqualsToken) continue;
+      const left = assignment.getLeft();
+      if (!Node.isPropertyAccessExpression(left)) continue;
+      const declarations = (left.getNameNode().getSymbol()?.getDeclarations() ?? []).map((d) => d.compilerNode);
+      if (!this.setSlotOf(declarations)) continue;
+      if (this.rootSymbol(left.getExpression()) !== symbol) continue;
+      sets.push({ assignment, keys: declarations.map(declarationKey) });
+    }
+    return sets;
+  }
+
+  /**
+   * The status a reply set by assignment states (carrick#3052): the nearest
+   * earlier statement of the same block that assigns a number to another
+   * member of the same root and states a status. `undecided` when none does.
+   * No member name is consulted. An assignment of a number to any member
+   * counts, so `ctx.length = 200` before a body reads as a 200 status.
+   */
+  private assignedStatus(assignment: BinaryExpression): ReturnType<ValueStatus> {
+    const statement = assignment.getParent();
+    if (!Node.isExpressionStatement(statement)) return 'undecided';
+    const root = this.rootSymbol(assignment.getLeft());
+    if (!root) return 'undecided';
+    for (const earlier of [...statement.getPreviousSiblings()].reverse()) {
+      if (!Node.isExpressionStatement(earlier)) continue;
+      const set = earlier.getExpression();
+      if (!Node.isBinaryExpression(set) || set.getOperatorToken().getKind() !== SyntaxKind.EqualsToken) continue;
+      const left = set.getLeft();
+      if (!Node.isPropertyAccessExpression(left) || this.rootSymbol(left) !== root) continue;
+      if (this.setSlotOf((left.getNameNode().getSymbol()?.getDeclarations() ?? []).map((d) => d.compilerNode))) continue;
+      const value = set.getRight();
+      if ((value.getType().getFlags() & ts.TypeFlags.NumberLike) === 0) continue;
+      const status = this.valueStatus(value);
+      if (status !== 'undecided') return status;
+    }
+    return 'undecided';
+  }
+
+  /**
+   * The success values the handler assigns: each right side's type, the ones
+   * after an error or redirect status dropped. `abstain` when a value is
+   * typed `any` or `unknown`, which says nothing of what is sent.
+   */
+  private assignedPayloads(sets: ReadonlyArray<{ assignment: BinaryExpression }>): Type[] | 'abstain' {
+    const sent: Type[] = [];
+    for (const { assignment } of sets) {
+      const status = this.assignedStatus(assignment);
+      if (status === 'error' || status === 'redirect') continue;
+      const type = this.payloadNode(assignment.getRight()).getType();
+      if (type.isAny() || type.isUnknown()) return 'abstain';
+      // No body: clearing the reply states no payload.
+      if (type.isNull() || type.isUndefined()) continue;
+      if (!sent.some((each) => each.compilerType === type.compilerType)) sent.push(type);
+    }
+    return sent;
   }
 
   /**

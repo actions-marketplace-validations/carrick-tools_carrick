@@ -52,6 +52,9 @@ pub const ALLOW_PARTIAL_ENV: &str = "CARRICK_ALLOW_PARTIAL_ANALYSIS";
 /// existing index is not thinned; a sidecar that never becomes ready aborts
 /// before the analysis, because nothing after that point can recover the
 /// types and the whole LLM spend would buy a typeless index (carrick#748).
+/// It also lands a service whose types the run lost at resolution in place
+/// of a stored index that has them, which the run otherwise keeps
+/// ([`crate::engine::durability::holds_back_for_types`], carrick#3992).
 pub const ALLOW_MISSING_TYPES_ENV: &str = "CARRICK_ALLOW_MISSING_TYPES";
 
 /// Set this (the cloud runner does) to stop the run at the first type-checker
@@ -85,11 +88,10 @@ struct Registry {
     attempted: usize,
     /// One entry per file the analyzer never answered for.
     lost: Vec<LostFile>,
-    /// Function intents that failed after their retries, per service: how
-    /// many, and how many of those the model refused for capacity. Not a
-    /// reason to hold a service back (a missing intent never was), only a
-    /// reason to retry it before the run ends.
-    intents_failed: Vec<(Scope, usize, usize)>,
+    /// Function intents that failed after their retries, per service, and
+    /// why ([`IntentsFailed`]). Not a reason to hold a service back (a missing
+    /// intent never was), only a reason to retry it before the run ends.
+    intents_failed: Vec<(Scope, IntentsFailed)>,
     /// One entry per file the model was deliberately not asked about, because
     /// a budget refused the call. Not a loss the scan can fix by re-running,
     /// and not a reason to fail: the file keeps its deterministic rows and its
@@ -109,6 +111,11 @@ struct Registry {
     /// a count a reader needs to know the rows were dropped on purpose. A
     /// service analysed twice in one run keeps its last count.
     in_process_pubsub: BTreeMap<Scope, usize>,
+    /// The component files each service's walk found and did not open
+    /// (carrick#5824), by path as the walk named them. Not a loss: no scan of
+    /// this build reads them. A service analysed twice in one run keeps its
+    /// last list, and a service whose walk found none keeps an empty one.
+    component_files_unread: BTreeMap<Scope, Vec<String>>,
     /// The library packages each service's scan ended without, after the wait
     /// for the store's builds (carrick#2496): pending at the last answer, or
     /// still building when the wait ran out. A service that asked the store
@@ -116,6 +123,9 @@ struct Registry {
     /// reads differently from "never asked". Not a loss: the file reader's
     /// rows stand, the library rows are missing and are asked again next scan.
     library_pending: BTreeMap<Scope, LibraryUnready>,
+    /// The services whose library-store ask got no answer, and why
+    /// (carrick#3249).
+    library_ask_failed: BTreeMap<Scope, crate::library_store::AskFailure>,
     /// What the time limits that ran out while each service was analysed
     /// cost it, by kind (carrick#2021). The cross-service check's are read
     /// off its outcomes instead ([`crate::time_limits::from_check_outcomes`]),
@@ -125,6 +135,11 @@ struct Registry {
     /// (carrick#2208). With [`FAIL_ON_TYPE_MEMORY_ENV`] the first one ends
     /// the run.
     type_memory_deaths: Vec<TypeMemoryDeath>,
+    /// The source files each service's analysis could not read, by path as
+    /// the walk named them, and why (carrick#3233). Not a loss of the model's
+    /// answer and never a reason to hold a service back: no scan of those
+    /// bytes reads them. The PR delta names the ones the PR changed.
+    unread_sources: BTreeMap<Scope, BTreeMap<String, crate::findings::FileNotReadReason>>,
 }
 
 /// A type-checker process that died of memory (carrick#2208).
@@ -139,6 +154,22 @@ pub struct TypeMemoryDeath {
     /// The heap cap the process was started with, in MB; `None` for V8's
     /// default.
     pub heap_cap_mb: Option<u64>,
+    /// It died while a service's analysis was running: `service` names that
+    /// service (or is `None` for an unnamed one). `false` in the
+    /// cross-service check and anywhere else after the loop.
+    pub in_analysis: bool,
+    /// Another service's analysis was in flight as it died (carrick#3084).
+    pub beside: bool,
+}
+
+impl TypeMemoryDeath {
+    /// Whether this death stops a run told to stop on one: a death outside
+    /// any service's analysis always does; one in a service's analysis only
+    /// when the service ran alone at the run's cap (carrick#3084). Any other
+    /// is the service's to analyse again, alone, at the run's cap.
+    pub fn stops_the_run(&self, run_cap_mb: Option<u64>) -> bool {
+        !self.in_analysis || (!self.beside && self.heap_cap_mb == run_cap_mb)
+    }
 }
 
 /// The run stopped at a type-checker memory death, because it was asked to
@@ -176,16 +207,23 @@ impl std::fmt::Display for TypesOutOfMemory {
 
 impl std::error::Error for TypesOutOfMemory {}
 
-/// Whether the run stops at a memory death: when `fail_on_memory` is set and
-/// one was recorded, the first. Pure, so the policy is testable without the
-/// process environment.
+/// Whether the run stops at a memory death: when `fail_on_memory` is set, at
+/// the first recorded that [`TypeMemoryDeath::stops_the_run`] under
+/// `run_cap_mb`. A death beside another service, or under a cap below the
+/// run's, does not stop it: that service is analysed again alone
+/// (carrick#3084). Pure, so the policy is testable without the process
+/// environment.
 pub fn stop_for_type_memory(
     fail_on_memory: bool,
     deaths: &[TypeMemoryDeath],
+    run_cap_mb: Option<u64>,
 ) -> Result<(), TypesOutOfMemory> {
-    match deaths.first() {
-        Some(first) if fail_on_memory => Err(TypesOutOfMemory(first.clone())),
-        _ => Ok(()),
+    if !fail_on_memory {
+        return Ok(());
+    }
+    match deaths.iter().find(|death| death.stops_the_run(run_cap_mb)) {
+        Some(first) => Err(TypesOutOfMemory(first.clone())),
+        None => Ok(()),
     }
 }
 
@@ -243,6 +281,10 @@ pub struct ServiceLosses {
     pub capacity_files: usize,
     /// How many of `intents` ended the same way.
     pub capacity_intents: usize,
+    /// How many of `intents` a limit of the cloud's refused (`llm_disabled`,
+    /// `retriable: false`). Owed, like the rest, but no ask in this run can
+    /// mend them: the limit refuses it again (carrick#2558).
+    pub refused_intents: usize,
     /// How many of `files` ended on an answer the cloud called final
     /// ([`LossReason::is_final`]). They have no analysis, like the rest, and
     /// no further ask changes that.
@@ -270,34 +312,63 @@ impl Registry {
         });
     }
 
-    /// Records that `count` intents of `scope` failed, `for_capacity` of them
-    /// because the model refused for capacity.
-    fn record_intents_failed(&mut self, scope: &Scope, count: usize, for_capacity: usize) {
-        if count == 0 {
+    /// Records that `scope`'s analysis could not read the source file
+    /// `path`. One entry per file: a file read twice is one file.
+    fn record_unread_source(
+        &mut self,
+        scope: &Scope,
+        path: &str,
+        reason: crate::findings::FileNotReadReason,
+    ) {
+        self.unread_sources
+            .entry(scope.clone())
+            .or_default()
+            .insert(path.to_string(), reason);
+    }
+
+    /// The source files `scope`'s analysis could not read, sorted by path.
+    fn unread_sources_for(
+        &self,
+        scope: &Scope,
+    ) -> Vec<(String, crate::findings::FileNotReadReason)> {
+        self.unread_sources
+            .get(scope)
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|(path, reason)| (path.clone(), *reason))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Records that `failed.count` intents of `scope` failed, and why.
+    fn record_intents_failed(&mut self, scope: &Scope, failed: IntentsFailed) {
+        if failed.count == 0 {
             return;
         }
-        match self.intents_failed.iter_mut().find(|(s, _, _)| s == scope) {
-            Some((_, total, total_for_capacity)) => {
-                *total += count;
-                *total_for_capacity += for_capacity;
+        match self.intents_failed.iter_mut().find(|(s, _)| s == scope) {
+            Some((_, total)) => {
+                total.count += failed.count;
+                total.for_capacity += failed.for_capacity;
+                total.refused += failed.refused;
             }
-            None => self
-                .intents_failed
-                .push((scope.clone(), count, for_capacity)),
+            None => self.intents_failed.push((scope.clone(), failed)),
         }
     }
 
     fn service_losses(&self, scope: &Scope) -> ServiceLosses {
         let files = self.lost.iter().filter(|l| l.scope == *scope);
-        let intents = self.intents_failed.iter().filter(|(s, _, _)| s == scope);
+        let intents = self.intents_failed.iter().filter(|(s, _)| s == scope);
         ServiceLosses {
             files: files.clone().count(),
-            intents: intents.clone().map(|(_, n, _)| *n).sum(),
+            intents: intents.clone().map(|(_, failed)| failed.count).sum(),
             capacity_files: files
                 .clone()
                 .filter(|l| crate::agent_service::is_capacity_code(&l.reason.code))
                 .count(),
-            capacity_intents: intents.map(|(_, _, for_capacity)| *for_capacity).sum(),
+            capacity_intents: intents.clone().map(|(_, failed)| failed.for_capacity).sum(),
+            refused_intents: intents.map(|(_, failed)| failed.refused).sum(),
             final_files: files.filter(|l| l.reason.is_final).count(),
         }
     }
@@ -311,9 +382,11 @@ impl Registry {
         let before = self.lost.len();
         self.lost.retain(|l| l.scope != *scope);
         self.attempted = self.attempted.saturating_sub(before - self.lost.len());
-        self.intents_failed.retain(|(s, _, _)| s != scope);
+        self.intents_failed.retain(|(s, _)| s != scope);
         self.time_limits.remove(scope);
         self.library_pending.remove(scope);
+        self.library_ask_failed.remove(scope);
+        self.unread_sources.remove(scope);
     }
 
     /// Records that `limit` ran out while `scope` was analysed, at a cost of
@@ -595,6 +668,28 @@ pub fn record_unanalysed_file(path: &str, reason: &LossReason) {
         .record_unanalysed_file(&crate::current_service::name(), path, reason);
 }
 
+/// Records that the analysis of the service running
+/// ([`crate::current_service`]) could not read the source file `path`
+/// (`does_not_parse` or `not_utf8_text`), so no row of it is stated
+/// (carrick#3233). The PR delta names it when the PR changed it.
+pub fn record_unread_source(path: &str, reason: crate::findings::FileNotReadReason) {
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .record_unread_source(&crate::current_service::name(), path, reason);
+}
+
+/// The source files `service`'s analysis could not read, by path as the walk
+/// named them (absolute or `./`-led), and why.
+pub fn unread_sources_for(
+    service: Option<&str>,
+) -> Vec<(String, crate::findings::FileNotReadReason)> {
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .unread_sources_for(&service.map(str::to_string))
+}
+
 /// Records that the model was deliberately not asked about `path`, with the
 /// sentence the cloud refused with when it sent one ([`refusal_sentence`]).
 ///
@@ -777,12 +872,58 @@ pub fn library_packages_for(service: Option<&str>) -> Option<(usize, usize)> {
         .library_packages_for(&service.map(str::to_string))
 }
 
+/// Records that the current service's library-store ask got no answer
+/// (carrick#3249): the scan has no library facts, which is not the store's
+/// answer that it labels nothing.
+pub fn record_library_ask_failed(failure: crate::library_store::AskFailure) {
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .library_ask_failed
+        .insert(crate::current_service::name(), failure);
+}
+
+/// Why `service`'s library-store ask got no answer, when it did not.
+pub fn library_ask_failed_for(service: Option<&str>) -> Option<crate::library_store::AskFailure> {
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .library_ask_failed
+        .get(&service.map(str::to_string))
+        .copied()
+}
+
 /// The sentences naming the library packages the run ended without.
 pub fn library_pending_lines() -> Vec<String> {
     registry()
         .lock()
         .expect("scan health lock")
         .library_pending_lines()
+}
+
+/// Records the component files the current service's walk did not open
+/// (carrick#5824), an empty list when it found none.
+pub fn record_component_files_unread(files: &[std::path::PathBuf]) {
+    let files = files
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect();
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .component_files_unread
+        .insert(crate::current_service::name(), files);
+}
+
+/// The component files `service`'s walk did not open, or `None` when no walk
+/// of it was recorded.
+pub fn component_files_unread_for(service: Option<&str>) -> Option<Vec<String>> {
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .component_files_unread
+        .get(&service.map(str::to_string))
+        .cloned()
 }
 
 /// Records how many pub/sub rows the current service left out as in-process
@@ -803,14 +944,26 @@ pub fn in_process_pubsub_line() -> Option<String> {
         .in_process_pubsub_line()
 }
 
-/// Records that `count` of the current service's function intents failed
-/// after their retries, `for_capacity` of them because the model refused for
-/// capacity.
-pub fn record_intents_failed(count: usize, for_capacity: usize) {
+/// How many function intents failed after their retries, and why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IntentsFailed {
+    /// Every intent that failed.
+    pub count: usize,
+    /// Of `count`, the ones the model refused for capacity
+    /// ([`crate::agent_service::AgentCallError::is_capacity_refusal`]).
+    pub for_capacity: usize,
+    /// Of `count`, the ones a limit of the cloud's refused
+    /// ([`crate::agent_service::AgentCallError::is_budget_refusal`]).
+    pub refused: usize,
+}
+
+/// Records the current service's function intents that failed after their
+/// retries.
+pub fn record_intents_failed(failed: IntentsFailed) {
     registry()
         .lock()
         .expect("scan health lock")
-        .record_intents_failed(&crate::current_service::name(), count, for_capacity);
+        .record_intents_failed(&crate::current_service::name(), failed);
 }
 
 /// What `service` still owes the model.
@@ -879,11 +1032,15 @@ pub fn record_type_memory_death(
     kind: crate::services::type_sidecar::MemoryDeath,
     heap_cap_mb: Option<u64>,
 ) {
+    let in_analysis = crate::current_service::in_scope();
     let death = TypeMemoryDeath {
         service: crate::current_service::name(),
         stage: crate::scan_stage::current(),
         kind,
         heap_cap_mb,
+        in_analysis,
+        // The run's ledger counts this service's own analysis too.
+        beside: in_analysis && crate::engine::service_workers::run_ledger().in_flight() > 1,
     };
     registry()
         .lock()
@@ -899,7 +1056,55 @@ pub fn record_type_memory_death(
 pub fn type_memory_stop() -> Result<(), TypesOutOfMemory> {
     let fail_on_memory = fail_on_type_memory_from_env();
     let registry = registry().lock().expect("scan health lock");
-    stop_for_type_memory(fail_on_memory, &registry.type_memory_deaths)
+    stop_for_type_memory(
+        fail_on_memory,
+        &registry.type_memory_deaths,
+        crate::services::type_sidecar::heap_cap_mb(),
+    )
+}
+
+/// Whether `service` is to be analysed again, alone, at the run's cap: its
+/// checker died of memory in a way that does not stop a run told to stop on
+/// one (beside another service, or under a cap below the run's;
+/// carrick#3084). In every mode: without [`FAIL_ON_TYPE_MEMORY_ENV`] such a
+/// death would otherwise land the service typeless, keeping the low cap that
+/// killed it for the next scan (carrick#4180).
+pub fn to_analyse_again_alone(service: Option<&str>) -> bool {
+    let run_cap = crate::services::type_sidecar::heap_cap_mb();
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .type_memory_deaths
+        .iter()
+        .any(|death| {
+            death.in_analysis
+                && death.service.as_deref() == service
+                && !death.stops_the_run(run_cap)
+        })
+}
+
+/// The first memory death recorded in `service`'s analysis, for the line
+/// that says why it is analysed again.
+pub fn first_type_memory_death_of(service: Option<&str>) -> Option<TypeMemoryDeath> {
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .type_memory_deaths
+        .iter()
+        .find(|death| death.in_analysis && death.service.as_deref() == service)
+        .cloned()
+}
+
+/// Forget `service`'s memory deaths and the type loss they cost it, ahead
+/// of analysing it again alone (carrick#3084): whatever it loses then is
+/// recorded again.
+pub fn forget_type_memory_loss(service: Option<&str>) {
+    let mut registry = registry().lock().expect("scan health lock");
+    registry
+        .type_memory_deaths
+        .retain(|death| !(death.in_analysis && death.service.as_deref() == service));
+    let scope = service.unwrap_or("(root)");
+    registry.types_unavailable.retain(|(s, _)| s != scope);
 }
 
 /// [`type_memory_stop`] for one service's analysis: `Err` when this run
@@ -915,7 +1120,11 @@ pub fn type_memory_stop_of(service: Option<&str>) -> Result<(), TypesOutOfMemory
         .filter(|death| death.service.as_deref() == service)
         .cloned()
         .collect();
-    stop_for_type_memory(fail_on_memory, &deaths)
+    stop_for_type_memory(
+        fail_on_memory,
+        &deaths,
+        crate::services::type_sidecar::heap_cap_mb(),
+    )
 }
 
 fn env_flag(name: &str) -> bool {
@@ -962,14 +1171,63 @@ pub fn should_fail_on_missing_types(fatal: bool, allow_missing: bool) -> bool {
     fatal && !allow_missing
 }
 
+/// Why every endpoint would carry no types when the compiler engine never
+/// became ready: the error a person reads when the scan stops for it. The
+/// customer name for the TypeScript component is "compiler engine".
+pub fn engine_not_ready_message(
+    budget_secs: u64,
+    detail: &str,
+    budget_env: &str,
+    allow_env: &str,
+) -> String {
+    format!(
+        "The compiler engine was not ready within {budget_secs}s ({detail}), so this scan \
+         would index every endpoint with no request or response types. Aborting so the \
+         existing index keeps its types. Raise the budget with {budget_env}, or set \
+         {allow_env}=1 to scan without types."
+    )
+}
+
+/// Reason recorded when the compiler engine process could not be started.
+pub const ENGINE_FAILED_TO_START_REASON: &str = "compiler engine failed to start";
+/// Reason recorded when the compiler engine bundle was not found.
+pub const ENGINE_NOT_FOUND_REASON: &str = "compiler engine not found";
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_service::AgentCallError;
 
+    #[test]
+    fn engine_not_ready_error_names_the_compiler_engine() {
+        let message = engine_not_ready_message(30, "timed out", "BUDGET_VAR", "ALLOW_VAR");
+        assert_eq!(
+            message,
+            "The compiler engine was not ready within 30s (timed out), so this scan would \
+             index every endpoint with no request or response types. Aborting so the \
+             existing index keeps its types. Raise the budget with BUDGET_VAR, or set \
+             ALLOW_VAR=1 to scan without types."
+        );
+        assert!(!message.to_lowercase().contains("sidecar"));
+        assert_eq!(
+            ENGINE_FAILED_TO_START_REASON,
+            "compiler engine failed to start"
+        );
+        assert_eq!(ENGINE_NOT_FOUND_REASON, "compiler engine not found");
+    }
+
     /// Every test owns its counters. Nothing here reads the process-global, so
     /// two of these running at once cannot see each other's numbers — which is
     /// the race #683 fixed, and the reason there is no `reset()` to call.
+    /// `count` failed intents, `for_capacity` of them refused for capacity.
+    fn intents_failed(count: usize, for_capacity: usize) -> IntentsFailed {
+        IntentsFailed {
+            count,
+            for_capacity,
+            refused: 0,
+        }
+    }
+
     fn run() -> Registry {
         Registry::default()
     }
@@ -1225,6 +1483,45 @@ mod tests {
         assert!(run.library_pending_lines().is_empty());
     }
 
+    /// carrick#3233: a source file a service could not read is kept against
+    /// that service, once however often it is read, apart from its sibling's,
+    /// and dropped when the service is analysed again. It is never a lost
+    /// file: the service is not held back for it.
+    #[test]
+    fn an_unread_source_is_kept_per_service_and_owes_nothing() {
+        use crate::findings::FileNotReadReason;
+        let mut run = run();
+        let api = Some("api".to_string());
+        let web = Some("web".to_string());
+        run.record_unread_source(
+            &api,
+            "/repo/api/src/routes.ts",
+            FileNotReadReason::DoesNotParse,
+        );
+        run.record_unread_source(
+            &api,
+            "/repo/api/src/routes.ts",
+            FileNotReadReason::DoesNotParse,
+        );
+        run.record_unread_source(
+            &web,
+            "/repo/web/src/logo.ts",
+            FileNotReadReason::NotUtf8Text,
+        );
+        assert_eq!(
+            run.unread_sources_for(&api),
+            vec![(
+                "/repo/api/src/routes.ts".to_string(),
+                FileNotReadReason::DoesNotParse
+            )]
+        );
+        assert_eq!(run.lost_file_count(), 0);
+        assert!(run.unanalysed_files_for(&api).is_empty());
+        run.forget_service_losses(&api);
+        assert!(run.unread_sources_for(&api).is_empty());
+        assert_eq!(run.unread_sources_for(&web).len(), 1);
+    }
+
     /// The regression: one lost file must reach the summary AND its service's
     /// owed work, which is what holds a service with an index back (#461).
     #[test]
@@ -1267,7 +1564,7 @@ mod tests {
             "billing/src/b.ts",
             &LossReason::owed("gateway_error"),
         );
-        run.record_intents_failed(&billing, 3, 0);
+        run.record_intents_failed(&billing, intents_failed(3, 0));
 
         assert_eq!(run.service_losses(&api).files, 1);
         assert_eq!(run.service_losses(&api).intents, 0);
@@ -1301,9 +1598,11 @@ mod tests {
                     tokio::task::yield_now().await;
                     record_unanalysed_file(&format!("{service}/{n}.ts"), &LossReason::owed("x"));
                 }
-                crate::current_service::spawn(async move { record_intents_failed(intents, 0) })
-                    .await
-                    .unwrap();
+                crate::current_service::spawn(async move {
+                    record_intents_failed(intents_failed(intents, 0))
+                })
+                .await
+                .unwrap();
             })
         };
         tokio::join!(analyse(LEFT, 3, 5), analyse(RIGHT, 1, 2));
@@ -1332,7 +1631,7 @@ mod tests {
             "api/src/c.ts",
             &LossReason::owed("analysis_in_flight"),
         );
-        run.record_intents_failed(&api, 4, 0);
+        run.record_intents_failed(&api, intents_failed(4, 0));
         run.record_unanalysed_file(
             &billing,
             "billing/src/a.ts",
@@ -1343,8 +1642,8 @@ mod tests {
             "billing/src/b.ts",
             &LossReason::owed("gateway_error"),
         );
-        run.record_intents_failed(&billing, 5, 2);
-        run.record_intents_failed(&billing, 1, 1);
+        run.record_intents_failed(&billing, intents_failed(5, 2));
+        run.record_intents_failed(&billing, intents_failed(1, 1));
 
         assert_eq!(
             run.service_losses(&api),
@@ -1353,6 +1652,7 @@ mod tests {
                 intents: 4,
                 capacity_files: 0,
                 capacity_intents: 0,
+                refused_intents: 0,
                 final_files: 0,
             }
         );
@@ -1363,6 +1663,7 @@ mod tests {
                 intents: 6,
                 capacity_files: 1,
                 capacity_intents: 3,
+                refused_intents: 0,
                 final_files: 0,
             }
         );
@@ -1411,6 +1712,7 @@ mod tests {
                 intents: 0,
                 capacity_files: 3,
                 capacity_intents: 0,
+                refused_intents: 0,
                 final_files: 0,
             }
         );
@@ -1715,21 +2017,26 @@ mod tests {
             stage: Stage::TypeCapture,
             kind: MemoryDeath::HeapLimit,
             heap_cap_mb: Some(6144),
+            in_analysis: true,
+            beside: false,
         };
         let check = TypeMemoryDeath {
             service: None,
             stage: Stage::CrossRepoCheck,
             kind: MemoryDeath::OomKilled,
             heap_cap_mb: None,
+            in_analysis: false,
+            beside: false,
         };
-        assert_eq!(stop_for_type_memory(true, &[]), Ok(()));
+        let run_cap = Some(6144);
+        assert_eq!(stop_for_type_memory(true, &[], run_cap), Ok(()));
         assert_eq!(
-            stop_for_type_memory(false, std::slice::from_ref(&capture)),
+            stop_for_type_memory(false, std::slice::from_ref(&capture), run_cap),
             Ok(())
         );
         let deaths = [capture.clone(), check.clone()];
         assert_eq!(
-            stop_for_type_memory(true, &deaths),
+            stop_for_type_memory(true, &deaths, run_cap),
             Err(TypesOutOfMemory(capture.clone()))
         );
         assert_eq!(
@@ -1743,6 +2050,46 @@ mod tests {
             "types_out_of_memory: the type checker was killed by the kernel for memory \
              (oom_killed) during cross_repo_check, under a heap cap of V8's default; the run \
              stopped so it can run again on a larger machine"
+        );
+    }
+
+    /// carrick#3084: in a service's analysis, only a death alone at the run's
+    /// cap stops the run. One beside another service, or under a lower cap,
+    /// is that service's to analyse again alone. A death outside any
+    /// service's analysis stops it whatever cap it records.
+    #[test]
+    fn only_a_death_alone_at_the_run_cap_stops_the_run() {
+        use crate::scan_stage::Stage;
+        use crate::services::type_sidecar::MemoryDeath;
+        let run_cap = Some(12_288);
+        let death = |heap_cap_mb, in_analysis, beside| TypeMemoryDeath {
+            service: Some("beta".to_string()),
+            stage: Stage::TypeCapture,
+            kind: MemoryDeath::HeapLimit,
+            heap_cap_mb,
+            in_analysis,
+            beside,
+        };
+        let beside = death(run_cap, true, true);
+        let under_its_own_cap = death(Some(2_048), true, false);
+        let alone = death(run_cap, true, false);
+        let after_the_loop = death(Some(2_048), false, false);
+        assert_eq!(
+            stop_for_type_memory(true, &[beside.clone(), under_its_own_cap.clone()], run_cap),
+            Ok(())
+        );
+        assert_eq!(
+            stop_for_type_memory(true, &[beside.clone(), alone.clone()], run_cap),
+            Err(TypesOutOfMemory(alone.clone()))
+        );
+        assert_eq!(
+            stop_for_type_memory(true, &[beside, after_the_loop.clone()], run_cap),
+            Err(TypesOutOfMemory(after_the_loop))
+        );
+        // The run's cap turned off: a death at V8's default, alone, stops it.
+        assert_eq!(
+            stop_for_type_memory(true, &[death(None, true, false)], None),
+            Err(TypesOutOfMemory(death(None, true, false)))
         );
     }
 }

@@ -206,6 +206,7 @@ pub fn collect_dispatch_tables(
 pub fn apply_declared_operations(
     graph: &mut crate::mount_graph::MountGraph,
     config: &crate::config::Config,
+    handlers: &DeclaredHandlers,
 ) -> usize {
     use crate::agents::file_analyzer_agent::ResolutionSource;
 
@@ -213,6 +214,14 @@ pub fn apply_declared_operations(
     for block in &config.declared_operations {
         // Validated at config load; a bad route cannot reach here.
         let declared_route = block.parsed_route().ok().flatten();
+        // A generated block states what a model read, accepted by nobody, so
+        // its rows are candidates; a written block's rows are facts. Nothing
+        // else about the rows differs (docs/reference/generated-operations.md).
+        let source = if block.is_generated() {
+            ResolutionSource::Model
+        } else {
+            ResolutionSource::DeclaredOperation
+        };
         let routes: Vec<(String, String)> = match &declared_route {
             Some(route) => vec![route.clone()],
             None => {
@@ -258,8 +267,13 @@ pub fn apply_declared_operations(
             let carried = (replaced.len() == 1).then(|| replaced[0].clone());
 
             for operation in &block.operations {
-                let (file_location, handler) = declared_location(operation, carried.as_ref());
+                let (file_location, handler) =
+                    declared_location(operation, carried.as_ref(), handlers);
                 graph.endpoints.push(crate::mount_graph::ResolvedEndpoint {
+                    procedure: None,
+                    declared_at: (!block.is_generated())
+                        .then(|| operation.line.map(|line| format!("carrick.json:{line}")))
+                        .flatten(),
                     method: method.clone(),
                     path: path.clone(),
                     full_path: path.clone(),
@@ -280,7 +294,7 @@ pub fn apply_declared_operations(
                     // never call-site evidence, whatever the row it replaced
                     // was: the repo is not describing a request it makes.
                     evidence: carrick_match::MatchEvidence::RouteDefinition,
-                    resolution_source: Some(ResolutionSource::DeclaredOperation),
+                    resolution_source: Some(source),
                     view_module: carried.as_ref().is_some_and(|row| row.view_module),
                     dispatch: Some(Dispatch {
                         location: block.dispatch.location,
@@ -288,6 +302,8 @@ pub fn apply_declared_operations(
                         value: operation.value.clone(),
                     }),
                     handler_span: None,
+                    handler_file: None,
+                    address: None,
                 });
                 written += 1;
             }
@@ -300,24 +316,349 @@ pub fn apply_declared_operations(
 /// the row it replaced, or nothing.
 ///
 /// The declared handler is written as `file:symbol` and a row's location is
-/// `file:line`, so the symbol travels as the handler NAME and the location
-/// keeps the file with line 0 — a location a reader can open, and one that
-/// `parse_file_location` still reads as a location rather than as a path with
-/// a symbol glued to it.
+/// `file:line`, so the symbol travels as the handler NAME and the location is
+/// the line the handler is declared on (carrick#2076). That line is the
+/// case's own site: its alias, its handler span and its type requests are all
+/// read there, so two cases on two handlers never share a contract. A symbol
+/// discovery does not find in that file exactly once keeps line 0, a location
+/// a reader can still open and one no site is read at.
 fn declared_location(
     operation: &crate::config::DeclaredOperation,
     carried: Option<&crate::mount_graph::ResolvedEndpoint>,
+    handlers: &DeclaredHandlers,
 ) -> (String, Option<String>) {
-    if let Some(handler) = operation.handler.as_deref()
-        && let Some((file, symbol)) = handler.rsplit_once(':')
-        && !file.trim().is_empty()
-    {
-        return (format!("{file}:0"), Some(symbol.to_string()));
+    if let Some((file, symbol)) = declared_handler(operation) {
+        let line = match handlers.the_one(file, symbol) {
+            Some(definition) => definition.line,
+            None => {
+                tracing::debug!(
+                    "carrick.json names handler '{symbol}' in '{file}', which this scan does \
+                     not find defined there exactly once; its operation keeps line 0"
+                );
+                0
+            }
+        };
+        return (format!("{file}:{line}"), Some(symbol.to_string()));
     }
     match carried {
         Some(row) => (row.file_location.clone(), row.handler.clone()),
         None => (String::new(), operation.handler.clone()),
     }
+}
+
+/// The `(file, symbol)` a declared operation names as its handler.
+fn declared_handler(operation: &crate::config::DeclaredOperation) -> Option<(&str, &str)> {
+    let (file, symbol) = operation.handler.as_deref()?.rsplit_once(':')?;
+    (!file.trim().is_empty()).then_some((file, symbol.trim()))
+}
+
+/// A function a declared operation can name as its handler: where it is
+/// declared, and the parameters it states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredHandler {
+    pub line: u32,
+    /// The line the definition closes on, 1-based and inclusive.
+    pub end_line: u32,
+    /// `(name, annotated type text)`, in order. `None` where the source
+    /// writes no annotation.
+    pub params: Vec<(String, Option<String>)>,
+}
+
+/// The functions discovery found, by repo-relative file and name, so a
+/// declared `file:symbol` handler can be placed (carrick#2076). Built from
+/// discovery's definitions before anything fills an unannotated parameter
+/// with an inferred type, so a parameter's type text here is what the source
+/// wrote.
+#[derive(Debug, Default)]
+pub struct DeclaredHandlers {
+    by_name: std::collections::HashMap<(String, String), Vec<DeclaredHandler>>,
+}
+
+impl DeclaredHandlers {
+    pub fn from_definitions<'a>(
+        definitions: impl IntoIterator<Item = &'a crate::visitor::FunctionDefinition>,
+        repo_path: &str,
+    ) -> Self {
+        let mut by_name: std::collections::HashMap<(String, String), Vec<DeclaredHandler>> =
+            Default::default();
+        for definition in definitions {
+            if definition.line_number == 0 {
+                continue;
+            }
+            let path = definition.file_path.to_string_lossy();
+            let file = crate::handler_span::normalize(crate::utils::repo_relative_source_path(
+                &path, repo_path,
+            ));
+            by_name
+                .entry((file, definition.name.clone()))
+                .or_default()
+                .push(DeclaredHandler {
+                    line: definition.line_number,
+                    end_line: definition.end_line,
+                    params: definition
+                        .arguments
+                        .iter()
+                        .map(|argument| (argument.name.clone(), argument.type_string.clone()))
+                        .collect(),
+                });
+        }
+        Self { by_name }
+    }
+
+    /// The definition named `symbol` in `file`, when there is exactly one.
+    fn the_one(&self, file: &str, symbol: &str) -> Option<&DeclaredHandler> {
+        let found = self.by_name.get(&(
+            crate::handler_span::normalize(file.trim()),
+            symbol.to_string(),
+        ))?;
+        match found.as_slice() {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// The lines the one definition named `symbol` in `file` (repo-relative)
+    /// opens and closes on, inclusive. Two same-named definitions, or none,
+    /// place nothing.
+    pub(crate) fn lines_of_the_one(&self, file: &str, symbol: &str) -> Option<(u32, u32)> {
+        let found = self.the_one(file, symbol)?;
+        (found.line > 0 && found.end_line >= found.line).then_some((found.line, found.end_line))
+    }
+}
+
+/// Whether `endpoint` is a row [`apply_declared_operations`] wrote from one of
+/// `config`'s blocks: the source that block writes, the block's dispatch
+/// field and one of its values, and its route when it names one. A model row
+/// the file analyzer produced for the same handler fails the source or the
+/// route.
+fn written_by_a_block(
+    endpoint: &crate::mount_graph::ResolvedEndpoint,
+    config: &crate::config::Config,
+) -> bool {
+    use crate::agents::file_analyzer_agent::ResolutionSource;
+
+    let Some(dispatch) = endpoint.dispatch.as_ref() else {
+        return false;
+    };
+    config.declared_operations.iter().any(|block| {
+        let source = if block.is_generated() {
+            ResolutionSource::Model
+        } else {
+            ResolutionSource::DeclaredOperation
+        };
+        endpoint.resolution_source == Some(source)
+            && dispatch.location == block.dispatch.location
+            && dispatch.field == block.dispatch.field
+            && block.operations.iter().any(|op| op.value == dispatch.value)
+            && match block.parsed_route().ok().flatten() {
+                Some((method, path)) => {
+                    endpoint.method.eq_ignore_ascii_case(&method) && endpoint.full_path == path
+                }
+                None => true,
+            }
+    })
+}
+
+/// The type requests for every declared operation placed at its handler
+/// (carrick#2076). A declared row has no file-analysis row, so the producer
+/// loop of `collect_type_requests` never asks for it; this asks what that
+/// loop asks of a routed handler, at the handler's declaration line.
+///
+/// - Response: the handler's return (`function_return`). A status-and-body
+///   envelope the handler serialised is read through to its body by the
+///   inferrer (carrick#2200).
+/// - Request (body methods only): the handler's own body parameter
+///   (`function_param`), chosen by [`case_parameters`]. Where none
+///   qualifies, nothing is asked and the side stays unknown.
+///
+/// The alias is built from exactly the inputs `build_type_manifest_entries`
+/// uses for the row, so the answer joins its manifest entry. Two operations
+/// on one handler share the site, so they share one request per kind.
+pub fn declared_infer_requests(
+    graph: &crate::mount_graph::MountGraph,
+    config: &crate::config::Config,
+    handlers: &DeclaredHandlers,
+    repo_path: &str,
+) -> Vec<crate::services::type_sidecar::InferRequestItem> {
+    use crate::cloud_storage::{ManifestRole, ManifestTypeKind};
+    use crate::services::type_sidecar::{InferKind, InferRequestItem};
+    use crate::type_manifest::{
+        build_manifest_type_alias_with_site_id, build_site_id, is_producer_method,
+        normalize_manifest_method, parse_file_location, producer_reads_request_body,
+    };
+
+    // `(file, line)` of each placed handler -> the parameter its request is
+    // read from, if any.
+    let mut placed: std::collections::HashMap<(String, u32), Option<String>> = Default::default();
+    for block in &config.declared_operations {
+        let mut block_handlers: Vec<(&str, &DeclaredHandler)> = Vec::new();
+        for operation in &block.operations {
+            let Some((file, symbol)) = declared_handler(operation) else {
+                continue;
+            };
+            let Some(definition) = handlers.the_one(file, symbol) else {
+                continue;
+            };
+            if !block_handlers
+                .iter()
+                .any(|(seen, held)| *seen == file && *held == definition)
+            {
+                block_handlers.push((file, definition));
+            }
+        }
+        let parameters = case_parameters(
+            &block_handlers
+                .iter()
+                .map(|(_, definition)| *definition)
+                .collect::<Vec<_>>(),
+        );
+        for ((file, definition), parameter) in block_handlers.into_iter().zip(parameters) {
+            placed.insert(
+                (crate::handler_span::normalize(file.trim()), definition.line),
+                parameter,
+            );
+        }
+    }
+
+    let root = std::path::Path::new(repo_path);
+    let mut requests = Vec::new();
+    let mut asked: std::collections::HashSet<(String, &'static str)> = Default::default();
+    for endpoint in &graph.endpoints {
+        // Only a row a declared block wrote is asked. A generated block's
+        // rows are `Model`, as are the file analyzer's own, and `placed`
+        // alone cannot tell them apart.
+        if !written_by_a_block(endpoint, config) {
+            continue;
+        }
+        // The raw line: `parse_file_location` reads line 0 as 1, and an
+        // unplaced row has no site to ask at.
+        let Some((file, line)) = crate::handler_span::split_location(&endpoint.file_location)
+        else {
+            continue;
+        };
+        let Some(parameter) = placed.get(&(file, line)) else {
+            continue;
+        };
+        let method = normalize_manifest_method(&endpoint.method);
+        if !is_producer_method(&method) || !endpoint.full_path.starts_with('/') {
+            continue;
+        }
+        let (manifest_file, manifest_line) = parse_file_location(&endpoint.file_location);
+        let key = crate::operation::OperationKey::http(&method, endpoint.full_path.clone());
+        let site_id = build_site_id(&manifest_file, manifest_line, &key, repo_path);
+        let alias = |kind| {
+            build_manifest_type_alias_with_site_id(
+                &key,
+                ManifestRole::Producer,
+                kind,
+                Some(&site_id),
+            )
+        };
+        let file_path = root.join(&manifest_file).to_string_lossy().into_owned();
+        let ask = |infer_kind, alias, param_name| InferRequestItem {
+            member: None,
+            result: None,
+            file_path: file_path.clone(),
+            line_number: manifest_line,
+            span_start: None,
+            span_end: None,
+            expression_text: None,
+            expression_line: None,
+            infer_kind,
+            alias: Some(alias),
+            param_name,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
+        };
+        let response = alias(ManifestTypeKind::Response);
+        if asked.insert((response.clone(), "response")) {
+            requests.push(ask(InferKind::FunctionReturn, response, None));
+        }
+        if producer_reads_request_body(&method)
+            && let Some(parameter) = parameter
+        {
+            let request = alias(ManifestTypeKind::Request);
+            if asked.insert((request.clone(), "request")) {
+                requests.push(ask(
+                    InferKind::FunctionParam,
+                    request,
+                    Some(parameter.clone()),
+                ));
+            }
+        }
+    }
+    requests
+}
+
+/// For each of a block's distinct handlers, the parameter that holds that
+/// case's own request, if one does (carrick#2076).
+///
+/// A handler's parameter is its case's request only when it is the handler's
+/// one annotated, non-primitive parameter whose type no other handler in the
+/// block also takes. A type every case's handler takes is the dispatcher's
+/// type, not the case's: anchoring each case on it would read every consumer
+/// against the same (often all-optional) shape. A context argument shared by
+/// every handler drops out the same way. A block with one handler has nothing
+/// to tell its own type from the dispatcher's, so it states no request.
+fn case_parameters(handlers: &[&DeclaredHandler]) -> Vec<Option<String>> {
+    let typed = |handler: &DeclaredHandler| -> Vec<(String, String)> {
+        handler
+            .params
+            .iter()
+            .filter_map(|(name, text)| {
+                let text = text.as_deref()?.split_whitespace().collect::<String>();
+                (!states_only_primitives(&text)).then(|| (name.clone(), text))
+            })
+            .collect()
+    };
+    let all: Vec<Vec<(String, String)>> = handlers.iter().map(|handler| typed(handler)).collect();
+    all.iter()
+        .enumerate()
+        .map(|(index, own)| {
+            if handlers.len() < 2 {
+                return None;
+            }
+            let distinct: Vec<&(String, String)> = own
+                .iter()
+                .filter(|(_, text)| {
+                    !all.iter().enumerate().any(|(other, theirs)| {
+                        other != index && theirs.iter().any(|(_, t)| t == text)
+                    })
+                })
+                .collect();
+            match distinct.as_slice() {
+                [(name, _)] => Some(name.clone()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// True when a type text (whitespace removed) is made only of primitive
+/// keywords and literals joined by `|`: no shape a request body could have.
+fn states_only_primitives(text: &str) -> bool {
+    text.split('|').filter(|part| !part.is_empty()).all(|part| {
+        matches!(
+            part,
+            "string"
+                | "number"
+                | "boolean"
+                | "bigint"
+                | "null"
+                | "undefined"
+                | "any"
+                | "unknown"
+                | "void"
+                | "never"
+                | "true"
+                | "false"
+        ) || part.starts_with(['"', '\'', '`'])
+            || part.parse::<f64>().is_ok()
+    })
 }
 
 /// The advisory for every handler that switches on a request field and has no
@@ -721,9 +1062,66 @@ mod tests {
                 .map(|value| crate::config::DeclaredOperation {
                     value: value.to_string(),
                     handler: Some(format!("lambdas/check-or-upload/index.ts:handle-{value}")),
+                    line: None,
                 })
                 .collect(),
+            source: None,
         }
+    }
+
+    /// The fixture's `carrick.json`, loaded the way a scan loads it.
+    fn generated_fixture_config() -> crate::config::Config {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dispatch-generated/carrick.json");
+        crate::config::Config::load_services(vec![path])
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    fn fixture_rows(config: &crate::config::Config) -> Vec<crate::mount_graph::ResolvedEndpoint> {
+        let mut graph = crate::mount_graph::MountGraph::new();
+        let written = apply_declared_operations(&mut graph, config, &DeclaredHandlers::default());
+        assert_eq!(written, 4);
+        graph.endpoints
+    }
+
+    /// C16 T3: a block marked `"source": "generated"` writes the same four
+    /// rows, as candidates.
+    #[test]
+    fn a_generated_block_writes_candidate_rows() {
+        use crate::agents::file_analyzer_agent::ResolutionSource;
+
+        let config = generated_fixture_config();
+        assert!(config.declared_operations[0].is_generated());
+        let rows = fixture_rows(&config);
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            assert_eq!(row.resolution_source, Some(ResolutionSource::Model));
+            assert_eq!(
+                (row.method.as_str(), row.full_path.as_str()),
+                ("POST", "/rpc")
+            );
+        }
+    }
+
+    /// The same block without the marker is the repo's own statement: facts.
+    #[test]
+    fn an_unmarked_block_still_writes_fact_rows() {
+        use crate::agents::file_analyzer_agent::ResolutionSource;
+
+        let mut config = generated_fixture_config();
+        config.declared_operations[0].source = None;
+        let rows = fixture_rows(&config);
+        assert!(
+            rows.iter()
+                .all(|row| row.resolution_source == Some(ResolutionSource::DeclaredOperation))
+        );
+
+        // Any other value is a written block too.
+        config.declared_operations[0].source = Some("hand".to_string());
+        assert!(!config.declared_operations[0].is_generated());
     }
 
     fn config_with(blocks: Vec<crate::config::DeclaredOperations>) -> crate::config::Config {
@@ -748,6 +1146,7 @@ mod tests {
                 Some("POST /types/check-or-upload"),
                 &["search-by-intent", "upload-logs"],
             )]),
+            &DeclaredHandlers::default(),
         );
 
         assert_eq!(written, 2);
@@ -777,6 +1176,184 @@ mod tests {
         }
     }
 
+    /// `(file, name, line, [(parameter, type text)])`.
+    type HandlerRow<'a> = (&'a str, &'a str, u32, &'a [(&'a str, Option<&'a str>)]);
+
+    fn handlers(rows: &[HandlerRow<'_>]) -> DeclaredHandlers {
+        let mut handlers = DeclaredHandlers::default();
+        for (file, name, line, params) in rows {
+            handlers
+                .by_name
+                .entry((file.to_string(), name.to_string()))
+                .or_default()
+                .push(DeclaredHandler {
+                    line: *line,
+                    end_line: *line,
+                    params: params
+                        .iter()
+                        .map(|(name, text)| (name.to_string(), text.map(str::to_string)))
+                        .collect(),
+                });
+        }
+        handlers
+    }
+
+    const FILE: &str = "lambdas/check-or-upload/index.ts";
+
+    /// carrick#2076: a handler discovery finds once in its file places its
+    /// operation at its declaration line; one it does not find keeps line 0.
+    #[test]
+    fn a_declared_handler_found_once_places_its_operation_at_its_declaration_line() {
+        let mut graph = crate::mount_graph::MountGraph::new();
+        apply_declared_operations(
+            &mut graph,
+            &config_with(vec![block(
+                Some("POST /types/check-or-upload"),
+                &["search-by-intent", "upload-logs"],
+            )]),
+            &handlers(&[(FILE, "handle-search-by-intent", 40, &[])]),
+        );
+
+        let at: Vec<(&str, &str)> = graph
+            .endpoints
+            .iter()
+            .map(|e| {
+                (
+                    e.dispatch.as_ref().unwrap().value.as_str(),
+                    e.file_location.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("search-by-intent", "lambdas/check-or-upload/index.ts:40"),
+                ("upload-logs", "lambdas/check-or-upload/index.ts:0"),
+            ]
+        );
+    }
+
+    /// The request of a case is its handler's own parameter type: a type
+    /// every handler takes is the dispatcher's, a shared context drops out,
+    /// a primitive is no body, and one handler alone states nothing.
+    #[test]
+    fn a_case_request_is_the_handler_parameter_no_other_handler_takes() {
+        let handler = |params: &[(&str, Option<&str>)]| DeclaredHandler {
+            line: 1,
+            end_line: 1,
+            params: params
+                .iter()
+                .map(|(name, text)| (name.to_string(), text.map(str::to_string)))
+                .collect(),
+        };
+        let credit = handler(&[("cmd", Some("CreditCommand")), ("ctx", Some("Ctx"))]);
+        let debit = handler(&[
+            ("cmd", Some("DebitCommand")),
+            ("ctx", Some("Ctx")),
+            ("id", Some("string | undefined")),
+        ]);
+        let purge = handler(&[("input", Some("NotesInput")), ("ctx", Some("Ctx"))]);
+        let archive = handler(&[("input", Some("NotesInput")), ("ctx", Some("Ctx"))]);
+        let untyped = handler(&[("input", None)]);
+
+        assert_eq!(
+            case_parameters(&[&credit, &debit, &purge, &archive, &untyped]),
+            vec![
+                Some("cmd".to_string()),
+                Some("cmd".to_string()),
+                None,
+                None,
+                None
+            ]
+        );
+        assert_eq!(case_parameters(&[&credit]), vec![None]);
+        assert!(states_only_primitives("\"a\"|'b'|42|null"));
+        assert!(!states_only_primitives("string[]"));
+    }
+
+    /// One response request per placed handler, a request-side request only
+    /// where a parameter qualifies, and nothing for an unplaced operation.
+    #[test]
+    fn declared_cases_are_asked_at_their_handler() {
+        use crate::services::type_sidecar::InferKind;
+
+        let mut config = config_with(vec![block(
+            Some("POST /types/check-or-upload"),
+            &["search-by-intent", "find-similar", "upload-logs"],
+        )]);
+        config.declared_operations[0].operations[2].handler =
+            Some(format!("{FILE}:handle-find-similar"));
+        let handlers = handlers(&[
+            (
+                FILE,
+                "handle-search-by-intent",
+                40,
+                &[("payload", Some("SearchInput"))],
+            ),
+            (
+                FILE,
+                "handle-find-similar",
+                90,
+                &[("payload", Some("FindInput"))],
+            ),
+        ]);
+        let mut graph = crate::mount_graph::MountGraph::new();
+        apply_declared_operations(&mut graph, &config, &handlers);
+        let requests = declared_infer_requests(&graph, &config, &handlers, "/repo");
+
+        let asked: Vec<(u32, InferKind, Option<&str>)> = requests
+            .iter()
+            .map(|r| (r.line_number, r.infer_kind.clone(), r.param_name.as_deref()))
+            .collect();
+        assert_eq!(
+            asked,
+            vec![
+                (40, InferKind::FunctionReturn, None),
+                (40, InferKind::FunctionParam, Some("payload")),
+                (90, InferKind::FunctionReturn, None),
+                (90, InferKind::FunctionParam, Some("payload")),
+            ],
+            "two operations on one handler are asked once"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.file_path == format!("/repo/{FILE}"))
+        );
+    }
+
+    /// A model row the file analyzer produced is not a generated block's row,
+    /// even at a placed handler's location: it gets no type ask.
+    #[test]
+    fn a_model_row_outside_a_declared_block_gets_no_type_ask() {
+        let mut config = config_with(vec![block(
+            Some("POST /types/check-or-upload"),
+            &["search-by-intent"],
+        )]);
+        config.declared_operations[0].source = Some("generated".to_string());
+        let handlers = handlers(&[(
+            FILE,
+            "handle-search-by-intent",
+            40,
+            &[("payload", Some("SearchInput"))],
+        )]);
+        let mut graph = crate::mount_graph::MountGraph::new();
+        apply_declared_operations(&mut graph, &config, &handlers);
+        let mut other = graph.endpoints[0].clone();
+        other.method = "POST".into();
+        other.path = "/other".into();
+        other.full_path = "/other".into();
+        graph.endpoints.push(other);
+
+        let requests = declared_infer_requests(&graph, &config, &handlers, "/repo");
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "the block's row only: one handler, no param"
+        );
+    }
+
     /// A declaration REPLACES what inference produced for the same route,
     /// including a plain row: a plain row would go on matching every call to
     /// the route whatever it sends, which is the collapse being removed.
@@ -784,6 +1361,8 @@ mod tests {
     fn a_declaration_replaces_the_inferred_rows_for_its_route() {
         let mut graph = crate::mount_graph::MountGraph::new();
         graph.endpoints.push(crate::mount_graph::ResolvedEndpoint {
+            declared_at: None,
+            procedure: None,
             method: "POST".to_string(),
             path: "/types/check-or-upload".to_string(),
             full_path: "/types/check-or-upload".to_string(),
@@ -799,6 +1378,8 @@ mod tests {
             view_module: false,
             dispatch: None,
             handler_span: None,
+            handler_file: None,
+            address: None,
         });
 
         apply_declared_operations(
@@ -807,6 +1388,7 @@ mod tests {
                 Some("POST /types/check-or-upload"),
                 &["search-by-intent"],
             )]),
+            &DeclaredHandlers::default(),
         );
 
         assert_eq!(
@@ -828,6 +1410,8 @@ mod tests {
 
         let mut graph = crate::mount_graph::MountGraph::new();
         let inferred = |value: &str| crate::mount_graph::ResolvedEndpoint {
+            declared_at: None,
+            procedure: None,
             method: "POST".to_string(),
             path: "/types/check-or-upload".to_string(),
             full_path: "/types/check-or-upload".to_string(),
@@ -847,6 +1431,8 @@ mod tests {
                 value: value.to_string(),
             }),
             handler_span: None,
+            handler_file: None,
+            address: None,
         };
         // Inference found two of the three, and misread one of them.
         graph.endpoints.push(inferred("search-by-intent"));
@@ -858,6 +1444,7 @@ mod tests {
                 None,
                 &["search-by-intent", "upload-logs", "download-file"],
             )]),
+            &DeclaredHandlers::default(),
         );
 
         assert_eq!(written, 3);
@@ -926,6 +1513,8 @@ mod tests {
         );
         let mut consumer = blob("mcp-server", None);
         consumer.calls.push(crate::analyzer::ApiEndpointDetails {
+            declared_at: None,
+            procedure: None,
             owner: None,
             key: crate::operation::OperationKey::http("POST", "/types/check-or-upload"),
             params: vec![],
@@ -946,10 +1535,13 @@ mod tests {
                 value: "search-by-intent".to_string(),
             }),
             schema_binding: None,
+            undeclared_selection: None,
             handler_span: None,
+            handler_file: None,
             name_scope: None,
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         });
 
         let findings = dispatch_operation_findings(&[&producer, &consumer]);
@@ -1008,6 +1600,7 @@ mod tests {
             line_number: callee.line_number,
             call_site_line: caller.line_number + 1,
             call_count: 1,
+            possible_through: None,
         });
         caller
     }
@@ -1018,6 +1611,8 @@ mod tests {
         dispatch: Option<Dispatch>,
     ) -> crate::analyzer::ApiEndpointDetails {
         crate::analyzer::ApiEndpointDetails {
+            declared_at: None,
+            procedure: None,
             owner: None,
             key: crate::operation::OperationKey::http("POST", "/notices"),
             params: vec![],
@@ -1034,10 +1629,13 @@ mod tests {
             view_module: false,
             dispatch,
             schema_binding: None,
+            undeclared_selection: None,
             handler_span: None,
+            handler_file: None,
             name_scope: None,
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         }
     }
 
@@ -1336,7 +1934,9 @@ mod tests {
                     operations: vec![crate::config::DeclaredOperation {
                         value: "upload-logs".to_string(),
                         handler: None,
+                        line: None,
                     }],
+                    source: None,
                 }],
                 ..Default::default()
             })
@@ -1407,5 +2007,37 @@ mod tests {
         let kept = dupes.normalized().expect("a table with values is kept");
         assert_eq!(kept.field, "action");
         assert_eq!(kept.values, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// carrick-cloud#3422 S3: a written block's rows name the `carrick.json`
+    /// line of their `value` key; a generated block's rows name nothing. The
+    /// row's `file_location` is untouched.
+    #[test]
+    fn declared_rows_name_the_line_that_declares_them() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dispatch-generated/carrick.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line_of = |value: &str| {
+            text.lines()
+                .position(|l| l.contains("\"value\"") && l.contains(&format!("\"{value}\"")))
+                .unwrap()
+                + 1
+        };
+
+        let mut config = generated_fixture_config();
+        let generated = fixture_rows(&config);
+        assert!(generated.iter().all(|row| row.declared_at.is_none()));
+
+        config.declared_operations[0].source = None;
+        let rows = fixture_rows(&config);
+        for row in &rows {
+            let value = &row.dispatch.as_ref().unwrap().value;
+            assert_eq!(
+                row.declared_at,
+                Some(format!("carrick.json:{}", line_of(value))),
+                "row {value}"
+            );
+            assert_eq!(row.file_location, generated[0].file_location);
+        }
     }
 }

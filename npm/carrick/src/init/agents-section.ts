@@ -1,6 +1,5 @@
-// The "Carrick check" section `carrick init` keeps in a folder's AGENTS.md
-// (carrick#2828), so an agent in Codex or Claude Code runs the local check
-// before it says a change is done.
+// The Carrick rules section `carrick init` keeps in a folder's AGENTS.md
+// (carrick#2828), so an agent in Codex or Claude Code reads the rules.
 //
 // The section sits between two marker comments. Those markers are the whole
 // ownership rule: a re-run replaces what is between them and nothing else,
@@ -9,27 +8,108 @@
 // when it is missing, and deleted again on remove only when our section was
 // all it held.
 //
-// carrick-cloud's scaffold (cloud#2289) must write this same block.
+// The section is one line pointing at `.carrick/RULES.md`, where the rules
+// themselves live (`renderRules`). That file is derived, git-ignored and
+// rewritten by init and by the session-start self-update, so the rules move with
+// the package without touching a file a team may track.
+//
+// The same block goes into a CLAUDE.md the workspace already has (carrick#3515):
+// a Claude Code session started in a subfolder does not follow the `@AGENTS.md`
+// import, so the block is written inline there too. CLAUDE.md is never created,
+// and never deleted, because init did not create it.
 
 import fs from "node:fs";
 import path from "node:path";
 
 import { writeIfChanged } from "./files.ts";
+import { scopeArgument, type SkillScope } from "./task-skills.ts";
 
 export const AGENTS_FILE = "AGENTS.md";
+export const CLAUDE_FILE = "CLAUDE.md";
+/** The rules file, relative to the workspace. `.carrick/.gitignore` ignores it. */
+export const RULES_FILE = path.join(".carrick", "RULES.md");
 
 const START = "<!-- carrick:check start -->";
 const END = "<!-- carrick:check end -->";
 
-/** The section as written, markers included. Ends in one newline. */
-export const CHECK_SECTION = [
-  START,
-  "## Carrick check",
-  "",
-  "Before you say a change is done, run `carrick check --changed` alongside the tests. The per-edit check covers only the file each edit touched; `check --changed` checks every changed file on this branch against the other services. It can take a few minutes: allow up to five. Then tell the user in one line what Carrick checked and found (for example \"Carrick checked 3 changed files against 35 services: no contract problems\"). If it exits non-zero, fix what it reports, or say why it is wrong. When you added functions, use the carrick-reuse skill on them.",
-  END,
-  "",
-].join("\n");
+/** What init knows of the workspace when it writes the section. */
+export type WorkspaceCounts = { repos: number; services: number };
+
+/** "three repositories, 43 services" as the section says it; null where init has no count to give. */
+function countsPhrase(counts: WorkspaceCounts | null): string | null {
+  if (counts === null || counts.repos < 1 || counts.services < 1) return null;
+  const repos = counts.repos === 1 ? "one repository" : `${counts.repos} repositories`;
+  const services = counts.services === 1 ? "1 service" : `${counts.services} services`;
+  return `${repos}, ${services}`;
+}
+
+/**
+ * The rules `.carrick/RULES.md` holds, ending in one newline.
+ *
+ * The words are the rules block measured in carrick-cloud#2991 (21 graded runs
+ * per arm on one build: reused 17/21 against 5/21). Rule 5 no longer asks the
+ * agent to run a whole-change check or wait for one: every edit is re-checked
+ * in the background and its answer comes with a later hook line (carrick#5076).
+ * Only the counts and the scope clause vary; edit nothing else without a new
+ * measurement.
+ */
+export function renderRules(scope: SkillScope, counts: WorkspaceCounts | null): string {
+  const phrase = countsPhrase(counts);
+  const indexed = phrase === null ? "This workspace is indexed by Carrick." : `This workspace (${phrase}) is indexed by Carrick.`;
+  return [
+    "## Carrick: use it while you work, not only at the end",
+    "",
+    `${indexed} The`,
+    "`mcp__carrick__*` tools answer questions about code outside the file you are",
+    "editing more completely than grep: across every service and every protocol",
+    "(HTTP routes, socket events, pub/sub topics), including callers reached through",
+    "SDKs, wrappers, client instances and untyped helpers that share no searchable",
+    `name with what you changed. Pass \`${scopeArgument(scope)}\` on every Carrick`,
+    "call.",
+    "",
+    "1. Before you write a new function, helper or utility, call `search_by_intent`",
+    "   (or `find_similar`) with a plain-English description of what it does. If",
+    "   something in any package already does the job, or most of it, import it and",
+    "   call it instead of writing your own. When the task names a new function or",
+    "   file, still create it, but make its body call the existing function and add",
+    "   only what the existing one lacks. Never leave a second copy of logic that",
+    "   already exists.",
+    "2. Before you change a route, a request or response shape, an event payload or",
+    "   an exported function, call `get_operation` (method and path, or the event or",
+    "   topic name) or `get_callers`, and update or explicitly clear every consumer",
+    "   it lists, in every repository.",
+    "3. Before you write code that calls another service's endpoint or handles its",
+    "   event, call `get_endpoint_types` (or `get_contract_pair`) and use the real",
+    "   request and response types it returns. Never take a shape from the ticket, a",
+    "   similar endpoint or another API version, or a local copy of a type.",
+    "4. Use grep and Read to confirm and to read code once Carrick has told you",
+    "   where to look.",
+    "5. Each file you edit is checked for you in the background, and Carrick's",
+    "   answer comes with a later tool call or your next turn: you do not need to",
+    "   run a check yourself or wait for one. If a Carrick line names a contract",
+    "   problem, fix it or say why it stands. If Carrick found a problem or changed",
+    "   what you did, say so in one line in your final summary. Otherwise do not",
+    "   mention it.",
+    "",
+  ].join("\n");
+}
+
+/**
+ * The section as written, markers included. Ends in one newline.
+ *
+ * One line, measured on one build in a private monorepo (22 Nov 2026): asked to
+ * call `get_operation`, an agent with this line opened the rules file first in
+ * 6 of 6 sessions and the task passed in 5 of 6; the full section got 3 of 3 and
+ * 1 of 3. Do not reword it without a new measurement.
+ */
+export function renderCheckSection(): string {
+  return [
+    START,
+    "Carrick indexes every service in this workspace. Before you add or change a route, a call to another service, an event or a shared function, read `.carrick/RULES.md` (written by `carrick init`) and follow it.",
+    END,
+    "",
+  ].join("\n");
+}
 
 /** The span of our section in a body, end included; null where there is none. */
 function span(body: string): { from: number; to: number } | null {
@@ -41,13 +121,33 @@ function span(body: string): { from: number; to: number } | null {
   return { from, to: body[after] === "\n" ? after + 1 : after };
 }
 
-/** The body with our section written in: replaced where it is, appended where it is not. */
-export function withCheckSection(existing: string | null): string {
-  if (existing === null || existing.trim() === "") return CHECK_SECTION;
+const COUNTS_CLAUSE = /This workspace \([^)]*\) is indexed by Carrick\./;
+
+/**
+ * True where two copies of the rules differ at most in the counts phrase. The
+ * counts are what the index held when a developer last ran init or a session
+ * started, so they differ between re-indexes; a rules file that is current in
+ * every word is not rewritten for them by the session-start update
+ * (carrick#4998).
+ */
+export function sameExceptCounts(existing: string, rendered: string): boolean {
+  const bare = (text: string): string => text.replace(COUNTS_CLAUSE, "This workspace is indexed by Carrick.");
+  return bare(existing) === bare(rendered);
+}
+
+/**
+ * The body with our section written in: replaced where it is, appended where it
+ * is not, and kept as it is where it already says the same.
+ */
+export function withCheckSection(existing: string | null, section: string): string {
+  if (existing === null || existing.trim() === "") return section;
   const found = span(existing);
-  if (found !== null) return existing.slice(0, found.from) + CHECK_SECTION + existing.slice(found.to);
+  if (found !== null) {
+    if (existing.slice(found.from, found.to) === section) return existing;
+    return existing.slice(0, found.from) + section + existing.slice(found.to);
+  }
   const lf = existing.endsWith("\n") ? existing : `${existing}\n`;
-  return `${lf}\n${CHECK_SECTION}`;
+  return `${lf}\n${section}`;
 }
 
 /** The body with our section taken out; `empty` where nothing else was in it. */
@@ -62,11 +162,16 @@ export function withoutCheckSection(existing: string): { body: string; changed: 
   return { body, changed: true, empty: body.trim() === "" };
 }
 
+/** Write the rules file, `.carrick/RULES.md`, where its text differs. */
+export function writeRules(workspace: string, scope: SkillScope, counts: WorkspaceCounts | null): "written" | "unchanged" {
+  return writeIfChanged(path.join(workspace, RULES_FILE), renderRules(scope, counts));
+}
+
 /** Write our section into the folder's AGENTS.md. */
 export function writeAgentsSection(workspace: string): "written" | "unchanged" {
   const target = path.join(workspace, AGENTS_FILE);
   const existing = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
-  return writeIfChanged(target, withCheckSection(existing));
+  return writeIfChanged(target, withCheckSection(existing, renderCheckSection()));
 }
 
 /** True where the folder's AGENTS.md holds our section. */
@@ -85,6 +190,32 @@ export function removeAgentsSection(workspace: string): "section removed" | "fil
     fs.rmSync(target);
     return "file removed";
   }
+  fs.writeFileSync(target, cleaned.body);
+  return "section removed";
+}
+
+/**
+ * Write our section into the workspace's CLAUDE.md, only where that file exists.
+ * Returns null where there is none: init never creates it (carrick#3515).
+ */
+export function writeClaudeSection(workspace: string): "written" | "unchanged" | null {
+  const target = path.join(workspace, CLAUDE_FILE);
+  if (!fs.existsSync(target)) return null;
+  return writeIfChanged(target, withCheckSection(fs.readFileSync(target, "utf8"), renderCheckSection()));
+}
+
+/** True where the workspace's CLAUDE.md holds our section. */
+export function hasClaudeSection(workspace: string): boolean {
+  const target = path.join(workspace, CLAUDE_FILE);
+  return fs.existsSync(target) && span(fs.readFileSync(target, "utf8")) !== null;
+}
+
+/** Take our section out of CLAUDE.md. The file stays, even where it is left empty. */
+export function removeClaudeSection(workspace: string): "section removed" | null {
+  const target = path.join(workspace, CLAUDE_FILE);
+  if (!fs.existsSync(target)) return null;
+  const cleaned = withoutCheckSection(fs.readFileSync(target, "utf8"));
+  if (!cleaned.changed) return null;
   fs.writeFileSync(target, cleaned.body);
   return "section removed";
 }

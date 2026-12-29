@@ -13,14 +13,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::contract::{
-    Caller, CheckOutput, Counterpart, FunctionUse, Item, MAX_STALE_FILES, ReadError, ReadFailure,
-    Recheck, SCHEMA, STATUS_SCHEMA, StatusOutput, StatusRepo, StatusService, TypeOperation,
-    TypeUse, Uses, Verdict,
+    Caller, CheckOutput, Counterpart, FunctionUse, Item, LineNote, MAX_STALE_FILES, ReadError,
+    ReadFailure, Recheck, SCHEMA, STATUS_SCHEMA, StatusOutput, StatusRepo, StatusService,
+    TypeCheckState, TypeOperation, TypeUse, Uses, Verdict,
 };
-use super::read_model::{FileUses, IndexedItem, IndexedRepo, LocalIndex};
+use super::read_model::{FileUses, IndexedItem, IndexedRepo, LocalIndex, TypeCheckSummary};
 
 /// Which of the two read-only commands is asking. The only difference is
 /// whether verdicts are stated: `touch` answers "what is on the other side of
@@ -41,19 +40,70 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freshness {
     Indexed,
-    Recheck,
+    /// `rescan: false` is the probe (`check --recheck --no-rescan`): it answers
+    /// at once what the index, git and the one file can tell (unchanged, gone,
+    /// reads the same, a known miss) and marks every other changed file
+    /// `deferred`. It starts nothing and walks no service's imports
+    /// (`recheck.rs`, "deferred").
+    Recheck {
+        rescan: bool,
+    },
+}
+
+/// What one call reads once and every file it answers shares (carrick#4389).
+///
+/// One per call: `check <file>` makes a fresh one, and `check --each` shares
+/// one across its files only for the probe (`--recheck --no-rescan`). The
+/// full re-check consumes what it reads and records a miss that the next file
+/// must see, so it takes a fresh value per file. A value is for one workspace
+/// root: another root empties it ([`answer`]).
+#[derive(Default)]
+pub struct Asked {
+    root: Option<PathBuf>,
+    index: Option<LocalIndex>,
+    workspace: Option<super::workspace::Workspace>,
+    /// Git's list of changed paths per checkout and commit.
+    changed: std::collections::HashMap<(PathBuf, String), Option<std::rc::Rc<HashSet<String>>>>,
+    probe: super::recheck::ProbeReads,
 }
 
 /// Answer about one file.
 pub fn answer(
+    asked: &mut Asked,
     workspace_root: &Path,
     file: &Path,
     mode: Mode,
     freshness: Freshness,
 ) -> Result<CheckOutput, ReadFailure> {
-    let index = read_index(workspace_root)?;
+    // One clock for the whole answer: every `recheck-timing` line of a probe
+    // counts its `ended at` from here, the steps before the re-check included.
+    let started = std::time::Instant::now();
+    super::recheck::start_timing(started);
+    if asked.root.as_deref() != Some(workspace_root) {
+        *asked = Asked {
+            root: Some(workspace_root.to_path_buf()),
+            ..Asked::default()
+        };
+    }
+    let Asked {
+        index: index_slot,
+        workspace: workspace_slot,
+        changed: changed_slot,
+        probe,
+        ..
+    } = asked;
+    let held = match index_slot.take() {
+        Some(index) => index,
+        None => {
+            let began = std::time::Instant::now();
+            let read = read_index(workspace_root)?;
+            super::recheck::took("check/read-index", began);
+            read
+        }
+    };
+    let index: &LocalIndex = index_slot.insert(held);
 
-    let (repo, relative) = index
+    let (repo, relative, tree) = index
         .locate_file(file)
         .ok_or_else(|| ReadFailure::new(ReadError::NotInWorkspace))?;
     // A repo the workspace file excludes is one this install was told not to
@@ -88,18 +138,30 @@ pub fn answer(
         .map(|service| service.indexed_at.clone())
         .unwrap_or_else(|| index.indexed_at.clone());
 
-    let repo_root = PathBuf::from(&repo.path);
+    // Where the file is read: the repo's own folder, or the linked worktree
+    // the edit was made in (carrick#3595). The repo it answers for stays the
+    // indexed one.
+    let repo_root = tree.checkout.clone();
     // Git is the whole answer where git can give one: it compares CONTENT, and
     // a rewrite that lands the same bytes is not a change. The mtime signal is
     // the fallback for the tree git cannot speak for, and it is built into the
     // same set rather than OR-ed on top of it, so `stale` and
     // `changed_since_index` can never contradict each other (carrick#857).
-    let changed = changed_since(&repo_root, &commit).unwrap_or_else(|| {
+    let began = std::time::Instant::now();
+    let listed = changed_slot
+        .entry((repo_root.clone(), commit.clone()))
+        .or_insert_with(|| {
+            let listed = changed_since(&repo_root, &commit).map(std::rc::Rc::new);
+            super::recheck::took("check/changed-files", began);
+            listed
+        })
+        .clone();
+    let changed: std::rc::Rc<HashSet<String>> = listed.unwrap_or_else(|| {
         let mut changed = HashSet::new();
         if newer_than_index(&repo_root, &relative, &indexed_at) {
             changed.insert(relative.clone());
         }
-        changed
+        std::rc::Rc::new(changed)
     });
     let stale = changed.contains(&relative);
     let deleted = !repo_root.join(&relative).exists();
@@ -116,15 +178,117 @@ pub fn answer(
     // not changed — and "no re-check was asked for" and "one was asked for and
     // there was nothing to do" are different facts that an absent block cannot
     // tell apart.
+    let mut reads_same = false;
+    let mut moved_items: Option<Vec<IndexedItem>> = None;
+    let mut moved_unread: Option<Vec<super::read_model::IndexedUnread>> = None;
     let recheck = match (freshness, mode) {
-        (Freshness::Recheck, Mode::Check) if stale && !deleted => Some(rechecked(
-            workspace_root,
-            &repo_root,
-            &relative,
-            &indexed_at,
-            &index.indexed_at,
-        )),
-        (Freshness::Recheck, Mode::Check) => Some((
+        (Freshness::Recheck { rescan }, Mode::Check) if stale && !deleted => {
+            // An edit the scan reads the same (comments, layout) has nothing
+            // to re-scan: the indexed rows stand, each at the line its node
+            // moved to. So has an edit no service reads (a test file that
+            // loads what it loaded, a file outside every service's closure):
+            // the rows stand where they were. That second exit is the full
+            // re-check's only; the probe never walks to find it. Every other
+            // edit takes the re-scan below.
+            //
+            // A path the published input rule does not read (a README, a
+            // workflow) is read by no scan: answered here on both paths, with
+            // no walk (carrick#4412). A file in no service's directory reads
+            // the same against the commit every service of its repo was
+            // indexed at.
+            let mut readers: Option<Vec<String>> = None;
+            let unchanged = if !crate::change_scope::read_by_input_rule(&relative) {
+                Some(None)
+            } else {
+                let clean = match service_row {
+                    Some(service) => (!service.dirty && !service.commit.is_empty())
+                        .then_some(service.commit.as_str()),
+                    None => repo.clean_commit(),
+                };
+                clean
+                    .and_then(|commit| {
+                        let began = std::time::Instant::now();
+                        let same =
+                            super::reads_same::reads_same_since(&repo_root, commit, &relative);
+                        super::recheck::took("check/reads-the-same", began);
+                        same.map(Some)
+                    })
+                    .or_else(|| {
+                        // The probe never walks every service's imports to
+                        // learn that no service reads the edit: on a large
+                        // workspace that walk took 1-25 s, past the hook's
+                        // limit. Such an edit comes back deferred and the
+                        // full re-check answers it (carrick#4034).
+                        if !rescan {
+                            return None;
+                        }
+                        let only = HashSet::from([relative.clone()]);
+                        readers =
+                            super::recheck::services_reading(workspace_root, &tree, repo, &only);
+                        readers.as_ref().is_some_and(Vec::is_empty).then_some(None)
+                    })
+            };
+            reads_same = unchanged.is_some();
+            Some(match unchanged {
+                Some(lines) => {
+                    // Nothing re-ran, so the type check stays the index's
+                    // (read below); only the rows move to their new lines.
+                    moved_items = Some(
+                        items
+                            .iter()
+                            .map(|item| IndexedItem {
+                                line: item.line.map(|line| match &lines {
+                                    Some(lines) => lines.map(line),
+                                    None => line,
+                                }),
+                                ..item.clone()
+                            })
+                            .collect(),
+                    );
+                    moved_unread = Some(
+                        repo.unread
+                            .get(&relative)
+                            .into_iter()
+                            .flatten()
+                            .map(|site| super::read_model::IndexedUnread {
+                                line: match &lines {
+                                    Some(lines) => lines.map(site.line),
+                                    None => site.line,
+                                },
+                                reason: site.reason,
+                            })
+                            .collect(),
+                    );
+                    (
+                        None,
+                        Recheck {
+                            reason: Some(UNREAD_EDIT_REASON.to_string()),
+                            ..not_run("", &indexed_at)
+                        },
+                    )
+                }
+                None => match super::recheck::Reach::for_edit(
+                    repo,
+                    &relative,
+                    service_row,
+                    readers.as_deref(),
+                ) {
+                    Some(reach) => rechecked(
+                        (workspace_root, workspace_slot),
+                        &tree,
+                        &relative,
+                        &indexed_at,
+                        &reach,
+                        index,
+                        (rescan, probe),
+                    ),
+                    // A repo the index holds with no service: none can read
+                    // the file.
+                    None => (None, not_run("no service reads this file", &indexed_at)),
+                },
+            })
+        }
+        (Freshness::Recheck { .. }, Mode::Check) => Some((
             None,
             not_run(
                 if deleted {
@@ -138,12 +302,44 @@ pub fn answer(
         _ => None,
     };
     let items = match &recheck {
-        Some((Some(fresh), _)) => fresh.clone(),
-        _ => items,
+        Some((Some((fresh, _, _)), _)) => fresh.clone(),
+        _ => moved_items.unwrap_or(items),
     };
+    // The calls the scan did not read, at lines that are true of the file on
+    // disk: the re-check's own, the index's mapped through an edit the scan
+    // reads the same, or the index's when the file has not moved. A file the
+    // tree moved past with no re-check answer has no lines to state.
+    let unread_sites: Option<Vec<super::read_model::IndexedUnread>> = match &recheck {
+        Some((Some((_, _, fresh)), _)) => Some(fresh.clone()),
+        _ if moved_unread.is_some() => moved_unread,
+        _ if !stale && !deleted => Some(repo.unread.get(&relative).cloned().unwrap_or_default()),
+        _ => None,
+    };
+    let unread = unread_sites
+        .map(|sites| {
+            let hunks = match &recheck {
+                Some((Some(_), _)) => super::unread::edited_hunks(&repo_root, &commit, &relative),
+                _ => Vec::new(),
+            };
+            super::unread::items(&relative, &sites, &hunks)
+        })
+        .unwrap_or_default();
+    // The type check the rows above came from: this run's own when a re-check
+    // answered, else the index's (carrick#3204).
+    let type_check = match &recheck {
+        Some((Some((_, stated, _)), _)) => Some(stated),
+        _ => index.type_check.as_ref(),
+    }
+    .map(TypeCheckState::from);
     // Rows this run computed are not "unresolved since your edit": they ARE
     // the edit. The file is still reported as changed at the top level, which
     // is a fact about the tree either way.
+    //
+    // An edit the scan reads the same moved nothing the rows describe, so the
+    // file is not stale: `stale` says whether the indexed rows may differ from
+    // the tree, and for such an edit they cannot. `changed_since_index` still
+    // counts the file, and `recheck.reason` says why it is not stale.
+    let stale = stale && !reads_same;
     let rows_are_indexed = stale && !matches!(&recheck, Some((Some(_), _)));
     let recheck = recheck.map(|(_, block)| block);
 
@@ -168,18 +364,48 @@ pub fn answer(
         })
         .collect();
 
+    // Which lines may be stated. The index holds the line a thing had at its
+    // commit; a file the tree holds differently has moved them. `changed` is
+    // the set already read above, so this adds no git call.
+    let commit_of_service: BTreeMap<String, String> = index
+        .repos
+        .iter()
+        .flat_map(|indexed| indexed.services.iter())
+        .map(|service| (service.name.clone(), service.commit.clone()))
+        .collect();
+    let gate = LineGate {
+        changed: &changed,
+        this_repo: &repo.path,
+        repo_of_service: &repo_of_service,
+        commit_of_service: &commit_of_service,
+    };
+
     // Who uses this file is a fact about the index, not about the edit: a
     // re-check replaces the rows and leaves this as indexed (carrick#2067).
+    // Its lines are the index's too, so the queried file's own are withheld
+    // whenever the tree moved it, even where a re-check answered its rows.
     let uses = repo
         .uses
         .as_ref()
-        .map(|all| project_uses(all.get(&relative), repo, &repo_of_service));
+        .map(|all| project_uses(all.get(&relative), repo, &gate, changed.contains(&relative)));
     let uses_lines = uses
         .as_ref()
         .map(|uses| uses.lines(&service))
         .unwrap_or_default();
 
+    // From the record the background forward wrote: one small file, and no
+    // git call, so a hook that asks for this answer pays nothing for it.
+    let copy_kept = super::hosted::kept_repos(&workspace_root.join(super::workspace::INDEX_DIR))
+        .into_iter()
+        .find(|kept| Path::new(&kept.path) == Path::new(&repo.path))
+        .map(|kept| super::contract::CopyKept {
+            behind: kept.behind,
+            reason_short: kept.reason_short,
+        });
+
+    super::recheck::took("check/answer", started);
     Ok(CheckOutput {
+        copy_kept,
         hosted: enrichment.hosted,
         hosted_state: enrichment.hosted_state,
         hosted_checked_at: index.hosted_checked_at.clone(),
@@ -195,23 +421,16 @@ pub fn answer(
         deleted,
         items: items
             .iter()
-            .map(|item| {
-                project(
-                    item,
-                    mode,
-                    rows_are_indexed,
-                    deleted,
-                    repo,
-                    &repo_of_service,
-                )
-            })
+            .map(|item| project(item, mode, rows_are_indexed, deleted, repo, &gate))
             .collect(),
         recheck,
+        type_check,
         boundary,
         boundary_note,
         boundary_lines,
         uses,
         uses_lines,
+        unread,
     })
 }
 
@@ -320,6 +539,7 @@ pub fn status(workspace_root: &Path) -> Result<StatusOutput, ReadFailure> {
     }
 
     Ok(StatusOutput {
+        kept_back: super::hosted::kept_repos(&workspace_root.join(super::workspace::INDEX_DIR)),
         repos_detected_by: index.repos_detected_by.clone(),
         repos_added: index.repos_added.clone(),
         repos_excluded: index.repos_excluded.clone(),
@@ -329,12 +549,6 @@ pub fn status(workspace_root: &Path) -> Result<StatusOutput, ReadFailure> {
         indexed_at: index.indexed_at.clone(),
         scanner_version: index.scanner_version.clone(),
         repos,
-        // Filled in by the caller: whether a scan is running is a question
-        // about this machine right now, and what the last one cost is a file
-        // beside the index, not a read of it (carrick#992, carrick#995).
-        running_scans: Vec::new(),
-        last_scan: None,
-        analysing: Vec::new(),
         services,
         type_check: index.type_check.clone(),
     })
@@ -355,8 +569,26 @@ fn not_run(reason: &str, indexed_at: &str) -> Recheck {
         reason: Some(reason.to_string()),
         new_functions: Vec::new(),
         known_miss: false,
+        deferred: false,
+        deadline: false,
+        rebuilding: false,
+        scope: None,
+        moved: Vec::new(),
+        engine_ready: None,
     }
 }
+
+/// What a finished re-check hands back: the file's rows, the type check that
+/// judged them, and the calls the scan did not read, all from the working tree.
+type Rechecked = (
+    Vec<IndexedItem>,
+    TypeCheckSummary,
+    Vec<super::read_model::IndexedUnread>,
+);
+
+/// Said when an edit changed nothing the scan reads, or when no service reads
+/// the edited file. Agent-facing.
+const UNREAD_EDIT_REASON: &str = "the edit changed nothing the scan reads (comments or layout), or no service reads the file; verdicts are the index's";
 
 /// One indexed row, in the contract's shape.
 /// Re-judge one file from the working tree, and say what happened either way.
@@ -366,15 +598,26 @@ fn not_run(reason: &str, indexed_at: &str) -> Recheck {
 /// when they were computed, because half a re-check is not a fresher answer,
 /// it is an answer of unknown age (carrick#1036).
 fn rechecked(
-    workspace_root: &Path,
-    repo_root: &Path,
+    (workspace_root, workspace_slot): (&Path, &mut Option<super::workspace::Workspace>),
+    tree: &super::checkout::Tree,
     relative: &str,
     indexed_at: &str,
-    index_generation: &str,
-) -> (Option<Vec<IndexedItem>>, Recheck) {
+    reach: &super::recheck::Reach,
+    before: &LocalIndex,
+    (rescan, probe): (bool, &mut super::recheck::ProbeReads),
+) -> (Option<Rechecked>, Recheck) {
     let started = std::time::Instant::now();
-    let workspace = match super::workspace::Workspace::load(workspace_root) {
-        Ok(workspace) => workspace,
+    let loaded = match workspace_slot.take() {
+        Some(workspace) => Ok(workspace),
+        None => {
+            let began = std::time::Instant::now();
+            let loaded = super::workspace::Workspace::load(workspace_root);
+            super::recheck::took("check/load-workspace", began);
+            loaded
+        }
+    };
+    let workspace = match loaded {
+        Ok(workspace) => &*workspace_slot.insert(workspace),
         Err(reason) => {
             return (
                 None,
@@ -385,13 +628,27 @@ fn rechecked(
                     reason: Some(reason),
                     new_functions: Vec::new(),
                     known_miss: false,
+                    deferred: false,
+                    deadline: false,
+                    rebuilding: false,
+                    scope: None,
+                    moved: Vec::new(),
+                    engine_ready: None,
                 },
             );
         }
     };
-    match super::recheck::run(&workspace, repo_root, relative, index_generation) {
+    match super::recheck::run(
+        workspace,
+        tree,
+        relative,
+        &before.indexed_at,
+        reach,
+        before,
+        (rescan, probe),
+    ) {
         Ok(fresh) => (
-            Some(fresh.items),
+            Some((fresh.items, fresh.type_check, fresh.unread)),
             Recheck {
                 ran: fresh.ran.as_str().to_string(),
                 elapsed_ms: fresh.elapsed.as_millis() as u64,
@@ -399,6 +656,12 @@ fn rechecked(
                 reason: None,
                 new_functions: fresh.new_functions,
                 known_miss: false,
+                deferred: false,
+                deadline: false,
+                rebuilding: false,
+                scope: Some(fresh.scope),
+                moved: fresh.moved,
+                engine_ready: Some(fresh.engine_ready),
             },
         ),
         Err(degraded) => (
@@ -413,6 +676,12 @@ fn rechecked(
                 // (carrick#2849).
                 new_functions: degraded.new_functions,
                 known_miss: degraded.known_miss,
+                deferred: degraded.deferred,
+                deadline: degraded.deadline,
+                rebuilding: degraded.rebuilding,
+                scope: degraded.scope,
+                moved: Vec::new(),
+                engine_ready: None,
             },
         ),
     }
@@ -420,25 +689,75 @@ fn rechecked(
 
 /// A row's counterparts as the contract states them, each with the repo it
 /// can be opened in.
-fn counterparts_of(
-    item: &IndexedItem,
-    repo_of_service: &BTreeMap<String, String>,
-) -> Vec<Counterpart> {
+fn counterparts_of(item: &IndexedItem, gate: &LineGate) -> Vec<Counterpart> {
     item.counterparts
         .iter()
-        .map(|counterpart| Counterpart {
-            role: counterpart.role.clone(),
-            service: counterpart.service.clone(),
-            file: counterpart.file.clone(),
-            line: counterpart.line,
-            remote: counterpart.remote.clone(),
-            repo: if counterpart.remote.is_some() {
+        .map(|counterpart| {
+            let repo = if counterpart.remote.is_some() {
                 None
             } else {
-                repo_of_service.get(&counterpart.service).cloned()
-            },
+                gate.repo_of_service.get(&counterpart.service).cloned()
+            };
+            let (line, line_note) = match counterpart.line {
+                Some(line) if counterpart.remote.is_none() => {
+                    let (line, note) = gate.state(&counterpart.service, &counterpart.file, line);
+                    (Some(line).filter(|line| *line > 0), note)
+                }
+                other => (other, None),
+            };
+            Counterpart {
+                role: counterpart.role.clone(),
+                service: counterpart.service.clone(),
+                file: counterpart.file.clone(),
+                line,
+                line_note,
+                remote: counterpart.remote.clone(),
+                repo,
+            }
         })
         .collect()
+}
+
+/// Whether a line the index recorded can still be stated (the local-copy
+/// refresh plan, T4; D2 b).
+///
+/// A file of the queried repo that the working tree holds differently from the
+/// index's commit has no stated line: the index's number points at other code.
+/// A file of another repo is not read from its own tree here, because a git
+/// call per repo does not fit the hook's budget, so its line stays and names
+/// the commit it is true at.
+struct LineGate<'a> {
+    /// The queried repo's files the tree holds differently from the index.
+    changed: &'a HashSet<String>,
+    /// The queried repo's path in the index.
+    this_repo: &'a str,
+    repo_of_service: &'a BTreeMap<String, String>,
+    commit_of_service: &'a BTreeMap<String, String>,
+}
+
+impl LineGate<'_> {
+    /// The line to state for `file` of `service`, and the note that goes with
+    /// it. A line of zero is no line.
+    fn state(&self, service: &str, file: &str, line: u32) -> (u32, Option<String>) {
+        match self.repo_of_service.get(service) {
+            Some(path) if path == self.this_repo => {
+                if self.changed.contains(file) {
+                    (0, Some(LineNote::Changed.text()))
+                } else {
+                    (line, None)
+                }
+            }
+            Some(_) => {
+                let note = self
+                    .commit_of_service
+                    .get(service)
+                    .filter(|commit| !commit.is_empty())
+                    .map(|commit| LineNote::AsOf(commit.clone()).text());
+                (line, note)
+            }
+            None => (line, None),
+        }
+    }
 }
 
 /// What the index recorded about who uses this file (carrick#2067). A type
@@ -447,8 +766,11 @@ fn counterparts_of(
 fn project_uses(
     recorded: Option<&FileUses>,
     repo: &IndexedRepo,
-    repo_of_service: &BTreeMap<String, String>,
+    gate: &LineGate,
+    subject_changed: bool,
 ) -> Uses {
+    // The queried file's own declaration lines.
+    let own = |line: u32| if subject_changed { 0 } else { line };
     let Some(recorded) = recorded else {
         return Uses::default();
     };
@@ -457,16 +779,20 @@ fn project_uses(
         .iter()
         .map(|function| FunctionUse {
             name: function.name.clone(),
-            line: function.line,
+            line: own(function.line),
             callers_total: function.callers_total,
             callers: function
                 .callers
                 .iter()
-                .map(|caller| Caller {
-                    service: caller.service.clone(),
-                    file: caller.file.clone(),
-                    line: caller.line,
-                    function: caller.function.clone(),
+                .map(|caller| {
+                    let (line, line_note) = gate.state(&caller.service, &caller.file, caller.line);
+                    Caller {
+                        service: caller.service.clone(),
+                        file: caller.file.clone(),
+                        line,
+                        function: caller.function.clone(),
+                        line_note,
+                    }
                 })
                 .collect(),
         })
@@ -476,7 +802,8 @@ fn project_uses(
         .iter()
         .map(|used| TypeUse {
             symbol: used.symbol.clone(),
-            line: used.line,
+            line: own(used.line),
+            kind: used.kind,
             operations: used
                 .operations
                 .iter()
@@ -489,6 +816,8 @@ fn project_uses(
                                 && item.line == Some(operation.line)
                         })
                     });
+                    let (line, line_note) =
+                        gate.state(&operation.service, &operation.file, operation.line);
                     TypeOperation {
                         kind: operation.kind.as_str().to_string(),
                         direction: operation.direction.clone(),
@@ -496,9 +825,10 @@ fn project_uses(
                         method: operation.method.clone(),
                         path: operation.path.clone(),
                         file: operation.file.clone(),
-                        line: operation.line,
+                        line,
+                        line_note,
                         counterparts: row
-                            .map(|row| counterparts_of(row, repo_of_service))
+                            .map(|row| counterparts_of(row, gate))
                             .unwrap_or_default(),
                     }
                 })
@@ -514,9 +844,9 @@ fn project(
     stale: bool,
     deleted: bool,
     repo: &IndexedRepo,
-    repo_of_service: &BTreeMap<String, String>,
+    gate: &LineGate,
 ) -> Item {
-    let counterparts = counterparts_of(item, repo_of_service);
+    let counterparts = counterparts_of(item, gate);
 
     let verdict = match mode {
         // `touch` states where things are, and nothing about whether they
@@ -530,6 +860,7 @@ fn project(
         kind: item.kind.as_str().to_string(),
         method: item.method.clone(),
         path: item.path.clone(),
+        dispatch_label: item.dispatch.as_deref().map(carrick_match::dispatch_label),
         line: item.line,
         col: item.col,
         source: item.source.as_str().to_string(),
@@ -549,6 +880,8 @@ fn project(
         expected_type: typed.then(|| item.expected_type.clone()).flatten(),
         actual_type: typed.then(|| item.actual_type.clone()).flatten(),
         direction: typed.then(|| item.direction.clone()).flatten(),
+        sent_by: typed.then(|| item.sent_by.clone()).flatten(),
+        stated: item.stated,
     }
 }
 
@@ -698,37 +1031,23 @@ fn replay_refusal(enrichment: &super::hosted::ServiceEnrichment) -> Option<Strin
     }
 }
 
+/// Every path under `repo` changed since `commit` (edited, deleted, or
+/// untracked), relative to `repo`, listed as every other reader lists
+/// changes ([`crate::git_state::changed_paths`]) and in one path form
+/// whether `repo` is its repository's top level or a folder inside it
+/// (carrick#3697). A change outside `repo` is not one of its paths. `None`
+/// when git could not compare.
 pub(crate) fn changed_since(repo: &Path, commit: &str) -> Option<HashSet<String>> {
-    if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let diff = git(
-        repo,
-        &["diff", "--name-only", "--no-renames", "-z", commit, "--"],
-    )?;
-    let untracked = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    let mut changed = HashSet::new();
-    for text in [diff, untracked] {
-        changed.extend(
-            text.split('\0')
-                .filter(|l| !l.is_empty() && !is_surface_entry(l))
-                .map(str::to_string),
-        );
-    }
-    Some(changed)
-}
-
-/// The basename a type capture gives the surface entry it places inside the
-/// service's `rootDir` for as long as it runs (the sidecar's
-/// `SURFACE_ENTRY_BASENAME`, `src/sidecar/src/capture/index.ts`).
-const SURFACE_ENTRY_BASENAME: &str = "__carrick_surface__";
-
-/// Whether `path` is a capture's transient surface entry: another scan's
-/// file, never the user's change (carrick#2928, carrick#2931).
-fn is_surface_entry(path: &str) -> bool {
-    path.rsplit('/')
-        .next()
-        .is_some_and(|name| name.starts_with(SURFACE_ENTRY_BASENAME))
+    let repo_path = repo.to_str()?;
+    let listed = crate::git_state::changed_paths(repo_path, commit, None).ok()?;
+    let paths = crate::git_state::RootPaths::of(repo_path).ok()?;
+    Some(
+        listed
+            .into_iter()
+            .filter_map(|change| paths.scan_relative(&change.path))
+            .filter(|path| !path.is_empty() && !crate::change_scope::is_surface_entry(path))
+            .collect(),
+    )
 }
 
 /// Whether the file itself has been written since the index was built.
@@ -751,33 +1070,13 @@ fn newer_than_index(repo: &Path, relative: &str, indexed_at: &str) -> bool {
     chrono::DateTime::<chrono::Utc>::from(modified) > indexed_at
 }
 
-fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
-}
-
 /// The sentence a local answer ends on. It names what is absent, with the
 /// count the scan kept, so a thin index never reads as "there is no API here".
-pub fn boundary_note(boundary: Option<&crate::boundary::ServiceBoundary>) -> String {
-    let unclassified = boundary
-        .map(|boundary| boundary.unemitted_literal_candidates)
-        .unwrap_or(0);
+pub fn boundary_note() -> String {
     format!(
         "{}. A route registered on a typed receiver (`app.get(\"/x\", h)`) and a call whose \
          URL is built at the call site are classified by the model in the hosted index and \
-         are absent here: {unclassified} route-literal call site(s) counted and unclassified \
-         in this service.",
+         are absent here.",
         super::NOT_CLASSIFIED_LOCALLY
     )
 }
@@ -836,10 +1135,19 @@ pub fn answers_unavailable_sentence(lost: &crate::boundary::ModelAnswersUnavaila
         format!("{} routes and calls are", lost.rows)
     };
     format!(
-        "the index was written at {}, which this clone does not have and could not fetch from \
+        "{ANSWERS_UNAVAILABLE_LEAD}{}, which this clone does not have and could not fetch from \
          origin, so {missing} missing. Run `git fetch origin`, then check again.",
         lost.commit.chars().take(7).collect::<String>(),
     )
+}
+
+/// How [`answers_unavailable_sentence`] begins; a re-check's `reason` that
+/// starts with it covered nothing (carrick#3413).
+const ANSWERS_UNAVAILABLE_LEAD: &str = "the index was written at ";
+
+/// Whether a re-check's `reason` is the answers-unavailable sentence.
+pub fn is_answers_unavailable(reason: &str) -> bool {
+    reason.starts_with(ANSWERS_UNAVAILABLE_LEAD)
 }
 
 /// What the scan did with the model rows of the files edited since the hosted
@@ -896,7 +1204,7 @@ pub fn enrichment_note(
         (HostedState::Enriched, Some(hosted)) => format!(
             "candidates: from the hosted index at {} (indexed {}{}); {} file(s) changed since then hold facts only.{}",
             hosted.commit.chars().take(7).collect::<String>(),
-            super::scan_state::local_time_label(&hosted.indexed_at),
+            super::time_label::local_time_label(&hosted.indexed_at),
             hosted_provenance_clause(hosted),
             boundary
                 .and_then(|b| b.candidates_withheld_changed_files)
@@ -934,13 +1242,12 @@ pub fn enrichment_note(
                 hosted.commit.chars().take(7).collect::<String>()
             )
         }
-        // The writer named here is the one the ruled first run uses
-        // (carrick-cloud#799): the user's own `carrick index`, not a CI run
-        // that may be days away or may never be wired up. A CI run on main
-        // writes the same index, and says so when it does; what this sentence
-        // owes the reader is the next move available to them (carrick#997).
+        // Carrick builds the index in the cloud, so the next move available
+        // to the reader is the read that brings it here once it exists
+        // (carrick#997, carrick#3361).
         (HostedState::NoIndexYet, _) => format!(
-            "{}; {remote} is connected and has no hosted index yet. Run `carrick index` once to classify them.",
+            "{}; {remote} is connected and has no hosted index yet. Carrick builds it in the \
+             cloud, and `carrick refresh` downloads it once it is ready.",
             super::NOT_CLASSIFIED_LOCALLY
         ),
         (HostedState::NotConnected, _) => format!(
@@ -969,7 +1276,7 @@ pub fn enrichment_note(
         },
         (HostedState::NotSignedIn, _) => format!(
             "{}; not signed in, so the hosted index was not read.",
-            boundary_note(boundary)
+            boundary_note()
         ),
         // "No model runs on this machine" is `refresh`'s sentence. A paid scan
         // runs one here, and its hosted row can still be unreplayable
@@ -982,18 +1289,18 @@ pub fn enrichment_note(
              this index."
                 .to_string()
         }
-        _ => boundary_note(boundary),
+        _ => boundary_note(),
     };
     // Not "install the version that wrote the blob": `CACHE_VERSION` moves
     // most weeks, so a hosted blob is behind the installed CLI far more often
     // than the CLI is wrong, and asking for a downgrade asks the reader to
-    // give up every fix since. The move available to them is to write a newer
-    // blob, from main, where a laptop scan replaces nobody else's row
-    // (carrick#1012 item 1, carrick#1020).
+    // give up every fix since (carrick#1012 item 1). Carrick writes the newer
+    // blob itself, so no command here moves it; the line says what still
+    // answers, in the words `carrick init` uses (carrick#2219, carrick#3361).
     if enrichment.hosted_state == HostedState::VersionMismatch {
         note.push_str(
-            " The hosted index is older than this CLI; run `carrick index --detach` once from \
-             main to refresh it.",
+            " The hosted index was built by a different Carrick release than this CLI, so it \
+             isn't downloaded here. Your agent still reads it through Carrick's MCP server.",
         );
     }
     if let Some(lost) = boundary.and_then(|b| b.model_answers_unavailable.as_ref()) {
@@ -1026,8 +1333,8 @@ pub fn enrichment_note(
             note.push_str(
                 " Written from a tree with uncommitted changes: it is stored at a commit that \
                  does not describe it, and this machine cannot replay its answers, so the next \
-                 scan analyses the changed files again. Commit them and run `carrick index` \
-                 again, or let a CI scan of main replace it.",
+                 scan analyses the changed files again. Commit them; the next scan of main \
+                 replaces it.",
             );
         } else if let Some(failure) = &enrichment.failure {
             note.push_str(&format!(
@@ -1048,24 +1355,19 @@ pub fn enrichment_note(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boundary::ServiceBoundary;
 
     #[test]
-    fn the_boundary_note_names_what_is_absent_and_counts_it() {
-        let boundary = ServiceBoundary {
-            unemitted_literal_candidates: 7,
-            ..Default::default()
-        };
-        let note = boundary_note(Some(&boundary));
+    fn the_boundary_note_names_what_is_absent() {
+        let note = boundary_note();
         assert!(note.contains("not classified locally"), "{note}");
-        assert!(note.contains("7 route-literal call site(s)"), "{note}");
+        assert!(!note.contains("route-literal call site"), "{note}");
     }
 
     /// carrick#1012 item 1. `CACHE_VERSION` moves most weeks, so a hosted
     /// blob is behind the installed CLI far more often than the CLI is wrong,
     /// and the sentence that named a version asked the reader to downgrade.
     #[test]
-    fn a_hosted_index_behind_this_cli_asks_for_a_newer_blob_not_an_older_cli() {
+    fn a_hosted_index_behind_this_cli_names_no_older_cli_and_no_scan_to_run() {
         let enrichment = crate::local_mode::hosted::ServiceEnrichment {
             hosted_state: crate::local_mode::hosted::HostedState::VersionMismatch,
             ..Default::default()
@@ -1073,21 +1375,122 @@ mod tests {
         let note = enrichment_note(&enrichment, None, "api");
         assert!(
             note.contains(
-                "The hosted index is older than this CLI; run `carrick index --detach` once from \
-                 main to refresh it."
+                "The hosted index was built by a different Carrick release than this CLI, so it \
+                 isn't downloaded here. Your agent still reads it through Carrick's MCP server."
             ),
             "{note}"
         );
         assert!(!note.contains("npm i -g carrick@"), "{note}");
+        // Carrick builds the index, so nothing here tells the reader to run a
+        // scan (carrick#3361).
+        assert!(!note.contains("carrick index"), "{note}");
+    }
+
+    /// A repo connected and not yet indexed is told the index is Carrick's to
+    /// build and how this machine downloads it, never to scan it here
+    /// (carrick#3361).
+    #[test]
+    fn a_connected_repo_with_no_hosted_index_is_told_to_read_it_in_not_to_scan_it() {
+        let enrichment = crate::local_mode::hosted::ServiceEnrichment {
+            hosted_state: crate::local_mode::hosted::HostedState::NoIndexYet,
+            ..Default::default()
+        };
+        let note = enrichment_note(&enrichment, None, "api");
+        assert!(note.contains("has no hosted index yet"), "{note}");
+        assert!(note.contains("`carrick refresh` downloads it"), "{note}");
+        assert!(!note.contains("carrick index"), "{note}");
+    }
+
+    fn gate_parts() -> (
+        HashSet<String>,
+        BTreeMap<String, String>,
+        BTreeMap<String, String>,
+    ) {
+        let changed: HashSet<String> = ["src/moved.ts".to_string()].into();
+        let repos: BTreeMap<String, String> = [
+            ("web".to_string(), "/w/web".to_string()),
+            ("lib".to_string(), "/w/web".to_string()),
+            ("api".to_string(), "/w/api".to_string()),
+        ]
+        .into();
+        let commits: BTreeMap<String, String> = [
+            ("web".to_string(), "aaaaaaa1111".to_string()),
+            ("api".to_string(), "bbbbbbb2222".to_string()),
+        ]
+        .into();
+        (changed, repos, commits)
+    }
+
+    /// T4: a file of the queried repo the tree holds differently has no line;
+    /// one it holds as indexed keeps its line; another repo's file keeps its
+    /// line and names the commit it is true at.
+    #[test]
+    fn a_line_is_stated_only_for_a_file_the_tree_holds_as_indexed() {
+        let (changed, repos, commits) = gate_parts();
+        let gate = LineGate {
+            changed: &changed,
+            this_repo: "/w/web",
+            repo_of_service: &repos,
+            commit_of_service: &commits,
+        };
+        assert_eq!(
+            gate.state("web", "src/moved.ts", 7),
+            (0, Some("changed since the index".to_string()))
+        );
+        // A second service of the same repo is read against the same tree.
+        assert_eq!(
+            gate.state("lib", "src/moved.ts", 7),
+            (0, Some("changed since the index".to_string()))
+        );
+        assert_eq!(gate.state("web", "src/steady.ts", 7), (7, None));
+        assert_eq!(
+            gate.state("api", "src/moved.ts", 7),
+            (7, Some("line as of bbbbbbb".to_string()))
+        );
+    }
+
+    /// T4: the counterparts a row names follow the same rule.
+    #[test]
+    fn a_counterpart_in_a_changed_file_is_named_without_its_line() {
+        let (changed, repos, commits) = gate_parts();
+        let gate = LineGate {
+            changed: &changed,
+            this_repo: "/w/web",
+            repo_of_service: &repos,
+            commit_of_service: &commits,
+        };
+        let item: IndexedItem = serde_json::from_value(serde_json::json!({
+            "kind": "route", "service": "web", "key": "k", "method": "GET", "path": "/x",
+            "line": 3, "col": 1, "source": "fact", "resolution_source": null, "evidence": null,
+            "verdict": null,
+            "counterparts": [
+                { "role": "consumer", "service": "lib", "file": "src/moved.ts", "line": 5 },
+                { "role": "consumer", "service": "lib", "file": "src/steady.ts", "line": 6 },
+                { "role": "consumer", "service": "api", "file": "src/moved.ts", "line": 8 },
+            ],
+        }))
+        .expect("an indexed row");
+        let found = counterparts_of(&item, &gate);
+        let seen: Vec<(Option<u32>, Option<String>)> = found
+            .iter()
+            .map(|c| (c.line, c.line_note.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (None, Some("changed since the index".to_string())),
+                (Some(6), None),
+                (Some(8), Some("line as of bbbbbbb".to_string())),
+            ]
+        );
     }
 
     #[test]
-    fn the_note_is_still_stated_when_the_scan_counted_none() {
-        // "Nothing counted" is not "nothing missing": the sentence has to be
-        // there either way, or a thin index reads as an empty service.
-        let note = boundary_note(None);
+    fn the_note_is_still_stated_without_a_count() {
+        // The sentence has to be there either way, or a thin index reads as
+        // an empty service.
+        let note = boundary_note();
         assert!(note.contains("not classified locally"), "{note}");
-        assert!(note.contains("0 route-literal call site(s)"), "{note}");
     }
 }
 
@@ -1105,7 +1508,7 @@ mod hosted_change_tests {
         ]);
         let repo = dir.path();
         std::fs::write(repo.join("staged.ts"), "export const value = 2;").unwrap();
-        git(repo, &["add", "staged.ts"]).unwrap();
+        crate::git_state::tests::git_in(repo, &["add", "staged.ts"]);
         std::fs::remove_file(repo.join("deleted.ts")).unwrap();
         std::fs::write(repo.join("odd\nname.ts"), "changed").unwrap();
         std::fs::write(repo.join("new.ts"), "new").unwrap();
@@ -1119,6 +1522,24 @@ mod hosted_change_tests {
             ])
         );
         assert!(changed_since(repo, "--output=elsewhere").is_none());
+    }
+
+    /// carrick#3697: a workspace repo that is a folder inside its git top
+    /// level names an edited file and an untracked one in the same form,
+    /// relative to itself, and leaves out a change outside it.
+    #[test]
+    fn a_subfolder_repo_names_untracked_and_edited_files_alike() {
+        let (dir, commit) = committed_repo(&[
+            ("svc/src/a.ts", "export const value = 1;"),
+            ("other/b.ts", "export const value = 1;"),
+        ]);
+        std::fs::write(dir.path().join("svc/src/a.ts"), "export const value = 2;").unwrap();
+        std::fs::write(dir.path().join("svc/src/new.ts"), "new").unwrap();
+        std::fs::write(dir.path().join("other/b.ts"), "changed").unwrap();
+        assert_eq!(
+            changed_since(&dir.path().join("svc"), commit.trim()).unwrap(),
+            HashSet::from(["src/a.ts".into(), "src/new.ts".into()])
+        );
     }
 
     /// A capture running beside the check leaves its surface entry inside the
@@ -1218,7 +1639,7 @@ mod hosted_change_tests {
         assert!(note.contains("uncommitted changes"), "{note}");
         assert!(!note.contains("retained"), "{note}");
         assert!(
-            note.contains("Commit them and run `carrick index` again"),
+            note.contains("Commit them; the next scan of main replaces it"),
             "{note}"
         );
     }
@@ -1282,7 +1703,7 @@ mod hosted_change_tests {
             Some(&boundary),
             "api",
         );
-        let when = super::super::scan_state::local_time_label(&hosted.indexed_at);
+        let when = super::super::time_label::local_time_label(&hosted.indexed_at);
         assert_eq!(
             note,
             format!(
@@ -1403,6 +1824,7 @@ mod drift_tests {
             directory: directory.map(str::to_string),
             include: Vec::new(),
             commit: commit.to_string(),
+            dirty: false,
             indexed_at: "2026-09-12T10:00:00Z".to_string(),
             boundary: None,
             routes: 0,
@@ -1448,6 +1870,7 @@ mod drift_tests {
                 name: "service-repo".to_string(),
                 files: Default::default(),
                 uses: None,
+                unread: Default::default(),
                 read_from_hosted: false,
             }],
             type_check: None,
@@ -1493,6 +1916,7 @@ mod drift_tests {
                 name: "service-repo".to_string(),
                 files: Default::default(),
                 uses: None,
+                unread: Default::default(),
                 read_from_hosted: true,
             }],
             type_check: None,
@@ -1550,6 +1974,7 @@ mod drift_tests {
                 services: vec![service(Some("apps/gateway"), &commit)],
                 files: Default::default(),
                 uses: None,
+                unread: Default::default(),
                 read_from_hosted: false,
             }],
             type_check: None,
@@ -1606,6 +2031,7 @@ mod drift_tests {
             services: vec![service(None, "")],
             files: Default::default(),
             uses: None,
+            unread: Default::default(),
             read_from_hosted: false,
         };
         let index = LocalIndex {
@@ -1636,6 +2062,7 @@ mod drift_tests {
 
         let ask = |name: &str| {
             answer(
+                &mut Asked::default(),
                 folder.path(),
                 &folder.path().join(name).join("src/main.ts"),
                 Mode::Check,
@@ -1651,6 +2078,110 @@ mod drift_tests {
             ask("api").is_ok(),
             "and the repo this install covers still is"
         );
+    }
+
+    /// A repo whose copy `last-sync.json` says is kept back is said so by
+    /// `status` and by the `check` answer for its files, from the record's own
+    /// words; the two repos that are current say nothing, and a workspace with
+    /// no record says nothing at all.
+    #[test]
+    fn a_kept_repo_is_said_by_status_and_check_and_a_current_one_is_not() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut paths = BTreeMap::new();
+        for name in ["api", "web", "jobs"] {
+            std::fs::create_dir_all(folder.path().join(name).join("src")).unwrap();
+            std::fs::write(
+                folder.path().join(name).join("src/main.ts"),
+                "export const a = 1;",
+            )
+            .unwrap();
+            paths.insert(
+                name,
+                folder
+                    .path()
+                    .join(name)
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        let repo = |name: &str| IndexedRepo {
+            path: paths[name].clone(),
+            name: name.to_string(),
+            services: vec![service(None, "")],
+            files: Default::default(),
+            uses: None,
+            unread: Default::default(),
+            read_from_hosted: false,
+        };
+        let index = LocalIndex {
+            hosted_identity: None,
+            hosted_workspace: None,
+            repos_detected_by: None,
+            repos_added: Vec::new(),
+            repos_excluded: Vec::new(),
+            hosted_source_key: None,
+            hosted_checked_at: None,
+            version: crate::local_mode::read_model::READ_MODEL_VERSION,
+            scanner_version: "test".to_string(),
+            scanner_build: None,
+            indexed_at: "2026-09-12T10:00:00Z".to_string(),
+            repos: vec![repo("api"), repo("web"), repo("jobs")],
+            type_check: None,
+        };
+        let index_dir = folder.path().join(crate::local_mode::workspace::INDEX_DIR);
+        std::fs::create_dir_all(&index_dir).unwrap();
+        index.write(&index_dir.join("index.json")).unwrap();
+        let ask = |name: &str| {
+            answer(
+                &mut Asked::default(),
+                folder.path(),
+                &folder.path().join(name).join("src/main.ts"),
+                Mode::Check,
+                Freshness::Indexed,
+            )
+            .expect("an answer")
+        };
+
+        // No record: nothing is said anywhere.
+        assert!(status(folder.path()).unwrap().kept_back.is_empty());
+        assert!(ask("web").copy_kept.is_none());
+
+        // The record's words, written once and read by both surfaces.
+        let line = "RECORD-SENTENCE-FOR-WEB";
+        let short = "RECORD-CLAUSE-FOR-WEB";
+        let row = |name: &str, kept: bool| {
+            serde_json::json!({
+                "repo": format!("example/{name}"), "path": paths[name],
+                "hosted_commit": "b", "copy_commit": "a",
+                "behind": 2,
+                "kept_line": kept.then_some(line), "kept_short": kept.then_some(short)
+            })
+        };
+        std::fs::create_dir_all(index_dir.join("hosted")).unwrap();
+        std::fs::write(
+            index_dir.join(super::super::hosted::SYNC_RECORD),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "carrick.hosted-sync/0", "at": "now", "outcome": "kept",
+                "reason": null,
+                "repos": [row("api", false), row("web", true), row("jobs", false)]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let said = status(folder.path()).unwrap();
+        assert_eq!(said.kept_back.len(), 1, "{:?}", said.kept_back);
+        assert_eq!(said.kept_back[0].repo, "example/web");
+        assert_eq!(said.kept_back[0].line, line);
+        let text = said.render();
+        assert_eq!(text.matches(line).count(), 1, "{text}");
+        let web = ask("web")
+            .copy_kept
+            .expect("the kept repo's answer says so");
+        assert_eq!(web.reason_short, short);
+        assert_eq!(web.behind, Some(2));
+        assert!(ask("api").copy_kept.is_none() && ask("jobs").copy_kept.is_none());
     }
 
     /// An index that predates `uses` and one that recorded none for the file
@@ -1680,6 +2211,7 @@ mod drift_tests {
                     services: vec![service(None, "")],
                     files: Default::default(),
                     uses,
+                    unread: Default::default(),
                     read_from_hosted: false,
                 }],
                 type_check: None,
@@ -1688,6 +2220,7 @@ mod drift_tests {
             std::fs::create_dir_all(&index_dir).unwrap();
             index.write(&index_dir.join("index.json")).unwrap();
             let output = answer(
+                &mut Asked::default(),
                 folder.path(),
                 &root.join("src/main.ts"),
                 Mode::Check,

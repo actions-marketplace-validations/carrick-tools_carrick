@@ -43,15 +43,16 @@ impl ReadError {
     pub fn message(self) -> &'static str {
         match self {
             ReadError::NotIndexed => {
-                "no local index for this file. Run `carrick index --workspace <dir>` in the \
-                 folder holding your repos."
+                "no local index for this file. Run `carrick init` in the folder holding your \
+                 repos to download your index."
             }
             ReadError::NotInWorkspace => {
                 "this file is not under any repo this workspace covers. Check the repos and \
                  the exclude list in carrick-workspace.json, then re-index."
             }
             ReadError::IndexUnreadable => {
-                "the local index could not be read. Re-run `carrick index --workspace <dir>`."
+                "the local index could not be read. Run `carrick refresh --workspace <dir>` to \
+                 download it again."
             }
         }
     }
@@ -105,24 +106,12 @@ pub struct ErrorOutput {
     /// show a human why there is no answer should never have to reconstruct
     /// one from an enum value (carrick#1009).
     pub message: String,
-    /// A scan building the index the caller asked for, when one is running.
-    /// "There is no index" and "one is being built right now" are different
-    /// answers, and a reader given only the first starts a second scan
-    /// (carrick#992).
+    /// The same as [`StatusOutput::kept_back`], carried on a `not_indexed`
+    /// body too: a hosted read that could read no repo in records why each
+    /// one was not, and "run `carrick refresh`" alone would send the reader
+    /// round the same loop (carrick#5321).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub running_scans: Vec<super::scan_state::ScanState>,
-    /// What the last scan of this workspace reported, for a reader parsing
-    /// `--json`. Carried on the error body too, because a run killed before
-    /// it wrote an index still uploaded the repos it got through
-    /// (carrick#995). Nothing rendered here says anything about it: our
-    /// inference cost is ours (carrick#1236).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_scan: Option<crate::scan_spend::RunSpend>,
-    /// The same as [`StatusOutput::analysing`], carried on the error body too:
-    /// "there is no index" and "the analysis that builds it is running in the
-    /// cloud" are different answers (carrick#1229).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub analysing: Vec<String>,
+    pub kept_back: Vec<super::hosted::KeptRepo>,
 }
 
 impl ErrorOutput {
@@ -134,20 +123,8 @@ impl ErrorOutput {
             schema: schema.to_string(),
             error: failure.error.wire().to_string(),
             message: failure.message().to_string(),
-            running_scans: Vec::new(),
-            analysing: Vec::new(),
-            last_scan: None,
+            kept_back: Vec::new(),
         }
-    }
-
-    pub fn with_scans(mut self, scans: Vec<super::scan_state::ScanState>) -> Self {
-        self.running_scans = scans;
-        self
-    }
-
-    pub fn with_last_scan(mut self, last_scan: Option<crate::scan_spend::RunSpend>) -> Self {
-        self.last_scan = last_scan;
-        self
     }
 }
 
@@ -162,10 +139,38 @@ pub struct Counterpart {
     /// the one the queried file lives in.
     pub file: String,
     pub line: Option<u32>,
+    /// Why `line` is absent or how far to trust it ([`LineNote`]), in the
+    /// words a reader sees after the location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_note: Option<String>,
     /// The absolute path of that repo on this machine, so a reader can open
     /// `repo/file` instead of guessing which directory `file` hangs off
     /// (carrick#709). `None` when the index no longer holds that repo.
     pub repo: Option<String>,
+}
+
+/// What a location's line number is worth (the local-copy refresh plan, T4).
+///
+/// The index records the line a thing had at its commit. A file the working
+/// tree holds differently has moved those lines, so the line is withheld and
+/// the note says why; a file in another repo is not compared with its own
+/// tree, so its line stays and names the commit it is true at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineNote {
+    /// The file differs from the index's commit; no line is stated.
+    Changed,
+    /// The line is true of this commit of another repo.
+    AsOf(String),
+}
+
+impl LineNote {
+    /// The words a reader sees after the location.
+    pub fn text(&self) -> String {
+        match self {
+            LineNote::Changed => "changed since the index".to_string(),
+            LineNote::AsOf(commit) => format!("line as of {}", &commit[..commit.len().min(7)]),
+        }
+    }
 }
 
 /// What the index concluded about one row.
@@ -190,6 +195,12 @@ pub struct Item {
     pub kind: String,
     pub method: String,
     pub path: String,
+    /// The dispatch case this row is, ready to append to `method path`:
+    /// ` {action=get-type-reach}` (`carrick_match::dispatch_label`). Absent on
+    /// a plain route or call. A route with 26 cases states 26 rows at one
+    /// path, and without this a reader cannot tell them apart (carrick#3956).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_label: Option<String>,
     pub line: Option<u32>,
     pub col: Option<u32>,
     pub source: String,
@@ -197,9 +208,9 @@ pub struct Item {
     pub evidence: Option<String>,
     pub counterparts: Vec<Counterpart>,
     pub verdict: Option<Verdict>,
-    /// The type the READING side of [`Item::direction`] declares: the
-    /// producer's request type on a `request`, what the call site reads on a
-    /// `response`. Capped at [`MAX_TYPE_TEXT_CHARS`] characters, with `...`
+    /// The type the READING side declares: the producer's request type on a
+    /// `request`, what the call site reads on a `response`, the listener's or
+    /// subscriber's type on a socket or pub/sub row ([`Item::sent_by`]). Capped at [`MAX_TYPE_TEXT_CHARS`] characters, with `...`
     /// where the cap cut it.
     ///
     /// `expected` and `actual` are the two ends of one assignability check,
@@ -213,9 +224,10 @@ pub struct Item {
     /// absent field is "this run did not state it", never a type of `unknown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_type: Option<String>,
-    /// The type the SENDING side of [`Item::direction`] states: what the
-    /// consumer sends on a `request`, the producer's response type on a
-    /// `response`. Capped and absent on the same terms as
+    /// The type the SENDING side states: what the consumer sends on a
+    /// `request`, the producer's response type on a `response`, the emitter's
+    /// or publisher's payload on a socket or pub/sub row ([`Item::sent_by`]).
+    /// Capped and absent on the same terms as
     /// [`Item::expected_type`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_type: Option<String>,
@@ -224,6 +236,23 @@ pub struct Item {
     /// because it is the same fact the type check keyed its outcome on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
+    /// Which side sends, `producer` or `consumer`, where [`Item::direction`]
+    /// does not say it: a socket event or a pub/sub topic, whose emitter or
+    /// publisher (the `call` row, so `consumer`) sends and whose listener or
+    /// subscriber (the `route` row) reads, whichever way the event travels.
+    /// On such a row [`Item::actual_type`] is the emitter's payload and
+    /// [`Item::expected_type`] the listener's type. Absent on every HTTP and
+    /// GraphQL row, where the direction names the sender (carrick#4770).
+    /// Decided in one place, `local_mode::join::typed_sides`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_by: Option<String>,
+    /// The re-check judged this row a problem of the edit, by the rule a plain
+    /// `check --changed` lists on (`changed.rs`, `Problem::listed_without_all`):
+    /// it fails, or rests on an index another build wrote. Absent on every
+    /// answer that judged nothing (no re-check, or one that ran none): those
+    /// verdicts are the index's own, on main.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stated: bool,
 }
 
 /// How much printed type text one item carries.
@@ -233,6 +262,16 @@ pub struct Item {
 /// cap is applied where the row is built, so what a reader receives is already
 /// bounded and nothing downstream has to re-truncate it.
 pub const MAX_TYPE_TEXT_CHARS: usize = 200;
+
+/// What a `check` answer says of a kept-back copy: the clause the edit-time
+/// lines end with, and how far behind the checkout is when that is known. Both
+/// come from the record the background forward wrote; nothing here asks git.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CopyKept {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+    pub reason_short: String,
+}
 
 /// The whole answer.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -251,6 +290,12 @@ pub struct CheckOutput {
     pub repo: String,
     pub service: String,
     pub index_commit: String,
+    /// Set when this repo's local copy is kept back from the hosted index
+    /// (`kept_repos` in `hosted.rs`, read from `last-sync.json`): the edit-time
+    /// lines end with `reason_short`, so a reader is told the rows may be older
+    /// than the checkout. Absent on a repo whose copy is current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_kept: Option<CopyKept>,
     pub indexed_at: String,
     pub scanner_version: String,
     pub changed_since_index: usize,
@@ -277,6 +322,13 @@ pub struct CheckOutput {
     /// which is every `touch` and every language-server read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recheck: Option<Recheck>,
+    /// Whether the type check ran, and why not when it did not (carrick#3204).
+    /// A re-check that answered states its own run; every other answer states
+    /// the index's. Without it a row that is `not_checked` cannot be told from
+    /// one the whole build never type-checked. Absent when the index predates
+    /// the field and no re-check answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_check: Option<TypeCheckState>,
     /// What other files of this repo use from this one, as the index recorded
     /// it: the callers of its functions and the operations that read its
     /// types (carrick#2067). Locations only, never a verdict, so `touch`
@@ -288,6 +340,69 @@ pub struct CheckOutput {
     /// both print. Always present, and empty when there is nothing to say.
     #[serde(default)]
     pub uses_lines: Vec<String>,
+    /// Calls in this file the scan considered and did not state as a row
+    /// (carrick#3688 U4), at the lines they have in the file on disk now.
+    /// Absent when there are none, and absent when the file moved past the
+    /// index and no re-check answered, because no line is then known: absent
+    /// is "not stated", never "none unread".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<UnreadItem>,
+}
+
+/// One call the scan did not read, as a check answer and `check --changed`
+/// state it. `phrase` is the table's words for `reason`
+/// (`npm/carrick/src/unread-reasons.json`), so no reader holds a table.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UnreadItem {
+    /// Repo-relative.
+    pub file: String,
+    pub line: u32,
+    /// The [`crate::request_summary::Stop`] word.
+    pub reason: String,
+    pub phrase: String,
+    /// The line is one this working tree added or changed since the commit
+    /// the index was built at. Absent when it is not, and when git could not
+    /// say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
+}
+
+impl UnreadItem {
+    /// The sentence both the terminal and the post-edit hook print for it.
+    pub fn line(&self) -> String {
+        format!(
+            "Carrick could not read the call at {}:{}: {}.",
+            self.file, self.line, self.phrase
+        )
+    }
+}
+
+/// Unread calls a human answer lists before it counts the rest.
+const MAX_UNREAD_LINES: usize = 8;
+
+/// What the type check did, as a check answer states it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TypeCheckState {
+    /// False when the check did not run at all.
+    pub ran: bool,
+    /// Why it did not run. Absent when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Producer/consumer pairs the join matched.
+    pub pairs: usize,
+    /// Of those, the pairs the check reached a verdict on.
+    pub judged: usize,
+}
+
+impl From<&super::read_model::TypeCheckSummary> for TypeCheckState {
+    fn from(summary: &super::read_model::TypeCheckSummary) -> Self {
+        Self {
+            ran: summary.skipped.is_none(),
+            reason: summary.skipped.clone(),
+            pairs: summary.pairs,
+            judged: summary.judged,
+        }
+    }
 }
 
 /// What other files use from the queried one.
@@ -317,6 +432,8 @@ pub struct Caller {
     pub line: u32,
     /// The calling function, or `<module>` for a call at the top of a file.
     pub function: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_note: Option<String>,
 }
 
 /// A type this file declares, and the operations in other files that read it.
@@ -324,6 +441,10 @@ pub struct Caller {
 pub struct TypeUse {
     pub symbol: String,
     pub line: u32,
+    /// What the declaration is, where it is not a type (carrick#2148 H3): a
+    /// schema `const` is named as a schema, never as a type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::cloud_storage::TypeHomeKind>,
     pub operations: Vec<TypeOperation>,
 }
 
@@ -339,6 +460,8 @@ pub struct TypeOperation {
     pub path: String,
     pub file: String,
     pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_note: Option<String>,
     /// The other side of that operation, as [`Item::counterparts`] states it.
     pub counterparts: Vec<Counterpart>,
 }
@@ -377,7 +500,13 @@ impl Uses {
                 let sites: Vec<String> = members
                     .iter()
                     .map(|operation| {
-                        locator(&operation.service, service, &operation.file, operation.line)
+                        locator(
+                            &operation.service,
+                            service,
+                            &operation.file,
+                            operation.line,
+                            operation.line_note.as_deref(),
+                        )
                     })
                     .collect();
                 let mut counterparts: Vec<&Counterpart> = Vec::new();
@@ -391,11 +520,24 @@ impl Uses {
                 } else {
                     "call(s)"
                 };
+                // A schema const is the contract's home, not a type (#2148 H3).
+                let subject = match used.kind {
+                    Some(crate::cloud_storage::TypeHomeKind::Schema) => format!(
+                        "schema {}{} validates the {}",
+                        used.symbol,
+                        at_line(used.line),
+                        first.direction
+                    ),
+                    None => format!(
+                        "type {}{} is the {} type",
+                        used.symbol,
+                        at_line(used.line),
+                        first.direction
+                    ),
+                };
                 let mut line = format!(
-                    "- type {}{} is the {} type of {} {} at {} {}: {}",
-                    used.symbol,
-                    at_line(used.line),
-                    first.direction,
+                    "- {} of {} {} at {} {}: {}",
+                    subject,
                     first.method,
                     first.path,
                     sites.len(),
@@ -432,7 +574,15 @@ impl Uses {
             let callers: Vec<String> = function
                 .callers
                 .iter()
-                .map(|caller| locator(&caller.service, service, &caller.file, caller.line))
+                .map(|caller| {
+                    locator(
+                        &caller.service,
+                        service,
+                        &caller.file,
+                        caller.line,
+                        caller.line_note.as_deref(),
+                    )
+                })
                 .collect();
             lines.push(format!(
                 "- {}{} has {} caller(s) outside this file: {}",
@@ -456,16 +606,20 @@ fn at_line(line: u32) -> String {
 }
 
 /// `file:line`, prefixed with the service when it is not the queried file's.
-fn locator(of: &str, queried: &str, file: &str, line: u32) -> String {
+fn locator(of: &str, queried: &str, file: &str, line: u32, note: Option<&str>) -> String {
     let prefix = if of == queried {
         String::new()
     } else {
         format!("{of} ")
     };
-    if line > 0 {
+    let place = if line > 0 {
         format!("{prefix}{file}:{line}")
     } else {
         format!("{prefix}{file}")
+    };
+    match note {
+        Some(note) => format!("{place} ({note})"),
+        None => place,
     }
 }
 
@@ -476,7 +630,10 @@ fn counterpart_locator(counterpart: &Counterpart) -> String {
         _ if !counterpart.file.is_empty() => counterpart.file.clone(),
         _ => "an unnamed file".to_string(),
     };
-    format!("{} {place}", counterpart.service)
+    match &counterpart.line_note {
+        Some(note) => format!("{} {place} ({note})", counterpart.service),
+        None => format!("{} {place}", counterpart.service),
+    }
 }
 
 /// The first [`MAX_USE_LOCATORS`] of `shown`, then `, and N more` against
@@ -514,7 +671,7 @@ fn role_label(counterparts: &[&Counterpart]) -> &'static str {
 /// this block is the only place that says which. A reader that does not know
 /// the field treats the answer as the indexed one, which is what it was before
 /// this existed.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Recheck {
     /// `extraction+types` — the file was re-extracted, re-joined against the
     /// blobs the index holds, and at least one of its rows carries a type
@@ -559,21 +716,199 @@ pub struct Recheck {
     /// every other answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub known_miss: bool,
+    /// True on a `none` from `check --recheck --no-rescan` for an edit the
+    /// probe did not answer without a re-scan or a walk of every service's
+    /// imports: the call was asked to do neither, so the rows are the indexed
+    /// ones and a later `check --recheck` gives the answer. Absent
+    /// on every other answer, including a re-check that did run and missed
+    /// its budget (`known_miss`, `reason`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
+    /// True on a `none` whose re-check started and ran past its budget, so the
+    /// rows are the indexed ones because time ran out (carrick#3860). Such an
+    /// answer, and a `known_miss`, is never a clean result: `check <file>
+    /// --recheck` exits 2 on it, as a check that covered nothing does.
+    /// Absent on every other answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deadline: bool,
+    /// True on a `none` from a full re-check that met the local read model
+    /// being rebuilt (`.carrick/repos` is not the model `index.json` names):
+    /// it judged nothing, and the background runner keeps the edit queued.
+    /// Never a clean result. Absent on every other answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebuilding: bool,
+    /// Which services this re-check read, and which it judged against their
+    /// newest known copy (`docs/local-mode-output.md`, "`recheck`"). Absent on
+    /// a `none` that had no service to name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<RecheckScope>,
+    /// Rows outside the edited file whose state this edit moved: a pair that
+    /// agreed in the index and now mismatches, and a call the index matched to
+    /// a route that now reaches none. The rule is `check --changed`'s
+    /// (`changed.rs`, `judge`). Absent when the edit moved nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<MovedRow>,
+    /// Whether the compiler engine was ready for this re-check's re-scan
+    /// (carrick#3948). `false` when it was not found or missed its ready
+    /// budget: every library call the re-scan could not check is then saved
+    /// `unanswered`, and the human answer says so once instead of listing
+    /// them. Absent when no re-scan ran, so nothing is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_ready: Option<bool>,
+}
+
+/// One row outside the edited file that the edit moved
+/// (`docs/local-mode-output.md`, "`recheck.moved`").
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct MovedRow {
+    /// Relative to the workspace root, so it opens from where the command ran.
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// `route` or `call`.
+    pub role: String,
+    pub method: String,
+    pub path: String,
+    /// What the index held: `compatible`, `matched` (a call that had a
+    /// route), or `not_judged` when it held no resolved, compatible pair
+    /// (never called a break).
+    pub before: String,
+    /// `type_mismatch`, `method_mismatch` or `no_route`.
+    pub after: String,
+    /// The other side of the pair, as `service file:line`. Empty on `no_route`.
+    pub counterparts: Vec<String>,
+    pub reason: String,
+    /// The index held no resolved, compatible pair for this row, so the edit
+    /// may not be what moved it.
+    pub not_judged_before: bool,
+    /// The index was written by another carrick build, so the verdict may
+    /// have moved because the build changed and not because of the edit
+    /// (carrick#2911, `changed.rs`, `Problem::other_build`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_build: bool,
+    /// Stated as this edit's problem, by the rule [`Item::stated`] follows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stated: bool,
+}
+
+/// The services one re-check re-read, and what it did about the rest.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RecheckScope {
+    /// The edited file's own service, plus every service holding an operation
+    /// that reads a type declared in the file.
+    pub reread: Vec<String>,
+    /// Every other service, judged at its newest known version.
+    pub not_reread: Vec<NotReread>,
+    /// The services of any repository of the workspace judged at a version
+    /// older than the work that also pair with one of the edited file's rows
+    /// or whose scan reads the file (carrick#5056). A service stale for a
+    /// reason unrelated to this file is not named here; a `not_reread` row
+    /// with its reason exists only for the edited repository's services.
+    pub stale: Vec<String>,
+}
+
+/// One service a re-check did not read.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NotReread {
+    pub service: String,
+    /// Routes and calls the index holds for it.
+    pub operations: usize,
+    /// Whose copy of the service the verdicts used, in one phrase.
+    pub reason: String,
 }
 
 /// One function the working tree declares and the index does not.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct NewFunction {
     /// As the source spells it: `name`, or `Class.member`.
     pub name: String,
     /// Where it starts, so a reader can open it without searching.
     pub line: u32,
+    /// The last line of its definition, from the same parse (1-based). An
+    /// editor reads it to tell a position inside the function from one in
+    /// older code below it (carrick#5745).
+    pub end_line: u32,
+    /// Indexed functions this one may already exist as, best first, at most
+    /// [`carrick_match::SIMILAR_ROWS`], read from its name, body tokens and
+    /// signature (`similar.rs`, carrick-cloud#3490). Empty when no indexed
+    /// function shares a word with it, or when the best row scores under
+    /// [`carrick_match::SIMILAR_QUIET_BELOW`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub similar: Vec<SimilarFunction>,
+}
+
+/// One indexed function a new function may already exist as, with what a reader
+/// needs to decide whether to call it instead: where it is, its signature, and
+/// whether anything else uses it. Reference: `docs/local-mode-output.md` (the
+/// `recheck` block, `new_functions[].similar`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SimilarFunction {
+    /// As the index spells it: `name`, or `Class.member`.
+    pub name: String,
+    /// The repo it is in: the checkout's folder name for a repo of this
+    /// workspace, the indexed repo name otherwise.
+    pub repo: String,
+    pub file: String,
+    pub line: u32,
+    /// 0 when the index holds no end line.
+    pub end_line: u32,
+    /// The ranking's score, 0 to 1, three decimals. For logs, never for a reader's text.
+    pub score: f64,
+    /// The index's one-line signature, when it holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    pub exported: bool,
+    /// How many other files hold an indexed call that names it.
+    pub called_from: usize,
+    /// The index's one sentence about what it does, when it holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    /// The absolute root of this repo's checkout when this workspace has it
+    /// checked out; absent for a repo only the hosted index holds, whose files
+    /// this machine cannot open. The hook prints a path from the agent's
+    /// folder from it. Filled after the ranking (`recheck.rs` `with_similar`),
+    /// never kept in the probe file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
 }
 
 impl Recheck {
+    /// Whether this answer is a re-check that was warranted and did not
+    /// finish inside its budget: it ran past it (`deadline`), or an earlier
+    /// one of the same service did against this index (`known_miss`), or the
+    /// local read model was being rebuilt (`rebuilding`). The rows are the
+    /// indexed ones, from before the edit, so the answer is not a check of
+    /// the edit (carrick#3860).
+    pub fn not_checked(&self) -> bool {
+        self.ran == "none" && (self.deadline || self.known_miss || self.rebuilding)
+    }
+
     /// The line a terminal and a hook both print for this block. Keyed on
     /// `ran`, which is the field that says whose rows these are.
-    pub fn line(&self) -> String {
+    pub fn line(&self, index_commit: &str) -> String {
+        if self.not_checked() {
+            // The reason goes last, as its own sentence: a known miss's reason
+            // is two sentences already, and the clause that names the index
+            // must not be appended to the second.
+            let reason = self
+                .reason
+                .as_deref()
+                .unwrap_or("the re-check ran past its budget")
+                .trim_end_matches('.');
+            let mut chars = reason.chars();
+            let reason: String = match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            };
+            return format!(
+                "re-check: not checked, so these verdicts do not include your edits and are from the index at {}{}. {reason}.",
+                short_commit(index_commit),
+                match self.stale_since.as_deref() {
+                    Some(since) => format!(" (computed {since})"),
+                    None => String::new(),
+                }
+            );
+        }
         match self.ran.as_str() {
             // The reason is what tells the two `none`s apart: a re-check that
             // was warranted and did not finish, and one that had nothing to do
@@ -643,6 +978,18 @@ impl CheckOutput {
             self.service,
             short_commit(&self.index_commit)
         ));
+        // A re-check that ran out of time says so before any row: the rows
+        // below are from before the edit, and a reader who stops at a
+        // `compatible` verdict must not take it for a check of the edit
+        // (carrick#3860).
+        let not_checked = self
+            .recheck
+            .as_ref()
+            .filter(|recheck| recheck.not_checked());
+        if let Some(recheck) = not_checked {
+            out.push_str(&recheck.line(&self.index_commit));
+            out.push('\n');
+        }
         if self.deleted {
             out.push_str("this file is no longer on disk; the rows below are what the index still holds for it.\n");
         }
@@ -699,6 +1046,20 @@ impl CheckOutput {
             out.push('\n');
         }
 
+        if !self.unread.is_empty() {
+            for item in self.unread.iter().take(MAX_UNREAD_LINES) {
+                out.push_str(&item.line());
+                out.push('\n');
+            }
+            if self.unread.len() > MAX_UNREAD_LINES {
+                out.push_str(&format!(
+                    "and {} more calls Carrick could not read in this file.\n",
+                    self.unread.len() - MAX_UNREAD_LINES
+                ));
+            }
+            out.push('\n');
+        }
+
         out.push_str(&format!(
             "changed since index: {} file(s){}\n",
             self.changed_since_index,
@@ -711,8 +1072,10 @@ impl CheckOutput {
             }
         ));
         if let Some(recheck) = &self.recheck {
-            out.push_str(&recheck.line());
-            out.push('\n');
+            if not_checked.is_none() {
+                out.push_str(&recheck.line(&self.index_commit));
+                out.push('\n');
+            }
             if let Some(line) = recheck.new_functions_line(&self.index_commit) {
                 out.push_str(&line);
                 out.push('\n');
@@ -831,22 +1194,12 @@ pub struct StatusOutput {
     /// One entry per indexed repo, whatever its services hold.
     #[serde(default)]
     pub repos: Vec<StatusRepo>,
-    /// Scans running right now, or stopped without finishing. Empty in the
-    /// ordinary case; this is what a detached `carrick index` is
-    /// visible through while it runs (carrick#992).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub running_scans: Vec<super::scan_state::ScanState>,
-    /// What the last scan of this workspace reported, one entry per repo it
-    /// scanned (carrick#995). Absent until one has run, and read by whoever
-    /// parses `--json`; the human render states none of it (carrick#1236).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_scan: Option<crate::scan_spend::RunSpend>,
-    /// Analysis Carrick Cloud is doing for this workspace right now, one entry
-    /// per repo handed over (carrick#1229). Empty in the ordinary case, and
-    /// the only part of any read command that touches the network.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub analysing: Vec<String>,
     pub services: Vec<StatusService>,
+    /// Each repo whose local copy is kept back from the hosted index, with the
+    /// one sentence that says so and what to do (`kept_line` of
+    /// `last-sync.json`). Empty in the ordinary case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_back: Vec<super::hosted::KeptRepo>,
     /// What the last build's type check did: whether it ran, what it judged,
     /// and which verdicts are not in Carrick Cloud (carrick#1490). Absent
     /// for an index that predates it.
@@ -859,30 +1212,11 @@ impl StatusOutput {
     /// every other local answer.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        // First, because it is the only line about right now: everything below
-        // it describes the index as it was when the last build finished.
-        let index_dir = std::path::Path::new(&self.workspace).join(super::workspace::INDEX_DIR);
-        for line in super::scan_state::status_lines(&self.running_scans, &index_dir) {
-            out.push_str(&line);
-            out.push('\n');
-        }
-        if !self.running_scans.is_empty() {
-            out.push('\n');
-        }
-        // Above the index for the same reason: an analysis in flight is about
-        // now, and the index below it is about the last build that finished.
-        for line in &self.analysing {
-            out.push_str(line);
-            out.push('\n');
-        }
-        if !self.analysing.is_empty() {
-            out.push('\n');
-        }
         out.push_str(&format!(
             "{} — {} service(s), indexed at {} by carrick {}\n\n",
             self.workspace,
             self.services.len(),
-            super::scan_state::local_time_label(&self.indexed_at),
+            super::time_label::local_time_label(&self.indexed_at),
             self.scanner_version
         ));
         for service in &self.services {
@@ -929,6 +1263,11 @@ impl StatusOutput {
                 ));
             }
         }
+        // The record's sentence for each kept repo, word for word: this and
+        // the session start and the edit-time lines say it from one place.
+        for kept in &self.kept_back {
+            out.push_str(&format!("  {}\n", kept.line));
+        }
         for line in self.type_check.iter().flat_map(|check| check.lines()) {
             out.push_str(&format!("  {line}\n"));
         }
@@ -968,10 +1307,29 @@ fn short_commit(commit: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_skipped_type_check_is_stated_as_not_run_with_its_reason() {
+        use super::super::read_model::TypeCheckSummary;
+        let summary = |skipped: Option<&str>| TypeCheckSummary {
+            skipped: skipped.map(str::to_string),
+            pairs: 4,
+            judged: 3,
+        };
+        let ran = TypeCheckState::from(&summary(None));
+        assert_eq!(
+            (ran.ran, ran.reason, ran.pairs, ran.judged),
+            (true, None, 4, 3)
+        );
+        let skipped = TypeCheckState::from(&summary(Some("type checker not found")));
+        assert!(!skipped.ran);
+        assert_eq!(skipped.reason.as_deref(), Some("type checker not found"));
+    }
+
     use super::*;
 
     pub(super) fn output() -> CheckOutput {
         CheckOutput {
+            copy_kept: None,
             hosted: None,
             hosted_state: Default::default(),
             hosted_checked_at: None,
@@ -989,6 +1347,7 @@ mod tests {
                 kind: "route".to_string(),
                 method: "GET".to_string(),
                 path: "/api/orders/:id".to_string(),
+                dispatch_label: None,
                 line: Some(12),
                 col: None,
                 source: "fact".to_string(),
@@ -1000,12 +1359,15 @@ mod tests {
                     service: "admin-ui".to_string(),
                     file: "src/api.ts".to_string(),
                     line: Some(44),
+                    line_note: None,
                     repo: Some("/repos/admin-ui".to_string()),
                 }],
                 verdict: None,
                 expected_type: None,
                 actual_type: None,
                 direction: None,
+                sent_by: None,
+                stated: false,
             }],
             boundary: None,
             boundary_note: super::super::NOT_CLASSIFIED_LOCALLY.to_string(),
@@ -1014,8 +1376,10 @@ mod tests {
                 super::super::NOT_CLASSIFIED_LOCALLY
             )],
             recheck: None,
+            type_check: None,
             uses: None,
             uses_lines: Vec::new(),
+            unread: Vec::new(),
         }
     }
 
@@ -1025,6 +1389,7 @@ mod tests {
             file: file.into(),
             line,
             function: "f".into(),
+            line_note: None,
         }
     }
 
@@ -1044,6 +1409,7 @@ mod tests {
             service: service.into(),
             file: file.into(),
             line: Some(line),
+            line_note: None,
             repo: None,
         }
     }
@@ -1063,6 +1429,7 @@ mod tests {
             path: path.into(),
             file: site.0.into(),
             line: site.1,
+            line_note: None,
             counterparts,
         }
     }
@@ -1141,6 +1508,7 @@ mod tests {
             )],
             types: vec![
                 TypeUse {
+                    kind: None,
                     symbol: "OrderSummary".into(),
                     line: 4,
                     operations: vec![operation(
@@ -1152,6 +1520,7 @@ mod tests {
                     )],
                 },
                 TypeUse {
+                    kind: None,
                     symbol: "Widget".into(),
                     line: 3,
                     operations: vec![
@@ -1172,6 +1541,7 @@ mod tests {
                     ],
                 },
                 TypeUse {
+                    kind: None,
                     symbol: "Health".into(),
                     line: 8,
                     operations: vec![operation(
@@ -1208,6 +1578,7 @@ mod tests {
             Uses {
                 functions: Vec::new(),
                 types: vec![TypeUse {
+                    kind: None,
                     symbol: "T".into(),
                     line: 1,
                     operations: vec![operation("call", "s", "/p", ("x.ts", 5), counterparts)],
@@ -1225,6 +1596,36 @@ mod tests {
             line(peers),
             vec![
                 "- type T (line 1) is the response type of GET /p at 1 call(s): x.ts:5. Same contract in: c c.ts:3"
+            ]
+        );
+    }
+
+    /// carrick#2148 H3: a schema `const` a request is validated by is named as
+    /// a schema, never as a type.
+    #[test]
+    fn a_schema_home_is_named_as_the_schema_that_validates() {
+        let mut validated = operation(
+            "route",
+            "web",
+            "/tickets",
+            ("src/tickets.ts", 7),
+            Vec::new(),
+        );
+        validated.direction = "request".into();
+        validated.method = "POST".into();
+        let uses = Uses {
+            functions: Vec::new(),
+            types: vec![TypeUse {
+                kind: Some(crate::cloud_storage::TypeHomeKind::Schema),
+                symbol: "NewTicket".into(),
+                line: 4,
+                operations: vec![validated],
+            }],
+        };
+        assert_eq!(
+            uses.lines("web"),
+            vec![
+                "- schema NewTicket (line 4) validates the request of POST /tickets at 1 route(s): src/tickets.ts:7"
             ]
         );
     }
@@ -1268,6 +1669,12 @@ mod tests {
             reason: None,
             new_functions: Vec::new(),
             known_miss: false,
+            deferred: false,
+            deadline: false,
+            rebuilding: false,
+            scope: None,
+            moved: Vec::new(),
+            engine_ready: None,
         });
         let text = fresh.render();
         assert!(
@@ -1276,6 +1683,57 @@ mod tests {
         );
         // The sentence that sends a reader to re-index would be false here.
         assert!(!text.contains("unresolved since your edit"), "{text}");
+    }
+
+    /// carrick#3948: unread sites for one reason, `unanswered`, and one for
+    /// another.
+    fn unread_with(unanswered: u32) -> Vec<UnreadItem> {
+        let mut items: Vec<UnreadItem> = (0..unanswered)
+            .map(|n| UnreadItem {
+                file: "src/a.ts".to_string(),
+                line: 10 + n,
+                reason: "unanswered".to_string(),
+                phrase: "this call couldn't be checked on this scan".to_string(),
+                edited: false,
+            })
+            .collect();
+        items.push(UnreadItem {
+            file: "src/a.ts".to_string(),
+            line: 90,
+            reason: "dynamic_target".to_string(),
+            phrase: "the target is built at run time".to_string(),
+            edited: false,
+        });
+        items
+    }
+
+    fn rechecked_with(engine_ready: Option<bool>) -> CheckOutput {
+        let mut answer = output();
+        answer.unread = unread_with(10);
+        answer.recheck = Some(Recheck {
+            ran: "extraction".to_string(),
+            elapsed_ms: 900,
+            stale_since: None,
+            reason: None,
+            new_functions: Vec::new(),
+            known_miss: false,
+            deferred: false,
+            deadline: false,
+            rebuilding: false,
+            scope: None,
+            moved: Vec::new(),
+            engine_ready,
+        });
+        answer
+    }
+
+    /// `engine_ready` rides the `recheck` block only when a re-scan stated it.
+    #[test]
+    fn engine_ready_is_in_the_recheck_block_only_when_stated() {
+        let stated = serde_json::to_value(rechecked_with(Some(false))).unwrap();
+        assert_eq!(stated["recheck"]["engine_ready"], false);
+        let unstated = serde_json::to_value(rechecked_with(None)).unwrap();
+        assert!(unstated["recheck"].get("engine_ready").is_none());
     }
 
     #[test]
@@ -1288,10 +1746,79 @@ mod tests {
             reason: Some("the re-scan ran past the budget".to_string()),
             new_functions: Vec::new(),
             known_miss: false,
+            deferred: false,
+            deadline: false,
+            rebuilding: false,
+            scope: None,
+            moved: Vec::new(),
+            engine_ready: None,
         });
         let text = degraded.render();
         assert!(text.contains("computed at 2026-09-13T22:26:26Z"), "{text}");
         assert!(text.contains("unresolved since your edit"), "{text}");
+    }
+
+    /// carrick#3860: a re-check stopped at its budget says, before any row,
+    /// that the file was not checked and which index answered, once.
+    #[test]
+    fn a_re_check_stopped_at_its_budget_says_not_checked_before_the_rows() {
+        let mut stopped = output();
+        stopped.recheck = Some(Recheck {
+            ran: "none".to_string(),
+            elapsed_ms: 6_400,
+            stale_since: Some("2026-09-13T22:26:26Z".to_string()),
+            reason: Some("the re-scan ran past the budget".to_string()),
+            new_functions: Vec::new(),
+            known_miss: false,
+            deferred: false,
+            deadline: true,
+            rebuilding: false,
+            scope: None,
+            moved: Vec::new(),
+            engine_ready: None,
+        });
+        let text = stopped.render();
+        let line = format!(
+            "re-check: not checked, so these verdicts do not include your edits and are from the index at {} \
+             (computed 2026-09-13T22:26:26Z). The re-scan ran past the budget.\n",
+            short_commit(&stopped.index_commit)
+        );
+        let said = text.find(&line).unwrap_or_else(|| panic!("{text}"));
+        let item = text.find("src/api.ts:44").expect("item");
+        assert!(said < item, "the line comes before the rows:\n{text}");
+        assert_eq!(text.matches("re-check:").count(), 1, "{text}");
+    }
+
+    /// A known miss is the same fallback, remembered: the same line, with
+    /// its own two-sentence reason last and whole.
+    #[test]
+    fn a_known_miss_says_not_checked_with_its_reason_whole() {
+        let recheck = Recheck {
+            ran: "none".to_string(),
+            elapsed_ms: 3,
+            stale_since: Some("2026-09-13T22:26:26Z".to_string()),
+            reason: Some(
+                "re-reading catalog (12 indexed files) took longer than 10 s against this \
+                 index, so edits in catalog are not re-checked until `carrick refresh`. Run \
+                 `carrick check --changed` before you finish."
+                    .to_string(),
+            ),
+            new_functions: Vec::new(),
+            known_miss: true,
+            deferred: false,
+            deadline: false,
+            rebuilding: false,
+            scope: None,
+            moved: Vec::new(),
+            engine_ready: None,
+        };
+        assert_eq!(
+            recheck.line("1a2b3c4d5e6f"),
+            "re-check: not checked, so these verdicts do not include your edits and are from the index at \
+             1a2b3c4 (computed 2026-09-13T22:26:26Z). Re-reading catalog (12 indexed files) \
+             took longer than 10 s against this index, so edits in catalog are not re-checked \
+             until `carrick refresh`. Run `carrick check --changed` before you finish."
+        );
     }
 
     /// carrick#1374: a re-check that had nothing to do is a `none` too, and
@@ -1307,6 +1834,12 @@ mod tests {
             reason: Some("the file has not changed since the index".to_string()),
             new_functions: Vec::new(),
             known_miss: false,
+            deferred: false,
+            deadline: false,
+            rebuilding: false,
+            scope: None,
+            moved: Vec::new(),
+            engine_ready: None,
         });
         let text = unchanged.render();
         assert!(
@@ -1421,7 +1954,7 @@ mod hosted_wire_tests {
             "an answer with no re-check states no block at all"
         );
 
-        for field in ["expected_type", "actual_type", "direction"] {
+        for field in ["expected_type", "actual_type", "direction", "sent_by"] {
             assert!(
                 bare["items"][0].get(field).is_none(),
                 "{field} is written only when the index holds it"
@@ -1501,24 +2034,19 @@ mod hosted_wire_tests {
     }
 
     /// The three fields carrick#997 adds to the boundary are additive and
-    /// sparse, and nothing that was a number stopped being one: the cloud's
-    /// MCP server reads `unemitted_literal_candidates` as an integer.
+    /// sparse.
     #[test]
     fn the_boundary_additions_are_sparse_and_change_no_existing_type() {
         let empty = serde_json::to_value(ServiceBoundary::default()).unwrap();
         for field in [
-            "unemitted_literal_sites",
             "candidates_awaiting_model",
             "type_extraction_status",
             "model_endpoints_dropped_unanchored",
         ] {
             assert!(empty.get(field).is_none(), "{field} is written when set");
         }
-        assert!(empty["unemitted_literal_candidates"].is_number());
 
         let stated = ServiceBoundary {
-            unemitted_literal_candidates: 1,
-            unemitted_literal_sites: vec!["src/a.ts:4".to_string()],
             candidates_awaiting_model: Some(8),
             type_extraction_status: Some("sidecar unavailable".to_string()),
             model_endpoints_dropped_unanchored: Some(crate::boundary::Counted::from_reasons(vec![
@@ -1527,7 +2055,6 @@ mod hosted_wire_tests {
             ..Default::default()
         };
         let value = serde_json::to_value(&stated).unwrap();
-        assert!(value["unemitted_literal_candidates"].is_number());
         // The wire spelling the cloud and the npm mirror read.
         assert_eq!(value["model_endpoints_dropped_unanchored"]["total"], 1);
         assert_eq!(
@@ -1542,7 +2069,7 @@ mod hosted_wire_tests {
     /// a time against.
     fn status_output() -> StatusOutput {
         StatusOutput {
-            analysing: Vec::new(),
+            kept_back: Vec::new(),
             repos_detected_by: None,
             repos_added: Vec::new(),
             repos_excluded: Vec::new(),
@@ -1551,8 +2078,6 @@ mod hosted_wire_tests {
             workspace: "/repos".to_string(),
             indexed_at: "2026-09-12T10:00:00Z".to_string(),
             scanner_version: "test".to_string(),
-            running_scans: Vec::new(),
-            last_scan: None,
             type_check: None,
             repos: vec![StatusRepo {
                 repo: "/repos/monorepo".to_string(),
@@ -1601,7 +2126,7 @@ mod hosted_wire_tests {
         let text = output.render();
         assert!(text.contains("changed since index: 1"), "{text}");
         assert!(
-            text.contains("3 candidate(s) waiting for `carrick index`"),
+            text.contains("3 candidate(s) waiting for Carrick's cloud scan"),
             "{text}"
         );
         assert!(
@@ -1633,68 +2158,6 @@ mod hosted_wire_tests {
         assert!(!status_output().render().contains("not replayed"));
     }
 
-    /// A spend on the output changes nothing a person reads. What a run costs
-    /// us is our figure, never a line in a customer's terminal (carrick#1236);
-    /// the receipt is on `--json` for whoever parses it.
-    #[test]
-    fn the_status_render_says_nothing_about_what_a_scan_cost() {
-        let mut spend = crate::scan_spend::RunSpend::default();
-        spend.record(
-            "api",
-            crate::scan_spend::ScanSpend {
-                schema: crate::scan_spend::SCHEMA.to_string(),
-                scan_id: "scan_01J".to_string(),
-                first_index: true,
-                priced: true,
-                usd: Some(4.32),
-                first_index_ceiling_usd: Some(15.0),
-                first_index_remaining_usd: Some(10.68),
-                monthly_allowance_usd: Some(10.0),
-                monthly_remaining_usd: Some(10.0),
-                ..Default::default()
-            },
-        );
-        let mut output = status_output();
-        let bare = output.render();
-        output.last_scan = Some(spend);
-
-        let text = output.render();
-        assert_eq!(text, bare, "a spend must not add a line");
-        for banned in ["US$", "4.32", "allowance", "ceiling", "paid"] {
-            assert!(!text.contains(banned), "{banned} in {text}");
-        }
-    }
-
-    /// The receipt rides the error body too. A first paid run killed before it
-    /// wrote an index still spent the money, and this is the only answer that
-    /// can say so.
-    #[test]
-    fn an_unindexed_workspace_still_reports_what_its_scan_cost() {
-        let mut spend = crate::scan_spend::RunSpend::default();
-        spend.record(
-            "api",
-            crate::scan_spend::ScanSpend {
-                schema: crate::scan_spend::SCHEMA.to_string(),
-                priced: true,
-                usd: Some(4.32),
-                ..Default::default()
-            },
-        );
-        let body = ErrorOutput::new(&ReadFailure::new(ReadError::NotIndexed), STATUS_SCHEMA)
-            .with_scans(Vec::new())
-            .with_last_scan(Some(spend));
-        let json = serde_json::to_value(&body).unwrap();
-        assert_eq!(json["last_scan"]["scans"][0]["repo"], "api");
-        assert_eq!(json["last_scan"]["scans"][0]["spend"]["usd"], 4.32);
-        // And absent entirely when there is none, rather than null.
-        let empty = serde_json::to_value(ErrorOutput::new(
-            &ReadFailure::new(ReadError::NotIndexed),
-            STATUS_SCHEMA,
-        ))
-        .unwrap();
-        assert!(empty.get("last_scan").is_none(), "{empty}");
-    }
-
     /// The refusal every scanner release creates for every existing
     /// workspace: the editor showed nothing at all because this sentence was
     /// on stderr and the language server reads the body (carrick#1009).
@@ -1703,7 +2166,7 @@ mod hosted_wire_tests {
         let detailed = ReadFailure::detailed(
             ReadError::IndexUnreadable,
             "/w/.carrick/index.json was written by a different scanner (index format 2, this \
-             build reads 3). Re-run `carrick index`.",
+             build reads 3). Run `carrick refresh` to download it again.",
         );
         let json = serde_json::to_value(ErrorOutput::new(&detailed, SCHEMA)).unwrap();
         assert_eq!(json["error"], "index_unreadable");

@@ -8,6 +8,12 @@
 // string rather than rejected, so a CLI that learns a new verdict result still
 // renders a line here instead of nothing.
 
+import { isRecord } from "./fs-util.ts";
+import type { HeldLine } from "./held/daemon.ts";
+
+/** Where a break's field is written: `HeldLine.cause` (carrick#5281). */
+type HeldCause = NonNullable<HeldLine["cause"]>;
+
 /** A count with up to 200 of its reasons, mirroring `Counted` in src/boundary.rs. */
 export type Counted = {
   total: number;
@@ -20,9 +26,8 @@ export type Boundary = {
   commit_hash?: string;
   files_attempted?: number;
   files_lost?: Counted;
-  unemitted_literal_candidates?: number;
-  /** `file:line` for up to 200 of those sites, so the count can be checked. */
-  unemitted_literal_sites?: string[];
+  /** Files the parser refused (`path: does_not_parse`); written by the scanner since carrick#3760. Absent reads as 0. */
+  files_not_parsed?: Counted;
   /** Candidates no model has been asked about: what `carrick index` classifies. */
   candidates_awaiting_model?: number;
   /** Why this service's types are thin, when the scan recorded a reason. */
@@ -37,7 +42,14 @@ export type Boundary = {
   /** Model endpoints whose echoed id names no listed site and whose file states no such route. */
   model_endpoints_dropped_unanchored?: Counted;
   routes_without_response_type?: Counted;
+  /** Routes that send no response body (`routes_without_body`). */
+  routes_without_body?: Counted;
   calls_without_expected_type?: Counted;
+  /**
+   * Call sites the scan did not read: the exact total, and the first 200 as
+   * `file:line: <phrase>`. The CLI resolves the phrase; this port holds no table.
+   */
+  unread_sites?: Counted;
   types_degraded?: { stage?: string; detail?: string };
   bare_checkout?: boolean;
 };
@@ -56,6 +68,11 @@ export type Counterpart = {
   /** Relative to the counterpart's own repo, which is not the queried file's. */
   file?: string;
   line?: number;
+  /**
+   * Set by the CLI when `line` is withheld (the file changed since the index)
+   * or only true of another repo's indexed commit; printed after the location.
+   */
+  line_note?: string;
 };
 
 export type Verdict = {
@@ -75,6 +92,11 @@ export type CheckItem = {
   kind: "route" | "call" | string;
   method?: string;
   path?: string;
+  /**
+   * The dispatch case a row is, ready to append to `method path`:
+   * ` {action=start-scan}`. Absent on a plain route or call (carrick#3956).
+   */
+  dispatch_label?: string;
   line?: number;
   col?: number;
   /** R1: a row whose only source is the model is a candidate, never a fact. */
@@ -102,6 +124,53 @@ export type CheckItem = {
    * service holds which flips with the direction.
    */
   actual_type?: string;
+  /**
+   * Which side sends, where `direction` does not say it: a socket event or a
+   * pub/sub topic, whose emitter or publisher (the `call` row, `consumer`)
+   * sends and whose listener or subscriber reads. There `actual_type` is the
+   * emitter's payload and `expected_type` the listener's type. Absent on every
+   * HTTP and GraphQL row (`Item::sent_by` in `src/local_mode/contract.rs`).
+   */
+  sent_by?: "producer" | "consumer";
+  /**
+   * The re-check judged this row a problem of the edit (`Item::stated` in
+   * `src/local_mode/contract.rs`): it fails, or rests on an index another build
+   * wrote. Absent when false, and on every answer that judged nothing.
+   */
+  stated?: boolean;
+  /**
+   * Early answers only (the held compiler, `held/early.ts`): the break stood
+   * before this edit, as the compiler said it at the previous edit, so it is
+   * not this edit's. Absent when false.
+   */
+  standing?: boolean;
+  /** Early answers only: the check left these properties out, as they already differed from the caller's type (`HeldLine.narrowed`). */
+  narrowed?: string[];
+  /** Early answers only: where the break's field is written (`HeldLine.cause`); the hook names it when it is in another file (carrick#5281). */
+  cause?: HeldCause;
+  /** Early answers only: the run of the compiler's check this break belongs to (`HeldLine.run`). */
+  run?: string;
+  /**
+   * Early answers only: the commit of main the other side's types were read
+   * from (the fact file's commit for the places' repo), or null when the fact
+   * file names none. Absent on every row part 2 or the CLI states (T2, carrick#4742).
+   */
+  main_commit?: string | null;
+  /** Early answers only: every place file and the group's home file, absolute: the files whose edit the check did not see. */
+  named_files?: string[];
+};
+
+/** `UnreadItem` from src/local_mode/contract.rs: one call the scan did not read. */
+export type UnreadItem = {
+  /** Relative to the repo owning the queried file. */
+  file: string;
+  line: number;
+  /** The stop word (`value_callee`, `recursion`, ...). */
+  reason: string;
+  /** The words for `reason`, from the CLI's table. */
+  phrase: string;
+  /** The line is one the working tree added or changed since the index commit. */
+  edited?: boolean;
 };
 
 export type CheckResult = {
@@ -119,6 +188,12 @@ export type CheckResult = {
   repo?: string;
   service?: string;
   index_commit?: string;
+  /**
+   * Present when this repo's local copy is kept back from the hosted index:
+   * the clause the record holds (`kept_short` of `last-sync.json`), which
+   * the edit-time lines end with. Absent on a current copy.
+   */
+  copy_kept?: { behind?: number; reason_short: string };
   /** RFC 3339 time the index or the last refresh of this service ran. */
   indexed_at?: string;
   /** The scanner release that wrote the index. */
@@ -128,6 +203,12 @@ export type CheckResult = {
   /** The index holds this file and it is no longer on disk. */
   deleted?: boolean;
   items?: CheckItem[];
+  /**
+   * Calls in this file the scan did not read, at the lines they have on disk.
+   * Absent when there are none, and when the file moved past the index with no
+   * re-check answer: absent is "not stated", never "none unread".
+   */
+  unread?: UnreadItem[];
   boundary?: Boundary;
   /**
    * One sentence about what a local index cannot hold at all. Always sent, so a
@@ -151,11 +232,83 @@ export type CheckResult = {
    */
   recheck?: Recheck;
   /**
+   * Whether the type check ran, and why not (carrick#3204). A re-check that
+   * answered states its own run; every other answer states the index's.
+   * Absent from an older CLI.
+   */
+  type_check?: TypeCheckState;
+  /**
    * Who uses this file from elsewhere in its repo, already rendered by the CLI:
    * one line per type an operation reads and per function with callers in
    * other files (carrick#2067). Printed as it stands. Absent from an older CLI.
    */
   uses_lines?: string[];
+  /**
+   * The structured form of `uses_lines`: what other files use from this one
+   * (`Uses` in `src/local_mode/contract.rs`). Absent from an older CLI.
+   */
+  uses?: Uses;
+};
+
+/** What other files use from the queried one (`Uses` in contract.rs). */
+export type Uses = {
+  functions: FunctionUse[];
+  types: TypeUse[];
+};
+
+/** A function the file declares and its callers in other files (`FunctionUse`). */
+export type FunctionUse = {
+  /** `Class.member` where a call site qualifies it, the bare name otherwise. */
+  name: string;
+  /** Where it starts; zero when the scan recorded no line. */
+  line: number;
+  /** Every distinct caller; `callers` lists at most 20 of them. */
+  callers_total: number;
+  callers: UseCaller[];
+};
+
+/** One call site, relative to the same repo as the queried file (`Caller`). */
+export type UseCaller = {
+  service: string;
+  file: string;
+  line: number;
+  /** The calling function, or `<module>` for a call at the top of a file. */
+  function: string;
+  line_note?: string;
+};
+
+/** A type the file declares and the operations that read it (`TypeUse`). */
+export type TypeUse = {
+  symbol: string;
+  line: number;
+  /** What the declaration is where it is not a type; absent for a type. */
+  kind?: string;
+  operations: TypeOperation[];
+};
+
+/** One route or call whose request or response type is the type (`TypeOperation`). */
+export type TypeOperation = {
+  /** `route` or `call`. */
+  kind: string;
+  /** `request` or `response`. */
+  direction: string;
+  service: string;
+  method: string;
+  path: string;
+  file: string;
+  line: number;
+  line_note?: string;
+  counterparts: Counterpart[];
+};
+
+/** What the type check did: `type_check` on a check answer and on a status answer. */
+export type TypeCheckState = {
+  /** False when the check did not run at all. */
+  ran: boolean;
+  /** Why it did not run. Absent when it ran. */
+  reason?: string;
+  pairs: number;
+  judged: number;
 };
 
 /** The `recheck` block of a `carrick.check/0` answer. */
@@ -191,6 +344,90 @@ export type Recheck = {
    * are the indexed ones until the next `carrick refresh`. Absent otherwise.
    */
   known_miss?: boolean;
+  /**
+   * True on a `none` from `check --recheck --no-rescan` for an edit the
+   * probe did not answer without a re-scan or a walk of every service's
+   * imports: the call was asked to do neither, so the rows are the indexed
+   * ones. Absent otherwise.
+   */
+  deferred?: boolean;
+  /**
+   * True on a `none` whose re-check started and ran past its budget: the rows
+   * are the indexed ones because time ran out (carrick#3860). Absent otherwise.
+   */
+  deadline?: boolean;
+  /**
+   * True on a `none` from a full re-check that met the local read model being
+   * rebuilt: nothing was judged, and the background runner keeps the edit
+   * queued (READY-A2 P11). Absent otherwise.
+   */
+  rebuilding?: boolean;
+  /** Which services this re-check read and which it judged at another version. */
+  scope?: RecheckScope;
+  /**
+   * Rows outside the edited file whose state this edit moved: a pair that
+   * agreed in the index and now mismatches, and a call the index matched that
+   * now reaches no route. Absent when the edit moved nothing.
+   */
+  moved?: MovedRow[];
+  /**
+   * Whether the compiler engine was ready for this re-check's re-scan
+   * (carrick#3948). Absent when no re-scan ran.
+   */
+  engine_ready?: boolean;
+};
+
+/** One row of `recheck.moved` (`docs/local-mode-output.md`, "`recheck.moved`"). */
+export type MovedRow = {
+  /** Relative to the workspace root. */
+  file: string;
+  line?: number;
+  role: "route" | "call";
+  /** The compiler engine's early answer (carrick#5284): `request` when the row is the route's body read against its callers. Absent is the response side. */
+  direction?: "request";
+  method: string;
+  path: string;
+  /** `compatible`, `matched` (a call that had a route) or `not_judged`. */
+  before: "compatible" | "matched" | "not_judged";
+  after: "type_mismatch" | "method_mismatch" | "no_route";
+  /** The other side, as `service file:line`. Empty on `no_route`. */
+  counterparts: string[];
+  reason: string;
+  /** The index held no resolved, compatible pair: never called a break. */
+  not_judged_before: boolean;
+  /**
+   * The index was written by another carrick build: the verdict may have moved
+   * because the build changed, not because of the edit. Absent when false.
+   */
+  other_build?: boolean;
+  /** Stated as this edit's problem, by the rule `CheckItem.stated` follows. Absent when false. */
+  stated?: boolean;
+  /** Early answers only, as `CheckItem.standing`. */
+  standing?: boolean;
+  /** Early answers only, as `CheckItem.narrowed`. */
+  narrowed?: string[];
+  /** Early answers only, as `CheckItem.cause`. */
+  cause?: HeldCause;
+  /** Early answers only, as `CheckItem.run`. */
+  run?: string;
+  /** Early answers only, as `CheckItem.main_commit`. */
+  main_commit?: string | null;
+  /** Early answers only, as `CheckItem.named_files`. */
+  named_files?: string[];
+};
+
+/** The `scope` of a `recheck` block (`docs/local-mode-output.md`, "recheck"). */
+export type RecheckScope = {
+  /** The edited file's service first, then every service reading a type it declares. */
+  reread: string[];
+  /** Every other service, with whose copy its verdicts used. */
+  not_reread: { service: string; operations: number; reason: string }[];
+  /**
+   * Services judged at a version that predates the work that also pair with one
+   * of this file's rows or whose scan reads this file. A service stale for a
+   * reason unrelated to the file is not named.
+   */
+  stale: string[];
 };
 
 /** One function the working tree declares and the index does not. */
@@ -199,6 +436,44 @@ export type NewFunction = {
   name: string;
   /** Where it starts, so a reader can open it without searching. */
   line: number;
+  /** The last line of its definition (1-based), from the parse that named it: a position below it is in older code (carrick#5745). */
+  end_line: number;
+  /**
+   * Indexed functions this one may already exist as, best first, at most six.
+   * Empty or absent when none shares a word with it, or when the best row
+   * scores under 0.30 of the new function's word weight.
+   */
+  similar?: SimilarFunction[];
+};
+
+/** An indexed function a new function may already exist as. */
+export type SimilarFunction = {
+  /** As the index spells it: `name`, or `Class.member`. */
+  name: string;
+  /**
+   * The checkout's folder name for a repo of this workspace, the indexed repo
+   * name otherwise.
+   */
+  repo: string;
+  file: string;
+  line: number;
+  /** 0 when the index holds no end line. */
+  end_line: number;
+  /** The ranking's score, 0 to 1. For logs, never for a reader's text. */
+  score: number;
+  /** The index's one-line signature, when it holds one. */
+  signature?: string;
+  exported: boolean;
+  /** How many other files hold an indexed call that names it. */
+  called_from: number;
+  /** The index's one sentence about what it does, when it holds one. */
+  intent?: string;
+  /**
+   * The absolute root of this repo's checkout when the workspace has it
+   * checked out; absent for a repo only the hosted index holds, whose files
+   * this machine cannot open.
+   */
+  checkout?: string;
 };
 
 export const SCHEMA = "carrick.check/0";
@@ -393,12 +668,19 @@ export type StatusResult = {
    * the sentence rather than reconstructing one.
    */
   analysing?: string[];
+  /**
+   * What the last build's type check did (carrick#3204). The CLI's status
+   * names it `skipped` when it did not run; it is mapped to this shape on read.
+   */
+  type_check?: TypeCheckState;
   services: StatusService[];
+  /**
+   * Each repo whose local copy cannot move to the hosted index (a diverged
+   * history, a commit this clone lacks). Absent in the ordinary case. Only
+   * whether it is present is read here: its sentence is the CLI's.
+   */
+  kept_back?: Array<{ repo: string; path?: string; line?: string; reason_short?: string; behind?: number }>;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * Parse CLI stdout into a `CheckResult`, or `null` when it is not one.
@@ -446,6 +728,11 @@ function checkResultOf(parsed: unknown): CheckResult | null {
   if (typeof parsed["repo"] === "string") result.repo = parsed["repo"];
   if (typeof parsed["service"] === "string") result.service = parsed["service"];
   if (typeof parsed["index_commit"] === "string") result.index_commit = parsed["index_commit"];
+  const kept = parsed["copy_kept"];
+  if (isRecord(kept) && typeof kept["reason_short"] === "string") {
+    result.copy_kept = { reason_short: kept["reason_short"] };
+    if (typeof kept["behind"] === "number") result.copy_kept.behind = kept["behind"];
+  }
   if (typeof parsed["indexed_at"] === "string") result.indexed_at = parsed["indexed_at"];
   if (typeof parsed["scanner_version"] === "string") {
     result.scanner_version = parsed["scanner_version"];
@@ -463,15 +750,33 @@ function checkResultOf(parsed: unknown): CheckResult | null {
     );
     if (lines.length) result.boundary_lines = lines;
   }
+  if (Array.isArray(parsed["unread"])) {
+    const unread = (parsed["unread"] as unknown[]).filter(
+      (item): item is UnreadItem =>
+        isRecord(item) &&
+        typeof item["file"] === "string" &&
+        typeof item["line"] === "number" &&
+        typeof item["phrase"] === "string",
+    );
+    if (unread.length) result.unread = unread;
+  }
   if (Array.isArray(parsed["uses_lines"])) {
     const lines = (parsed["uses_lines"] as unknown[]).filter(
       (line): line is string => typeof line === "string",
     );
     if (lines.length) result.uses_lines = lines;
   }
+  const uses = parsed["uses"];
+  if (isRecord(uses) && Array.isArray(uses["functions"]) && Array.isArray(uses["types"])) {
+    result.uses = uses as unknown as Uses;
+  }
   const recheck = parsed["recheck"];
   if (isRecord(recheck) && typeof recheck["ran"] === "string") {
     result.recheck = recheck as unknown as Recheck;
+  }
+  const typeCheck = parsed["type_check"];
+  if (isRecord(typeCheck) && typeof typeCheck["ran"] === "boolean") {
+    result.type_check = typeCheck as unknown as TypeCheckState;
   }
   return result;
 }
@@ -524,6 +829,20 @@ export function parseStatusResult(stdout: string): StatusResult | null {
   if (isRecord(lastScan) && Array.isArray(lastScan["scans"])) {
     result.last_scan = lastScan as unknown as RunSpend;
   }
+  const keptBack = Array.isArray(parsed["kept_back"]) ? parsed["kept_back"] : [];
+  for (const entry of keptBack) {
+    if (isRecord(entry) && typeof entry["repo"] === "string") (result.kept_back ??= []).push(entry as unknown as NonNullable<StatusResult["kept_back"]>[number]);
+  }
+  const statusCheck = parsed["type_check"];
+  if (isRecord(statusCheck) && typeof statusCheck["pairs"] === "number") {
+    const skipped = statusCheck["skipped"];
+    result.type_check = {
+      ran: typeof skipped !== "string",
+      ...(typeof skipped === "string" ? { reason: skipped } : {}),
+      pairs: statusCheck["pairs"],
+      judged: typeof statusCheck["judged"] === "number" ? statusCheck["judged"] : 0,
+    };
+  }
   const repos = Array.isArray(parsed["repos"]) ? parsed["repos"] : [];
   for (const entry of repos) {
     if (!isRecord(entry)) continue;
@@ -534,28 +853,99 @@ export function parseStatusResult(stdout: string): StatusResult | null {
   return result;
 }
 
+/**
+ * The operation a row is about, with the dispatch case when one names it:
+ * `POST /types/check {action=get}`. One spelling for the hook's renderer, the
+ * editor's rows and the match against the engine's lines.
+ */
+export function operationLabel(item: Pick<CheckItem, "method" | "path" | "dispatch_label">): string {
+  return [item.method, item.path].filter(Boolean).join(" ") + (item.dispatch_label ?? "");
+}
+
 /** True when the row is the model's reading alone (R1). */
 export function isCandidate(item: CheckItem): boolean {
   return item.source === "candidate";
 }
 
 /**
- * Items worth reporting: a verdict that states a result other than
- * `compatible`.
- *
- * The result decides, not the state. `state` is the type layer's word, and
- * `not_checked` covers the routing findings (`method_mismatch`,
- * `producer_removed`) as well as the rows nothing bears on, so filtering on it
- * would drop real findings. A null result is the "nothing is claimed" case in
- * every state. Both channels report this same set, so a diagnostic and a hook
- * line never disagree about what is wrong.
+ * The items a hook states as problems of the edit: the ones the CLI marked
+ * `stated`, by the rule a plain `carrick check --changed` lists on (it fails,
+ * or rests on an index another build wrote). A mismatch the index already
+ * held, a row only the model states, and every verdict of an answer that
+ * judged nothing carry no mark and are not stated. The LSP's diagnostics,
+ * which say what the index holds rather than what an edit broke, read their
+ * own set (`diagnostics.ts`).
  */
 export function problemItems(result: CheckResult): CheckItem[] {
-  return (result.items ?? []).filter((item) => {
-    const verdict = item.verdict;
-    if (!verdict) return false;
-    return verdict.result != null && verdict.result !== "compatible";
-  });
+  return (result.items ?? []).filter((item) => item.stated === true);
+}
+
+/** The properties a narrowed check left out, as the hook line, the doctor and the editor name them (carrick#4721; awaiting the wording pass). */
+export const propertyList = (names: readonly string[]): string => names.join(", ");
+
+/** The rows outside the edited file a hook states as moved by the edit: the ones the CLI marked `stated`. */
+export function statedMoved(result: CheckResult): MovedRow[] {
+  return (result.recheck?.moved ?? []).filter((row) => row.stated === true);
+}
+
+/** One problem of a `carrick.check-changed/0` answer (`Problem` in `src/local_mode/changed.rs`). */
+export type ChangedProblem = {
+  kind: string;
+  file: string;
+  line: number | null;
+  role: string;
+  method: string;
+  path: string;
+  other: string[];
+  reason: string;
+  fails: boolean;
+  /** Listed by a plain `check --changed` (`Problem::stated`): it fails, or rests on an index another build wrote. Absent when false. */
+  stated?: boolean;
+};
+
+/**
+ * What a background `carrick check --changed --json` answered: the fields
+ * the hooks print (`ChangedOutput` in `src/local_mode/changed.rs`), and the
+ * process exit code, which the payload does not carry.
+ */
+export type ChangedResult = {
+  schema: string;
+  exit: number;
+  files: number;
+  routes: number;
+  calls: number;
+  services: number;
+  failing: number;
+  type_checked: number;
+  problems: ChangedProblem[];
+  not_checked?: string;
+};
+
+const CHANGED_SCHEMA = "carrick.check-changed/0";
+
+/** Parse `carrick check --changed --json` stdout and its exit code, or `null`. */
+export function parseChangedResult(stdout: string, exit: number): ChangedResult | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || parsed["schema"] !== CHANGED_SCHEMA) return null;
+  const count = (key: string): number => (typeof parsed[key] === "number" ? (parsed[key] as number) : 0);
+  const result: ChangedResult = {
+    schema: CHANGED_SCHEMA,
+    exit,
+    files: count("files"),
+    routes: count("routes"),
+    calls: count("calls"),
+    services: count("services"),
+    failing: count("failing"),
+    type_checked: count("type_checked"),
+    problems: Array.isArray(parsed["problems"]) ? (parsed["problems"] as ChangedProblem[]) : [],
+  };
+  if (typeof parsed["not_checked"] === "string") result.not_checked = parsed["not_checked"];
+  return result;
 }
 
 /** Items that name a counterpart in another service, problem or not. */

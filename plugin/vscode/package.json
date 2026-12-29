@@ -2,7 +2,7 @@
   "name": "carrick",
   "displayName": "Carrick",
   "description": "Maps your TypeScript codebase across services and repositories, showing existing types, routes and callers in your editor before you write duplicate or breaking code.",
-  "version": "0.3.135",
+  "version": "0.3.237",
   "publisher": "carrick-tools",
   "icon": "icon.png",
   "license": "SEE LICENSE IN LICENSE.md",
@@ -24,6 +24,21 @@
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "commands": [
+      {
+        "command": "carrick.findSimilar",
+        "title": "Carrick: Find Similar Functions",
+        "enablement": "editorLangId == typescript || editorLangId == typescriptreact"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "carrick.findSimilar",
+          "when": "editorLangId == typescript || editorLangId == typescriptreact"
+        }
+      ]
+    },
     "configuration": {
       "title": "Carrick",
       "properties": {
@@ -51,17 +66,31 @@
           "type": "boolean",
           "default": true,
           "description": "Show a lens above a route or call the index holds a counterpart or a mismatch for. Rows it knows nothing about get no lens."
+        },
+        "carrick.breakOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "On save, checks whether a route's reply still matches what other services read and shows any mismatch as an error on the route. Off means the editor never starts or asks the compiler engine."
+        },
+        "carrick.callersLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a lens above a function or type that code in another service uses, with how many do. Needs carrick.codeLens on."
         }
       }
     }
   },
   "scripts": {
     "build": "tsc -p .",
+    "test:editor": "npm run build && tsc -p tsconfig.test.json && node out/test/run.js",
+    "shots": "npm run build && tsc -p shots/tsconfig.json && node shots/run.ts",
+    "test:shots": "node --test shots/scenes.test.ts",
     "vscode:prepublish": "node -e \"require('fs').copyFileSync('../../LICENSE.md', 'LICENSE.md')\" && npm run build"
   },
   "devDependencies": {
     "@types/node": "^24.13.3",
     "@types/vscode": "^1.90.0",
+    "@vscode/test-electron": "^3.1.0",
     "typescript": "^5.9.2"
   },
   "dependencies": {

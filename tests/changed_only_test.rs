@@ -405,8 +405,10 @@ fn blobs_in(store: &Path) -> BTreeMap<String, serde_json::Value> {
             (path.extension()? == "json").then_some(path)
         })
         .map(|path| {
-            let blob: serde_json::Value =
+            let mut blob: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            // Peaks are measured, so they differ run to run (carrick#3083).
+            blob.as_object_mut().unwrap().remove("memory_peaks");
             (blob["service_name"].as_str().unwrap().to_string(), blob)
         })
         .collect()
@@ -1000,6 +1002,25 @@ fn analysed_side_by_side_a_carried_service_is_never_analysed() {
         "{}",
         side_by_side.output
     );
+    // The speed lines a runner log is read for: the width and why, the walk
+    // lane, and each analysed service's sidecar peak.
+    let said = |needle: &str| {
+        side_by_side
+            .output
+            .lines()
+            .filter(|line| line.contains(needle))
+            .count()
+    };
+    assert_eq!(
+        said(
+            "Analysing services by memory: at most 4 at once: asked for by \
+             CARRICK_SERVICE_CONCURRENCY"
+        ),
+        1,
+        "{}",
+        side_by_side.output
+    );
+    assert_eq!(said("sidecar peak "), 2, "{}", side_by_side.output);
     let one_at_a_time = workspace.scan_with(
         &one_at_a_time_store,
         &["--changed-only"],
@@ -1050,4 +1071,229 @@ fn changed_only_with_no_cache_is_a_usage_error() {
         "{}",
         scan.output
     );
+}
+
+/// carrick#5343: a push re-scan writes every service's file-level reach to
+/// the file `CARRICK_TYPE_REACH_ANSWER` names, for the model pass. The
+/// analysed service names what its change reaches; a carried one reaches
+/// nothing of its stored graph; both from the stored commit to HEAD.
+#[test]
+fn a_push_rescan_writes_each_services_reach_for_the_model_pass() {
+    let workspace = case();
+    let base = run_git(&workspace.repo, &["rev-parse", "HEAD"]);
+    workspace.edit(
+        "apps/api/src/types.ts",
+        "export interface Order {\n  id: string;\n  total?: number;\n}\n",
+    );
+    let head = workspace.commit("B");
+    let answer_path = workspace.repo.parent().unwrap().join("reach-answer.json");
+    let scan = workspace.scan_with(
+        &workspace.store,
+        &["--changed-only"],
+        &[("CARRICK_TYPE_REACH_ANSWER", answer_path.to_str().unwrap())],
+    );
+    assert_eq!(scan.code, Some(0), "{}", scan.output);
+    let answer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&answer_path).expect("the answer is written"))
+            .unwrap();
+    assert_eq!(answer["version"], 1, "{answer:#}");
+    assert_eq!(answer["scanner_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(answer["head"], head.as_str());
+    let service = |id: &str| {
+        answer["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|service| service["id"] == id)
+            .unwrap_or_else(|| panic!("no answer for {id}: {answer:#}"))
+            .clone()
+    };
+    let strings = |value: &serde_json::Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect()
+    };
+    let api = service("api");
+    assert_eq!(api["root"], "apps/api", "{api:#}");
+    assert_eq!(api["base"], base.as_str(), "{api:#}");
+    assert!(api["whole"].is_null(), "{api:#}");
+    let reached = strings(&api["reached"]);
+    assert!(
+        reached.contains(&"apps/api/src/types.ts".to_string()),
+        "{api:#}"
+    );
+    let nodes = strings(&api["nodes"]);
+    assert!(
+        nodes.iter().any(|node| !reached.contains(node)),
+        "some file of api is not reached: {api:#}"
+    );
+    // A carried service: nothing of its graph is reached.
+    let carried: Vec<serde_json::Value> = ["web", "worker"]
+        .into_iter()
+        .map(service)
+        .filter(|service| service["reached"].as_array().unwrap().is_empty())
+        .collect();
+    assert!(!carried.is_empty(), "{answer:#}");
+    for service in carried {
+        assert!(service["whole"].is_null(), "{service:#}");
+        assert_eq!(service["base"], base.as_str(), "{service:#}");
+        assert!(!strings(&service["nodes"]).is_empty(), "{service:#}");
+    }
+}
+
+/// carrick#5344: a push re-scan decides which files its change reaches, once
+/// per analysed service, and says so in the run log. The line is the only
+/// difference: the blobs equal those of the same scan with the decision off.
+#[test]
+fn a_push_rescan_decides_reach_once_and_types_the_service_whole() {
+    let workspace = case();
+    workspace.edit(
+        "apps/api/src/types.ts",
+        "export interface Order {\n  id: string;\n  total?: number;\n}\n",
+    );
+    workspace.commit("B");
+    let off_store = workspace.repo.parent().unwrap().join("off-store");
+    copy_dir(&workspace.store, &off_store);
+    let scan = workspace.scan(&["--changed-only"]);
+    assert_eq!(scan.code, Some(0), "{}", scan.output);
+    let off = workspace.scan_with(
+        &off_store,
+        &["--changed-only"],
+        &[("CARRICK_TYPE_REACH", "off")],
+    );
+    assert_eq!(off.code, Some(0), "{}", off.output);
+    let lines: Vec<&str> = scan
+        .log
+        .lines()
+        .filter(|line| line.contains("reach: api ") && !line.contains(" would reach "))
+        .collect();
+    assert_eq!(lines.len(), 1, "one reach line for api: {lines:?}");
+    // types.ts is imported by the server: it and the file that imports it.
+    assert!(
+        lines[0].contains("reach: api 2 of 4 files reached (1 changed)"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        !scan
+            .log
+            .lines()
+            .any(|line| line.contains("type_reach: api") && !line.contains(" would reach ")),
+        "a push run decides no aliases: {}",
+        scan.log
+    );
+    // The re-read says where its time went, in the run log and on the
+    // terminal, and says no reason a service was read.
+    for stage in [
+        "model join: answers ",
+        "protocols: scans ",
+        "implementations: ask ",
+    ] {
+        assert!(scan.log.contains(stage), "no `{stage}` line: {}", scan.log);
+        assert!(
+            scan.output.contains(stage),
+            "no `{stage}` line: {}",
+            scan.output
+        );
+    }
+    assert!(!scan.output.contains("gate: a read of"), "{}", scan.output);
+    assert!(
+        off.log.contains("reach: api whole (off)"),
+        "the control says it is off: {}",
+        off.log
+    );
+    let pinned = |mut blob: serde_json::Value| {
+        blob["last_updated"] = serde_json::Value::Null;
+        serde_json::to_string_pretty(&blob).unwrap()
+    };
+    let on = workspace.blobs();
+    let control = blobs_in(&off_store);
+    assert_eq!(
+        on.keys().collect::<Vec<_>>(),
+        control.keys().collect::<Vec<_>>()
+    );
+    for service in on.keys() {
+        assert_eq!(
+            pinned(on[service].clone()),
+            pinned(control[service].clone()),
+            "{service}"
+        );
+    }
+}
+
+/// carrick#4385: a push re-scan says, in three counted lines, what a run that
+/// reuses the stored answers would have taken, and acts on none of it: the
+/// blobs equal those of the same scan with the reach decision off, which
+/// prints none of the lines.
+#[test]
+fn a_push_rescan_says_what_reusing_stored_answers_would_take() {
+    let workspace = case();
+    workspace.edit(
+        "apps/api/src/types.ts",
+        "export interface Order {\n  id: string;\n  total?: number;\n}\n",
+    );
+    workspace.commit("B");
+    let off_store = workspace.repo.parent().unwrap().join("off-store");
+    copy_dir(&workspace.store, &off_store);
+    let scan = workspace.scan(&["--changed-only"]);
+    assert_eq!(scan.code, Some(0), "{}", scan.output);
+    let off = workspace.scan_with(
+        &off_store,
+        &["--changed-only"],
+        &[("CARRICK_TYPE_REACH", "off")],
+    );
+    assert_eq!(off.code, Some(0), "{}", off.output);
+    let line_of = |log: &str, start: &str| -> Vec<String> {
+        log.lines()
+            .filter(|line| line.contains(start))
+            .map(str::to_string)
+            .collect()
+    };
+    let counted = |line: &str, shape: &str| {
+        let shape = regex::Regex::new(shape).unwrap();
+        assert!(shape.is_match(line), "{line}");
+    };
+    for (start, shape) in [
+        (
+            "implementations: api would take",
+            r"implementations: api would take \d+ saved answer\(s\) and ask \d+ \(not acted on\)$",
+        ),
+        (
+            "type_reach: api would reach",
+            r"type_reach: api would reach \d+ of \d+ aliases \(not acted on\)$",
+        ),
+        (
+            "signatures: api would reuse",
+            r"signatures: api would reuse \d+ of \d+ inferred slots in \d+ files \(not acted on\)$",
+        ),
+    ] {
+        let lines = line_of(&scan.log, start);
+        assert_eq!(lines.len(), 1, "one `{start}` line: {}", scan.log);
+        counted(&lines[0], shape);
+        assert!(
+            line_of(&off.log, start).is_empty(),
+            "the control prints no `{start}` line: {}",
+            off.log
+        );
+    }
+    let pinned = |mut blob: serde_json::Value| {
+        blob["last_updated"] = serde_json::Value::Null;
+        serde_json::to_string_pretty(&blob).unwrap()
+    };
+    let on = workspace.blobs();
+    let control = blobs_in(&off_store);
+    assert_eq!(
+        on.keys().collect::<Vec<_>>(),
+        control.keys().collect::<Vec<_>>()
+    );
+    for service in on.keys() {
+        assert_eq!(
+            pinned(on[service].clone()),
+            pinned(control[service].clone()),
+            "{service}"
+        );
+    }
 }

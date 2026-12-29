@@ -55,6 +55,28 @@ describe('Deno project resolution', { skip: !hasDeno }, () => {
     }
   });
 
+  it('prunes the runtime declarations to what the files the surface reaches use (closure emit)', () => {
+    const stubOf = (deadUse: string): Map<string, string> => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-deno-closure-'));
+      try {
+        fs.writeFileSync(path.join(root, 'deno.json'), JSON.stringify({ compilerOptions: { lib: ['deno.ns'] } }));
+        fs.writeFileSync(path.join(root, 'main.ts'), 'import { boot } from "./dead.ts";\nexport interface Live { id: string }\nexport const started = boot();\n');
+        fs.writeFileSync(path.join(root, 'dead.ts'), `${deadUse}export function boot(): number { return 1; }\n`);
+        const captured = captureStub({ repoRoot: root, serviceName: 'closure', outDir: path.join(root, '.carrick/stub'),
+          anchors: [{ kind: 'symbol', alias: 'Live', source_file: 'main.ts', symbol_name: 'Live', anchor_origin: 'llm-symbol' }] });
+        assert.equal(captured.success, true, captured.errors.join('\n'));
+        assert.ok(captured.aliases.every(a => a.self_check === 'ok'), JSON.stringify(captured.aliases));
+        return new Map(captured.emitted_files.map(file => [file, fs.readFileSync(path.join(captured.stub_dir, file), 'utf8')]));
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    };
+    const withDead = stubOf('export type DeadPerm = Deno.PermissionState;\n');
+    const without = stubOf('');
+    const runtime = [...withDead.keys()].find(file => file.endsWith('runtime.d.ts'))!;
+    assert.ok(runtime, JSON.stringify([...withDead.keys()]));
+    assert.doesNotMatch(withDead.get(runtime)!, /PermissionState/);
+    assert.deepEqual([...withDead.entries()], [...without.entries()]);
+  });
+
   it('resolves JSX type packages from the selected graph scope when npm has multiple type versions', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-deno-jsx-'));
     try {
@@ -91,6 +113,26 @@ describe('Deno project resolution', { skip: !hasDeno }, () => {
       });
       assert.deepEqual(checked.verdicts.map(v => [v.bucket, v.resolved]), [['compatible', true]], JSON.stringify(checked));
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('reads a module imported from a host outside Deno\'s default import list (carrick#5300)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-deno-import-host-'));
+    try {
+      // cdn.sheetjs.com is not on Deno's default --allow-import list, so
+      // `deno info` without the flag marks the module "Requires import access".
+      fs.writeFileSync(path.join(root, 'deno.json'), JSON.stringify({
+        imports: { xlsx: 'https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs' },
+      }));
+      fs.writeFileSync(path.join(root, 'main.ts'), 'import * as XLSX from "xlsx"; export const version: string = XLSX.version;');
+      const installed = spawnSync('deno', ['install', '--no-lock', '--allow-import', '--node-modules-dir=none'], { cwd: root, encoding: 'utf8' });
+      assert.equal(installed.status, 0, installed.stderr);
+      const deno = new DenoProject(findDenoConfig(root)!, root);
+      assert.deepEqual(deno.diagnostics.filter(d => d.includes('Requires import access')), []);
+      const resolved = deno.resolve('xlsx', path.join(root, 'main.ts'), deno.parsed.options);
+      assert.ok(resolved?.resolvedFileName, 'the remote module resolves to a local copy');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('keeps missing modules unresolved and preserves explicit npm tsconfigs', () => {
@@ -415,13 +457,14 @@ export const hex = encodeHex(new Uint8Array());
     }
   });
   it('keeps a Deno-cached dependency read as library origin after the project is edited (carrick#1731)', async () => {
-    // ts-morph rebuilds the program after any edit to the project with every
-    // file it has loaded as a ROOT file, and the compiler marks no root file
+    // ts-morph rebuilt the program after any edit to the project with every
+    // file it had loaded as a ROOT file, and the compiler marks no root file
     // as an external-library import. On a Deno project that flag is the only
     // thing that says an npm dependency's types are not the user's (no path
     // carries `node_modules`), so an edit made every later answer read the
     // dependency as user source: machinery stopped abstaining, and the printer
-    // inlined library types it keeps by name.
+    // inlined library types it keeps by name. The loader now pins the roots
+    // (carrick#3146), so the compiler keeps the flag through an edit too.
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-deno-origin-history-'));
     const client = new SidecarClient();
     try {
@@ -440,8 +483,8 @@ export const hex = encodeHex(new Uint8Array());
       const installed = spawnSync('deno', ['install', '--node-modules-dir=none'], { cwd: root, encoding: 'utf8' });
       assert.equal(installed.status, 0, installed.stderr);
 
-      // The trap itself, in process: one probe file created and removed, and
-      // the compiler's flag is gone for the dependency's declaration file.
+      // The trap, in process: one probe file created and removed, and the
+      // compiler's flag stays for the dependency's declaration file.
       const loader = new ProjectLoader({ repoRoot: root });
       assert.equal(loader.load().success, true);
       const project = loader.getProject();
@@ -451,8 +494,8 @@ export const hex = encodeHex(new Uint8Array());
       assert.equal(project.getProgram().compilerObject.isSourceFileFromExternalLibrary(declaring.compilerNode), true);
       project.removeSourceFile(project.createSourceFile(path.join(root, '__probe.ts'), 'export {};\n'));
       const edited = project.getProgram().compilerObject;
-      assert.equal(edited.isSourceFileFromExternalLibrary(declaring.compilerNode), false,
-        'the fixture must reproduce the compiler forgetting the flag, or this test proves nothing');
+      assert.equal(edited.isSourceFileFromExternalLibrary(declaring.compilerNode), true,
+        'the rebuilt program does not name the dependency as a root');
 
       // The answers, through the protocol, before and after each kind of edit
       // a scan makes on the warm project.

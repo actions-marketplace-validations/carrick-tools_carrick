@@ -147,6 +147,9 @@ fn analyzer_result(client_file: &str, site: &Site) -> HashMap<String, FileAnalys
         library_semantics: Vec::new(),
         at_caller: false,
         call_body: None,
+        static_asset: None,
+        request_line: None,
+        holds_transport: false,
     };
 
     let mut file_results = HashMap::new();
@@ -207,7 +210,8 @@ fn is_node_available() -> bool {
 }
 
 fn sidecar_path() -> Option<PathBuf> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     path.exists().then_some(path)
 }
 

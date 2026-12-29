@@ -17,7 +17,13 @@
  */
 
 import ts from 'typescript';
-import { findUncarriedPositions, findUnresolvedPlaceholders, type UnresolvedAtAnchor } from './deep-walk.js';
+import {
+  findUncarriedPositions,
+  findUnresolvedPlaceholders,
+  isErrorPlaceholder,
+  valueFromUnresolved,
+  type UnresolvedAtAnchor,
+} from './deep-walk.js';
 
 /** Files the specifier walk visits from one anchor before it stops. */
 const MAX_REACHABLE_FILES = 256;
@@ -56,11 +62,32 @@ export function unresolvedAtAnchor(
 ): UnresolvedAtAnchor | undefined {
   const checker = program.getTypeChecker();
   const uncarried = uncarriedByProgram.get(program);
-  const found = findUnresolvedPlaceholders(type, program, checker, location);
+  const { paths: found, cut } = findUnresolvedPlaceholders(type, program, checker, location);
   if (uncarried) found.push(...findUncarriedPositions(type, program, checker, location, uncarried));
+  // The member walk leaves the root to its callers (carrick#3995). A call,
+  // `.then`, member read or binding through a value that did not resolve
+  // keeps the placeholder, while the emitted stub prints it as a plain `any`
+  // the self-check would read as declared. The root is the alias's own type
+  // only when no prefix maps it under a member. A root `any` the placeholder
+  // left without carrying it (carrick#5557) is read off the value `location`
+  // names.
+  if (
+    pathPrefix === '' &&
+    (isErrorPlaceholder(type) ||
+      ((type.flags & ts.TypeFlags.Any) !== 0 && valueFromUnresolved(location, checker)))
+  ) {
+    found.unshift('');
+  }
   const paths = [...new Set(found)].map((path) => prefixPath(pathPrefix, path));
-  if (paths.length === 0) return undefined;
-  return { paths, specifiers: unresolvedSpecifiersReachableFrom(program, sourceFile) };
+  const cutPaths = [...new Set(cut)]
+    .map((path) => prefixPath(pathPrefix, path))
+    .filter((path) => !paths.includes(path));
+  if (paths.length === 0 && cutPaths.length === 0) return undefined;
+  return {
+    paths,
+    specifiers: paths.length > 0 ? unresolvedSpecifiersReachableFrom(program, sourceFile) : [],
+    ...(cutPaths.length > 0 ? { cut: cutPaths } : {}),
+  };
 }
 
 /** Join a walk path under a prefix in the walk's own notation. */

@@ -358,6 +358,15 @@ impl Reach {
     }
 }
 
+/// Why a member call is left without a target ([`RequestSummaryInputs::unfollowed_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfollowed {
+    /// `interface_member`, or the hole the rows left ([`Stop`]).
+    pub reason: Stop,
+    /// The declaration's file as walked and line, for `interface_member`.
+    pub declared_at: Option<(PathBuf, u32)>,
+}
+
 /// The calls that stay on the call graph with rows, and what the rows
 /// changed, for the run log.
 #[derive(Debug, Default)]
@@ -432,10 +441,18 @@ impl RequestSummaryInputs {
                 *out.counts.entry("kept".to_string()).or_default() += 1;
                 continue;
             }
-            let reach = self.row_reach(file, call.site.lo, call.site.hi);
+            let reach = self.untyped_key_reach(
+                file,
+                call,
+                self.row_reach(file, call.site.lo, call.site.hi),
+            );
             let key = match (&reach, graph) {
-                (Reach::Unknown(reason), Some(_)) => format!("graph_only/{}", hole_key(*reason)),
-                (Reach::Unknown(reason), None) => format!("neither/{}", hole_key(*reason)),
+                (Reach::Unknown(reason), Some(_)) => {
+                    format!("graph_only/{}", Stop::from(*reason).as_str())
+                }
+                (Reach::Unknown(reason), None) => {
+                    format!("neither/{}", Stop::from(*reason).as_str())
+                }
                 (reach, graph) => match (reach.target(), graph) {
                     (Some(rows), Some(graph)) if rows == *graph => "agree".to_string(),
                     (Some(_), Some(_)) => "differ".to_string(),
@@ -449,6 +466,46 @@ impl RequestSummaryInputs {
                 .insert((file.to_path_buf(), call.site.lo, call.site.hi), reach);
         }
         Some(out)
+    }
+
+    /// `reach`, the rows' answer for `call`, with an element access by an
+    /// untyped key read as an untyped receiver (carrick#5815).
+    ///
+    /// `channels[kind].send()` with `kind` untyped, in JavaScript, is `any`
+    /// on TypeScript 6 and the error type on TypeScript 7: the compiler
+    /// names nothing either way, and the call row reads `unresolved_name`
+    /// where `untyped_receiver` is true. The object's row has the error
+    /// type, and the key's own row is `any`: nothing is unresolved, the key
+    /// is untyped. A key that is itself the error type is a name that did
+    /// not resolve, and keeps `unresolved_name`.
+    fn untyped_key_reach(&self, file: &Path, call: &CallIr, reach: Reach) -> Reach {
+        if reach != Reach::Unknown(HoleReason::UnresolvedName) {
+            return reach;
+        }
+        let (Some(positions), Some(ir)) = (&self.positions, self.files.get(file)) else {
+            return reach;
+        };
+        let (Some((olo, ohi, discovery::ObjectForm::Member)), Some((klo, khi, key_form))) =
+            (call.receiver_object, call.receiver_key)
+        else {
+            return reach;
+        };
+        let key_kind = match key_form {
+            discovery::ObjectForm::Name => Kind::Ident,
+            discovery::ObjectForm::Member => Kind::Member,
+            discovery::ObjectForm::Call => Kind::Call,
+            discovery::ObjectForm::Other => return reach,
+        };
+        let object = positions.lookup(file, ir.swc_start(olo), ir.swc_start(ohi), Kind::Member);
+        let key = positions.lookup(file, ir.swc_start(klo), ir.swc_start(khi), key_kind);
+        match (object, key) {
+            (Ok(object), Ok(key))
+                if object.flags() & FLAG_ERROR_TYPE != 0 && key.flags() & FLAG_ANY != 0 =>
+            {
+                Reach::Unknown(HoleReason::UntypedReceiver)
+            }
+            _ => reach,
+        }
     }
 
     /// What the call spanning exactly `lo..hi` (discovery numbering) in
@@ -483,6 +540,18 @@ impl RequestSummaryInputs {
             Reach::Unknown(HoleReason::UnresolvedImport) => graph(),
             reach => reach,
         }
+    }
+
+    /// Whether the compiler's rows, not the call graph, say what the call at
+    /// `lo..hi` in `file` reaches: the run walks the rows, the call is not one
+    /// the rows left to the graph (`kept`), and the import it goes through
+    /// resolved ([`Self::fell_back`]'s other half). `false` without rows.
+    pub(crate) fn rows_answer(&self, file: &Path, lo: u32, hi: u32) -> bool {
+        let Some(row_calls) = &self.row_calls else {
+            return false;
+        };
+        !row_calls.kept.contains(&(file.to_path_buf(), lo, hi))
+            && self.rows_say(file, lo, hi) != Reach::Unknown(HoleReason::UnresolvedImport)
     }
 
     /// What the rows alone say the call at `lo..hi` in `file` reaches.
@@ -672,6 +741,72 @@ impl RequestSummaryInputs {
         }
     }
 
+    /// The declaration the call row at `lo..hi` in `file` names, when it is
+    /// in a file of the service and is no definition of it: a member of an
+    /// interface or type (`store.read()` with `store: Store`), a parameter,
+    /// a field typed as a function. `None` for a library or package
+    /// declaration, a file outside the service, a file only tests import, and
+    /// a declaration that is a definition. Does not touch [`Self::reach`]: it
+    /// reads the row again to say what `Reach::NoFunction` there means.
+    fn declared_non_definition(&self, file: &Path, lo: u32, hi: u32) -> Option<(PathBuf, u32)> {
+        let positions = self.positions.as_ref()?;
+        let ir = self.files.get(file)?;
+        let row = positions
+            .lookup(file, ir.swc_start(lo), ir.swc_start(hi), Kind::Call)
+            .ok()?;
+        let symbol = row.symbol()?;
+        let decl_file = row.decl_file()?;
+        if decl_file.starts_with("lib:")
+            || decl_file.starts_with("pkg:")
+            || decl_file.split('/').any(|part| part == "node_modules")
+        {
+            return None;
+        }
+        let declaring = positions.path_of(decl_file);
+        let declared = self.files.get(&declaring)?;
+        let line = row.decl_line()?;
+        (!self.test_only.contains(&declaring)
+            && matches!(join(declared, Some(line), symbol), Join::None))
+        .then_some((declaring, line))
+    }
+
+    /// Why the member call at `lo..hi` in `file` is left without a target,
+    /// when the rows ran and name none (carrick#813): the hole the rows
+    /// left, or a declaration in the service that is no definition. `None`
+    /// for a call that stays on the call graph, a call in a file only tests
+    /// import, and a call that reaches a library, a package, a file outside
+    /// the service or a definition.
+    pub(crate) fn unfollowed_at(&self, file: &Path, lo: u32, hi: u32) -> Option<Unfollowed> {
+        let row_calls = self.row_calls.as_ref()?;
+        if row_calls.kept.contains(&(file.to_path_buf(), lo, hi)) || self.test_only.contains(file) {
+            return None;
+        }
+        // The walk holds no rows for this file (it produced none, or the
+        // file is not in it): a scan-level fact reported elsewhere, not a
+        // call the code left open.
+        if !self
+            .positions
+            .as_ref()
+            .is_some_and(|positions| positions.holds_rows_for(file))
+        {
+            return None;
+        }
+        match self.reach(file, lo, hi) {
+            Reach::Unknown(reason) => Some(Unfollowed {
+                reason: Stop::from(reason),
+                declared_at: None,
+            }),
+            Reach::NoFunction => {
+                self.declared_non_definition(file, lo, hi)
+                    .map(|declared| Unfollowed {
+                        reason: Stop::InterfaceMember,
+                        declared_at: Some(declared),
+                    })
+            }
+            Reach::Function(..) | Reach::OutsideService(..) => None,
+        }
+    }
+
     /// The definition of `file` the declaration of `symbol` at `line` is,
     /// when the service holds `file`: what [`Self::row_names`] reads of a
     /// declaration in one of its files, for a call another service of the
@@ -682,6 +817,24 @@ impl RequestSummaryInputs {
             Some(declared) => reach_of_join(file.to_path_buf(), join(declared, line, symbol)),
             None => Reach::NoFunction,
         }
+    }
+}
+
+impl FileIr {
+    /// The key of the constructor body the class `symbol`, declared at
+    /// `line`, runs ([`FileIr::constructor_keys`], carrick#3527). Read only
+    /// for a `new` or a `super(…)`, whose `call` row names the class: never
+    /// through [`join`], so no other call of a class's name (a JSX tag)
+    /// reaches a constructor.
+    pub(super) fn constructor_at(&self, line: u32, symbol: &str) -> Option<String> {
+        let mut keys = self
+            .constructor_keys
+            .get(&line)?
+            .iter()
+            .filter(|(class, _)| class == symbol)
+            .map(|(_, key)| key);
+        let key = keys.next()?;
+        keys.next().is_none().then(|| key.clone())
     }
 }
 
@@ -774,13 +927,6 @@ fn join(declared: &FileIr, line: Option<u32>, symbol: &str) -> Join {
     }
 }
 
-pub(crate) fn hole_key(reason: HoleReason) -> String {
-    serde_json::to_value(reason)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::fixture_walk::{NODENEXT, Walked, walked};
@@ -843,7 +989,7 @@ mod tests {
                     target.file_name().unwrap().to_string_lossy()
                 ),
                 Reach::NoFunction => "no_function".to_string(),
-                Reach::Unknown(reason) => format!("unknown {}", hole_key(reason)),
+                Reach::Unknown(reason) => format!("unknown {}", Stop::from(reason).as_str()),
             };
             out.entry(call.site.line).or_default().push(text);
         }
@@ -930,6 +1076,100 @@ mod tests {
         // call graph.
         assert_eq!(with.fell_back(), 17);
         assert_eq!(with.unfollowed_count(), 0, "{:?}", with.unfollowed());
+    }
+
+    /// Per line: each call's callee file name and the requests it sends
+    /// (file name, span start).
+    type ReachedByLine = BTreeMap<u32, Vec<(String, Vec<(String, u32)>)>>;
+
+    /// What the rows say each call written in `file` reaches, by line.
+    fn reached_requests(walked: &Walked, index: &RequestSummaryIndex, file: &str) -> ReachedByLine {
+        let path = walked.path(file);
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().to_string();
+        let mut out: ReachedByLine = BTreeMap::new();
+        for (call_file, call, _) in every_call(&walked.inputs.files) {
+            if call_file != path {
+                continue;
+            }
+            let Some(reached) = index
+                .reached(&path)
+                .and_then(|calls| calls.get(&(call.site.span_start, call.site.span_end)))
+            else {
+                continue;
+            };
+            out.entry(call.site.line).or_default().push((
+                name(&reached.file),
+                reached
+                    .requests
+                    .iter()
+                    .map(|(file, start)| (name(file), *start))
+                    .collect(),
+            ));
+        }
+        out
+    }
+
+    /// carrick#4120: with the rows, a call into a repository function records
+    /// the function's file and the requests it sends, keyed by the call's own
+    /// span. The request is named in the numbering of
+    /// `RequestMember::request_start`: the call's file-local start plus
+    /// `SWC_SPAN_BASE`.
+    #[test]
+    fn a_call_the_rows_answer_records_its_callee_and_the_requests_it_sends() {
+        let Some(on) = calls(&[], true) else {
+            return;
+        };
+        let index = summarize(&on.inputs, &LibrarySemantics::default());
+        let helpers = std::fs::read_to_string(on.path("services/calls/src/helpers.ts")).unwrap();
+        let request_start =
+            helpers.find("fetch(").unwrap() as u32 + crate::swc_scanner::SWC_SPAN_BASE;
+        let reached = reached_requests(&on, &index, CALLERS);
+        assert_eq!(
+            reached.get(&29),
+            Some(&vec![(
+                "helpers.ts".to_string(),
+                vec![("helpers.ts".to_string(), request_start)]
+            )]),
+            "{reached:#?}"
+        );
+    }
+
+    /// carrick#4120: the two calls of one chain share a start and reach
+    /// different functions, so each has its own entry.
+    #[test]
+    fn the_calls_of_one_chain_record_their_own_callees() {
+        const CHAIN: &str = "src/chain.ts";
+        const SOURCE: &str = "import { Users } from \"./models\";\n\nexport class Api {\n  users(): Users {\n    return new Users();\n  }\n}\n\nexport function chained(api: Api): Promise<Response> {\n  return api.users().list();\n}\n";
+        let Some(on) = calls(&[(CHAIN, SOURCE)], true) else {
+            return;
+        };
+        let index = summarize(&on.inputs, &LibrarySemantics::default());
+        let reached = reached_requests(&on, &index, &format!("services/calls/{CHAIN}"));
+        let files: BTreeSet<String> = reached
+            .get(&10)
+            .map(|calls| calls.iter().map(|(file, _)| file.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            files,
+            BTreeSet::from(["chain.ts".to_string(), "models.ts".to_string()]),
+            "{reached:#?}"
+        );
+        assert_eq!(reached[&10].len(), 2, "{reached:#?}");
+    }
+
+    /// carrick#4120: the call graph's answer is a by-name join, so a call
+    /// read from it records nothing.
+    #[test]
+    fn a_call_read_from_the_call_graph_records_no_callee() {
+        let Some(off) = calls(&[], false) else {
+            return;
+        };
+        let index = summarize(&off.inputs, &LibrarySemantics::default());
+        assert!(index.row_count() > 0, "the call graph still states rows");
+        assert!(
+            reached_requests(&off, &index, CALLERS).is_empty(),
+            "no rows, no recorded callee"
+        );
     }
 
     const PROBE_FILE: &str = "web/src/components/Sync.ts";
@@ -1232,6 +1472,187 @@ mod tests {
         );
     }
 
+    /// A class expression bound by a `const` is that class: a call through
+    /// its method reaches the method, and the request inside it is stated at
+    /// the call.
+    #[test]
+    fn a_call_through_a_class_expressions_method_reaches_it() {
+        let files = [
+            (
+                "src/catalog-class.ts",
+                "export const Catalog = class {\n  search(): Promise<Response> {\n    return fetch(\"/catalog/search\");\n  }\n};\n",
+            ),
+            (
+                "src/catalog-class-user.ts",
+                "import { Catalog } from \"./catalog-class\";\n\nexport function searchCatalog(): Promise<Response> {\n  return new Catalog().search();\n}\n",
+            ),
+        ];
+        let Some(on) = calls(&files, true) else {
+            return;
+        };
+        let user = "services/calls/src/catalog-class-user.ts";
+        // Line 4 holds two calls: `new Catalog()` (no constructor to reach)
+        // and the method call.
+        assert!(
+            reached_in(&on, user)[&4].contains(&"catalog-class.ts:Catalog.search".to_string()),
+            "{:?}",
+            reached_in(&on, user)
+        );
+        assert_eq!(
+            stated_in(&on, user),
+            BTreeMap::from([line(4, "/catalog/search")])
+        );
+    }
+
+    /// carrick#3356: a function written as a member of a module `const`
+    /// object nothing writes through (a method, an arrow or a function
+    /// expression, one object down too) is a function of the module, keyed
+    /// as the extractor keys it. A call through the imported object reaches
+    /// it, and the request inside it is stated at the call, with and
+    /// without rows.
+    #[test]
+    fn a_call_through_an_object_member_reaches_the_member() {
+        let object = [
+            (
+                "src/catalog-object.ts",
+                "export const catalog = {\n  async search(): Promise<Response> {\n    return fetch(\"/catalog/search\");\n  },\n  list: (): Promise<Response> => fetch(\"/catalog\"),\n  v1: {\n    read: function (): Promise<Response> {\n      return fetch(\"/catalog/v1\");\n    },\n  },\n};\n",
+            ),
+            (
+                "src/catalog-user.ts",
+                "import { catalog } from \"./catalog-object\";\n\nexport function searchCatalog(): Promise<Response> {\n  return catalog.search();\n}\n\nexport function listCatalog(): Promise<Response> {\n  return catalog.list();\n}\n\nexport function readCatalog(): Promise<Response> {\n  return catalog.v1.read();\n}\n",
+            ),
+        ];
+        let Some(on) = calls(&object, true) else {
+            return;
+        };
+        let off = calls(&object, false).unwrap();
+        let user = "services/calls/src/catalog-user.ts";
+        let at = |n: u32, text: &str| (n, vec![text.to_string()]);
+        let reached = BTreeMap::from([
+            at(4, "catalog-object.ts:catalog.search"),
+            at(8, "catalog-object.ts:catalog.list"),
+            at(12, "catalog-object.ts:catalog.v1.read"),
+        ]);
+        // Without rows the call graph follows no call through a nested
+        // object (`catalog.v1.read()`): its gap, not the summaries'.
+        let mut graph = reached.clone();
+        graph.insert(12, vec!["no_function".to_string()]);
+        assert_eq!(
+            (reached_in(&off, user), reached_in(&on, user)),
+            (graph, reached),
+            "(without rows, with rows)"
+        );
+        let stated = BTreeMap::from([
+            line(4, "/catalog/search"),
+            line(8, "/catalog"),
+            line(12, "/catalog/v1"),
+        ]);
+        let mut graph = stated.clone();
+        graph.remove(&12);
+        assert_eq!(
+            (stated_in(&off, user), stated_in(&on, user)),
+            (graph, stated),
+            "(without rows, with rows)"
+        );
+        // A member's own request writes its URL inline: the call site is the
+        // extractor's row, never a second one from the summaries.
+        let own = BTreeMap::new();
+        let declaring = "services/calls/src/catalog-object.ts";
+        assert_eq!(
+            (stated_in(&off, declaring), stated_in(&on, declaring)),
+            (own.clone(), own),
+            "(without rows, with rows)"
+        );
+    }
+
+    /// carrick#3370: a function member of a default-exported object (a
+    /// worker's `fetch` and `queue`) is a function of the module keyed
+    /// `default.<member>`, as a module `const` object's are (carrick#3356).
+    /// A call inside it reaches its helper, an HTTP one and an event one,
+    /// and a call through the imported default reaches the member, with the
+    /// HTTP request inside it stated at that call, with and without rows.
+    #[test]
+    fn a_call_through_a_default_exported_objects_member_reaches_the_member() {
+        let edit = [
+            (
+                "src/worker-api.ts",
+                "export function api(path: string): Promise<Response> {\n  return fetch(path);\n}\n",
+            ),
+            (
+                "src/worker-events.ts",
+                "declare const socket: { send(name: string): void };\n\nexport function emitEvent(name: string): void {\n  socket.send(name);\n}\n",
+            ),
+            (
+                "src/worker.ts",
+                "import { api } from \"./worker-api\";\nimport { emitEvent } from \"./worker-events\";\n\nexport default {\n  async fetch(): Promise<Response> {\n    return api(\"/health\");\n  },\n  async queue(): Promise<void> {\n    emitEvent(\"jobs.nightly\");\n  },\n};\n",
+            ),
+            (
+                "src/worker-user.ts",
+                "import worker from \"./worker\";\n\nexport function check(): Promise<Response> {\n  return worker.fetch();\n}\n\nexport function drain(): Promise<void> {\n  return worker.queue();\n}\n",
+            ),
+        ];
+        let Some(on) = calls(&edit, true) else {
+            return;
+        };
+        let off = calls(&edit, false).unwrap();
+        let at = |n: u32, text: &str| (n, vec![text.to_string()]);
+        let worker = "services/calls/src/worker.ts";
+        let inside = BTreeMap::from([
+            at(6, "worker-api.ts:api"),
+            at(9, "worker-events.ts:emitEvent"),
+        ]);
+        assert_eq!(
+            (reached_in(&off, worker), reached_in(&on, worker)),
+            (inside.clone(), inside),
+            "(without rows, with rows)"
+        );
+        let own = BTreeMap::from([line(6, "/health")]);
+        assert_eq!(
+            (stated_in(&off, worker), stated_in(&on, worker)),
+            (own.clone(), own),
+            "(without rows, with rows)"
+        );
+        let user = "services/calls/src/worker-user.ts";
+        let reached = BTreeMap::from([
+            at(4, "worker.ts:default.fetch"),
+            at(8, "worker.ts:default.queue"),
+        ]);
+        assert_eq!(
+            (reached_in(&off, user), reached_in(&on, user)),
+            (reached.clone(), reached),
+            "(without rows, with rows)"
+        );
+        let stated = BTreeMap::from([line(4, "/health")]);
+        assert_eq!(
+            (stated_in(&off, user), stated_in(&on, user)),
+            (stated.clone(), stated),
+            "(without rows, with rows)"
+        );
+    }
+
+    /// A walk that produced no rows is a scan-level fact, not a call left
+    /// open: no call is written as unfollowed (fix G).
+    #[test]
+    fn a_walk_with_no_rows_leaves_no_call_unfollowed() {
+        let Some(mut on) = calls(&[], true) else {
+            return;
+        };
+        let any = |inputs: &RequestSummaryInputs| {
+            every_call(&inputs.files)
+                .into_iter()
+                .any(|(file, call, _)| {
+                    inputs
+                        .unfollowed_at(file, call.site.lo, call.site.hi)
+                        .is_some()
+                })
+        };
+        assert!(any(&on.inputs), "the fixture leaves a call open with rows");
+        on.inputs.positions = Some(crate::position_rows::PositionIndex::missing(&on.repo));
+        assert!(!any(&on.inputs), "a walk with no rows writes no call");
+        on.inputs.positions = None;
+        assert!(!any(&on.inputs), "no walk writes no call");
+    }
+
     /// Each call's target is read from the rows once: asking again looks no
     /// row up.
     #[test]
@@ -1247,5 +1668,75 @@ mod tests {
             }
         }
         assert_eq!(positions.lookups(), before);
+    }
+
+    /// L10-E5: a service whose calls of its own file's definition are of the
+    /// error type does not wait for every other service's walk; one whose
+    /// call goes through an import that did not resolve still does.
+    #[test]
+    fn only_a_call_through_an_unresolved_import_waits_for_every_walk() {
+        let fixture = "position-rows-own-calls";
+        let Some(own) = walked(fixture, "services/own", "own", &[], true) else {
+            return;
+        };
+        let positions = own.inputs.positions.as_ref().unwrap();
+        let own_file_errors = positions
+            .call_rows()
+            .filter(|row| {
+                row.flags() & FLAG_ERROR_TYPE != 0
+                    && row.symbol() == Some("lookup")
+                    && row.decl_file() == Some("services/own/src/lookup.ts")
+            })
+            .count();
+        assert_eq!(
+            own_file_errors, 2,
+            "both calls of lookup are of the error type"
+        );
+        assert!(!positions.may_call_through_an_unresolved_import());
+
+        let imports = walked(fixture, "services/imports", "imports", &[], true).unwrap();
+        assert!(
+            imports
+                .inputs
+                .positions
+                .as_ref()
+                .unwrap()
+                .may_call_through_an_unresolved_import()
+        );
+    }
+
+    /// L10-E5: a local that shadows an import of another service's function,
+    /// holding a typed function whose result is of the error type, is a call
+    /// the rule leaves unheld; the call graph, which names the import, must
+    /// not be what such a call reaches.
+    #[test]
+    fn a_shadowing_local_is_not_read_as_the_import_it_shadows() {
+        let Some(shadow) = walked(
+            "position-rows-own-calls",
+            "services/shadow",
+            "shadow",
+            &[],
+            true,
+        ) else {
+            return;
+        };
+        let positions = shadow.inputs.positions.as_ref().unwrap();
+        let held = positions.may_call_through_an_unresolved_import();
+        let file = shadow.path("services/shadow/src/shadow.ts");
+        let reaches: Vec<Reach> = every_call(&shadow.inputs.files)
+            .into_iter()
+            .filter(|(f, call, _)| **f == file && call.callee == "fetchRecord")
+            .map(|(f, call, _)| shadow.inputs.reach(f, call.site.lo, call.site.hi))
+            .collect();
+        assert!(
+            reaches
+                .iter()
+                .any(|r| matches!(r, Reach::OutsideService(..))),
+            "the shadowing call reaches the import by name: {reaches:?}"
+        );
+        assert!(
+            held,
+            "a read that may enter another service's walk waits for it"
+        );
     }
 }

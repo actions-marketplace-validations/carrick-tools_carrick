@@ -8,6 +8,16 @@ node_modules/
 !test/fixtures/capture-v2-installed/node_modules/@acme/models/
 !test/fixtures/capture-v2-installed/node_modules/@acme/models/package.json
 !test/fixtures/capture-v2-installed/node_modules/@acme/models/index.d.ts
+!test/fixtures/runtime-emitter/node_modules/
+!test/fixtures/runtime-emitter/layout-25/node_modules/
+!test/fixtures/labelled-sends/node_modules/
+!test/fixtures/labelled-sends/node_modules/reply-kit/
+!test/fixtures/labelled-sends/node_modules/reply-kit/package.json
+!test/fixtures/labelled-sends/node_modules/reply-kit/index.d.ts
+!test/fixtures/labelled-construct/node_modules/
+!test/fixtures/labelled-construct/node_modules/fixture-reply/
+!test/fixtures/labelled-construct/node_modules/fixture-reply/package.json
+!test/fixtures/labelled-construct/node_modules/fixture-reply/index.d.ts
 
 # Build output
 dist/
@@ -31,3 +41,6 @@ npm-debug.log*
 # Coverage
 coverage/
 .nyc_output/
+
+# The engine's library files, laid by `npm run build` (scripts/lay-library.mjs)
+/lib/

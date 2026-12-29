@@ -11,14 +11,14 @@
  *
  * Seam: this file imports only node builtins, `typescript` (for the version
  * string), and the rest of this bundle. The sidecar reaches it only through
- * ./index.js. The judge is the `tsc` CLI (no compiler API), which keeps the
- * check phase TS7-ready by construction.
+ * ./index.js. The type errors come from the `tsc` CLI's text; what the walks
+ * over the same probes add is read through that compiler's API
+ * (./type-reader.ts).
  */
 
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import type {
   CaptureAliasRecord,
@@ -28,6 +28,7 @@ import type {
   CheckProgressPhase,
   CheckResult,
   CheckStubInput,
+  GraphqlTypes,
   CheckVerdict,
   DegradedService,
 } from './api.js';
@@ -38,16 +39,36 @@ import {
   type RawDiagnostic,
 } from './check-classify.js';
 import { scrubPaths, type ScrubContext } from './check-scrub.js';
+import { toolEnv } from './tool-env.js';
+import {
+  JUDGE_COMPILER_PACKAGE,
+  NO_NATIVE_COMPILER,
+  executableVersion,
+  manifestIn,
+  nativeCompiler,
+  resolveVendored,
+  resolveVendoredBin,
+  sidecarRoot,
+  type JudgeCompiler,
+} from '../native-compiler.js';
 import {
   assembleWorkspace,
   writeProbes,
   type AssembledWorkspace,
 } from './check-workspace.js';
 import { buildPoisonIndexes, type StubPoisonIndex } from './check-poison.js';
-import { openProbeProgram, probeDeepFindings } from './check-deep.js';
-import { onlyDeclaredOpenAny } from './deep-walk.js';
+import { pairForeignFindings, probeDeepFindings } from './check-deep.js';
+import { onlyDeclaredOpenMembers } from './deep-walk.js';
 import { pairFieldReports } from './check-fields.js';
 import { pairDispatchUnions } from './check-union.js';
+import { pairBuiltReceivers } from './check-built.js';
+import {
+  DEFAULT_WALK_ANSWER_LIMIT_MS,
+  openProbeProgram,
+  readNativeProbes,
+  WalkFailure,
+  type ProbeProgram,
+} from './type-reader.js';
 
 export type CheckProgress = (phase: CheckProgressPhase, message: string) => void;
 
@@ -57,23 +78,122 @@ interface SpawnResult {
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  /** Which time limit killed the process, when one did. */
+  timedOut: false | 'total' | 'idle';
+}
+
+/** Time limits for one child: a total cap, and a limit on silence. */
+interface ProcessLimits {
+  totalMs?: number;
+  idleMs?: number;
 }
 
 function runProcess(
   command: string,
   args: string[],
   cwd: string,
-  env?: NodeJS.ProcessEnv
+  env?: NodeJS.ProcessEnv,
+  limits?: ProcessLimits
 ): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const limited = limits?.totalMs !== undefined || limits?.idleMs !== undefined;
+    // With a limit the child leads its own process group, so the kill takes
+    // the package manager's workers with it and `close` can fire.
+    const child = spawn(command, args, {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: limited,
+    });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
-    child.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
-    child.on('error', reject);
-    child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
+    let timedOut: SpawnResult['timedOut'] = false;
+    const kill = (kind: 'total' | 'idle') => {
+      timedOut = kind;
+      try {
+        process.kill(-(child.pid as number), 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+    };
+    const totalTimer =
+      limits?.totalMs === undefined ? undefined : setTimeout(() => kill('total'), limits.totalMs);
+    let idleTimer: NodeJS.Timeout | undefined;
+    const armIdle = () => {
+      if (limits?.idleMs === undefined) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => kill('idle'), limits.idleMs);
+    };
+    const clearTimers = () => {
+      if (totalTimer) clearTimeout(totalTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+    };
+    armIdle();
+    child.stdout.on('data', (d: Buffer) => {
+      stdout += d.toString();
+      armIdle();
+    });
+    child.stderr.on('data', (d: Buffer) => {
+      stderr += d.toString();
+      armIdle();
+    });
+    child.on('error', (e) => {
+      clearTimers();
+      reject(e);
+    });
+    child.on('close', (code, signal) => {
+      clearTimers();
+      resolve({ code, signal, stdout, stderr, timedOut });
+    });
   });
+}
+
+/**
+ * The check install's limits (carrick#3021). A healthy install prints
+ * progress about once a second (longest gap measured: 1 s), so silence is the
+ * sign of a hang: the install is killed after `DEFAULT_INSTALL_IDLE_MS` with
+ * no output, and a total cap bounds one that keeps printing. Both are far
+ * above the slowest healthy run measured (54 s, install plus judge).
+ * `CARRICK_CHECK_INSTALL_TIMEOUT_MS` replaces the total cap.
+ */
+export const DEFAULT_INSTALL_IDLE_MS = 120_000;
+export const DEFAULT_INSTALL_TIMEOUT_MS = 1_800_000;
+
+/** The total cap: the option, else the environment, else the default. */
+export function installTotalLimitMs(opt: number | undefined, env: NodeJS.ProcessEnv = process.env): number {
+  if (opt !== undefined) return opt;
+  const fromEnv = Number(env.CARRICK_CHECK_INSTALL_TIMEOUT_MS);
+  return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : DEFAULT_INSTALL_TIMEOUT_MS;
+}
+
+/** What the package manager prints when it cannot reach the registry. */
+const REGISTRY_UNREACHABLE =
+  /ERR_PNPM_META_FETCH_FAIL|ERR_PNPM_FETCH_|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH/;
+
+/**
+ * Why the check install did not finish, as a gate and a sentence the verdicts
+ * carry. A hang and a refused connection are named apart from a plain failure.
+ */
+export function installFailure(
+  install: Pick<SpawnResult, 'timedOut' | 'stderr' | 'stdout'>,
+  limits: { idleMs: number; totalMs: number }
+): { gate: string; reason: string } {
+  if (install.timedOut) {
+    const idle = install.timedOut === 'idle';
+    return {
+      gate: 'install:timeout',
+      reason: idle
+        ? `workspace dependency install printed nothing for ${Math.round(limits.idleMs / 1000)}s and was stopped (registry unreachable or stuck)`
+        : `workspace dependency install did not finish within ${Math.round(limits.totalMs / 1000)}s (registry unreachable or too slow)`,
+    };
+  }
+  if (REGISTRY_UNREACHABLE.test(`${install.stderr}\n${install.stdout}`)) {
+    return {
+      gate: 'install:registry-unreachable',
+      reason: 'workspace dependency install failed: the package registry could not be reached',
+    };
+  }
+  return { gate: 'install:failed', reason: 'workspace dependency install failed' };
 }
 
 /** The tail V8 prints on every fatal heap-exhaustion line. */
@@ -177,109 +297,69 @@ export function childHeap(
   };
 }
 
-/** Resolve the sidecar root (where the vendored pnpm/tsc live) from this bundle. */
-function sidecarRoot(): string {
-  // dist/src/capture/check.js -> up three -> sidecar root.
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(here, '..', '..', '..');
-}
-
-/**
- * Locate a vendored executable the way node locates a package: walk up from
- * the bundle and take the first `node_modules/.bin/<name>` that exists.
- *
- * Where the bins sit depends on how the sidecar arrived. A checkout and the
- * release tarball both keep them in the sidecar's own `node_modules`, so the
- * first candidate hits and nothing changes. An npm install never can: npm
- * strips nested `node_modules` from a published tarball, so the sidecar ships
- * as a plain directory inside the package and its dependencies are installed
- * by the package that carries it — hoisted to the install root, or nested one
- * level up when a version conflict forces it. Assuming one shape is what made
- * an installed `carrick` degrade every pair to unverifiable (carrick#833).
- *
- * `from` is injectable so the layouts can be pinned by test; production always
- * starts at the bundle. Returns the sidecar-local path when nothing exists,
- * which is the caller's "not found" signal and the most useful thing to name.
- */
-export function resolveVendoredBin(name: string, from: string = sidecarRoot()): string {
-  return resolveVendored(path.join('.bin', name), from);
-}
-
-/**
- * The first `node_modules/<rel>` at or above `from`, the same walk as
- * {@link resolveVendoredBin}; the sidecar-local path when none exists.
- */
-export function resolveVendored(rel: string, from: string = sidecarRoot()): string {
-  const local = path.join(from, 'node_modules', rel);
-  for (let dir = from; ; dir = path.dirname(dir)) {
-    const candidate = path.join(dir, 'node_modules', rel);
-    if (fs.existsSync(candidate)) return candidate;
-    if (path.dirname(dir) === dir) return local;
-  }
-}
-
 function binPath(name: string): string {
   return resolveVendoredBin(name);
 }
 
 /**
- * The package that brings the judge's compiler: TypeScript 7 under an alias
- * beside the TypeScript 6 that capture and inference read through ts-morph.
- * Its platform package holds the native executable the judge runs. Both
- * packages declare a `tsc` bin, so `node_modules/.bin/tsc` may be either; the
- * judge never reads it.
+ * The judge's compiler: the native one the package installed. There is no
+ * other (no TypeScript 6 ships): where none is installed the judge throws the
+ * compiler layer's own error, which names the fix.
  */
-export const JUDGE_COMPILER_PACKAGE = 'typescript-native';
+export function judgeCompiler(
+  from: string = sidecarRoot(),
+  platform: string = process.platform,
+  arch: string = process.arch
+): JudgeCompiler {
+  const native = nativeCompiler(from, platform, arch);
+  if (native) return native;
+  throw new Error(NO_NATIVE_COMPILER);
+}
 
-/**
- * The judge's tsc: the host's native executable, from the platform package
- * the compiler installs as an optional dependency (`@typescript/
- * typescript-<platform>-<arch>`), found by the same walk as the bins. Where it
- * is not installed (an install that omits optional dependencies, such as the
- * cloud runner's, or a pnpm store the walk does not reach), TypeScript 6's own
- * tsc, which ships for ts-morph anyway. The two read every probe the same
- * (measured on 1,018 real probes; the one wording difference moves only a
- * verdict's `codes`), so the fallback changes no verdict, only the time.
- */
+/** The judge's tsc path. */
 export function judgeTscPath(
   from: string = sidecarRoot(),
   platform: string = process.platform,
   arch: string = process.arch
 ): string {
-  const exe = platform === 'win32' ? 'tsc.exe' : 'tsc';
-  const native = path.join('@typescript', `typescript-${platform}-${arch}`, 'lib', exe);
-  const found = resolveVendored(native, from);
-  if (fs.existsSync(found)) return found;
-  return resolveVendored(path.join('typescript', 'bin', 'tsc'), from);
+  return judgeCompiler(from, platform, arch).executable;
 }
 
-/** Which compiler a tsc path is, in words, for the run log and the result. */
-export function judgeLabel(tscPath: string): string {
-  const version = compilerVersion(tscPath);
+/**
+ * The compiler a tsc path belongs to: the judge's own when it is that
+ * executable, else read from where the path sits. A test passes a path of its
+ * own (a native executable in a folder it made, or a script), and the API is
+ * then the installed one.
+ */
+export function compilerAt(tscPath: string, from: string = sidecarRoot()): JudgeCompiler {
+  const own = nativeCompiler(from);
+  if (own?.executable === tscPath) return own;
+  const dir = path.dirname(tscPath);
   const parts = tscPath.split(/[\\/]/);
-  if (parts.some((p) => p.startsWith('typescript-') && p !== JUDGE_COMPILER_PACKAGE)) {
-    return `TypeScript ${version} (native)`;
+  const tsrs = manifestIn(dir)?.name?.startsWith('@tsrs/') === true;
+  const native =
+    tsrs || parts.some((p) => p.startsWith('typescript-') && p !== JUDGE_COMPILER_PACKAGE);
+  if (native) {
+    return {
+      name: tsrs ? 'tsrs' : 'typescript',
+      executable: tscPath,
+      api: resolveVendored(JUDGE_COMPILER_PACKAGE, from),
+      version: executableVersion(tscPath) ?? ts.version,
+    };
   }
-  if (parts.includes('typescript') && parts[parts.length - 2] === 'bin') {
-    return `TypeScript ${version} (native compiler not installed)`;
-  }
-  return `a stand-in compiler at ${tscPath}`;
+  return { name: 'stand-in', executable: tscPath, api: null, version: ts.version };
 }
 
-/** The version of the compiler a tsc path belongs to, read from the package
- * that holds it; the compiler-API version for a stand-in with no package. */
-function compilerVersion(tscPath: string): string {
-  try {
-    const manifest = JSON.parse(
-      fs.readFileSync(path.join(path.dirname(tscPath), '..', 'package.json'), 'utf8')
-    ) as { name?: string; version?: string };
-    const compiler =
-      manifest.name === 'typescript' || manifest.name?.startsWith('@typescript/typescript-');
-    if (compiler && manifest.version) return manifest.version;
-  } catch {
-    // A stand-in compiler (tests) sits in no package.
+/** Which compiler, in words, for the run log and the result. */
+export function judgeLabel(compiler: JudgeCompiler): string {
+  switch (compiler.name) {
+    case 'typescript':
+      return `TypeScript ${compiler.version} (native)`;
+    case 'tsrs':
+      return `tsrs ${compiler.version} (native)`;
+    case 'stand-in':
+      return `a stand-in compiler at ${compiler.executable}`;
   }
-  return ts.version;
 }
 
 function unverifiableAll(
@@ -317,9 +397,10 @@ export async function runCheck(
   const progress: CheckProgress = onProgress ?? (() => {});
   const cleanup = opts.cleanup !== false;
   const pnpmPath = opts.pnpmPath ?? binPath('pnpm');
-  const tscPath = opts.tscPath ?? judgeTscPath();
-  const tsVersion = compilerVersion(tscPath);
-  const judge = judgeLabel(tscPath);
+  const compiler = opts.tscPath ? compilerAt(opts.tscPath) : judgeCompiler();
+  const tscPath = compiler.executable;
+  const tsVersion = compiler.version;
+  const judge = judgeLabel(compiler);
 
   // Isolation is non-negotiable: without the vendored pnpm we would fall back
   // to a flat npm install that manufactures nominal false-incompatibles. Fail
@@ -353,12 +434,14 @@ export async function runCheck(
     };
   }
 
+  const t0 = Date.now();
   progress('assembling', 'assembling synthetic workspace');
   const ws = assembleWorkspace({
     stubs: opts.stubs,
     workspaceRoot: opts.workspaceRoot,
   });
 
+  const tAssembled = Date.now();
   const scrubCtx: ScrubContext = {
     workspaceRoot: ws.workspaceDir,
     workspaceRealRoot: fs.realpathSync(ws.workspaceDir),
@@ -372,7 +455,13 @@ export async function runCheck(
   for (const spec of opts.pairs) {
     try {
       plans.push(
-        buildProbe(spec, ws.packageOf, unwidenedAliasIn(aliasRecords), absenceToleratedIn(aliasRecords))
+        buildProbe(
+          spec,
+          ws.packageOf,
+          unwidenedAliasIn(aliasRecords),
+          absenceToleratedIn(aliasRecords),
+          graphqlTypesIn(opts.stubs)
+        )
       );
     } catch {
       unresolved.push({
@@ -396,14 +485,26 @@ export async function runCheck(
 
   const { preGated, probing } = preGate(plans, aliasRecords);
   writeProbes(ws, probing);
+  const tProbed = Date.now();
 
   const errors: string[] = [];
   const degraded: DegradedService[] = [];
 
   // ---- Install (async, off the event loop) --------------------------------
   progress('installing', 'installing pinned dependencies');
-  const install = await runProcess(pnpmPath, ['install'], ws.workspaceDir);
-  if (install.code !== 0) {
+  const installLimits = {
+    idleMs: opts.installIdleTimeoutMs ?? DEFAULT_INSTALL_IDLE_MS,
+    totalMs: installTotalLimitMs(opts.installTimeoutMs),
+  };
+  const install = await runProcess(
+    pnpmPath,
+    ['install'],
+    ws.workspaceDir,
+    toolEnv(),
+    installLimits
+  );
+  if (install.code !== 0 || install.timedOut) {
+    const failure = installFailure(install, installLimits);
     const installError = scrubPaths(
       (install.stderr || install.stdout).trim().slice(0, 2000),
       scrubCtx
@@ -411,15 +512,17 @@ export async function runCheck(
     // `errors` says why the run failed (carrick#1821); each pair the install
     // stopped says it too, because the client reads every pair's own verdict
     // on a failed check (carrick#1833).
-    errors.push(`workspace dependency install failed${installError ? `: ${installError}` : ''}`);
+    errors.push(
+      `${failure.reason}${installError && failure.gate !== 'install:timeout' ? `: ${installError}` : ''}`
+    );
     for (const s of opts.stubs) {
       degraded.push({ service_name: s.service_name, reason: 'workspace install failed' });
     }
     const verdicts = sortVerdicts([
       ...unverifiableAll(
         probing,
-        'install:failed',
-        'workspace dependency install failed; compatibility cannot be verified.' +
+        failure.gate,
+        `${failure.reason}; compatibility cannot be verified.` +
           (installError ? ` Installer output: ${installError}` : '')
       ),
       // Capture-decay verdicts stand regardless of the install outcome.
@@ -440,6 +543,7 @@ export async function runCheck(
     };
   }
 
+  const tInstalled = Date.now();
   // ---- Judge (async, off the event loop) ----------------------------------
   progress('checking', `type-checking probes (judge: ${judge})`);
   const heap = childHeap(
@@ -453,6 +557,7 @@ export async function runCheck(
     ws.workspaceDir,
     { ...process.env, NODE_OPTIONS: heap.nodeOptions }
   );
+  const tTsc = Date.now();
   const diagnostics = parseTscOutput(tsc.stdout + '\n' + tsc.stderr);
 
   // Abnormal tsc termination: OOM/SIGKILL (exit code null), an internal
@@ -547,20 +652,51 @@ export async function runCheck(
     return scope.all || scope.aliases.has(alias) ? scope.reason : undefined;
   };
 
-  // Fact-ness walk (carrick#707, R1d): the probe gates are whole-type only,
-  // so a compared pair is only a fact about two known types when neither side
-  // carries a member-level any/unknown HERE — after install, where the capture
-  // could not look (carrick#450). It sets `resolved` and nothing else; no
-  // bucket depends on it.
-  const probeProgram = openProbeProgram(ws.probesDir, probing);
-  const deepByPair = probeDeepFindings(probeProgram, probing);
-  // The same program answers which FIELDS differ on a pair the judge called
-  // incompatible (carrick-tools/carrick-cloud#1118). It names what the verdict
-  // is about; it never decides one.
-  const fieldsByPair = pairFieldReports(probeProgram, probing);
-  // And which pairs compared a union the expected side takes only in part,
-  // the rest failing by nothing but the weak-type check (carrick#1995).
-  const unionsByPair = pairDispatchUnions(probeProgram, probing);
+  const tAttributed = Date.now();
+  let findings: WalkFindings;
+  try {
+    findings = await walkProbes(
+      compiler,
+      ws,
+      probing,
+      opts.walkAnswerLimitMs ?? DEFAULT_WALK_ANSWER_LIMIT_MS
+    );
+  } catch (e) {
+    // Two of the walks set verdicts, so without them no probed pair has one:
+    // neither the ones `tsc` passed nor the ones it rejected.
+    if (!(e instanceof WalkFailure)) throw e;
+    const reason = scrubPaths(e.message, scrubCtx);
+    if (cleanup) safeRm(ws);
+    return {
+      success: false,
+      workspace_dir: cleanup ? '' : ws.workspaceDir,
+      isolation: 'pnpm',
+      install_ok: true,
+      ts_version: tsVersion,
+      judge,
+      verdicts: sortVerdicts([
+        ...unverifiableAll(
+          probing,
+          `walk:${e.kind}`,
+          `${reason}; compatibility cannot be verified.`
+        ),
+        ...preGated,
+        ...unresolved,
+      ]),
+      degraded_services: dedupeDegraded([
+        ...degraded,
+        ...opts.stubs.map((s) => ({ service_name: s.service_name, reason })),
+      ]),
+      errors: [...errors, reason],
+      compiler_end: {
+        exit_code: e.end.exitCode,
+        signal: e.end.signal,
+        heap_limit: false,
+        heap_cap_mb: null,
+      },
+    };
+  }
+  const tProbeProgram = Date.now();
 
   const verdicts = sortVerdicts([
     ...probing.map((plan) =>
@@ -569,16 +705,19 @@ export async function runCheck(
         probeDiags: probeDiagsByPair.get(plan.pairId) ?? [],
         poisonReason,
         scrubCtx,
-        deepFindings: deepByPair.get(plan.pairId),
-        fieldReport: fieldsByPair.get(plan.pairId),
-        dispatchUnion: unionsByPair.get(plan.pairId),
+        deepFindings: findings.deep.get(plan.pairId),
+        fieldReport: findings.fields.get(plan.pairId),
+        dispatchUnion: findings.unions.get(plan.pairId),
+        builtMember: findings.built.get(plan.pairId),
         rawTextSide: rawTextSideOf(plan, aliasRecords),
+        foreign: findings.foreign.get(plan.pairId),
       })
     ),
     ...preGated,
     ...unresolved,
   ]);
 
+  const tClassified = Date.now();
   const workspaceDirOut = cleanup ? '' : ws.workspaceDir;
   if (cleanup) safeRm(ws);
 
@@ -592,7 +731,61 @@ export async function runCheck(
     verdicts,
     degraded_services: dedupeDegraded(degraded),
     errors,
+    phase_ms: {
+      assemble: tAssembled - t0,
+      probes: tProbed - tAssembled,
+      install: tInstalled - tProbed,
+      tsc: tTsc - tInstalled,
+      probe_program: tProbeProgram - tAttributed,
+      classify: tClassified - tProbeProgram,
+    },
   };
+}
+
+/** What the walks over the assembled probes found, each by pair id. */
+interface WalkFindings {
+  /**
+   * Fact-ness (carrick#707, R1d): the probe gates are whole-type only, so a
+   * compared pair is only a fact about two known types when neither side
+   * carries a member-level any/unknown HERE, after install, where the capture
+   * could not look (carrick#450). It sets `resolved` and nothing else.
+   */
+  deep: ReturnType<typeof probeDeepFindings>;
+  /** Which FIELDS differ (carrick-tools/carrick-cloud#1118). It names what the
+   * verdict is about; it never decides one. */
+  fields: ReturnType<typeof pairFieldReports>;
+  /** Which pairs compared a union the expected side takes only in part, the
+   * rest failing by nothing but the weak-type check (carrick#1995). */
+  unions: ReturnType<typeof pairDispatchUnions>;
+  /** Which pairs' receiving type requires a method no JSON body carries
+   * (carrick#5801): an object built from the body, not the body. */
+  built: ReturnType<typeof pairBuiltReceivers>;
+  /** Which sides read a declaration only another service declares
+   * (carrick#1047 J1-1). */
+  foreign: ReturnType<typeof pairForeignFindings>;
+}
+
+/**
+ * Every walk over the probes, read through the compiler that just judged them
+ * (`tscPath`): the two halves of one answer then share one default library.
+ * Rejects with a `WalkFailure` when the native compiler does not finish.
+ */
+async function walkProbes(
+  compiler: JudgeCompiler,
+  ws: AssembledWorkspace,
+  plans: ProbePlan[],
+  answerLimitMs: number
+): Promise<WalkFindings> {
+  const walk = (opened: ProbeProgram | undefined): WalkFindings => ({
+    deep: probeDeepFindings(opened, plans),
+    fields: pairFieldReports(opened, plans),
+    unions: pairDispatchUnions(opened, plans),
+    built: pairBuiltReceivers(opened, plans),
+    foreign: pairForeignFindings(opened, plans, ws),
+  });
+  if (plans.length === 0) return walk(undefined);
+  if (compiler.api === null) return walk(openProbeProgram(ws.probesDir, plans));
+  return readNativeProbes(ws.probesDir, compiler, answerLimitMs, walk);
 }
 
 /**
@@ -734,9 +927,14 @@ function deepDecayOf(
     // pre-gate reads, exactly as when the walk stopped at the first hit.
     const findings = record?.any_provenance ?? [];
     // An `any` the source declares under a named member is an open member
-    // (carrick#2591): the pair is probed, and the compiler judges the closed
-    // members. Anything else on the record keeps the pair out of the probe.
-    if (onlyDeclaredOpenAny(findings)) continue;
+    // (carrick#2591), and so is an `unknown` on the side that receives the
+    // payload, or one the receiving side also declares at the same path: the pair is probed, and the compiler judges the closed members.
+    // Anything else on the record keeps the pair out of the probe.
+    const other = side === 'producer' ? 'consumer' : 'producer';
+    const otherEndpoint = plan.spec[other];
+    const counterpart =
+      aliasRecords.get(otherEndpoint.service_name)?.get(otherEndpoint.alias)?.any_provenance ?? [];
+    if (onlyDeclaredOpenMembers(findings, side === plan.direction.expected, counterpart)) continue;
     const finding = findings[0];
     if (finding) {
       return { side, kind: finding.kind, path: finding.path };
@@ -843,6 +1041,24 @@ function dedupeDegraded(list: DegradedService[]): DegradedService[] {
   return [...seen.values()].sort((a, b) =>
     a.service_name < b.service_name ? -1 : a.service_name > b.service_name ? 1 : 0
   );
+}
+
+/**
+ * Each service's SDL output types (carrick#4403), as its stub input carries
+ * them. A service id named twice answers nothing: which stub the judge reads
+ * is not known.
+ */
+function graphqlTypesIn(
+  stubs: CheckStubInput[]
+): (serviceName: string) => GraphqlTypes | undefined {
+  const byService = new Map<string, GraphqlTypes | undefined>();
+  for (const stub of stubs) {
+    byService.set(
+      stub.service_name,
+      byService.has(stub.service_name) ? undefined : stub.graphql_types
+    );
+  }
+  return (serviceName) => byService.get(serviceName);
 }
 
 /** Plan pairs without a workspace (for the isolation-unavailable early exit). */

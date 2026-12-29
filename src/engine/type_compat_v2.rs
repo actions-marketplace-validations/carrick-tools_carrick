@@ -14,6 +14,12 @@
 //! the analyzer joins to `CrossRepoMatch` edges by structured identity.
 //! No verdict travels as a parsed human label anywhere on this path.
 
+pub(crate) mod pair_judge;
+pub(crate) mod pair_packet;
+pub(crate) mod pair_queue;
+pub(crate) mod type_places;
+pub(crate) mod type_queue;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -28,9 +34,9 @@ use crate::cloud_storage::{
 use crate::operation::OperationKey;
 use crate::services::TypeSidecar;
 use crate::services::type_sidecar::{
-    AnchorOrigin, CaptureAliasRecord, CaptureAnchor, CaptureV2Result, CheckPairEndpoint,
-    CheckPairSpec, CheckStubInput, CheckV2Result, InferKind, InferRequestItem, ManifestEntry,
-    MemoryDeath, OperationProgress, ProbeProtocol, ProbeTypeKind, ProcessEnd, RetypeItem,
+    AnchorOrigin, CaptureAliasRecord, CaptureAnchor, CaptureBackfillRequest, CaptureV2Result,
+    CheckPairEndpoint, CheckPairSpec, CheckStubInput, CheckV2Result, InferKind, InferRequestItem,
+    ManifestEntry, OperationProgress, ProbeProtocol, ProbeTypeKind, ProcessEnd, RetypeItem,
     RetypeOutcome, RetypeVerdict, SidecarError, SymbolRequest, VerdictBucket, VerdictSide,
 };
 
@@ -58,6 +64,12 @@ pub(crate) fn contains_disqualifying_top_type(text: &str) -> bool {
     ["any", "unknown"]
         .into_iter()
         .any(|keyword| scrubbed_text_uses_keyword_as_type(&scrubbed, keyword))
+}
+
+/// Whether `text` writes `any` as a type, in the same sense as
+/// [`contains_disqualifying_top_type`] (carrick#3995).
+pub(crate) fn text_uses_any_as_type(text: &str) -> bool {
+    scrubbed_text_uses_keyword_as_type(&strip_string_literal_contents(text), "any")
 }
 
 /// [`contains_disqualifying_top_type`] for one of the two keywords, over text
@@ -226,9 +238,7 @@ pub(crate) fn inferred_response_modes(
             continue;
         }
         let placed = match read_modes.reads.as_slice() {
-            [read] if read.location != crate::services::type_sidecar::MessageSource::Unplaced => {
-                Some(read)
-            }
+            [read] if read.location.is_placed() => Some(read),
             _ => None,
         };
         let mut cases = Vec::new();
@@ -419,34 +429,58 @@ fn path_names_a_member(path: &str) -> bool {
     })
 }
 
-/// Root `any_provenance` reasons with which the inferrer DECIDED a payload has
-/// no contract, as opposed to failing to see one. `no_success_payload`: every
-/// response the route's handler sends is an error or a redirect (carrick#1161).
-/// `no_request_body`: the located request read is a validated non-body part
-/// (carrick#1166), or a request config that sets no body member
-/// (carrick-cloud#1366). `projected_value_only`: every read of the call's result
-/// takes a member out of it, so the site states a part of a payload and not a
-/// payload (carrick#1375). `serialised_body_unread`: a handler returns a status
-/// and a body string it serialised itself, and a return builds that string in a
-/// way the inferrer cannot read, so the envelope is never the contract
-/// (carrick#2200). `body_built_by_callee`: a request locator names an
-/// argument of a call into a function that builds the body from it, and the
-/// body it builds cannot be typed, so the argument is not the body
-/// (carrick#2628). `result_member_missing`: the library store labels which
-/// part of a call's result holds the body, and the type at the call has no such
-/// part, so the site states no contract (carrick#2818). `reshaped_by_callback`:
-/// a call's untyped result is handed unread to a callback in its chain that
-/// builds a new value from it, and nothing states the body, so the value the
-/// chain ends in is not the response (carrick#3004).
-const DECIDED_ABSTAIN_REASONS: &[&str] = &[
-    "no_success_payload",
-    "no_request_body",
-    "projected_value_only",
-    "serialised_body_unread",
-    "body_built_by_callee",
-    "result_member_missing",
-    "reshaped_by_callback",
-];
+/// The one list of type reasons (carrick#4231): every word a top-type finding
+/// can carry, its reader sentence, and when a root `unknown` with it means the
+/// inferrer DECIDED the payload has no contract rather than failed to see one.
+/// The sidecar's engine reads the same file; each word's meaning is documented
+/// beside `TypeProvenanceReason` in `src/sidecar/src/capture/api.ts`.
+const TYPE_REASONS: &str = include_str!("../sidecar/src/capture/type-reasons.json");
+
+/// When a word is a decision: at every site, only at a consumer call's result,
+/// or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReasonDecided {
+    Always,
+    AtCallResult,
+    Never,
+}
+
+/// One word's row: when it is a decision, and the sentence a reader is told.
+#[derive(Debug, serde::Deserialize)]
+struct TypeReason {
+    decided: ReasonDecided,
+    sentence: String,
+}
+
+/// The list, parsed once. The file is embedded at build time, so a parse
+/// failure is a broken build, never an empty table that would make every
+/// decided abstain undecided.
+fn type_reasons() -> &'static BTreeMap<String, TypeReason> {
+    static TABLE: std::sync::OnceLock<BTreeMap<String, TypeReason>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str(TYPE_REASONS)
+            .expect("src/sidecar/src/capture/type-reasons.json parses")
+    })
+}
+
+/// The reader sentence of a word of the list. A word the list does not hold
+/// is a broken build, caught by the test that every stated word is listed.
+pub(crate) fn reason_sentence(word: &str) -> &'static str {
+    type_reasons()
+        .get(word)
+        .map_or("", |reason| reason.sentence.as_str())
+}
+
+/// True when a root finding with `reason` on an inference of `kind` is a
+/// decision. A word the list does not hold is not one.
+fn reason_decided(reason: &str, kind: &InferKind) -> bool {
+    match type_reasons().get(reason).map(|r| r.decided) {
+        Some(ReasonDecided::Always) => true,
+        Some(ReasonDecided::AtCallResult) => *kind == InferKind::CallResult,
+        Some(ReasonDecided::Never) | None => false,
+    }
+}
 
 /// True when an inference answered a bare top type because the inferrer read
 /// the use site and decided nothing there is a contract.
@@ -456,7 +490,7 @@ const DECIDED_ABSTAIN_REASONS: &[&str] = &[
 /// it would read the redirect location back in and publish `string` as the
 /// body, which is the exact answer the inferrer just declined to give.
 ///
-/// A call result's root `machinery_envelope` is a decision too: what the
+/// The list marks `machinery_envelope` decided only at a call result: what the
 /// call's result carrier holds is transport the service's wrapper rules verify
 /// and read no payload out of, such as a request library's own response object
 /// (carrick#1841). The capture's re-run would publish the carrier. A handler
@@ -464,12 +498,23 @@ const DECIDED_ABSTAIN_REASONS: &[&str] = &[
 /// (carrick#166), and keeps the capture's own read as its recovery.
 fn inference_decided_no_contract(inf: &crate::services::type_sidecar::InferredType) -> bool {
     text_is_bare_top_type(&inf.type_string)
-        && inf.any_provenance.iter().any(|p| {
-            p.path.is_empty()
-                && (DECIDED_ABSTAIN_REASONS.contains(&p.reason.as_str())
-                    || (inf.infer_kind == InferKind::CallResult
-                        && p.reason == "machinery_envelope"))
-        })
+        && inf
+            .any_provenance
+            .iter()
+            .any(|p| p.path.is_empty() && reason_decided(&p.reason, &inf.infer_kind))
+}
+
+/// True when the reads of one alias decided the site states no type
+/// (carrick#4306, carrick#4289): some read abstained with a decided reason at
+/// the type's root (`inference_decided_no_contract`) and no read of the alias
+/// saw a shape (`inference_read_no_shape`). The one answer both the anchor
+/// arbitration (`demote_witnessed_borrowed_anchors`) and the manifest join
+/// (`enrich_manifest_with_type_resolution`) read.
+pub(crate) fn alias_reads_decided_no_type(
+    reads: &[&crate::services::type_sidecar::InferredType],
+) -> bool {
+    reads.iter().any(|inf| inference_decided_no_contract(inf))
+        && reads.iter().all(|inf| inference_read_no_shape(inf))
 }
 
 /// Derive one capture anchor per alias from the collected v1 type requests.
@@ -576,6 +621,7 @@ pub(crate) fn derive_capture_anchors(
                 printed_names: names.clone(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             })
             .collect();
         anchors.sort_by(|a, b| a.alias().cmp(b.alias()));
@@ -620,6 +666,24 @@ pub(crate) fn derive_capture_anchors(
             );
             continue;
         }
+        // A symbol whose declaring file is not on disk cannot be bundled: a
+        // framework-sourced hint (`Response`) reaches here with a path that
+        // names no file, and the capture would fail the whole alias on it.
+        // Leave the alias to its own infer anchor below.
+        let declaring = Path::new(&request.source_file);
+        let declaring = if declaring.is_relative() {
+            Path::new(repo_root).join(declaring)
+        } else {
+            declaring.to_path_buf()
+        };
+        if !declaring.exists() {
+            debug!(
+                "v2 capture: alias {} has an explicit '{}' anchor in {} which does not \
+                 exist; skipping the symbol anchor",
+                alias, request.symbol_name, request.source_file
+            );
+            continue;
+        }
         if !seen.insert(alias.to_string()) {
             continue;
         }
@@ -644,6 +708,22 @@ pub(crate) fn derive_capture_anchors(
             anchors.extend(mode_anchors(alias, request));
             continue;
         }
+        // The call's result label went unanswered when the compiler engine
+        // died (carrick#4154): the type read without it is the library's
+        // envelope, not the body, so the alias is published unread.
+        if request.result_unanswered {
+            anchors.push(CaptureAnchor::Literal {
+                alias: alias.to_string(),
+                type_text: "unknown".to_string(),
+                anchor_origin: AnchorOrigin::DeterministicInfer,
+                source_file: None,
+                printed_names: Vec::new(),
+                raw_text_read: false,
+                absent_body_tolerated: false,
+                unread_cause: Some("site_unreadable"),
+            });
+            continue;
+        }
         // Kind-aware v1 inference result wins over a raw locator re-run.
         if let Some(text) = inferred_text.get(alias) {
             let names = printed_names
@@ -659,6 +739,7 @@ pub(crate) fn derive_capture_anchors(
                     printed_names: names.clone(),
                     raw_text_read: false,
                     absent_body_tolerated: false,
+                    unread_cause: None,
                 });
             anchors.push(CaptureAnchor::Literal {
                 alias: alias.to_string(),
@@ -668,6 +749,7 @@ pub(crate) fn derive_capture_anchors(
                 printed_names: names,
                 raw_text_read: raw_text.contains(alias),
                 absent_body_tolerated: absent_body.contains(alias),
+                unread_cause: None,
             });
             anchors.extend(unwidened);
             anchors.extend(mode_anchors(alias, request));
@@ -685,6 +767,7 @@ pub(crate) fn derive_capture_anchors(
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             });
             continue;
         }
@@ -703,6 +786,7 @@ pub(crate) fn derive_capture_anchors(
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             });
             continue;
         }
@@ -710,15 +794,27 @@ pub(crate) fn derive_capture_anchors(
         // the first expression on a registration line is the registration
         // call, and its own result (a route chain, `void`) would be served as
         // the reply (carrick#2727). It takes the placeholder, as a decided
-        // abstain does.
-        if matches!(
-            request.infer_kind,
-            InferKind::ResponseBody | InferKind::RequestBody
-        ) && request.span_start.is_none()
-            && request.span_end.is_none()
-            && request.expression_text.is_none()
-            && request.param_name.is_none()
-        {
+        // abstain does. A `FunctionReturn` with no span, text or param is the
+        // same (a declaration line or registration call names no response),
+        // and so is a `ResponseBody` with no text and no param whether or not
+        // it carries a span: a span at a registration call re-reads the call
+        // or the installed framework's instance type (carrick#4079). A
+        // `FunctionReturn` with a span (a GraphQL resolver) keeps its anchor.
+        // A `RequestBody` asked by span at the registration call is the
+        // request side of the same case (carrick#4204): unanswered there, the
+        // capture would publish the call's own type (the server's app). Its
+        // builder marks it, since a consumer's body argument is asked by span
+        // with no text too and keeps its anchor. A decided `no_request_body`
+        // took the branch above and keeps its reason.
+        let no_text_no_param = request.expression_text.is_none() && request.param_name.is_none();
+        let no_span = request.span_start.is_none() && request.span_end.is_none();
+        let names_no_payload = match request.infer_kind {
+            InferKind::RequestBody => no_text_no_param && (no_span || request.at_registration),
+            InferKind::FunctionReturn => no_span && no_text_no_param,
+            InferKind::ResponseBody => no_text_no_param,
+            _ => false,
+        };
+        if names_no_payload {
             anchors.push(CaptureAnchor::Literal {
                 alias: alias.to_string(),
                 type_text: "unknown".to_string(),
@@ -727,6 +823,7 @@ pub(crate) fn derive_capture_anchors(
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: Some("not_located"),
             });
             continue;
         }
@@ -760,6 +857,8 @@ pub(crate) fn derive_capture_anchors(
             expression_text: request.expression_text.clone(),
             param_name,
             result: request.result.clone(),
+            infer_kind: Some(request.infer_kind.clone()),
+            handler_lines: request.handler_lines,
         });
     }
 
@@ -775,6 +874,7 @@ pub(crate) fn derive_capture_anchors(
             printed_names: Vec::new(),
             raw_text_read: false,
             absent_body_tolerated: false,
+            unread_cause: None,
         });
     }
 
@@ -797,10 +897,45 @@ pub(crate) fn derive_capture_anchors(
             printed_names: Vec::new(),
             raw_text_read: false,
             absent_body_tolerated: false,
+            unread_cause: Some("not_located"),
         });
     }
 
     anchors
+}
+
+/// A consumer alias whose generated document module is not on the scanned
+/// tree is read from what stands in for it. The placeholder
+/// [`derive_capture_anchors`] wrote for it becomes the literal the scanner
+/// printed from the served schema and the document's selection
+/// (`graphql-schema`, carrick#5500), or, when none was printed, states
+/// `unresolved_import` where it stated `not_located`. An alias any other
+/// anchor answers has no placeholder and is untouched, and so is every alias
+/// outside `absent`.
+pub(crate) fn state_absent_document_modules(
+    anchors: &mut [CaptureAnchor],
+    absent: &std::collections::BTreeMap<String, super::AbsentModuleType>,
+) {
+    for anchor in anchors {
+        if let CaptureAnchor::Literal {
+            alias,
+            type_text,
+            anchor_origin: origin @ AnchorOrigin::ManifestPlaceholder,
+            unread_cause,
+            ..
+        } = anchor
+            && let Some(read) = absent.get(alias.as_str())
+        {
+            match &read.schema_text {
+                Some(text) => {
+                    *type_text = text.clone();
+                    *origin = AnchorOrigin::GraphqlSchema;
+                    *unread_cause = None;
+                }
+                None => *unread_cause = Some("unresolved_import"),
+            }
+        }
+    }
 }
 
 /// Why a service's capture produced no stub (carrick#1921). The caller writes
@@ -834,8 +969,8 @@ impl std::fmt::Display for CaptureFailure {
         match self {
             CaptureFailure::TimedOut => write!(
                 f,
-                "the type sidecar gave no answer and reported no progress inside the \
-                 operation deadline"
+                "the compiler engine timed out with no response and no progress before \
+                 the deadline"
             ),
             CaptureFailure::SidecarDied { detail, .. } | CaptureFailure::Failed(detail) => {
                 write!(f, "{detail}")
@@ -850,17 +985,17 @@ impl std::fmt::Display for CaptureFailure {
 /// why; the service ships without a surface and its pairs verdict
 /// unverifiable.
 ///
-/// When the first capture DEMOTES an alias (a `capture_failure_reason` on its
-/// record — e.g. TS4023 skipped its file's declaration emit, so its surface
-/// line was rewritten to `unknown`) and the scanner holds a usable literal
-/// type text for that alias in `backfill_texts`, ONE backfill re-capture runs
-/// with those anchors replaced by literal anchors (`anchor_origin:
-/// anchor-backfill`). The re-captured artifact is adopted only when every
-/// backfilled alias passes its self-check clean AND no sibling alias degraded
-/// relative to the first run; otherwise the demoted (honest-unknown) artifact
-/// is kept. The backfill is strictly post-hoc — it never enters the capture's
-/// anchor arbitration, it only replaces an anchor whose capture already
-/// demoted.
+/// When the capture DEMOTES an alias (a `capture_failure_reason` on its record
+/// — e.g. TS4023 skipped its file's declaration emit, so its surface line was
+/// rewritten to `unknown`) and the scanner holds a usable literal type text
+/// for that alias in `backfill_texts`, the same request also writes a second
+/// stub with those anchors replaced by literal anchors (`anchor_origin:
+/// anchor-backfill`), in the same process and on the same programs
+/// (carrick#2041). The second stub is adopted only when every backfilled alias
+/// passes its self-check clean AND no sibling alias degraded relative to the
+/// first; otherwise the demoted (honest-unknown) stub is kept. The backfill is
+/// strictly post-hoc — it never enters the capture's anchor arbitration, it
+/// only replaces an anchor whose capture already demoted.
 pub(crate) fn run_capture(
     sidecar: &TypeSidecar,
     repo_path: &str,
@@ -869,6 +1004,29 @@ pub(crate) fn run_capture(
     backfill_texts: &HashMap<String, String>,
     tsconfig_path: Option<&str>,
 ) -> Result<(PathBuf, CaptureStubArtifact), CaptureFailure> {
+    run_capture_warmed(
+        sidecar,
+        repo_path,
+        service_id,
+        anchors,
+        backfill_texts,
+        tsconfig_path,
+        None,
+    )
+}
+
+/// [`run_capture`], with the process that read the service's files while its
+/// types were resolved (`warmup`, carrick#5422): the first attempt is asked
+/// of it, and the stub is the one a fresh process writes.
+pub(crate) fn run_capture_warmed(
+    sidecar: &TypeSidecar,
+    repo_path: &str,
+    service_id: &str,
+    anchors: &[CaptureAnchor],
+    backfill_texts: &HashMap<String, String>,
+    tsconfig_path: Option<&str>,
+    warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
+) -> Result<(PathBuf, CaptureStubArtifact), CaptureFailure> {
     if anchors.is_empty() {
         return Err(CaptureFailure::Failed("no anchors to capture".to_string()));
     }
@@ -876,28 +1034,54 @@ pub(crate) fn run_capture(
         .canonicalize()
         .unwrap_or_else(|_| std::path::PathBuf::from(repo_path));
 
-    let (stub_dir, artifact, records) =
-        capture_once(sidecar, &repo_root, service_id, anchors, tsconfig_path)?;
+    // A literal anchor is never re-anchored, so its text is not sent.
+    let texts: HashMap<String, String> = anchors
+        .iter()
+        .filter(|anchor| !matches!(anchor, CaptureAnchor::Literal { .. }))
+        .filter_map(|anchor| {
+            let text = backfill_texts.get(anchor.alias())?;
+            Some((anchor.alias().to_string(), text.clone()))
+        })
+        .collect();
 
-    let Some((rerun_anchors, backfilled)) = backfill_anchors(anchors, &records, backfill_texts)
-    else {
+    let (stub_dir, artifact, records, backfill) = capture_once(
+        sidecar,
+        &repo_root,
+        service_id,
+        anchors,
+        &texts,
+        tsconfig_path,
+        warmup,
+    )?;
+
+    let Some(backfill) = backfill else {
         return Ok((stub_dir, artifact));
     };
+    let backfilled: HashSet<String> = backfill.backfilled.iter().cloned().collect();
     debug!(
         "v2 capture for {}: literal backfill attempt for {} demoted alias(es)",
         service_id,
         backfilled.len()
     );
-    match capture_once(
-        sidecar,
-        &repo_root,
-        service_id,
-        &rerun_anchors,
-        tsconfig_path,
+    let rerun_dir = PathBuf::from(&backfill.result.stub_dir);
+    if !backfill_accepted(&backfilled, &records, &backfill.result.aliases) {
+        // Fail-closed: the backfill result failed its self-check or
+        // degraded a sibling alias — keep the demoted/unknown surface
+        // (honest unverifiable), never a backfill that didn't verify.
+        debug!(
+            "v2 capture for {}: backfill rejected by self-check; keeping demoted surface",
+            service_id
+        );
+        let _ = std::fs::remove_dir_all(&rerun_dir);
+        return Ok((stub_dir, artifact));
+    }
+    match CaptureStubArtifact::from_stub_dir(
+        &rerun_dir,
+        &backfill.result.package_name,
+        &backfill.result.ts_version,
+        backfill.result.bare_checkout,
     ) {
-        Ok((rerun_dir, rerun_artifact, rerun_records))
-            if backfill_accepted(&backfilled, &records, &rerun_records) =>
-        {
+        Ok(rerun_artifact) => {
             debug!(
                 "v2 capture for {}: backfill adopted ({} alias(es) re-anchored)",
                 service_id,
@@ -906,43 +1090,65 @@ pub(crate) fn run_capture(
             let _ = std::fs::remove_dir_all(&stub_dir);
             Ok((rerun_dir, rerun_artifact))
         }
-        Ok((rerun_dir, _, _)) => {
-            // Fail-closed: the backfill result failed its self-check or
-            // degraded a sibling alias — keep the demoted/unknown surface
-            // (honest unverifiable), never a backfill that didn't verify.
-            debug!(
-                "v2 capture for {}: backfill rejected by self-check; keeping demoted surface",
-                service_id
+        // The first capture stands: the backfill is an extra, and its own
+        // failure is in the log.
+        Err(e) => {
+            warn!(
+                "failed to read the backfilled capture stub for {}: {}",
+                service_id, e
             );
             let _ = std::fs::remove_dir_all(&rerun_dir);
             Ok((stub_dir, artifact))
         }
-        // The first capture stands: the backfill is an extra, and its own
-        // failure is in the log.
-        Err(_) => Ok((stub_dir, artifact)),
     }
 }
 
+/// The artifact of one capture, with its per-alias records (the demotion
+/// signal the backfill decision needs) and the backfilled stub it answered
+/// beside it, if any.
+type CaptureOnce = (
+    PathBuf,
+    CaptureStubArtifact,
+    Vec<CaptureAliasRecord>,
+    Option<crate::services::type_sidecar::CaptureV2Backfill>,
+);
+
 /// One capture: ask it of a fresh sidecar process, and read the stub package
-/// it wrote into the wire artifact, keeping the per-alias records (the
-/// demotion signal the backfill decision needs).
+/// it wrote into the wire artifact.
 fn capture_once(
     sidecar: &TypeSidecar,
     repo_root: &Path,
     service_id: &str,
     anchors: &[CaptureAnchor],
+    backfill_texts: &HashMap<String, String>,
     tsconfig_path: Option<&str>,
-) -> Result<(PathBuf, CaptureStubArtifact, Vec<CaptureAliasRecord>), CaptureFailure> {
-    let result = capture_in_a_fresh_process(
+    warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
+) -> Result<CaptureOnce, CaptureFailure> {
+    let (result, stage_ms) = capture_in_a_fresh_process(
         sidecar,
         repo_root,
         service_id,
         anchors,
+        backfill_texts,
         tsconfig_path,
         crate::scan_health::fail_on_type_memory_from_env(),
+        warmup,
     )
     .inspect_err(|failure| warn!("v2 capture failed for {}: {}", service_id, failure))?;
 
+    // The stage times are the frames of the wait that just ended, read from
+    // the process that answered before anything else is asked of it.
+    info!(
+        "{}",
+        crate::services::type_sidecar::capture_stage_line(
+            service_id,
+            &stage_ms,
+            anchors.len(),
+            result.emitted_files.len(),
+            result.fidelity.total_aliases as usize,
+            result.surface_reach,
+        )
+    );
     debug!(
         "v2 capture for {}: {} alias(es), usable_rate {:.3}, {} emitted file(s), bare_checkout={}",
         service_id,
@@ -959,10 +1165,13 @@ fn capture_once(
         &result.ts_version,
         result.bare_checkout,
     ) {
-        Ok(artifact) => Ok((stub_dir, artifact, result.aliases)),
+        Ok(artifact) => Ok((stub_dir, artifact, result.aliases, result.backfill)),
         Err(e) => {
             warn!("failed to read capture stub for {}: {}", service_id, e);
             let _ = std::fs::remove_dir_all(&stub_dir);
+            if let Some(backfill) = &result.backfill {
+                let _ = std::fs::remove_dir_all(&backfill.result.stub_dir);
+            }
             Err(CaptureFailure::Failed(format!(
                 "the stub package the capture wrote could not be read: {e}"
             )))
@@ -980,14 +1189,22 @@ fn capture_once(
 /// heap under a capture that added 3.4 GB, against an 8 GB cap; the same
 /// request alone in a fresh process answered at 2.8 GB. So the sidecar is
 /// replaced first, by the restart a timed-out operation already uses, scoped
-/// as it was. Every capture gets one, the backfill re-capture included: a
-/// process that has just captured still holds part of that capture.
+/// as it was. The literal backfill runs inside the same request
+/// (carrick#2041), on the programs the capture already built.
 ///
 /// **One retry.** A process that dies with the capture in hand (out of heap,
 /// killed by the OS) takes nothing of the service with it, so the capture is
 /// asked once more of another fresh process before the service ships with no
 /// surface. A timeout is not retried, and neither is an answer that says the
 /// capture failed: both would come back the same.
+///
+/// **A process that has already read the files (carrick#5422).** With a
+/// `warmup`, the capture's first attempt is asked of the process it started
+/// while the service's types were being resolved, which has read the files
+/// the capture's program is built from; the sidecar is replaced all the same,
+/// first, so nothing of the analysis outlives it. A warm-up process that
+/// never answers, or that dies, is dropped and the attempt is made of the
+/// fresh process, as it was without one; a retry is always of a fresh one.
 ///
 /// **A live sidecar afterwards, whatever happened.** After a second death one
 /// more process is started and left in place, because the sidecar serves the
@@ -1007,16 +1224,28 @@ fn capture_once(
 /// is about to stop and be asked again on a larger machine, and a second
 /// process of the same size would die the same way after the same minutes
 /// (carrick#2209). Unset, the retry is exactly as above.
+#[allow(clippy::too_many_arguments)]
 fn capture_in_a_fresh_process(
     sidecar: &TypeSidecar,
     repo_root: &Path,
     service_id: &str,
     anchors: &[CaptureAnchor],
+    backfill_texts: &HashMap<String, String>,
     tsconfig_path: Option<&str>,
     fail_on_memory: bool,
-) -> Result<CaptureV2Result, CaptureFailure> {
+    mut warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
+) -> Result<
+    (
+        CaptureV2Result,
+        crate::services::type_sidecar::CaptureStageMs,
+    ),
+    CaptureFailure,
+> {
     let not_started = |e: SidecarError| CaptureFailure::SidecarDied {
-        detail: e.to_string(),
+        detail: format!(
+            "the compiler engine could not be restarted for the capture because {}",
+            e.customer_cause()
+        ),
         deaths: Vec::new(),
     };
     let mut died_before: Option<CaptureDeath> = None;
@@ -1027,6 +1256,12 @@ fn capture_in_a_fresh_process(
                 Some(_) => "the sidecar died during a capture, which is retried once",
             })
             .map_err(not_started)?;
+        // Only the first attempt is asked of the process that read the files.
+        let mut warmed = warmup.take();
+        let target: &TypeSidecar = match warmed.as_mut().and_then(|warm| warm.process()) {
+            Some(process) => process,
+            None => sidecar,
+        };
 
         let out_dir = std::env::temp_dir().join(format!(
             "carrick-capture-{}-{}",
@@ -1036,17 +1271,38 @@ fn capture_in_a_fresh_process(
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let error = match sidecar.capture_v2(
+        // The backfilled stub, when the capture writes one, goes beside it.
+        let mut backfill_dir = out_dir.clone().into_os_string();
+        backfill_dir.push("-backfill");
+        let backfill_dir = PathBuf::from(backfill_dir);
+        let backfill_out = backfill_dir.to_string_lossy();
+        let backfill = (!backfill_texts.is_empty()).then_some(CaptureBackfillRequest {
+            texts: backfill_texts,
+            out_dir: &backfill_out,
+        });
+        let error = match target.capture_v2(
             &repo_root.to_string_lossy(),
             service_id,
             anchors,
             &out_dir.to_string_lossy(),
             tsconfig_path,
+            backfill,
         ) {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                let stage_ms = target.capture_stage_ms();
+                // The stub resolves only in the process that captured it, so
+                // the sidecar goes on in that one (carrick#5422).
+                if !std::ptr::eq(target, sidecar)
+                    && let Some(warm) = warmed
+                {
+                    sidecar.adopt(warm.into_process());
+                }
+                return Ok((result, stage_ms));
+            }
             Err(error) => error,
         };
         let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&backfill_dir);
 
         if !error.is_process_death() {
             return Err(match error {
@@ -1057,21 +1313,22 @@ fn capture_in_a_fresh_process(
         }
         // Read before anything else is asked of the sidecar: the next wait
         // starts the progress empty, and the restart replaces the process.
-        let died = sidecar.how_the_process_died();
+        let died = target.how_the_process_died();
         let death = CaptureDeath {
-            error: error.to_string(),
-            progress: sidecar.last_progress(),
+            progress: target.last_progress(),
             end: died.end,
             heap_line: died.heap_line,
             oom_kills_rose: died.oom_kills_rose,
         };
-        if died_before.is_none() && !retries_after(&death, fail_on_memory) {
+        if died_before.is_none()
+            && !crate::services::type_sidecar::retries_after(&death.process_death(), fail_on_memory)
+        {
             warn!(
                 "The type sidecar died of memory during the capture for {} ({}): it {} {}; \
                  not retried at the same size, as this run stops on a memory death",
                 service_id,
                 error,
-                death.ended(false),
+                death.how(false),
                 death.stage()
             );
             // The rest of the run still asks the sidecar (the check phase,
@@ -1089,7 +1346,7 @@ fn capture_in_a_fresh_process(
                  once in a fresh process",
                 service_id,
                 error,
-                death.ended(false),
+                death.how(false),
                 death.stage()
             );
             continue;
@@ -1106,49 +1363,45 @@ fn capture_in_a_fresh_process(
     }
 }
 
-/// Whether a capture whose process died once is asked again of a fresh
-/// process of the same size: always, unless the run stops on a memory death
-/// (`fail_on_memory`) and this death is one.
-fn retries_after(death: &CaptureDeath, fail_on_memory: bool) -> bool {
-    !(fail_on_memory && death.is_memory_death())
+/// The memory limit a process ran under, as a phrase for a memory death.
+fn memory_limit(heap_cap_mb: Option<u64>) -> String {
+    match heap_cap_mb {
+        Some(mb) => format!("a memory limit of {mb} MB"),
+        None => "the default memory limit".to_string(),
+    }
+}
+
+/// The `types_degraded` detail of a type resolution whose process died of
+/// memory, worded as the capture words its own (LED-2): `death` is what the
+/// run recorded of it.
+pub(crate) fn resolution_memory_death(death: &crate::scan_health::TypeMemoryDeath) -> String {
+    use crate::services::type_sidecar::MemoryDeath;
+    let how = match death.kind {
+        MemoryDeath::HeapLimit => "ran out of memory",
+        MemoryDeath::OomKilled => "was stopped because the machine ran out of memory",
+    };
+    format!(
+        "the compiler engine {how} while reading types, with {}",
+        memory_limit(death.heap_cap_mb)
+    )
 }
 
 /// The failure of a capture whose process died of memory once and was not
 /// asked again, because the run stops on a memory death (carrick#2209): how
-/// the process ended and at which stage, then what did not fit the heap.
+/// the process ended and at which stage, under which limit.
 fn one_memory_death(death: &CaptureDeath, heap_cap_mb: Option<u64>) -> String {
-    let (heap, under) = match heap_cap_mb {
-        Some(mb) => (
-            format!("the {mb} MB heap it was given"),
-            format!("under a heap cap of {mb} MB"),
-        ),
-        None => (
-            "V8's default heap".to_string(),
-            "under V8's default heap cap".to_string(),
-        ),
-    };
-    let lead = format!(
-        "the type sidecar process ended during the capture ({}) and was not retried at the \
-         same size, as this run stops on a memory death; it {} {}",
-        death.error,
-        death.ended(false),
-        death.stage()
-    );
-    // Only an abort is V8's heap running out; a kill is the machine's memory.
-    match death
-        .held()
-        .filter(|_| death.end.is_some_and(|end| end.is_abort()))
-    {
-        Some(held) => format!("{lead}: {held} did not fit {heap}"),
-        None => format!("{lead}, {under}"),
-    }
+    format!(
+        "the compiler engine {} during the capture {}, with {}, so it was not retried at the \
+         same size",
+        death.how(false),
+        death.stage(),
+        memory_limit(heap_cap_mb)
+    )
 }
 
 /// What is known about a capture process that ended before it answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CaptureDeath {
-    /// The client's own error for it.
-    error: String,
     /// The last stage the capture reported, when it reported any.
     progress: Option<OperationProgress>,
     /// How the process ended, when the OS said.
@@ -1160,25 +1413,24 @@ pub(crate) struct CaptureDeath {
 }
 
 impl CaptureDeath {
-    /// Whether the process died of memory: it aborted with V8's
-    /// heap-exhaustion line on stderr, or it was killed and the cgroup
-    /// counted an OOM kill ([`MemoryDeath::classify`], carrick#2208).
-    ///
-    /// The one rule the capture retry reads, and the one the run's record
-    /// of the death was made by, so the two agree.
-    pub(crate) fn is_memory_death(&self) -> bool {
-        MemoryDeath::classify(self.end, self.heap_line, self.oom_kills_rose).is_some()
+    /// The process's end as the sidecar's own type, which holds the one rule
+    /// for a memory death ([`crate::services::type_sidecar::retries_after`],
+    /// carrick#2208).
+    fn process_death(&self) -> crate::services::type_sidecar::ProcessDeath {
+        crate::services::type_sidecar::ProcessDeath {
+            end: self.end,
+            heap_line: self.heap_line,
+            oom_kills_rose: self.oom_kills_rose,
+        }
     }
 
-    /// How the process ended, as the verb of a sentence about one process or
-    /// about `both`; plain "ended" when the OS did not say.
-    fn ended(&self, both: bool) -> String {
+    /// How the process ended, as the verb phrase of a sentence about one
+    /// process or about `both`; plain "ended" when the OS did not say.
+    fn how(&self, both: bool) -> String {
         let was = if both { "were" } else { "was" };
         match self.end {
-            Some(end) if end.is_abort() => {
-                format!("{was} aborted (SIGABRT), as Node aborts when its heap is full,")
-            }
-            Some(ProcessEnd::Signal(9)) => format!("{was} killed (SIGKILL)"),
+            Some(end) if end.is_abort() => "ran out of memory".to_string(),
+            Some(ProcessEnd::Signal(9)) => format!("{was} killed by the system"),
             Some(ProcessEnd::Signal(signal)) => format!("{was} ended by signal {signal}"),
             Some(ProcessEnd::Code(code)) => format!("ended with exit code {code}"),
             None => "ended".to_string(),
@@ -1192,73 +1444,36 @@ impl CaptureDeath {
         };
         match progress.phase.as_str() {
             "program" => {
-                "while building the service's program, before any anchor was resolved".to_string()
+                "while building the service's program, before any type was resolved".to_string()
             }
-            "anchors" => format!(
-                "while resolving anchors (last report: {})",
-                progress.message
-            ),
-            "emit" => "while emitting declarations, after every anchor was resolved".to_string(),
-            "self-check" => "while type-checking the emitted declarations, after every anchor \
-                             was resolved"
-                .to_string(),
+            "anchors" => format!("while resolving types (last report {})", progress.message),
+            "emit" => "while emitting declarations".to_string(),
+            "self-check" => "while type-checking the emitted declarations".to_string(),
             other => format!("at stage '{other}' ({})", progress.message),
-        }
-    }
-
-    /// What the stage held in the heap, for the stages that say: the thing
-    /// that did not fit when the process aborted there.
-    fn held(&self) -> Option<&'static str> {
-        match self.progress.as_ref()?.phase.as_str() {
-            "program" => Some("the service's program"),
-            "anchors" => Some("the service's program and the types of its anchors"),
-            "emit" => Some("the declarations being emitted"),
-            "self-check" => Some("the emitted declarations and the packages they import"),
-            _ => None,
         }
     }
 }
 
-/// The failure of a capture whose process ended twice: the two deaths as the
-/// client saw them, then how each process ended and at which stage, then,
-/// when both aborted at one stage, what did not fit the heap they were given.
-///
-/// `heap_cap_mb` is the cap every sidecar of this run is started with, or
-/// `None` when it runs under V8's own default.
+/// The failure of a capture whose process ended twice: how each process
+/// ended and at which stage, under which limit.
 fn two_deaths(first: &CaptureDeath, retry: &CaptureDeath, heap_cap_mb: Option<u64>) -> String {
-    let lead = format!(
-        "the type sidecar process ended during the capture ({}) and again when the capture \
-         was retried in a fresh process ({})",
-        first.error, retry.error
-    );
-    let (heap, under) = match heap_cap_mb {
-        Some(mb) => (
-            format!("the {mb} MB heap it was given"),
-            format!("under a heap cap of {mb} MB"),
-        ),
-        None => (
-            "V8's default heap".to_string(),
-            "under V8's default heap cap".to_string(),
-        ),
-    };
-    let same = first.end == retry.end && first.stage() == retry.stage();
-    if !same {
+    let lead = "the compiler engine ended during the capture and again on the retry in a fresh \
+                process";
+    let limit = memory_limit(heap_cap_mb);
+    if first.end == retry.end && first.stage() == retry.stage() {
         return format!(
-            "{lead}; the first {} {}, the retry {} {}, {under}",
-            first.ended(false),
-            first.stage(),
-            retry.ended(false),
-            retry.stage()
+            "{lead}; both {} {}, with {limit}",
+            first.how(true),
+            first.stage()
         );
     }
-    let both = format!("{lead}; both {} {}", first.ended(true), first.stage());
-    match first
-        .held()
-        .filter(|_| first.end.is_some_and(|end| end.is_abort()))
-    {
-        Some(held) => format!("{both}: {held} did not fit {heap}"),
-        None => format!("{both}, {under}"),
-    }
+    format!(
+        "{lead}; the first {} {}, the retry {} {}, with {limit}",
+        first.how(false),
+        first.stage(),
+        retry.how(false),
+        retry.stage()
+    )
 }
 
 /// A scanner-held type text is usable as a BACKFILL literal anchor when it is
@@ -1331,52 +1546,6 @@ pub(crate) fn derive_backfill_texts(
         }
     }
     texts
-}
-
-/// Decide the backfill re-run's anchor set: every alias whose first-run
-/// record shows a capture demotion (`capture_failure_reason` is present
-/// exactly for demoted anchors) and for which a usable literal text exists
-/// has its anchor replaced by a literal anchor at `anchor-backfill` origin.
-/// Already-literal anchors are never re-anchored (the literal tier IS the
-/// text tier — there is nothing better to fall back to). `None` = no
-/// backfillable alias, skip the re-run entirely.
-pub(crate) fn backfill_anchors(
-    anchors: &[CaptureAnchor],
-    records: &[CaptureAliasRecord],
-    texts: &HashMap<String, String>,
-) -> Option<(Vec<CaptureAnchor>, HashSet<String>)> {
-    let mut backfilled: HashSet<String> = HashSet::new();
-    for record in records {
-        if record.capture_failure_reason.is_none() || record.anchor_kind == "literal" {
-            continue;
-        }
-        if texts.contains_key(&record.alias) {
-            backfilled.insert(record.alias.clone());
-        }
-    }
-    if backfilled.is_empty() {
-        return None;
-    }
-    let rerun = anchors
-        .iter()
-        .map(|anchor| {
-            let alias = anchor.alias();
-            if backfilled.contains(alias) {
-                CaptureAnchor::Literal {
-                    alias: alias.to_string(),
-                    type_text: texts[alias].clone(),
-                    anchor_origin: AnchorOrigin::AnchorBackfill,
-                    source_file: anchor.source_file().map(str::to_string),
-                    printed_names: Vec::new(),
-                    raw_text_read: false,
-                    absent_body_tolerated: false,
-                }
-            } else {
-                anchor.clone()
-            }
-        })
-        .collect();
-    Some((rerun, backfilled))
 }
 
 /// Fail-closed acceptance for a backfill re-capture. Adopt only when:
@@ -1456,92 +1625,15 @@ fn join_identity(key: &OperationKey) -> Option<(String, String)> {
     }
 }
 
-/// Route-aware path normalization, ported from ts_check's `normalizePath`:
-/// lowercase, single slashes, no trailing slash, every param syntax
-/// (`:id`, `{id}`, `[id]`, `${expr}`) collapsed to `:param`.
-fn normalize_match_path(input: &str) -> String {
-    let mut normalized = input.to_lowercase();
-    while normalized.len() > 1 && normalized.ends_with('/') {
-        normalized.pop();
-    }
-    if !normalized.starts_with('/') {
-        normalized.insert(0, '/');
-    }
-    while normalized.contains("//") {
-        normalized = normalized.replace("//", "/");
-    }
-    normalized
-        .split('/')
-        .map(|seg| {
-            let is_param = seg.starts_with(':')
-                || (seg.starts_with('{') && seg.ends_with('}'))
-                || (seg.starts_with('[') && seg.ends_with(']'))
-                || seg.contains("${");
-            if is_param {
-                ":param".to_string()
-            } else {
-                seg.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Route-aware segment match, ported from ts_check's `pathsMatch`: equal
-/// normalized paths, or segment-wise with `:param` as a wildcard.
-fn paths_match(a: &str, b: &str) -> bool {
-    let na = normalize_match_path(a);
-    let nb = normalize_match_path(b);
-    if na == nb {
-        return true;
-    }
-    let sa: Vec<&str> = na.split('/').collect();
-    let sb: Vec<&str> = nb.split('/').collect();
-    if sa.len() != sb.len() {
-        return false;
-    }
-    sa.iter()
-        .zip(sb.iter())
-        .all(|(x, y)| x == y || x.starts_with(':') || y.starts_with(':'))
-}
-
-/// Whether the call has a placeholder at a position where the route states a
-/// literal segment (carrick#2004): `PATCH /things/${id}` against
-/// `PATCH /things/move`, or `POST /orgs/${id}/${target}` against every
-/// `POST /orgs/:orgId/<literal>`. The call's value there is unknown, so the
-/// pair is a guess that the call reaches this route and not another, and it
-/// is not compared. A route placeholder over a call literal is the ordinary
-/// case (`/users/:id` serves `/users/me`) and is not a guess.
-fn call_placeholder_over_route_literal(producer_path: &str, consumer_path: &str) -> bool {
-    let route = normalize_match_path(producer_path);
-    let call = normalize_match_path(consumer_path);
-    route
-        .split('/')
-        .zip(call.split('/'))
-        .any(|(route_seg, call_seg)| call_seg.starts_with(':') && !route_seg.starts_with(':'))
-}
-
-/// Producer-specificity score, ported from ts_check's `calculateMatchScore`:
-/// literal routes outrank parameterized ones for the same consumer.
-fn match_score(producer_path: &str, consumer_path: &str) -> u8 {
-    let np = normalize_match_path(producer_path);
-    let nc = normalize_match_path(consumer_path);
-    if np == nc {
-        if producer_path == consumer_path {
-            100
-        } else {
-            95
-        }
-    } else {
-        90
-    }
-}
-
 /// A verdict the pair is given before any probe runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreVerdict {
     /// Nothing was compared, and `reason` says why: stored unverifiable.
     NotCompared { reason: String },
+    /// A side has no v2 type surface, so nothing was compared. Stored
+    /// unverifiable and not judged: the run lost or never had the surface, and
+    /// the next run may answer differently on the same code (LED-2).
+    NoSurface { reason: String },
     /// An HTTP request pair whose two sides both carry the decided root reason
     /// `no_request_body`: the call writes no body and the route's handler
     /// reads none. Compatible and resolved, with a note.
@@ -1596,6 +1688,19 @@ pub(crate) struct BuiltPair {
     /// judged on the widened type alone, and only an incompatible verdict is
     /// published unverifiable ([`abstain_on_unwidened_out_of_budget`]).
     pub unwidened_out_of_budget: bool,
+    /// What the judge reads for each side from its stub (carrick#3135):
+    /// [`super::pair_settle::stamp_surface_hashes`] sets them, `None` when a
+    /// side's stub records no hash for an alias the probe reads.
+    pub producer_surface_hash: Option<String>,
+    pub consumer_surface_hash: Option<String>,
+    /// SHA-256 of the producer service's GraphQL type table, when the pair
+    /// reads it (carrick#4403): the table rides on the stub input, outside the
+    /// spec, and a kept verdict must not outlive a change to it.
+    pub producer_graphql_types: Option<String>,
+    /// The consumer is a procedure call (carrick#937): its type is its
+    /// router's own, so the pair is judged only by type-checking the
+    /// consumer's code, never from a stated type.
+    pub consumer_procedure: bool,
 }
 
 /// What a call's stated message picks from a producer response's modes
@@ -1627,6 +1732,24 @@ fn mode_unstated_reason(field: &str, cases: &[crate::cloud_storage::ResponseMode
     )
 }
 
+/// The sentence a call reads when the route's response comes from a function
+/// the route shares with other callers, depends on what the route passes it
+/// (an argument, or a member of one), and the route's own value could not
+/// pick one body (carrick#2372).
+fn argument_unknown_reason(arguments: &[&str]) -> String {
+    let mut names: Vec<&str> = arguments.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    let named = names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    format!(
+        "Not compared: this route's response depends on what it passes for {named} to a function it shares with other callers, and Carrick cannot tell which body it sends."
+    )
+}
+
 /// Pick the case of `modes` a call that states `stated` receives
 /// (carrick#2054).
 ///
@@ -1650,13 +1773,17 @@ fn select_mode<'a>(
         fields.dedup();
         fields
     };
+    let arguments: Vec<&str> = modes
+        .reads
+        .iter()
+        .filter(|read| read.location == crate::services::type_sidecar::MessageSource::Argument)
+        .map(|read| read.field.as_str())
+        .collect();
+    if !arguments.is_empty() {
+        return ModeSelection::Unstated(argument_unknown_reason(&arguments));
+    }
     let read = match modes.reads.as_slice() {
-        [read]
-            if read.location != crate::services::type_sidecar::MessageSource::Unplaced
-                && !modes.cases.is_empty() =>
-        {
-            read
-        }
+        [read] if read.location.is_placed() && !modes.cases.is_empty() => read,
         _ => return ModeSelection::Unstated(case_unknown_reason(&fields())),
     };
     let value = stated
@@ -1678,16 +1805,62 @@ fn select_mode<'a>(
     }
 }
 
+/// The pre-verdict of a pair whose `side` has no v2 type surface. When the
+/// side's scan recorded why it lost its types, the reason says so; otherwise
+/// the surface is missing from an older scan or a degraded capture.
+fn no_surface_pre_verdict(side: &str, entry: &ServiceEntry) -> PreVerdict {
+    let reason = match entry.types_degraded {
+        Some(lost) => format!(
+            "{side} service '{}' has no type surface because its types were lost ({})",
+            entry.service_id, lost.detail
+        ),
+        None => format!(
+            "{side} service '{}' has no v2 type surface (older scan or capture degraded) — re-scan it",
+            entry.service_id
+        ),
+    };
+    PreVerdict::NoSurface { reason }
+}
+
 struct ServiceEntry<'a> {
     service_id: &'a str,
     has_surface: bool,
+    /// Why the service lost its operation types, when its scan recorded it.
+    types_degraded: Option<&'a crate::cloud_storage::TypeDegradation>,
     entry: &'a TypeManifestEntry,
-    /// The dispatch case of every row this entry stands for (carrick#831):
-    /// on a producer, each case the route answers at this site (several cases
-    /// with no site of their own share the route's, and so its alias); on a
-    /// consumer, the case each call at this site sends. `[None]` is a plain
-    /// route, or a call that states no case, which is nearly every entry.
-    cases: Vec<Option<&'a crate::dispatch::Dispatch>>,
+    /// Where the entry's name means something, read off the repo's operation
+    /// row at the entry's site (carrick#3520). `None`: the site states none.
+    name_scope: Option<carrick_match::NameScope>,
+    /// Whether the repo's row at the entry's site is a procedure of an RPC
+    /// router (tRPC and similar), whose transformer decides the wire form
+    /// (carrick#4402).
+    procedure: bool,
+    /// The service's GraphQL type table (carrick#4403), when it has one.
+    graphql_types: Option<&'a crate::graphql::GraphqlTypes>,
+}
+
+/// The name scope each of a repo's non-HTTP operation rows states, by
+/// `(role, canonical key, file, line)`: the site identity a manifest entry
+/// carries. The scanner's edge writer reads the same field off the same rows
+/// ([`crate::analyzer::ApiEndpointDetails::name_scope`]), so the pool built
+/// from these entries pairs as the edges do.
+fn name_scopes_by_site(
+    repo: &CloudRepoData,
+) -> HashMap<(ManifestRole, String, String, u32), carrick_match::NameScope> {
+    let rows = |rows: &[crate::analyzer::ApiEndpointDetails], role: ManifestRole| {
+        rows.iter()
+            .filter_map(|row| {
+                let scope = row.name_scope.clone()?;
+                let (file, line) =
+                    crate::type_manifest::parse_file_location(&row.file_path.display().to_string());
+                Some(((role, row.key.canonical(), file, line), scope))
+            })
+            .collect::<Vec<_>>()
+    };
+    rows(&repo.endpoints, ManifestRole::Producer)
+        .into_iter()
+        .chain(rows(&repo.calls, ManifestRole::Consumer))
+        .collect()
 }
 
 /// The sentence a call to a route that dispatches on a request field reads
@@ -1705,8 +1878,8 @@ fn case_unknown_reason(fields: &[&str]) -> String {
     )
 }
 
-/// Each HTTP row's dispatch case, by the site and operation a manifest entry
-/// names. Joined on `(file, line, method, path)`, the identity
+/// Each HTTP call row's dispatch case, by the site and operation a consumer
+/// manifest entry names. Joined on `(file, line, method, path)`, the identity
 /// [`build_type_manifest_entries`](crate::engine) builds the entry from.
 type CasesBySite<'a> =
     HashMap<(String, u32, String, String), Vec<Option<&'a crate::dispatch::Dispatch>>>;
@@ -1732,55 +1905,35 @@ fn cases_by_site(rows: &[crate::analyzer::ApiEndpointDetails]) -> CasesBySite<'_
     by_site
 }
 
-/// What one candidate producer entry answers a consumer entry about the
-/// dispatch case, folded over the cases on each side
-/// (`carrick_match::dispatch_verdict`): any pair of cases that matches, or a
-/// producer that does not dispatch, is a match; else any case the call leaves
-/// unknown is unknown; else the call states a value no case here answers.
-fn entry_dispatch_verdict(
-    producer: &ServiceEntry,
-    consumer: &ServiceEntry,
-) -> carrick_match::DispatchVerdict {
-    use carrick_match::DispatchVerdict;
-    let key = |case: &Option<&crate::dispatch::Dispatch>| crate::dispatch::Dispatch::key_of(*case);
-    let mut verdict = DispatchVerdict::ValueMismatch;
-    for producer_case in &producer.cases {
-        for consumer_case in &consumer.cases {
-            match carrick_match::dispatch_verdict(key(producer_case), key(consumer_case)) {
-                DispatchVerdict::Matched | DispatchVerdict::NotDispatching => {
-                    return DispatchVerdict::Matched;
-                }
-                DispatchVerdict::ValueUnknown => verdict = DispatchVerdict::ValueUnknown,
-                DispatchVerdict::ValueMismatch => {}
-            }
-        }
-    }
-    verdict
-}
-
 /// Build check pairs from every participating repo's manifest.
 ///
-/// Port of the ts_check manifest-matcher pairing semantics:
-/// - HTTP: method + route-aware path match + type_kind, keeping only the
-///   most specific producer(s) per consumer. A route that states a literal
-///   where the call has a placeholder is never a candidate: which route the
-///   call reaches is then unknown, and the call is not compared
-///   (carrick#2004). The consumer's own service is a
-///   candidate like any other (carrick#1945): a call to a route of its own
-///   service is a consumer of that route (carrick#1926), and the HTTP matcher
-///   keeps that edge (carrick#1944). Its routes are ranked with every
-///   sibling's by the one specificity score, so a sibling's literal route
-///   wins over the caller's own parameterized one, and the other way round.
-///   Among those, a route that dispatches on a request field is decided case
-///   by case as the analyzer's matcher decides it
-///   (`carrick_match::dispatch_outcome`, carrick#2059): a call is paired with
-///   the case it sends, a call that sends a value no case answers is not
-///   paired, and a call that states no case gets one half per kind, stored
-///   unverifiable without a probe.
-/// - socket/graphql/pubsub: exact operation-key match + type_kind, between
-///   two services only. The exact-key matcher drops a same-service edge for
-///   these protocols (#397/#410), so a pair here would be judged and stored
-///   against no edge.
+/// Which producers a consumer entry is paired with is the one pairing rule,
+/// [`carrick_match::PairingPool::pair`] (carrick#3496), over the same pool
+/// the analyzer draws its edges from, so the check judges exactly the pairs
+/// the index stores an edge for:
+/// - HTTP: the pool is every route of the merged mount graph
+///   ([`MountGraph::http_pairing_pool`](crate::mount_graph::MountGraph::http_pairing_pool)),
+///   typed or not (R10): a specific route the manifest holds no entry for
+///   still wins the call, and then nothing is compared, rather than a vaguer
+///   typed route the call never reaches. Each winning route is joined to the
+///   producer entries built at its site, `(service, file, line, method,
+///   full_path)`, the identity `build_type_manifest_entries` builds them
+///   from. The consumer's own service is ranked with every other
+///   (carrick#1945): a call to a route of its own service is a consumer of
+///   that route (carrick#1926). A winner where the call has a placeholder
+///   over the route's literal (carrick#2004) is not compared: which route
+///   the call reaches is a guess. A winner that is a catch-all route
+///   (`/*`, `/**`, `/(.*)`) whose wildcard covers a literal segment of the
+///   call is not compared either: the route says nothing about that segment,
+///   so its handler's type is not the path's contract (carrick#4186); a
+///   route wildcard over a call placeholder is still compared. A call that reaches a dispatching route
+///   without stating its case (`RouteCaseUnknown`, carrick#2059) gets one
+///   half per kind, stored unverifiable without a probe; a call stating a
+///   value no case answers gets none.
+/// - socket/graphql/pubsub: the pool is the producer entries, paired by
+///   exact key, between two services only. The exact-key matcher drops a
+///   same-service edge for these protocols (#397/#410), so a pair here would
+///   be judged and stored against no edge.
 ///
 /// A side without a v2 capture surface produces a pair with a pre-set
 /// unverifiable verdict instead of a probe ("peer scanned without a v2 surface
@@ -1793,7 +1946,12 @@ fn entry_dispatch_verdict(
 /// resolvable, compatible edges to "not compared".
 pub(crate) fn build_check_pairs(all_repo_data: &[CloudRepoData]) -> Vec<BuiltPair> {
     let mut producers: Vec<ServiceEntry> = Vec::new();
-    let mut consumers: Vec<ServiceEntry> = Vec::new();
+    // Each consumer entry, with the dispatch case each call at its site sends
+    // (carrick#831). `[None]` is a call that states no case, which is nearly
+    // every entry.
+    let mut consumers: Vec<(ServiceEntry, Vec<Option<&crate::dispatch::Dispatch>>)> = Vec::new();
+    // Every call that names a procedure, with its service (carrick#937).
+    let mut procedure_calls: Vec<(&str, &crate::analyzer::ApiEndpointDetails)> = Vec::new();
 
     for repo in all_repo_data {
         let service_id = repo
@@ -1804,177 +1962,438 @@ pub(crate) fn build_check_pairs(all_repo_data: &[CloudRepoData]) -> Vec<BuiltPai
             .capture_stub
             .as_ref()
             .is_some_and(|s| s.artifact_version == CAPTURE_ARTIFACT_VERSION);
+        // A procedure call publishes no consumer entry, so a service with no
+        // manifest at all can still hold one (carrick#937).
+        procedure_calls.extend(
+            repo.calls
+                .iter()
+                .filter(|call| call.procedure.is_some())
+                .map(|call| (service_id, call)),
+        );
         let Some(entries) = repo.type_manifest.as_ref() else {
             continue;
         };
-        let endpoint_cases = cases_by_site(&repo.endpoints);
         let call_cases = cases_by_site(&repo.calls);
+        // The sites of claim rows that may not pair (W3, model-built index
+        // A9): no consumer entry at one is a side of any pair, a verdict or a
+        // queue entry. The one answerer is `house_claims::row_may_pair`.
+        let unpairable: HashSet<(String, u32, String)> = repo
+            .calls
+            .iter()
+            .filter(|call| !crate::house_claims::row_may_pair(call.claim.as_ref()))
+            .map(|call| {
+                let (file, line) =
+                    crate::type_manifest::parse_file_location(&call.file_path.to_string_lossy());
+                (file, line, call.key.canonical())
+            })
+            .collect();
+        let scopes = name_scopes_by_site(repo);
+        let procedures = super::procedure_sites(&repo.endpoints, &repo.calls);
         for entry in entries {
-            let (target, rows) = match entry.role {
-                ManifestRole::Producer => (&mut producers, &endpoint_cases),
-                ManifestRole::Consumer => (&mut consumers, &call_cases),
-            };
-            let cases = entry
-                .key
-                .as_http()
-                .and_then(|(method, path)| {
-                    rows.get(&(
-                        entry.file_path.clone(),
-                        entry.line_number,
-                        method.to_string(),
-                        path.to_string(),
-                    ))
-                })
-                .cloned()
-                .unwrap_or_else(|| vec![None]);
-            target.push(ServiceEntry {
+            let side = ServiceEntry {
                 service_id,
                 has_surface,
+                types_degraded: repo.types_degraded.as_ref(),
+                graphql_types: repo.graphql_types.as_ref(),
                 entry,
-                cases,
-            });
+                name_scope: scopes
+                    .get(&(
+                        entry.role,
+                        entry.key.canonical(),
+                        entry.file_path.clone(),
+                        entry.line_number,
+                    ))
+                    .cloned(),
+                procedure: procedures.iter().any(|site| site.holds(entry)),
+            };
+            match entry.role {
+                ManifestRole::Producer => producers.push(side),
+                ManifestRole::Consumer => {
+                    if unpairable.contains(&(
+                        entry.file_path.clone(),
+                        entry.line_number,
+                        entry.key.canonical(),
+                    )) {
+                        continue;
+                    }
+                    let cases = entry
+                        .key
+                        .as_http()
+                        .and_then(|(method, path)| {
+                            call_cases.get(&(
+                                entry.file_path.clone(),
+                                entry.line_number,
+                                method.to_string(),
+                                path.to_string(),
+                            ))
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| vec![None]);
+                    consumers.push((side, cases));
+                }
+            }
         }
     }
 
+    // HTTP: the merged routes, and the producer entries built at each
+    // route's site.
+    let graph = crate::mount_graph::MountGraph::merge_from_repos(all_repo_data);
+    let routes = graph.get_resolved_endpoints();
+    let http_pool = graph.http_pairing_pool();
+    let internal_domains = project_internal_domains(all_repo_data);
+    let mut entries_at: HashMap<(&str, String, u32, String, &str), Vec<&ServiceEntry>> =
+        HashMap::new();
+    // Exact-key protocols: one pool row per producer entry, in entry order.
+    let mut exact_entries: Vec<&ServiceEntry> = Vec::new();
+    let mut exact_rows: Vec<carrick_match::Producer> = Vec::new();
+    for producer in &producers {
+        match &producer.entry.key {
+            OperationKey::Http { method, path } => entries_at
+                .entry((
+                    producer.service_id,
+                    producer.entry.file_path.clone(),
+                    producer.entry.line_number,
+                    crate::type_manifest::normalize_manifest_method(method),
+                    path.as_str(),
+                ))
+                .or_default()
+                .push(producer),
+            key => {
+                let (protocol, name, direction) = crate::analyzer::exact_key_fields(key);
+                exact_rows.push(carrick_match::Producer {
+                    service: producer.service_id.to_string(),
+                    protocol,
+                    name,
+                    direction,
+                    name_scope: producer.name_scope.clone(),
+                    ..Default::default()
+                });
+                exact_entries.push(producer);
+            }
+        }
+    }
+    let exact_pool = carrick_match::PairingPool::new(exact_rows);
+    let entries_for_route = |route: usize, kind: ManifestTypeKind| {
+        let route = &routes[route];
+        let (file, line) = crate::type_manifest::parse_file_location(&route.file_location);
+        let service = route
+            .service_name
+            .as_deref()
+            .or(route.repo_name.as_deref())
+            .unwrap_or_default();
+        entries_at
+            .get(&(
+                service,
+                file,
+                line,
+                crate::type_manifest::normalize_manifest_method(&route.method),
+                route.full_path.as_str(),
+            ))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |producer| producer.entry.type_kind == kind)
+    };
+
     let mut pairs: Vec<BuiltPair> = Vec::new();
-    for consumer in &consumers {
-        // Candidate producers, protocol-dispatched.
-        let mut candidates: Vec<(&ServiceEntry, u8)> = Vec::new();
+    for (consumer, cases) in &consumers {
+        let kind = consumer.entry.type_kind;
+        let OperationKey::Http { method, path } = &consumer.entry.key else {
+            let (protocol, name, direction) =
+                crate::analyzer::exact_key_fields(&consumer.entry.key);
+            let pairing = exact_pool.pair(&carrick_match::Call {
+                service: consumer.service_id.to_string(),
+                protocol,
+                name,
+                direction,
+                name_scope: consumer.name_scope.clone(),
+                ..Default::default()
+            });
+            pairs.extend(
+                pairing
+                    .winners
+                    .iter()
+                    // One service on both ends is a pair for HTTP only.
+                    .filter(|winner| !winner.same_service)
+                    .map(|winner| exact_entries[winner.producer])
+                    .filter(|producer| producer.entry.type_kind == kind)
+                    .filter_map(|producer| build_pair(producer, consumer)),
+            );
+            continue;
+        };
+
+        // The routes the call reaches, once per case its site sends: a case
+        // that reaches a route's case is a match for the entry, as any
+        // case of a call at one site is.
+        let mut matched: Vec<usize> = Vec::new();
+        let mut case_unknown: Vec<usize> = Vec::new();
         // Routes the call could only be paired with by guessing its
         // placeholder's value (carrick#2004).
         let mut guessed: Vec<&str> = Vec::new();
-        for producer in &producers {
-            // One service on both ends is a pair for HTTP only (see above).
-            if producer.service_id == consumer.service_id && consumer.entry.key.as_http().is_none()
-            {
-                continue;
-            }
-            if producer.entry.type_kind != consumer.entry.type_kind {
-                continue;
-            }
-            match (&producer.entry.key, &consumer.entry.key) {
-                (
-                    OperationKey::Http {
-                        method: pm,
-                        path: pp,
-                    },
-                    OperationKey::Http {
-                        method: cm,
-                        path: cp,
-                    },
-                ) if pm.eq_ignore_ascii_case(cm) && paths_match(pp, cp) => {
-                    if call_placeholder_over_route_literal(pp, cp) {
-                        guessed.push(pp.as_str());
-                        continue;
-                    }
-                    candidates.push((producer, match_score(pp, cp)));
+        // Catch-all routes whose wildcard covers a literal segment of the
+        // call: the edge stays, the type is not theirs to answer (carrick#4186).
+        let mut absorbed: Vec<&str> = Vec::new();
+        // A literal host any service declares internal is this system's own:
+        // the call pairs by its path, as the analyzer's join and the cloud's
+        // readers pair it (carrick#3441, carrick#5658). The entry keeps the
+        // host; only the pairing reads the route.
+        let path = &carrick_match::internal_origin_path(path, internal_domains.clone())
+            .unwrap_or_else(|| path.clone());
+        for case in cases {
+            let pairing = http_pool.pair(&carrick_match::Call {
+                service: consumer.service_id.to_string(),
+                protocol: "http".to_string(),
+                method: Some(method.clone()),
+                path: Some(path.clone()),
+                dispatch: crate::dispatch::Dispatch::key_of(*case),
+                ..Default::default()
+            });
+            let reached = match pairing.outcome {
+                carrick_match::PairOutcome::Matched => &mut matched,
+                carrick_match::PairOutcome::RouteCaseUnknown => &mut case_unknown,
+                // A value no case answers, a path with no literal, a route
+                // that corroborates nothing, or no route: no edge, so no pair.
+                _ => continue,
+            };
+            for winner in &pairing.winners {
+                if winner.call_param_over_route_literal == Some(true) {
+                    guessed.push(routes[winner.producer].full_path.as_str());
+                } else if carrick_match::catch_all_covers_call_literal(
+                    &routes[winner.producer].full_path,
+                    path.as_str(),
+                ) {
+                    absorbed.push(routes[winner.producer].full_path.as_str());
+                } else {
+                    reached.push(winner.producer);
                 }
-                // Exact-key protocols: socket / graphql / pubsub.
-                (
-                    p @ (OperationKey::Socket { .. }
-                    | OperationKey::Graphql { .. }
-                    | OperationKey::Pubsub { .. }),
-                    c,
-                ) if p == c => {
-                    candidates.push((producer, 100));
-                }
-                _ => {}
             }
         }
-        if candidates.is_empty() {
-            if !guessed.is_empty() {
-                guessed.sort_unstable();
-                guessed.dedup();
-                debug!(
-                    "v2 check: {} {} at {}:{} is not compared: its placeholder stands where {} route(s) state a literal segment ({})",
-                    consumer
-                        .entry
-                        .key
-                        .as_http()
-                        .map_or("", |(method, _)| method),
-                    consumer.entry.key.as_http().map_or("", |(_, path)| path),
-                    consumer.entry.file_path,
-                    consumer.entry.line_number,
-                    guessed.len(),
-                    guessed.join(", ")
-                );
-            }
-            continue;
-        }
-        // HTTP specificity: keep only the best-scoring producer(s), mirroring
-        // routing semantics (a literal route wins over :param).
-        let best = candidates.iter().map(|(_, s)| *s).max().unwrap_or(0);
-        // Then the dispatch case, as the analyzer's matcher decides it after
-        // the same specificity filter (carrick#2059): the check pairs a call
-        // with exactly the producers its edge reaches, so a half it judges is
-        // a half the index stores.
-        let mut matched: Vec<&ServiceEntry> = Vec::new();
-        let mut case_unknown: Vec<&ServiceEntry> = Vec::new();
-        let mut case_mismatched = 0u32;
-        for (producer, score) in candidates {
-            if score != best {
-                continue;
-            }
-            match entry_dispatch_verdict(producer, consumer) {
-                carrick_match::DispatchVerdict::ValueUnknown => case_unknown.push(producer),
-                carrick_match::DispatchVerdict::ValueMismatch => case_mismatched += 1,
-                _ => matched.push(producer),
-            }
-        }
-        match carrick_match::dispatch_outcome(
-            matched.len() as u32,
-            case_unknown.len() as u32,
-            case_mismatched,
-        ) {
-            carrick_match::DispatchOutcome::Matched => {
-                pairs.extend(
-                    matched
-                        .into_iter()
-                        .filter_map(|producer| build_pair(producer, consumer)),
-                );
-            }
+
+        let before = pairs.len();
+        if !matched.is_empty() {
+            pairs.extend(
+                matched
+                    .iter()
+                    .flat_map(|&route| entries_for_route(route, kind))
+                    .filter_map(|producer| build_pair(producer, consumer)),
+            );
+        } else if !case_unknown.is_empty() {
             // The call keeps one edge to the route with its case unknown, so
             // it gets one half per kind, stored unverifiable without a probe:
             // which case's type to compare against is the thing not known.
-            carrick_match::DispatchOutcome::RouteCaseUnknown => {
-                case_unknown.sort_by(|a, b| {
-                    (a.service_id, &a.entry.type_alias).cmp(&(b.service_id, &b.entry.type_alias))
+            let mut fields: Vec<&str> = case_unknown
+                .iter()
+                .filter_map(|&route| routes[route].dispatch.as_ref())
+                .map(|case| case.field.as_str())
+                .collect();
+            fields.sort_unstable();
+            fields.dedup();
+            let mut entries: Vec<&ServiceEntry> = case_unknown
+                .iter()
+                .flat_map(|&route| entries_for_route(route, kind))
+                .collect();
+            entries.sort_by(|a, b| {
+                (a.service_id, &a.entry.type_alias).cmp(&(b.service_id, &b.entry.type_alias))
+            });
+            if let Some(mut pair) = entries
+                .first()
+                .and_then(|producer| build_pair(producer, consumer))
+            {
+                pair.pre_verdict = Some(PreVerdict::NotCompared {
+                    reason: case_unknown_reason(&fields),
                 });
-                let mut fields: Vec<&str> = case_unknown
-                    .iter()
-                    .flat_map(|producer| producer.cases.iter().flatten())
-                    .map(|case| case.field.as_str())
-                    .collect();
-                fields.sort_unstable();
-                fields.dedup();
-                if let Some(mut pair) = build_pair(case_unknown[0], consumer) {
-                    pair.pre_verdict = Some(PreVerdict::NotCompared {
-                        reason: case_unknown_reason(&fields),
-                    });
-                    pair.pre_verdict_side = None;
-                    pairs.push(pair);
-                }
+                pair.pre_verdict_side = None;
+                pairs.push(pair);
             }
-            // A value no case answers, as the matcher: no edge, so no pair.
-            carrick_match::DispatchOutcome::NoCaseAnswers
-            | carrick_match::DispatchOutcome::NotMatched => {}
+        }
+        if pairs.len() == before && !absorbed.is_empty() {
+            absorbed.sort_unstable();
+            absorbed.dedup();
+            debug!(
+                "v2 check: {} {} at {}:{} is not compared: a catch-all route covers its literal segment(s) ({}) (carrick#4186)",
+                method,
+                path,
+                consumer.entry.file_path,
+                consumer.entry.line_number,
+                absorbed.join(", ")
+            );
+        }
+        if pairs.len() == before && !guessed.is_empty() {
+            guessed.sort_unstable();
+            guessed.dedup();
+            debug!(
+                "v2 check: {} {} at {}:{} is not compared: its placeholder stands where {} route(s) state a literal segment ({})",
+                method,
+                path,
+                consumer.entry.file_path,
+                consumer.entry.line_number,
+                guessed.len(),
+                guessed.join(", ")
+            );
+        }
+    }
+
+    // A call that names a procedure pairs with the procedure's response
+    // through the same procedure arm the analyzer uses (carrick#937). It is
+    // left to the consumer's own code: its type is its router's, so a probe
+    // would compare the producer's type with itself.
+    for (service_id, call) in &procedure_calls {
+        let Some((method, path)) = call.key.as_http() else {
+            continue;
+        };
+        let pairing = http_pool.pair(&carrick_match::Call {
+            service: service_id.to_string(),
+            protocol: "http".to_string(),
+            method: Some(method.to_string()),
+            path: Some(path.to_string()),
+            procedure: call.procedure.clone(),
+            ..Default::default()
+        });
+        if pairing.outcome != carrick_match::PairOutcome::Matched {
+            continue;
+        }
+        for winner in &pairing.winners {
+            pairs.extend(
+                entries_for_route(winner.producer, ManifestTypeKind::Response)
+                    .filter_map(|producer| procedure_pair(producer, service_id, call)),
+            );
         }
     }
 
     // Deterministic order regardless of repo download order.
     pairs.sort_by(|a, b| a.spec.pair_key.cmp(&b.spec.pair_key));
     pairs.dedup_by(|a, b| a.spec.pair_key == b.spec.pair_key);
+    super::pair_settle::stamp_surface_hashes(&mut pairs, all_repo_data);
     pairs
 }
 
-fn build_pair(producer: &ServiceEntry, consumer: &ServiceEntry) -> Option<BuiltPair> {
-    let (pseudo_method, identity) = join_identity(&producer.entry.key)?;
-    let protocol = match producer.entry.key {
+/// Every `internalDomains` entry in the project's carrick.json files, read off
+/// each repo's stored `config_json`: the project-wide list the join pairs a
+/// literal host by (carrick#3441 D3).
+fn project_internal_domains(all_repo_data: &[CloudRepoData]) -> Vec<String> {
+    let mut domains: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for repo in all_repo_data {
+        let Some(config) = repo
+            .config_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<crate::config::Config>(json).ok())
+        else {
+            continue;
+        };
+        domains.extend(config.internal_domains);
+    }
+    domains.into_iter().collect()
+}
+
+/// The wire protocol an operation travels over.
+pub(crate) fn probe_protocol(key: &OperationKey) -> ProbeProtocol {
+    match key {
         OperationKey::Http { .. } => ProbeProtocol::Http,
         OperationKey::Graphql { .. } => ProbeProtocol::Graphql,
         OperationKey::Socket { .. } => ProbeProtocol::Socket,
         OperationKey::Pubsub { .. } => ProbeProtocol::Pubsub,
+    }
+}
+
+/// Why a procedure pair is left to the consumer's own code, as stored.
+const PROCEDURE_PAIR_REASON: &str = "a procedure call's type is its router's own, so only \
+     type-checking the consumer's code can judge the pair";
+
+/// The pair of a procedure call and the procedure's response (carrick#937).
+/// The consumer has no manifest entry, so the pair is built from the call row
+/// alone and decided before any probe: a probe would compare the router's
+/// type with itself. [`retype_consumer_calls`] judges it from the consumer's
+/// code.
+fn procedure_pair(
+    producer: &ServiceEntry,
+    consumer_service: &str,
+    call: &crate::analyzer::ApiEndpointDetails,
+) -> Option<BuiltPair> {
+    let (pseudo_method, identity) = join_identity(&producer.entry.key)?;
+    let consumer_alias = procedure_call_alias(call, ".")?;
+    let (consumer_file, consumer_line) =
+        crate::type_manifest::parse_file_location(&call.file_path.to_string_lossy());
+    let protocol = probe_protocol(&producer.entry.key);
+    let pair_key = format!(
+        "{}/{}~{}/{}",
+        producer.service_id, producer.entry.type_alias, consumer_service, consumer_alias
+    );
+    Some(BuiltPair {
+        spec: CheckPairSpec {
+            pair_key,
+            protocol,
+            type_kind: ProbeTypeKind::Response,
+            producer: CheckPairEndpoint {
+                service_name: producer.service_id.to_string(),
+                alias: producer.entry.type_alias.clone(),
+            },
+            consumer: CheckPairEndpoint {
+                service_name: consumer_service.to_string(),
+                alias: consumer_alias.clone(),
+            },
+            topic: None,
+            procedure: producer.procedure,
+            graphql_root: None,
+        },
+        pseudo_method,
+        identity,
+        consumer_file,
+        consumer_line,
+        type_kind: producer.entry.type_kind,
+        producer_alias: producer.entry.type_alias.clone(),
+        consumer_alias,
+        producer_service: producer.service_id.to_string(),
+        consumer_service: consumer_service.to_string(),
+        pre_verdict: Some(PreVerdict::NotCompared {
+            reason: PROCEDURE_PAIR_REASON.to_string(),
+        }),
+        pre_verdict_side: Some(VerdictSide::Consumer),
+        producer_expanded: producer.entry.expanded_definition.clone(),
+        producer_unwidened: None,
+        consumer_expanded: None,
+        unstated_mode: None,
+        unwidened_out_of_budget: false,
+        producer_surface_hash: None,
+        consumer_surface_hash: None,
+        producer_graphql_types: None,
+        consumer_procedure: true,
+    })
+}
+
+/// Build the pair the matched-pair pass names, from the two manifest entries
+/// it captured. Both services carry a capture surface by construction; nothing
+/// else about the pairing is decided here.
+pub(crate) fn build_matched_pair(
+    producer_service: &str,
+    producer: &TypeManifestEntry,
+    consumer_service: &str,
+    consumer: &TypeManifestEntry,
+    producer_graphql_types: Option<&crate::graphql::GraphqlTypes>,
+) -> Option<BuiltPair> {
+    let producer_side = ServiceEntry {
+        service_id: producer_service,
+        has_surface: true,
+        types_degraded: None,
+        entry: producer,
+        name_scope: None,
+        procedure: false,
+        graphql_types: producer_graphql_types,
     };
+    let consumer_side = ServiceEntry {
+        service_id: consumer_service,
+        has_surface: true,
+        types_degraded: None,
+        entry: consumer,
+        name_scope: None,
+        procedure: false,
+        graphql_types: None,
+    };
+    build_pair(&producer_side, &consumer_side)
+}
+
+fn build_pair(producer: &ServiceEntry, consumer: &ServiceEntry) -> Option<BuiltPair> {
+    let (pseudo_method, identity) = join_identity(&producer.entry.key)?;
+    let protocol = probe_protocol(&producer.entry.key);
     // Socket/pubsub direction inverts regardless of manifest kind; the
     // sidecar's direction table keys on `both` for them.
     let type_kind = match (protocol, producer.entry.type_kind) {
@@ -2013,19 +2432,9 @@ fn build_pair(producer: &ServiceEntry, consumer: &ServiceEntry) -> Option<BuiltP
         None
     };
     let pre_verdict = if !producer.has_surface {
-        Some(PreVerdict::NotCompared {
-            reason: format!(
-                "producer service '{}' has no v2 type surface (older scan or capture degraded) — re-scan it",
-                producer.service_id
-            ),
-        })
+        Some(no_surface_pre_verdict("producer", producer))
     } else if !consumer.has_surface {
-        Some(PreVerdict::NotCompared {
-            reason: format!(
-                "consumer service '{}' has no v2 type surface (older scan or capture degraded) — re-scan it",
-                consumer.service_id
-            ),
-        })
+        Some(no_surface_pre_verdict("consumer", consumer))
     } else {
         no_request_body_pre_verdict(protocol, producer, consumer)
     };
@@ -2061,6 +2470,23 @@ fn build_pair(producer: &ServiceEntry, consumer: &ServiceEntry) -> Option<BuiltP
         unwidened_out_of_budget = consumer.entry.unwidened_out_of_budget;
     }
 
+    // carrick#4403: a GraphQL producer response is read with its service's
+    // SDL type table, from the root field its entry names.
+    let graphql_root = (protocol == ProbeProtocol::Graphql
+        && producer.entry.type_kind == ManifestTypeKind::Response)
+        .then(|| producer.entry.graphql_root.clone())
+        .flatten();
+    let producer_graphql_types = graphql_root
+        .as_ref()
+        .and(producer.graphql_types)
+        .map(|types| {
+            use sha2::{Digest, Sha256};
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(types).unwrap_or_default())
+            )
+        });
+
     Some(BuiltPair {
         spec: CheckPairSpec {
             pair_key,
@@ -2078,6 +2504,9 @@ fn build_pair(producer: &ServiceEntry, consumer: &ServiceEntry) -> Option<BuiltP
                 OperationKey::Pubsub { topic } => Some(topic.clone()),
                 _ => None,
             },
+            // The router's transformer is the producer's: its row decides.
+            procedure: producer.procedure,
+            graphql_root: graphql_root.clone(),
         },
         pseudo_method,
         identity,
@@ -2095,6 +2524,10 @@ fn build_pair(producer: &ServiceEntry, consumer: &ServiceEntry) -> Option<BuiltP
         consumer_expanded: consumer.entry.expanded_definition.clone(),
         unstated_mode,
         unwidened_out_of_budget,
+        producer_surface_hash: None,
+        consumer_surface_hash: None,
+        producer_graphql_types,
+        consumer_procedure: false,
     })
 }
 
@@ -2143,23 +2576,11 @@ fn no_request_body_pre_verdict(
 /// return the check inputs. Stub dir names are keyed on the sanitized
 /// service id (collisions suffixed) so two services of one monorepo can
 /// never clobber each other's stub.
-pub(crate) fn materialize_stubs(
-    all_repo_data: &[CloudRepoData],
-    dest_root: &Path,
-) -> Vec<CheckStubInput> {
+pub(crate) fn materialize_stubs(stubs: &[JudgeStub<'_>], dest_root: &Path) -> Vec<CheckStubInput> {
     let mut used: HashMap<String, usize> = HashMap::new();
-    let mut stubs = Vec::new();
-    for repo in all_repo_data {
-        let Some(artifact) = repo.capture_stub.as_ref() else {
-            continue;
-        };
-        if artifact.artifact_version != CAPTURE_ARTIFACT_VERSION {
-            continue;
-        }
-        let service_id = repo
-            .service_name
-            .as_deref()
-            .unwrap_or(repo.repo_name.as_str());
+    let mut inputs = Vec::new();
+    for stub in stubs {
+        let service_id = stub.service_id;
         let base = service_id.replace(['/', '\\'], "_");
         let dir_name = match used.entry(base.clone()) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -2173,16 +2594,17 @@ pub(crate) fn materialize_stubs(
             }
         };
         let dest = dest_root.join(dir_name);
-        if let Err(e) = artifact.materialize(&dest) {
+        if let Err(e) = stub.artifact.materialize(&dest) {
             warn!("failed to materialize stub for {}: {}", service_id, e);
             continue;
         }
-        stubs.push(CheckStubInput {
+        inputs.push(CheckStubInput {
             service_name: service_id.to_string(),
             stub_dir: dest.to_string_lossy().into_owned(),
+            graphql_types: stub.graphql_types.cloned(),
         });
     }
-    stubs
+    inputs
 }
 
 /// The folder one `check --changed` keeps its finished judge answers in. The
@@ -2231,24 +2653,16 @@ fn judge_key(build_key: &str, stubs: &[CheckStubInput], specs: &[CheckPairSpec])
             put(rel.as_bytes());
             put(&std::fs::read(&file).ok()?);
         }
+        // The GraphQL type table rides beside the stub, not in it (carrick#4403).
+        put(serde_json::to_string(&stub.graphql_types).ok()?.as_bytes());
     }
     put(serde_json::to_string(specs).ok()?.as_bytes());
     Some(format!("{:x}", h.finalize()))
 }
 
 /// Run `judge` unless an identical input already got a finished answer in
-/// the folder [`JUDGE_ANSWERS_ENV`] names.
-fn judge_once(
-    build_key: &str,
-    stubs: &[CheckStubInput],
-    specs: &[CheckPairSpec],
-    judge: impl FnOnce() -> Result<CheckV2Result, SidecarError>,
-) -> Result<CheckV2Result, SidecarError> {
-    let dir = std::env::var_os(JUDGE_ANSWERS_ENV).map(PathBuf::from);
-    judge_once_in(dir.as_deref(), build_key, stubs, specs, judge)
-}
-
-/// [`judge_once`], over a named folder. Only a check that ran to the end is
+/// the folder `dir` names (from [`JUDGE_ANSWERS_ENV`]; `None` keeps nothing).
+/// Only a check that ran to the end is
 /// kept; a failed one is judged again. An input that cannot be keyed, or an
 /// answer that cannot be read back, is judged, never guessed.
 fn judge_once_in(
@@ -2293,6 +2707,134 @@ fn judge_once_in(
     Ok(result)
 }
 
+/// Name of the variable that makes a judge run a second time over the first
+/// k probing pairs, to time a smaller judge (carrick#1047). Its verdicts are
+/// discarded; unset, nothing extra runs.
+pub(crate) const JUDGE_TIMING_SAMPLE_ENV: &str = "CARRICK_JUDGE_TIMING_SAMPLE";
+
+/// The time `run_check` spent before the judge, in milliseconds.
+#[derive(Debug, Clone, Copy, Default)]
+struct PreJudgeMs {
+    build_and_hash: u64,
+    stubs: u64,
+}
+
+/// What a timed judge reports besides the answer: the time before it, and
+/// how many pairs a timing sample re-judges (`None`: no sample).
+#[derive(Debug, Clone, Copy, Default)]
+struct JudgeTiming {
+    before: PreJudgeMs,
+    sample: Option<usize>,
+}
+
+/// The `v2 check timing` log line. Agent- and log-facing only: it carries
+/// counts and times, no paths.
+fn judge_timing_line(
+    before: PreJudgeMs,
+    key_ms: u64,
+    phases: Option<crate::services::type_sidecar::CheckPhaseMs>,
+    pairs: usize,
+    stubs: usize,
+    sample: Option<usize>,
+) -> String {
+    let phase = |pick: fn(&crate::services::type_sidecar::CheckPhaseMs) -> u64| {
+        phases
+            .as_ref()
+            .map_or("n/a".to_string(), |p| format!("{} ms", pick(p)))
+    };
+    let sampled = sample.map_or(String::new(), |k| format!("sample {k}, "));
+    format!(
+        "v2 check timing: build+hash {} ms, stubs {} ms, key {} ms, assemble {}, probes {}, install {}, tsc {}, probe program {}, classify {} ({sampled}{pairs} pairs, {stubs} stubs)",
+        before.build_and_hash,
+        before.stubs,
+        key_ms,
+        phase(|p| p.assemble),
+        phase(|p| p.probes),
+        phase(|p| p.install),
+        phase(|p| p.tsc),
+        phase(|p| p.probe_program),
+        phase(|p| p.classify),
+    )
+}
+
+/// The ceiling on how many probing pairs a kept answer could ever serve: the
+/// ones whose both sides carry a surface hash.
+fn hash_ceiling_line(probing: &[&BuiltPair]) -> String {
+    let hashed = probing
+        .iter()
+        .filter(|p| p.producer_surface_hash.is_some() && p.consumer_surface_hash.is_some())
+        .count();
+    format!(
+        "{hashed} of {} probing pair(s) carry both side hashes",
+        probing.len()
+    )
+}
+
+/// The first `k` of `specs` by pair key.
+fn timing_sample(specs: &[CheckPairSpec], k: usize) -> Vec<CheckPairSpec> {
+    let mut sorted: Vec<CheckPairSpec> = specs.to_vec();
+    sorted.sort_by(|a, b| a.pair_key.cmp(&b.pair_key));
+    sorted.truncate(k);
+    sorted
+}
+
+/// The judge over `specs`, logging where its time went. When `sample` is set,
+/// it then runs `check` again over the first k specs, with every stub, only
+/// to log that run's timing; the sample's answer is dropped, so nothing
+/// downstream can read it. The returned answer is the first run's.
+fn judge_timed(
+    kept_dir: Option<&Path>,
+    build_key: &str,
+    stubs: &[CheckStubInput],
+    specs: &[CheckPairSpec],
+    timing: JudgeTiming,
+    emit: impl Fn(&str),
+    check: impl Fn(&[CheckPairSpec]) -> Result<CheckV2Result, SidecarError>,
+) -> Result<CheckV2Result, SidecarError> {
+    use std::cell::Cell;
+    let ran_ms: Cell<Option<u64>> = Cell::new(None);
+    let started = std::time::Instant::now();
+    let result = judge_once_in(kept_dir, build_key, stubs, specs, || {
+        let run = std::time::Instant::now();
+        let answer = check(specs);
+        ran_ms.set(Some(run.elapsed().as_millis() as u64));
+        answer
+    });
+    let JudgeTiming { before, sample } = timing;
+    if result.is_ok() {
+        // Time outside the compiler engine's own run: the key over every
+        // stub's files, and writing the kept answer. A reused kept answer
+        // was judged by an earlier process, so its phases are not this
+        // run's and are not printed.
+        let ran = ran_ms.get();
+        let key_ms = (started.elapsed().as_millis() as u64).saturating_sub(ran.unwrap_or(0));
+        let phases = ran.and_then(|_| result.as_ref().ok().and_then(|a| a.phase_ms));
+        emit(&judge_timing_line(
+            before,
+            key_ms,
+            phases,
+            specs.len(),
+            stubs.len(),
+            None,
+        ));
+    }
+    if let Some(k) = sample.filter(|k| *k > 0 && !specs.is_empty()) {
+        let subset = timing_sample(specs, k);
+        // The sample's verdicts are dropped on purpose.
+        if let Ok(answer) = check(&subset) {
+            emit(&judge_timing_line(
+                PreJudgeMs::default(),
+                0,
+                answer.phase_ms,
+                subset.len(),
+                stubs.len(),
+                Some(k),
+            ));
+        }
+    }
+    result
+}
+
 /// Run the v2 check over the built pairs and produce the analyzer's pair
 /// outcomes. Pairs with a pre-set verdict (no surface / unresolved side)
 /// never reach the sidecar. A check that failed part way (an install, an
@@ -2301,22 +2843,198 @@ fn judge_once_in(
 /// keep that verdict. Only when the sidecar returns no verdicts at all does
 /// every probing pair degrade to unverifiable with the failure as the reason.
 /// Never fatal to the scan, and never read as compatible.
+///
+/// A pull request run passes `settle` (carrick#3104): a pair it settles takes
+/// main's stored outcome, and is neither judged, retyped nor passed through
+/// the post-passes, which main's outcome has already been through.
 pub(crate) fn run_check(
     sidecar: &TypeSidecar,
     all_repo_data: &[CloudRepoData],
     local_consumers: &LocalConsumers,
+    settle: Option<&super::pair_settle::SettleFrom>,
 ) -> Vec<PairCheckOutcome> {
-    let pairs = build_check_pairs(all_repo_data);
-    if pairs.is_empty() {
+    let run_started = std::time::Instant::now();
+    let all_pairs = build_check_pairs(all_repo_data);
+    if all_pairs.is_empty() {
         return Vec::new();
     }
+    let mut settled: Vec<PairCheckOutcome> = Vec::new();
+    let mut settled_pairs: Vec<BuiltPair> = Vec::new();
+    // `CARRICK_JOIN_SETTLE=verify`: the settled pairs the join judges as well,
+    // only to count where its judge and the stored outcome differ.
+    let mut verify_keys: HashSet<String> = HashSet::new();
+    let mut pairs: Vec<BuiltPair> = match settle {
+        Some(settle) => {
+            let total = all_pairs.len();
+            let mut pairs = Vec::with_capacity(total);
+            let mut reached = 0usize;
+            let mut misses: BTreeMap<super::pair_settle::JoinMiss, usize> = BTreeMap::new();
+            for pair in all_pairs {
+                let found = match settle.side() {
+                    super::pair_settle::SettleSide::Join => match settle.join_settled(&pair) {
+                        Ok(stored) => Some((stored, super::pair_settle::Settled::ThisRun)),
+                        Err(miss) => {
+                            *misses.entry(miss).or_default() += 1;
+                            None
+                        }
+                    },
+                    _ => settle.settled(&pair),
+                };
+                match found {
+                    Some((stored, how)) => {
+                        if how == super::pair_settle::Settled::SameJudgeInput {
+                            reached += 1;
+                        }
+                        settled.push(stored_outcome(&pair, stored));
+                        if settle.verifies() {
+                            verify_keys.insert(pair.spec.pair_key.clone());
+                            pairs.push(pair);
+                        } else {
+                            settled_pairs.push(pair);
+                        }
+                    }
+                    None => pairs.push(pair),
+                }
+            }
+            match settle.side() {
+                super::pair_settle::SettleSide::Join => {
+                    let not: Vec<String> = misses
+                        .iter()
+                        .map(|(miss, count)| format!("{} {count}", miss.as_str()))
+                        .collect();
+                    info!(
+                        "join settle: {} of {total} pairs taken from the scans' stored outcomes; \
+                         {} not: {}",
+                        settled.len(),
+                        total - settled.len(),
+                        if not.is_empty() {
+                            "none".to_string()
+                        } else {
+                            not.join(", ")
+                        }
+                    );
+                }
+                super::pair_settle::SettleSide::PullRequest => {
+                    info!(
+                        "type_reach: {} of {total} pairs settled from main",
+                        settled.len()
+                    );
+                    info!(
+                        "type_reach: {reached} settled with a reached side whose judge input is main's"
+                    );
+                }
+                super::pair_settle::SettleSide::MainSide => info!(
+                    "main side: {} of {total} pairs taken from main's stored outcomes",
+                    settled.len()
+                ),
+            }
+            pairs
+        }
+        None => all_pairs,
+    };
 
+    let Judged {
+        mut outcomes,
+        mut unresolved_sides,
+    } = judge_pairs(
+        sidecar,
+        &judge_stubs(all_repo_data),
+        &pairs,
+        local_consumers,
+        run_started,
+    );
+    if !verify_keys.is_empty() {
+        let (judged_again, kept): (Vec<_>, Vec<_>) = outcomes
+            .into_iter()
+            .partition(|outcome| verify_keys.contains(&outcome.pair_key));
+        outcomes = kept;
+        log_join_settle_differences(&settled, &judged_again);
+        let (verified, unsettled): (Vec<_>, Vec<_>) = pairs
+            .into_iter()
+            .partition(|pair| verify_keys.contains(&pair.spec.pair_key));
+        pairs = unsettled;
+        settled_pairs = verified;
+        unresolved_sides.retain(|key, _| !verify_keys.contains(key));
+    }
+    let settled_keys: HashSet<String> = settled.iter().map(|o| o.pair_key.clone()).collect();
+    outcomes.append(&mut settled);
+
+    // Deterministic order for every downstream consumer.
+    outcomes.sort_by(|a, b| a.pair_key.cmp(&b.pair_key));
+    record_pair_verdicts(
+        &outcomes,
+        pairs.iter().chain(&settled_pairs),
+        local_consumers,
+        &unresolved_sides,
+        &settled_keys,
+    );
+    log_unresolved_pairs(
+        &outcomes,
+        pairs.iter().chain(&settled_pairs),
+        local_consumers,
+    );
+    outcomes
+}
+
+/// One service's capture stub, as the judge reads it: the fields
+/// [`materialize_stubs`] writes into the check workspace. A scan's services
+/// map onto it from their repo data ([`judge_stubs`]); the matched-pair pass
+/// builds it from the stubs it captured itself.
+pub(crate) struct JudgeStub<'a> {
+    pub service_id: &'a str,
+    pub artifact: &'a CaptureStubArtifact,
+    pub graphql_types: Option<&'a crate::graphql::GraphqlTypes>,
+}
+
+/// What [`judge_pairs`] decided: one outcome per pair that reached it, and
+/// which side's type left each unresolved verdict unresolved.
+pub(crate) struct Judged {
+    pub outcomes: Vec<PairCheckOutcome>,
+    pub unresolved_sides: HashMap<String, VerdictSide>,
+}
+
+/// The stubs a scan's judge reads: every artifact-carrying service whose
+/// artifact is the current version, in repo order.
+pub(crate) fn judge_stubs(all_repo_data: &[CloudRepoData]) -> Vec<JudgeStub<'_>> {
+    all_repo_data
+        .iter()
+        .filter_map(|repo| {
+            let artifact = repo.capture_stub.as_ref()?;
+            (artifact.artifact_version == CAPTURE_ARTIFACT_VERSION).then(|| JudgeStub {
+                service_id: repo
+                    .service_name
+                    .as_deref()
+                    .unwrap_or(repo.repo_name.as_str()),
+                artifact,
+                graphql_types: repo.graphql_types.as_ref(),
+            })
+        })
+        .collect()
+}
+
+/// The one judge: pairs with a pre-set verdict never reach the sidecar, the
+/// rest go through `check_v2` over `stubs`, then the retype of the consumer
+/// calls `local_consumers` holds, then the post-passes (unstated modes, the
+/// spent unwidened reading, same-service mismatches). `run_check` and the
+/// matched-pair pass both end here, so there is one answer to "is this a
+/// break". `run_started` is when the caller began, for the pre-judge timing
+/// line.
+pub(crate) fn judge_pairs(
+    sidecar: &TypeSidecar,
+    stubs: &[JudgeStub<'_>],
+    pairs: &[BuiltPair],
+    local_consumers: &LocalConsumers,
+    run_started: std::time::Instant,
+) -> Judged {
     let mut outcomes: Vec<PairCheckOutcome> = Vec::new();
+    // Which side's type left a pair unresolved, as the check returned it: the
+    // outcome does not carry it, the run's record of the pair does.
+    let mut unresolved_sides: HashMap<String, VerdictSide> = HashMap::new();
     // Pairs whose CONSUMER side left the verdict unresolved: the ones the
     // retype check can judge from the consumer's own code (carrick#1491).
     let mut consumer_blamed: HashSet<String> = HashSet::new();
     let mut probing: Vec<&BuiltPair> = Vec::new();
-    for pair in &pairs {
+    for pair in pairs {
         if pair.pre_verdict_side == Some(VerdictSide::Consumer) {
             consumer_blamed.insert(pair.spec.pair_key.clone());
         }
@@ -2337,7 +3055,14 @@ pub(crate) fn run_check(
                 .unwrap_or(0)
         );
         let workspace_parent = std::env::temp_dir().join(unique);
-        let stubs = materialize_stubs(all_repo_data, &workspace_parent);
+        let before_stubs = run_started.elapsed().as_millis() as u64;
+        let stubs_started = std::time::Instant::now();
+        let stubs = materialize_stubs(stubs, &workspace_parent);
+        let before = PreJudgeMs {
+            build_and_hash: before_stubs,
+            stubs: stubs_started.elapsed().as_millis() as u64,
+        };
+        info!("{}", hash_ceiling_line(&probing));
         let specs: Vec<CheckPairSpec> = probing.iter().map(|p| p.spec.clone()).collect();
 
         // Read around the check: its compiler is a child of the sidecar, in
@@ -2348,9 +3073,19 @@ pub(crate) fn run_check(
                 "no capture stubs available".to_string(),
             ))
         } else {
-            judge_once(&sidecar.build_key(), &stubs, &specs, || {
-                sidecar.check_v2(&stubs, &specs)
-            })
+            let sample = std::env::var(JUDGE_TIMING_SAMPLE_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let kept_dir = std::env::var_os(JUDGE_ANSWERS_ENV).map(PathBuf::from);
+            judge_timed(
+                kept_dir.as_deref(),
+                &sidecar.build_key(),
+                &stubs,
+                &specs,
+                JudgeTiming { before, sample },
+                |line| info!("{line}"),
+                |s| sidecar.check_v2(&stubs, s),
+            )
         };
         let oom_kills_rose = crate::services::type_sidecar::oom_kills_rose(
             oom_kills_before,
@@ -2367,27 +3102,37 @@ pub(crate) fn run_check(
                 }
                 // The check's compiler died of memory: recorded for the run,
                 // as a sidecar process's death is (carrick#2208).
-                if let Some(end) = result.compiler_end.as_ref()
-                    && let Some(kind) = end.memory_death(oom_kills_rose)
-                {
+                let memory_death = result
+                    .compiler_end
+                    .as_ref()
+                    .and_then(|end| Some((end, end.memory_death(oom_kills_rose)?)));
+                let memory_died = memory_death.is_some();
+                if let Some((end, kind)) = memory_death {
                     warn!(
                         "the check's type checker died of memory ({:?}, heap-limit line on stderr)",
                         end.signal
                     );
                     crate::scan_health::record_type_memory_death(kind, end.heap_cap_mb);
                 }
+                if let Some(line) = foreign_gate_line(&result.verdicts) {
+                    info!("{line}");
+                }
                 let by_key: BTreeMap<&str, &crate::services::type_sidecar::CheckVerdict> = result
                     .verdicts
                     .iter()
                     .map(|v| (v.pair_key.as_str(), v))
                     .collect();
+                let probed_from = outcomes.len();
                 for pair in &probing {
                     match by_key.get(pair.spec.pair_key.as_str()) {
                         Some(verdict) => {
+                            if let Some(side) = verdict.unresolved_side {
+                                unresolved_sides.insert(pair.spec.pair_key.clone(), side);
+                            }
                             if consumer_to_blame(verdict) {
                                 consumer_blamed.insert(pair.spec.pair_key.clone());
                             }
-                            outcomes.push(outcome_for(
+                            let outcome = outcome_for(
                                 pair,
                                 verdict.bucket,
                                 verdict.gate.clone(),
@@ -2395,9 +3140,14 @@ pub(crate) fn run_check(
                                 verdict.resolved,
                                 verdict.unresolved_reason.clone(),
                                 verdict.notes.clone(),
-                            ))
+                            );
+                            outcomes.push(if run_caused(result.success, verdict.gate.as_deref()) {
+                                not_judged(outcome)
+                            } else {
+                                outcome
+                            })
                         }
-                        None => outcomes.push(outcome_for(
+                        None => outcomes.push(not_judged(outcome_for(
                             pair,
                             VerdictBucket::Unverifiable,
                             None,
@@ -2405,7 +3155,14 @@ pub(crate) fn run_check(
                             false,
                             Some("the check returned no verdict for this pair".to_string()),
                             Vec::new(),
-                        )),
+                        ))),
+                    }
+                }
+                // Every verdict of a check whose compiler died of memory says
+                // how the run went as much as what the types are.
+                if memory_died {
+                    for outcome in &mut outcomes[probed_from..] {
+                        outcome.judged = false;
                     }
                 }
                 debug!(
@@ -2422,7 +3179,7 @@ pub(crate) fn run_check(
                 );
                 let reason = format!("type check did not run: {}", e);
                 for pair in &probing {
-                    outcomes.push(outcome_for(
+                    outcomes.push(not_judged(outcome_for(
                         pair,
                         VerdictBucket::Unverifiable,
                         None,
@@ -2430,7 +3187,7 @@ pub(crate) fn run_check(
                         false,
                         Some(reason.clone()),
                         Vec::new(),
-                    ));
+                    )));
                 }
             }
         }
@@ -2438,21 +3195,32 @@ pub(crate) fn run_check(
         let _ = std::fs::remove_dir_all(&workspace_parent);
     }
 
-    retype_consumer_calls(
+    // carrick#3135: a pair the judge leaves to the consumer may be retyped,
+    // which reads the consumer's own file: no hash covers that.
+    for outcome in &mut outcomes {
+        outcome.left_to_consumer = consumer_blamed.contains(&outcome.pair_key);
+    }
+    let retype_started = std::time::Instant::now();
+    let procedure_judged = retype_consumer_calls(
         sidecar,
-        &pairs,
+        pairs,
         &consumer_blamed,
         local_consumers,
         &mut outcomes,
     );
-    abstain_on_unstated_modes(&pairs, &mut outcomes);
-    abstain_on_unwidened_out_of_budget(&pairs, &mut outcomes);
-    hold_back_same_service_mismatches(&mut outcomes);
-
-    // Deterministic order for every downstream consumer.
-    outcomes.sort_by(|a, b| a.pair_key.cmp(&b.pair_key));
-    log_unresolved_pairs(&outcomes, &pairs, local_consumers);
-    outcomes
+    let retype_ms = retype_started.elapsed().as_millis() as u64;
+    let passes_started = std::time::Instant::now();
+    abstain_on_unstated_modes(pairs, &mut outcomes);
+    abstain_on_unwidened_out_of_budget(pairs, &mut outcomes);
+    hold_back_same_service_mismatches(&mut outcomes, &procedure_judged);
+    info!(
+        "v2 check after-judge timing: retype {retype_ms} ms, post-passes {} ms",
+        passes_started.elapsed().as_millis()
+    );
+    Judged {
+        outcomes,
+        unresolved_sides,
+    }
 }
 
 /// The gate a mismatch against a response whose case the call does not
@@ -2557,6 +3325,14 @@ pub(crate) const SAME_SERVICE_MISMATCH_NOT_REPORTED: &str =
 /// The gate a held-back same-service mismatch is stamped with.
 const SAME_SERVICE_GATE: &str = "same_service";
 
+/// The gates that mark a mismatch held back on purpose or for want of time,
+/// not by what the two types are: no pair-judge answer touches them (D8).
+pub(crate) const HELD_FOR_THE_RUN_GATES: [&str; 3] = [
+    SAME_SERVICE_GATE,
+    UNWIDENED_OUT_OF_BUDGET_GATE,
+    CONSUMER_UNWIDENED_OUT_OF_BUDGET_GATE,
+];
+
 /// Publish every same-service pair the check found incompatible as
 /// unverifiable, saying why ([`SAME_SERVICE_MISMATCH_NOT_REPORTED`]).
 ///
@@ -2579,10 +3355,18 @@ const SAME_SERVICE_GATE: &str = "same_service";
 /// Done here, on the outcomes, because every reader starts from them: the
 /// stored verdict rows, the edges' `type_compatible`, and the findings a pull
 /// request's output is written from.
-fn hold_back_same_service_mismatches(outcomes: &mut [PairCheckOutcome]) {
+fn hold_back_same_service_mismatches(
+    outcomes: &mut [PairCheckOutcome],
+    procedure_judged: &HashSet<String>,
+) {
     for outcome in outcomes.iter_mut() {
+        // A mismatch the procedure form finds comes from the consumer's own
+        // compile against the router's type, never from the producer's
+        // capture (which only guards that the call carries the output), so
+        // none of carrick#1945's causes applies.
         if outcome.producer_service != outcome.consumer_service
             || outcome.bucket != VerdictBucket::Incompatible
+            || procedure_judged.contains(&outcome.pair_key)
         {
             continue;
         }
@@ -2612,6 +3396,32 @@ pub(crate) struct CallLocator {
     pub span_end: Option<u32>,
     pub expression_text: Option<String>,
     pub expression_line: Option<u32>,
+    /// Why the retype abstains for this call before any rewrite, whatever the
+    /// producer's type, as the consumer's own analysis read it
+    /// ([`prescreen_calls`], carrick#3132). `None` when only the rewrite can
+    /// decide the call, when the prescreen was not asked, and on a carried
+    /// consumer's stored locator.
+    pub prescreen: Option<String>,
+    /// The retype's "does not reach" reason for ANY stated type that is a new
+    /// object type, as the consumer's analysis read it (carrick#3158): the
+    /// type argument the rewrite fills appears in the result only as a
+    /// conditional's selector. It is applied only when the producer's type is
+    /// one new object type ([`states_new_object_type`]); for any other type
+    /// the same call can reach a slot, so the rewrite decides it. `None` on a
+    /// carried consumer's stored locator.
+    pub prescreen_fresh_type: Option<String>,
+    /// The same abstention for a call whose result stays deferred under a free
+    /// type parameter, quoting the call's own result (carrick#3165). It is
+    /// applied only when the producer's text has no top-level `undefined`
+    /// ([`states_no_top_level_undefined`]): a stated type that has one reaches
+    /// a member of the result, so the rewrite decides it. `None` on a carried
+    /// consumer's stored locator.
+    pub prescreen_undefined_free: Option<String>,
+    /// Set on a procedure call's locator (carrick#937): the key path of the
+    /// procedure the call names. The call's own type is its router's, so the
+    /// retype judges the consumer's code against it, with the call's result
+    /// erased, and states no type of the producer's at the call.
+    pub procedure_path: Option<String>,
 }
 
 /// A service scanned in THIS run, whose sources are on disk: the only kind of
@@ -2643,6 +3453,39 @@ pub(crate) fn record_local_consumer(service_id: &str, consumer: LocalConsumer) {
         .insert(service_id.to_string(), consumer);
 }
 
+/// Each service's type-reach decision in this pull request run, by service
+/// id (carrick#3102), for the type stage's readers (carrick#3103 to
+/// carrick#3105). Filled as each service reaches its type stage.
+static TYPE_REACH: std::sync::Mutex<Option<HashMap<String, super::type_reach::ReachDecision>>> =
+    std::sync::Mutex::new(None);
+
+/// Keep a service's type-reach decision for the run.
+pub(super) fn record_type_reach(service_id: &str, decision: super::type_reach::ReachDecision) {
+    TYPE_REACH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(service_id.to_string(), decision);
+}
+
+/// Forget every kept type-reach decision: a run starts with none, so no
+/// decision of an earlier run in the process is read.
+pub(super) fn clear_type_reach() {
+    TYPE_REACH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+}
+
+/// Every type-reach decision this run has kept.
+pub(super) fn type_reach_decisions() -> HashMap<String, super::type_reach::ReachDecision> {
+    TYPE_REACH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
 /// Take every recorded local consumer, leaving none.
 pub(crate) fn take_local_consumers() -> LocalConsumers {
     LOCAL_CONSUMERS
@@ -2656,7 +3499,9 @@ pub(crate) fn take_local_consumers() -> LocalConsumers {
 pub(crate) fn consumer_call_locators(infer: &[InferRequestItem]) -> HashMap<String, CallLocator> {
     let mut calls = HashMap::new();
     for request in infer {
-        if request.infer_kind != InferKind::CallResult {
+        // A call whose result label went unanswered has no body to retype
+        // (carrick#4154).
+        if request.infer_kind != InferKind::CallResult || request.result_unanswered {
             continue;
         }
         let Some(alias) = request.alias.as_deref() else {
@@ -2672,9 +3517,212 @@ pub(crate) fn consumer_call_locators(infer: &[InferRequestItem]) -> HashMap<Stri
                 span_end: request.span_end,
                 expression_text: request.expression_text.clone(),
                 expression_line: request.expression_line,
+                prescreen: None,
+                prescreen_fresh_type: None,
+                prescreen_undefined_free: None,
+                procedure_path: None,
             });
     }
     calls
+}
+
+/// The alias a procedure call's pair carries as its consumer side
+/// (carrick#937). A procedure call publishes no consumer manifest entry: its
+/// type is its router's own, so the alias only names the call in the pair key
+/// and in the locator map. `None` for a call that names no procedure.
+/// `repo_root` relativizes the call's path; the pair side passes ".".
+pub(crate) fn procedure_call_alias(
+    call: &crate::analyzer::ApiEndpointDetails,
+    repo_root: &str,
+) -> Option<String> {
+    call.procedure.as_ref()?;
+    let (method, _) = call.key.as_http()?;
+    let (file, line) = crate::type_manifest::parse_file_location(&call.file_path.to_string_lossy());
+    let site = crate::type_manifest::build_site_id(
+        &file,
+        line,
+        &OperationKey::http(
+            method,
+            crate::mount_graph::procedure_suffix(call.procedure.as_ref()),
+        ),
+        repo_root,
+    );
+    Some(
+        crate::type_manifest::build_manifest_type_alias_with_site_id(
+            &call.key,
+            ManifestRole::Consumer,
+            ManifestTypeKind::Response,
+            Some(&site),
+        ),
+    )
+}
+
+/// The locators of a service's procedure calls, by the alias their pairs
+/// carry (carrick#937). `repo_path` is the root the calls' paths are written
+/// under, `absolute_repo` the same root on disk. The first call per alias
+/// wins. None is prescreened: the procedure form decides every call itself.
+pub(crate) fn procedure_call_locators(
+    calls: &[crate::analyzer::ApiEndpointDetails],
+    repo_path: &str,
+    absolute_repo: &Path,
+) -> HashMap<String, CallLocator> {
+    let mut found = HashMap::new();
+    for call in calls {
+        let (Some(alias), Some(procedure)) = (
+            procedure_call_alias(call, repo_path),
+            call.procedure.as_ref(),
+        ) else {
+            continue;
+        };
+        let (file, line) =
+            crate::type_manifest::parse_file_location(&call.file_path.to_string_lossy());
+        let relative = crate::utils::repo_relative_source_path(&file, repo_path);
+        found.entry(alias).or_insert_with(|| CallLocator {
+            file_path: absolute_repo.join(relative).to_string_lossy().into_owned(),
+            line_number: line,
+            span_start: None,
+            span_end: None,
+            expression_text: None,
+            expression_line: None,
+            prescreen: None,
+            prescreen_fresh_type: None,
+            prescreen_undefined_free: None,
+            procedure_path: Some(procedure.path.clone()),
+        });
+    }
+    found
+}
+
+/// Ask the consumer's own analysis which of its calls the retype abstains
+/// for before any rewrite, and keep each reason on its locator (carrick#3132).
+///
+/// None of those reasons reads the producer's type: the call cannot be
+/// located, nothing reads its result, the result escapes the file, or no
+/// type can be stated at it. Decided here, a call is never sent to the
+/// retype, and a consumer with no call left builds no retype program.
+///
+/// `sidecar` is the analysis process, scoped to the service. Every call's
+/// file joins its program first, sorted, as [`retype_service`] adds them. A
+/// prescreen that fails leaves every call to the retype.
+pub(crate) fn prescreen_calls(
+    sidecar: &TypeSidecar,
+    service_id: &str,
+    calls: &mut HashMap<String, CallLocator>,
+    carried: usize,
+) {
+    use crate::services::type_sidecar::RetypePrescreenItem;
+    if calls.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut aliases: Vec<&String> = calls.keys().collect();
+    aliases.sort();
+    let items: Vec<RetypePrescreenItem> = aliases
+        .iter()
+        .map(|alias| {
+            let call = &calls[*alias];
+            RetypePrescreenItem {
+                item_id: (*alias).clone(),
+                file_path: call.file_path.clone(),
+                line_number: call.line_number,
+                span_start: call.span_start,
+                span_end: call.span_end,
+                expression_text: call.expression_text.clone(),
+                expression_line: call.expression_line,
+            }
+        })
+        .collect();
+    let mut files: Vec<PathBuf> = items
+        .iter()
+        .map(|item| PathBuf::from(&item.file_path))
+        .collect();
+    files.sort();
+    files.dedup();
+    let asked_files = files.len();
+    let add_started = std::time::Instant::now();
+    let added = match sidecar.add_program_files(&files) {
+        Ok(added) => added,
+        Err(e) => {
+            warn!("Prescreening {service_id}'s consumer calls for the retype failed: {e}");
+            return;
+        }
+    };
+    let add_ms = add_started.elapsed().as_millis();
+    let answer_started = std::time::Instant::now();
+    let answers = match sidecar.retype_prescreen(&items) {
+        Ok(answers) => answers,
+        Err(e) => {
+            warn!("Prescreening {service_id}'s consumer calls for the retype failed: {e}");
+            return;
+        }
+    };
+    let answer_ms = answer_started.elapsed().as_millis();
+    let mut decided = 0;
+    let mut object_literal = 0;
+    let mut undefined_free = 0;
+    for answer in answers {
+        if let Some(call) = calls.get_mut(&answer.item_id) {
+            decided += usize::from(answer.reason.is_some());
+            object_literal += usize::from(answer.fresh_type_reason.is_some());
+            call.prescreen = answer.reason;
+            undefined_free += usize::from(answer.undefined_free_reason.is_some());
+            call.prescreen_fresh_type = answer.fresh_type_reason;
+            call.prescreen_undefined_free = answer.undefined_free_reason;
+        }
+    }
+    info!(
+        "{}",
+        prescreened_line(
+            service_id,
+            &PrescreenStats {
+                decided,
+                object_literal,
+                undefined_free,
+                calls: items.len(),
+                carried,
+                asked_files,
+                added_files: added,
+                add_ms,
+                answer_ms,
+                took_secs: started.elapsed().as_secs_f64(),
+            },
+        )
+    );
+}
+
+/// What one prescreen request pair measured: counts and milliseconds only.
+struct PrescreenStats {
+    decided: usize,
+    object_literal: usize,
+    undefined_free: usize,
+    calls: usize,
+    carried: usize,
+    asked_files: usize,
+    added_files: usize,
+    add_ms: u128,
+    answer_ms: u128,
+    took_secs: f64,
+}
+
+/// The run-log line of one prescreen. Besides the answers it splits the
+/// time: files the compiler engine was asked to add, files it actually
+/// added (any added file rebuilds its program), the add and answer
+/// milliseconds, and how many calls this run reached or carried from main.
+fn prescreened_line(service_id: &str, stats: &PrescreenStats) -> String {
+    format!(
+        "Prescreened {service_id}'s consumer calls: {} of {} abstain before any rewrite, {} more when the producer's type is an object literal, {} more when it has no top-level undefined, took {:.1}s (asked to add {} files, added {}, add {} ms, answer {} ms, reached {}, carried {})",
+        stats.decided,
+        stats.calls,
+        stats.object_literal,
+        stats.undefined_free,
+        stats.took_secs,
+        stats.asked_files,
+        stats.added_files,
+        stats.add_ms,
+        stats.answer_ms,
+        stats.calls.saturating_sub(stats.carried),
+        stats.carried,
+    )
 }
 
 /// The manifest entries a consumer call locator belongs to: consumer
@@ -2683,25 +3731,6 @@ fn is_consumer_call_result(entry: &TypeManifestEntry) -> bool {
     entry.role == ManifestRole::Consumer
         && entry.type_kind == ManifestTypeKind::Response
         && entry.evidence.infer_kind == InferKind::CallResult
-}
-
-/// Write each consumer response locator into its manifest entry's evidence,
-/// so a later `--changed-only` run that carries this service can retype the
-/// same call from the stored blob (carrick#2567). The locator is stored as
-/// the inference had it: a span, or the call's text and line.
-pub(crate) fn store_call_locators(
-    manifest: &mut [TypeManifestEntry],
-    calls: &HashMap<String, CallLocator>,
-) {
-    for entry in manifest.iter_mut().filter(|e| is_consumer_call_result(e)) {
-        let Some(call) = calls.get(&entry.type_alias) else {
-            continue;
-        };
-        entry.evidence.span_start = call.span_start;
-        entry.evidence.span_end = call.span_end;
-        entry.evidence.expression_text = call.expression_text.clone();
-        entry.evidence.expression_line = call.expression_line;
-    }
 }
 
 /// A carried service's consumer calls, read back from its stored manifest
@@ -2729,10 +3758,26 @@ pub(crate) fn stored_call_locators(
                     .to_string_lossy()
                     .into_owned(),
                 line_number: evidence.line_number,
-                span_start: evidence.span_start,
-                span_end: evidence.span_end,
+                // A call located by text replays by its text, as it was
+                // retyped. Its stored span names the node the compiler
+                // engine's answer read (the call's result, `res.json()`), not
+                // the call the text finds (carrick#4244).
+                span_start: evidence
+                    .expression_text
+                    .is_none()
+                    .then_some(evidence.span_start)
+                    .flatten(),
+                span_end: evidence
+                    .expression_text
+                    .is_none()
+                    .then_some(evidence.span_end)
+                    .flatten(),
                 expression_text: evidence.expression_text.clone(),
                 expression_line: evidence.expression_line,
+                prescreen: None,
+                prescreen_fresh_type: None,
+                prescreen_undefined_free: None,
+                procedure_path: None,
             });
     }
     calls
@@ -2746,6 +3791,11 @@ pub(crate) fn stored_call_locators(
 ///
 /// A proven mismatch is never a candidate: the retype may only lift a verdict
 /// that compared nothing, never downgrade one that found a break.
+///
+/// Nor is a consumer whose type reads another service's declaration
+/// (`foreign:consumer`, carrick#1047): the retype pastes the producer's text
+/// into the consumer's program, where a global that text names would bind to
+/// the consumer's declaration, a second cross-service read.
 fn consumer_to_blame(verdict: &crate::services::type_sidecar::CheckVerdict) -> bool {
     verdict.bucket != VerdictBucket::Incompatible
         && verdict.unresolved_side == Some(VerdictSide::Consumer)
@@ -2754,12 +3804,80 @@ fn consumer_to_blame(verdict: &crate::services::type_sidecar::CheckVerdict) -> b
                 || gate.ends_with(":form")
                 || gate.ends_with(":bytes")
                 || gate.ends_with(":text")
+                || gate.starts_with("foreign:")
         })
+}
+
+/// The INFO line counting the pairs whose type reads another service's
+/// declaration (carrick#1047), or nothing when there are none. The pairs are
+/// counted by side and by why the side could not be judged.
+fn foreign_gate_line(verdicts: &[crate::services::type_sidecar::CheckVerdict]) -> Option<String> {
+    use crate::services::type_sidecar::ForeignKind;
+    let foreign: Vec<_> = verdicts
+        .iter()
+        .filter(|v| v.gate.as_deref().is_some_and(|g| g.starts_with("foreign:")))
+        .collect();
+    let side = |gate: &str| {
+        foreign
+            .iter()
+            .filter(|v| v.gate.as_deref() == Some(gate))
+            .count()
+    };
+    let kind = |kind: ForeignKind| {
+        foreign
+            .iter()
+            .filter(|v| v.foreign_kind == Some(kind))
+            .count()
+    };
+    (!foreign.is_empty()).then(|| {
+        format!(
+            "v2 check foreign: {} pair(s) read another service's declaration ({} producer, {} consumer; hits {}, budget {}, no_program {})",
+            foreign.len(),
+            side("foreign:producer"),
+            side("foreign:consumer"),
+            kind(ForeignKind::Hit),
+            kind(ForeignKind::Budget),
+            kind(ForeignKind::NoProgram),
+        )
+    })
 }
 
 /// Said on every pair the retype decided.
 const RETYPE_NOTE: &str = "judged by retyping the consumer's call with the producer's response \
      type and type-checking the consumer's own code";
+
+/// Said on every procedure pair the consumer's own code decided
+/// (carrick#937).
+const PROCEDURE_NOTE: &str = "judged by type-checking the consumer's code against the \
+     router's type, with and without the call's result";
+
+/// The abstention lead of a procedure pair the consumer's code did not decide.
+const PROCEDURE_ABSTAIN_LEAD: &str = "type-checking the consumer's code was inconclusive";
+
+/// The words a retype answer is stored with: the note a decided pair carries
+/// and the lead of an abstention.
+#[derive(Clone, Copy)]
+struct RetypeForm {
+    note: &'static str,
+    abstain_lead: &'static str,
+}
+
+/// A stated type retyped at the consumer's call.
+const STATED_FORM: RetypeForm = RetypeForm {
+    note: RETYPE_NOTE,
+    abstain_lead: "retyping the consumer's call did not decide it",
+};
+
+/// A procedure call judged by the consumer's own code.
+const PROCEDURE_FORM: RetypeForm = RetypeForm {
+    note: PROCEDURE_NOTE,
+    abstain_lead: PROCEDURE_ABSTAIN_LEAD,
+};
+
+const PROCEDURE_NOT_ON_DISK: &str = "the consumer's code was not on disk in this run";
+const PROCEDURE_CALL_NOT_RECORDED: &str = "the consumer's call was not recorded for the check";
+const PROCEDURE_OUTPUT_UNUSABLE: &str = "the producer's output is empty or holds 'any' or \
+     'unknown', so the call's result cannot be checked against it";
 
 /// Said on a pair whose producer type is wider than what its handler returns
 /// (carrick#1516), before the places the published type fails.
@@ -2768,16 +3886,23 @@ const PRODUCER_WIDER_NOTE: &str = "the producer's declared response is wider tha
      accepts every value the handler sends";
 
 /// The retype items to send, grouped by consumer service so each service's
-/// program is built once. A pair qualifies when it is an HTTP response pair,
-/// its CONSUMER left the verdict unresolved, the consumer was scanned in this
-/// run (its file is on disk), and the producer published a response type with
-/// no `any`/`unknown` in it.
+/// program is built once, and the abstentions already decided. A pair
+/// qualifies when it is an HTTP response pair, its CONSUMER left the verdict
+/// unresolved, the consumer was scanned in this run (its file is on disk),
+/// and the producer published a response type with no `any`/`unknown` in it.
+///
+/// A qualifying pair whose call the consumer's analysis prescreened
+/// ([`prescreen_calls`]) is not sent: it abstains with that reason, as the
+/// retype would have before any rewrite (carrick#3132). A producer type the
+/// retype would refuse first (empty once on one line, or carrying a comment)
+/// is still sent, so its reason stays the retype's own.
 fn retype_items<'a>(
     pairs: &'a [BuiltPair],
     consumer_blamed: &HashSet<String>,
     local_consumers: &LocalConsumers,
-) -> BTreeMap<&'a str, Vec<RetypeItem>> {
+) -> (BTreeMap<&'a str, Vec<RetypeItem>>, Vec<RetypeOutcome>) {
     let mut by_service: BTreeMap<&str, Vec<RetypeItem>> = BTreeMap::new();
+    let mut decided = Vec::new();
     for pair in pairs {
         if !consumer_blamed.contains(&pair.spec.pair_key)
             || pair.spec.protocol != ProbeProtocol::Http
@@ -2785,10 +3910,26 @@ fn retype_items<'a>(
         {
             continue;
         }
+        // A procedure pair says why it was not judged: it is left to the
+        // consumer's code, so each silent skip is a decided abstention
+        // (carrick#937).
+        let stop = |decided: &mut Vec<RetypeOutcome>, why: &str| {
+            if pair.consumer_procedure {
+                decided.push(RetypeOutcome {
+                    item_id: pair.spec.pair_key.clone(),
+                    outcome: RetypeVerdict::Abstain,
+                    diagnostics: Vec::new(),
+                    reason: Some(why.to_string()),
+                    run_failed: false,
+                });
+            }
+        };
         let Some(consumer) = local_consumers.get(&pair.consumer_service) else {
+            stop(&mut decided, PROCEDURE_NOT_ON_DISK);
             continue;
         };
         let Some(call) = consumer.calls.get(&pair.consumer_alias) else {
+            stop(&mut decided, PROCEDURE_CALL_NOT_RECORDED);
             continue;
         };
         let Some(producer_type) = pair
@@ -2796,8 +3937,48 @@ fn retype_items<'a>(
             .as_deref()
             .filter(|text| !contains_disqualifying_top_type(text) && !text.trim().is_empty())
         else {
+            stop(&mut decided, PROCEDURE_OUTPUT_UNUSABLE);
             continue;
         };
+        if let Some(reason) = call
+            .prescreen
+            .as_deref()
+            .filter(|_| retype_reads_producer_text(producer_type))
+        {
+            decided.push(RetypeOutcome {
+                item_id: pair.spec.pair_key.clone(),
+                outcome: RetypeVerdict::Abstain,
+                diagnostics: Vec::new(),
+                reason: Some(reason.to_string()),
+                run_failed: false,
+            });
+            continue;
+        }
+        if let Some(reason) = call.prescreen_fresh_type.as_deref().filter(|_| {
+            retype_reads_producer_text(producer_type) && states_new_object_type(producer_type)
+        }) {
+            decided.push(RetypeOutcome {
+                item_id: pair.spec.pair_key.clone(),
+                outcome: RetypeVerdict::Abstain,
+                diagnostics: Vec::new(),
+                reason: Some(reason.to_string()),
+                run_failed: false,
+            });
+            continue;
+        }
+        if let Some(reason) = call.prescreen_undefined_free.as_deref().filter(|_| {
+            retype_reads_producer_text(producer_type)
+                && states_no_top_level_undefined(producer_type)
+        }) {
+            decided.push(RetypeOutcome {
+                item_id: pair.spec.pair_key.clone(),
+                outcome: RetypeVerdict::Abstain,
+                diagnostics: Vec::new(),
+                reason: Some(reason.to_string()),
+                run_failed: false,
+            });
+            continue;
+        }
         by_service
             .entry(pair.consumer_service.as_str())
             .or_default()
@@ -2817,11 +3998,281 @@ fn retype_items<'a>(
                         !contains_disqualifying_top_type(text) && !text.trim().is_empty()
                     })
                     .map(str::to_string),
-                wire: true,
+                // A procedure's wire form is unknown (carrick#4402): the
+                // retype compares it as declared only, never clearing it in
+                // JSON form.
+                wire: !pair.spec.procedure,
+                procedure_path: call.procedure_path.clone(),
             });
     }
 
-    by_service
+    (by_service, decided)
+}
+
+/// Whether the retype reads past the producer's text to the call: the text
+/// is not empty once on one line and carries no comment, the two checks the
+/// sidecar makes before it locates the call (`Retyper.runOne`).
+fn retype_reads_producer_text(text: &str) -> bool {
+    let one_line = text.trim();
+    let one_line = one_line.strip_suffix(';').unwrap_or(one_line).trim();
+    !one_line.is_empty() && !text.contains("//") && !text.contains("/*")
+}
+
+/// Whether the producer's text is one new, non-empty object type literal, or
+/// an array of one (carrick#3158): the only producer types for which a call
+/// whose type argument only selects (`prescreen_fresh_type`) is known not to
+/// reach its result. A non-empty literal makes a type no other type is
+/// identical to, so the retype's identity test fails at every slot it reads.
+/// `{}` is refused (one shared type), and so is `toJSON` (the wire form maps
+/// to a type that already exists). Anything else the scan sends to the retype.
+fn states_new_object_type(text: &str) -> bool {
+    if text.contains("toJSON") {
+        return false;
+    }
+    let trimmed = text.trim();
+    let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    // One pair of wrapping parentheses.
+    let body: &[char] =
+        if chars.first() == Some(&'(') && matching_close(&chars, 0) == Some(chars.len() - 1) {
+            &chars[1..chars.len() - 1]
+        } else {
+            &chars
+        };
+    let start = body.iter().position(|c| !c.is_whitespace());
+    let Some(start) = start.filter(|&i| body[i] == '{') else {
+        return false;
+    };
+    let Some(close) = matching_close(body, start) else {
+        return false;
+    };
+    let members = &body[start + 1..close];
+    if !members
+        .iter()
+        .any(|c| !c.is_whitespace() && *c != ';' && *c != ',')
+    {
+        return false;
+    }
+    let rest: String = body[close + 1..].iter().collect();
+    let rest = rest.trim();
+    rest.len().is_multiple_of(2) && rest.as_bytes().chunks(2).all(|pair| pair == b"[]")
+}
+
+/// The index of the bracket closing the one at `open`, skipping quoted
+/// strings and template literals (whose `${ ... }` nest).
+fn matching_close(chars: &[char], open: usize) -> Option<usize> {
+    closing_bracket(chars, open, false)
+}
+
+/// [`matching_close`], optionally also pairing `<` with `>` (type arguments).
+/// An arrow's `=>` never closes one.
+fn closing_bracket(chars: &[char], open: usize, angles: bool) -> Option<usize> {
+    let mut stack: Vec<char> = Vec::new();
+    let mut i = open;
+    while i < chars.len() {
+        let closer = match chars[i] {
+            '\'' | '"' => {
+                i = skip_quoted(chars, i)?;
+                None
+            }
+            '`' => {
+                i = skip_template(chars, i)?;
+                None
+            }
+            '(' => {
+                stack.push(')');
+                None
+            }
+            '[' => {
+                stack.push(']');
+                None
+            }
+            '{' => {
+                stack.push('}');
+                None
+            }
+            '<' if angles => {
+                stack.push('>');
+                None
+            }
+            c @ (')' | ']' | '}') => Some(c),
+            '>' if angles && !(i > 0 && chars[i - 1] == '=') => Some('>'),
+            _ => None,
+        };
+        if let Some(c) = closer {
+            if stack.pop() != Some(c) {
+                return None;
+            }
+            if stack.is_empty() {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index of the quote closing the string opened at `open`.
+fn skip_quoted(chars: &[char], open: usize) -> Option<usize> {
+    let quote = chars[open];
+    let mut i = open + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            c if c == quote => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index of the backtick closing the template opened at `open`.
+fn skip_template(chars: &[char], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '`' => return Some(i),
+            '$' if chars.get(i + 1) == Some(&'{') => i = matching_close(chars, i + 1)?,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the producer's text, after the wire form, cannot be a type with a
+/// top-level `undefined` (carrick#3165): the only producer types for which a
+/// call whose result stays deferred (`prescreen_undefined_free`) is known not
+/// to reach its result. A stated type with one is identical to a member of
+/// that result, so the rewrite decides it. The text is split at top-level `|`
+/// and then `&`; every operand must be a shape that is never `undefined`:
+/// an array of anything, an object or tuple literal, `null`, `never`, a
+/// primitive keyword, a literal, or a parenthesised type that is itself so.
+/// A named type is refused (an alias can be `undefined`), and so is `toJSON`
+/// (its return type travels as the wire form).
+fn states_no_top_level_undefined(text: &str) -> bool {
+    if text.contains("toJSON") {
+        return false;
+    }
+    let trimmed = text.trim();
+    let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    never_undefined(&chars)
+}
+
+/// Whether every `|` member of `chars`, and every `&` operand of it, is a
+/// shape that is never `undefined`.
+fn never_undefined(chars: &[char]) -> bool {
+    let Some(members) = split_top_level(chars, '|') else {
+        return false;
+    };
+    members.iter().all(|member| {
+        let Some(operands) = split_top_level(member, '&') else {
+            return false;
+        };
+        operands.iter().all(|operand| operand_is_defined(operand))
+    })
+}
+
+/// The pieces of `chars` between top-level `separator`s, outside every
+/// bracket, quote and template.
+fn split_top_level(chars: &[char], separator: char) -> Option<Vec<&[char]>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\'' | '"' => i = skip_quoted(chars, i)?,
+            '`' => i = skip_template(chars, i)?,
+            '(' | '[' | '{' | '<' => i = closing_bracket(chars, i, true)?,
+            c if c == separator => {
+                parts.push(&chars[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&chars[start..]);
+    Some(parts)
+}
+
+/// Whether one `|`/`&` operand is never `undefined` (see
+/// [`states_no_top_level_undefined`]).
+fn operand_is_defined(operand: &[char]) -> bool {
+    let start = operand.iter().position(|c| !c.is_whitespace());
+    let end = operand.iter().rposition(|c| !c.is_whitespace());
+    let (Some(start), Some(end)) = (start, end) else {
+        return false;
+    };
+    let operand = &operand[start..=end];
+    let text: String = operand.iter().collect();
+    let last = operand.len() - 1;
+    // One shape that is itself never `undefined`.
+    if matches!(
+        text.as_str(),
+        "null"
+            | "never"
+            | "string"
+            | "number"
+            | "boolean"
+            | "bigint"
+            | "symbol"
+            | "object"
+            | "true"
+            | "false"
+    ) {
+        return true;
+    }
+    match operand[0] {
+        '{' | '[' if closing_bracket(operand, 0, true) == Some(last) => return true,
+        '(' if closing_bracket(operand, 0, true) == Some(last) => {
+            return never_undefined(&operand[1..last]);
+        }
+        '\'' | '"' if skip_quoted(operand, 0) == Some(last) => return true,
+        '`' if skip_template(operand, 0) == Some(last) => return true,
+        _ => {}
+    }
+    if text.parse::<f64>().is_ok_and(|n| n.is_finite()) {
+        return true;
+    }
+    // An array of anything: one primary, then one or more `[]`.
+    let mut primary_end = operand.len();
+    while primary_end >= 2 && operand[primary_end - 2] == '[' && operand[primary_end - 1] == ']' {
+        primary_end -= 2;
+    }
+    primary_end < operand.len() && primary_end > 0 && primary_ends_at(operand) == Some(primary_end)
+}
+
+/// Where the one primary at the start of `operand` ends, when it starts one:
+/// an identifier path with optional type arguments, a balanced `{ }`, `[ ]`
+/// or `( )`, a string or template literal, or a number.
+fn primary_ends_at(operand: &[char]) -> Option<usize> {
+    let first = *operand.first()?;
+    match first {
+        '{' | '[' | '(' => closing_bracket(operand, 0, true).map(|i| i + 1),
+        '\'' | '"' => skip_quoted(operand, 0).map(|i| i + 1),
+        '`' => skip_template(operand, 0).map(|i| i + 1),
+        c if c.is_ascii_digit() || c == '-' => Some(
+            operand
+                .iter()
+                .position(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+                .unwrap_or(operand.len()),
+        ),
+        c if c.is_alphabetic() || c == '_' || c == '$' => {
+            let mut i = operand
+                .iter()
+                .position(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.')))
+                .unwrap_or(operand.len());
+            if operand.get(i) == Some(&'<') {
+                i = closing_bracket(operand, i, true)? + 1;
+            }
+            Some(i)
+        }
+        _ => None,
+    }
 }
 
 /// The longest the retype check may run in one scan, across every service
@@ -2877,6 +4328,9 @@ const RETYPE_PROCESS_FLOOR_MB: u64 = 1024;
 const RETYPE_UNSENT: &str =
     "the retype check did not run: no sidecar process was left to send the call to";
 
+/// Set by the retype-reach test only: the check retypes no consumer call.
+const SKIP_RETYPE_FOR_TEST_ENV: &str = "CARRICK_TEST_SKIP_RETYPE";
+
 /// Judge every HTTP response pair whose CONSUMER left the verdict unresolved
 /// by retyping the consumer's call with the producer's response type and
 /// reading the consumer file's own type-check (carrick#1491).
@@ -2893,39 +4347,204 @@ fn retype_consumer_calls(
     consumer_blamed: &HashSet<String>,
     local_consumers: &LocalConsumers,
     outcomes: &mut [PairCheckOutcome],
-) {
-    let by_service = retype_items(pairs, consumer_blamed, local_consumers);
+) -> HashSet<String> {
+    // The pairs the consumer's own code judges (carrick#937): their mismatch
+    // is the consumer's compile against the router's type.
+    let procedure_pairs: HashSet<String> = pairs
+        .iter()
+        .filter(|pair| pair.consumer_procedure)
+        .map(|pair| pair.spec.pair_key.clone())
+        .collect();
+    let form_of = |key: &str| {
+        if procedure_pairs.contains(key) {
+            PROCEDURE_FORM
+        } else {
+            STATED_FORM
+        }
+    };
+    // Test only: `tests/check_changed_retype_reach_test.rs` runs a check with
+    // and without the retype to see whether any printed line depends on it.
+    if std::env::var_os(SKIP_RETYPE_FOR_TEST_ENV).is_some() {
+        return procedure_pairs;
+    }
+    let (by_service, decided) = retype_items(pairs, consumer_blamed, local_consumers);
+    let decided: HashMap<&str, &RetypeOutcome> = decided
+        .iter()
+        .map(|answer| (answer.item_id.as_str(), answer))
+        .collect();
+    for outcome in outcomes.iter_mut() {
+        if let Some(answer) = decided.get(outcome.pair_key.as_str()) {
+            apply_retype(outcome, answer, form_of(&outcome.pair_key));
+        }
+    }
     let ceiling = RetypeCeiling::starting_now(RETYPE_SCAN_CEILING);
-    for (service, items) in by_service {
-        let answers = retype_service(
-            sidecar,
-            service,
-            &local_consumers[service],
-            &items,
-            &ceiling,
-            |base| {
-                crate::services::sidecar_pool::pool_size(
-                    crate::services::sidecar_pool::resident_mb(base)
-                        .unwrap_or(RETYPE_PROCESS_FLOOR_MB)
-                        .max(RETYPE_PROCESS_FLOOR_MB),
-                )
-            },
-        );
+    let memory = RetypeMemory::machine();
+    let answered = retype_services(
+        sidecar,
+        &by_service,
+        local_consumers,
+        &ceiling,
+        &memory,
+        &|_, _| {},
+    );
+    // Applied in the services' order, whichever finished first.
+    for answers in &answered {
         for outcome in outcomes.iter_mut() {
             if let Some(answer) = answers.get(&outcome.pair_key) {
-                apply_retype(outcome, answer);
+                apply_retype(outcome, answer, form_of(&outcome.pair_key));
             }
         }
     }
+    procedure_pairs
+}
+
+/// The memory the retype's processes have been promised, for every service
+/// retyping at once. Each service sizes its pool from the memory free now
+/// less what the others have claimed and not yet built, so two services
+/// reading the same free memory together cannot both spend it.
+struct RetypeMemory {
+    claimed_mb: std::sync::Mutex<u64>,
+    /// The free memory now, in MB.
+    available: Box<dyn Fn() -> Option<u64> + Sync>,
+    cores: usize,
+}
+
+impl RetypeMemory {
+    fn machine() -> Self {
+        Self {
+            claimed_mb: std::sync::Mutex::new(0),
+            available: Box::new(crate::services::machine::available_memory_mb),
+            cores: crate::services::machine::cores(),
+        }
+    }
+
+    /// Sets aside `mb`, as a process about to start.
+    fn claim(&self, mb: u64) {
+        *self.claimed_mb.lock().unwrap() += mb;
+    }
+
+    fn release(&self, mb: u64) {
+        let mut claimed = self.claimed_mb.lock().unwrap();
+        *claimed = claimed.saturating_sub(mb);
+    }
+
+    /// The pool a service may run, its processes taking about `per_mb`
+    /// each; the memory its extra processes need is claimed until
+    /// [`Self::release`]d. Returns the pool and what it claimed.
+    fn claim_pool(&self, per_mb: u64) -> (crate::services::sidecar_pool::PoolSize, u64) {
+        let mut claimed = self.claimed_mb.lock().unwrap();
+        let left = (self.available)().map(|free| free.saturating_sub(*claimed));
+        let size = crate::services::sidecar_pool::pool_size_in(left, per_mb, self.cores);
+        let extra = size.processes.saturating_sub(1) as u64 * per_mb;
+        *claimed += extra;
+        (size, extra)
+    }
+
+    /// How many services may retype at once, each on a process of its own.
+    fn services_at_once(&self) -> usize {
+        let claimed = *self.claimed_mb.lock().unwrap();
+        crate::services::sidecar_pool::services_at_once(
+            (self.available)().map(|free| free.saturating_sub(claimed)),
+            RETYPE_PROCESS_FLOOR_MB,
+            self.cores,
+        )
+    }
+}
+
+/// [`retype_service`] for every service, several at once, each on a process
+/// of its own: the scan's `sidecar` takes the first, and a worker that takes
+/// another starts one more, up to what the memory holds
+/// ([`RetypeMemory::services_at_once`]). The answers come back in the
+/// services' order, so the caller applies them as a serial run would. The
+/// scan's one `ceiling` is shared. `observe` is told when each service starts
+/// (`true`) and ends (`false`).
+fn retype_services(
+    sidecar: &TypeSidecar,
+    by_service: &BTreeMap<&str, Vec<RetypeItem>>,
+    local_consumers: &LocalConsumers,
+    ceiling: &RetypeCeiling,
+    memory: &RetypeMemory,
+    observe: &(dyn Fn(&str, bool) + Sync),
+) -> Vec<HashMap<String, RetypeOutcome>> {
+    use crate::services::sidecar_pool::resident_mb;
+    let services: Vec<(&str, &Vec<RetypeItem>)> = by_service
+        .iter()
+        .map(|(name, items)| (*name, items))
+        .collect();
+    let workers = memory.services_at_once().min(services.len()).max(1);
+    if workers > 1 {
+        info!(
+            "Retyping {} consumer service(s), {workers} at a time",
+            services.len()
+        );
+    }
+    let queue: std::sync::Mutex<std::collections::VecDeque<usize>> =
+        std::sync::Mutex::new((0..services.len()).collect());
+    let answers: std::sync::Mutex<Vec<HashMap<String, RetypeOutcome>>> =
+        std::sync::Mutex::new(vec![HashMap::new(); services.len()]);
+    let work = |own_process: bool| {
+        let mut spawned: Option<TypeSidecar> = None;
+        // The memory set aside for this worker's own process until it has
+        // built its program, which the free memory then counts.
+        let base_claim = std::cell::Cell::new(0_u64);
+        loop {
+            let Some(index) = queue.lock().unwrap().pop_front() else {
+                return;
+            };
+            let (service, items) = services[index];
+            let consumer = &local_consumers[service];
+            if !own_process && spawned.is_none() {
+                memory.claim(RETYPE_PROCESS_FLOOR_MB);
+                base_claim.set(RETYPE_PROCESS_FLOOR_MB);
+                match sidecar.spawn_scoped_like(&consumer.root, consumer.tsconfig.as_deref()) {
+                    Ok(process) => spawned = Some(process),
+                    Err(e) => {
+                        // The service goes back to the others; this worker
+                        // ends, and the scan's own worker takes what is left.
+                        warn!("A process to retype {service}'s consumer calls did not start: {e}");
+                        memory.release(base_claim.take());
+                        queue.lock().unwrap().push_front(index);
+                        return;
+                    }
+                }
+            }
+            let process = spawned.as_ref().unwrap_or(sidecar);
+            let pool_claim = std::cell::Cell::new(0_u64);
+            observe(service, true);
+            let result = retype_service(process, service, consumer, items, ceiling, |base| {
+                memory.release(base_claim.take());
+                let per = resident_mb(base)
+                    .unwrap_or(RETYPE_PROCESS_FLOOR_MB)
+                    .max(RETYPE_PROCESS_FLOOR_MB);
+                let (size, claimed) = memory.claim_pool(per);
+                pool_claim.set(pool_claim.get() + claimed);
+                size
+            });
+            observe(service, false);
+            memory.release(pool_claim.take());
+            memory.release(base_claim.take());
+            answers.lock().unwrap()[index] = result;
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(|| work(false));
+        }
+        work(true);
+    });
+    answers.into_inner().unwrap()
 }
 
 /// Retype one service's items, one request per file, until the scan's
 /// retype `ceiling` passes (carrick#1945, carrick#1996, carrick#2021).
 ///
-/// A request holds one file's calls, never part of a file: the process that
-/// takes it reads that file's diagnostics before any rewrite once, for all
-/// of them. One file a request also lets a pool share the work evenly, and a
-/// failure costs only that file's calls.
+/// A request holds the calls of one file only, and the process that takes it
+/// reads that file's diagnostics before any rewrite once, for all of them.
+/// A file with at least two calls for each process that would share it is cut
+/// into one request per process, so one file with many calls does not keep the
+/// rest of the pool idle (a file below that floor stays one request: each
+/// extra request pays the file's diagnostics again). A failure costs only its
+/// own request's calls.
 ///
 /// Every file the calls are in first joins `sidecar`'s program, sorted, so
 /// that no request adds one. The first request goes to `sidecar`, scoped to
@@ -2972,9 +4591,13 @@ fn retype_service(
     };
     let gone = |answer: &Result<Vec<RetypeOutcome>, SidecarError>| matches!(answer, Err(e) if e.leaves_no_process());
 
-    let Some((first, rest)) = jobs.split_first() else {
+    let Some((first_job, rest_jobs)) = jobs.split_first() else {
         return HashMap::new();
     };
+    // The first request is the first chunk of a large first file.
+    let (first, first_tail) = cut_first_request(first_job);
+    let mut rest: Vec<Vec<RetypeItem>> = first_tail.into_iter().collect();
+    rest.extend(rest_jobs.iter().cloned());
     if spent() {
         // Nothing will be sent, so the service's program is not loaded or
         // built for it.
@@ -3025,7 +4648,7 @@ fn retype_service(
             true
         }
     };
-    let first_answer = ask(sidecar, first);
+    let first_answer = ask(sidecar, &first);
     let first_gone = gone(&first_answer);
     let mut answers: Vec<Option<Result<Vec<RetypeOutcome>, SidecarError>>> =
         Vec::with_capacity(jobs.len());
@@ -3041,9 +4664,11 @@ fn retype_service(
         );
     } else {
         let wanted = size(sidecar);
-        let processes = wanted.processes.min(rest.len()).max(1);
+        let left: usize = rest.iter().map(Vec::len).sum();
+        let processes = wanted.processes.min(left).max(1);
+        rest = cut_for_pool(rest, processes);
         info!(
-            "Retyping {service}'s consumer calls: {} call(s) in {} file(s); {processes} process(es) for the {} after the first ({})",
+            "Retyping {service}'s consumer calls: {} call(s) in {} file(s); {processes} process(es) for the {} request(s) after the first ({})",
             items.len(),
             jobs.len(),
             rest.len(),
@@ -3063,7 +4688,7 @@ fn retype_service(
                     );
                 }
                 ran_on = pool.processes();
-                answers.extend(pool.run(rest, gone, ask));
+                answers.extend(pool.run(&rest, gone, ask));
             }
             Err(e) => {
                 warn!("Retyping {service}'s consumer calls stopped: {e}");
@@ -3078,7 +4703,8 @@ fn retype_service(
         started.elapsed().as_secs_f64()
     );
 
-    jobs.iter()
+    std::iter::once(&first)
+        .chain(rest.iter())
         .zip(answers)
         .flat_map(|(job, answer)| match answer {
             Some(Ok(outcomes)) => outcomes,
@@ -3089,6 +4715,40 @@ fn retype_service(
         .collect()
 }
 
+/// The first request of a retype and what is left of its file. A first file
+/// of at least two calls for each of the most processes a pool runs gives
+/// `ceil(n / most)` calls first, so the others can start while the pool is
+/// sized; any other first file goes whole.
+fn cut_first_request(job: &[RetypeItem]) -> (Vec<RetypeItem>, Option<Vec<RetypeItem>>) {
+    let most = crate::services::sidecar_pool::MAX_PROCESSES;
+    if job.len() < 2 * most {
+        return (job.to_vec(), None);
+    }
+    let (head, tail) = job.split_at(job.len().div_ceil(most));
+    (head.to_vec(), Some(tail.to_vec()))
+}
+
+/// `groups` (one file's calls each) cut for a pool of `processes`: a group
+/// of `n >= 2 * processes` calls becomes consecutive chunks of
+/// `ceil(n / processes)`, a smaller one stays whole. The longest requests
+/// come first, ties in their original order.
+fn cut_for_pool(groups: Vec<Vec<RetypeItem>>, processes: usize) -> Vec<Vec<RetypeItem>> {
+    let mut cut: Vec<Vec<RetypeItem>> = Vec::new();
+    for group in groups {
+        if processes > 1 && group.len() >= 2 * processes {
+            cut.extend(
+                group
+                    .chunks(group.len().div_ceil(processes))
+                    .map(<[RetypeItem]>::to_vec),
+            );
+        } else {
+            cut.push(group);
+        }
+    }
+    cut.sort_by_key(|job| std::cmp::Reverse(job.len()));
+    cut
+}
+
 /// Every item of `job` abstaining for `reason`.
 fn abstained(job: &[RetypeItem], reason: &str) -> Vec<RetypeOutcome> {
     job.iter()
@@ -3097,6 +4757,7 @@ fn abstained(job: &[RetypeItem], reason: &str) -> Vec<RetypeOutcome> {
             outcome: RetypeVerdict::Abstain,
             diagnostics: Vec::new(),
             reason: Some(reason.to_string()),
+            run_failed: true,
         })
         .collect()
 }
@@ -3141,7 +4802,7 @@ fn scope_within(
 /// Write one retype answer onto its pair's outcome. An outcome check_v2
 /// already found incompatible keeps its verdict whatever the answer: the
 /// retype only lifts what compared nothing.
-fn apply_retype(outcome: &mut PairCheckOutcome, answer: &RetypeOutcome) {
+fn apply_retype(outcome: &mut PairCheckOutcome, answer: &RetypeOutcome, form: RetypeForm) {
     if outcome.bucket == VerdictBucket::Incompatible {
         return;
     }
@@ -3161,7 +4822,7 @@ fn apply_retype(outcome: &mut PairCheckOutcome, answer: &RetypeOutcome) {
             ));
             outcome.resolved = true;
             outcome.unresolved_reason = None;
-            outcome.notes.push(RETYPE_NOTE.to_string());
+            outcome.notes.push(form.note.to_string());
         }
         RetypeVerdict::Agrees => {
             outcome.bucket = VerdictBucket::Compatible;
@@ -3169,7 +4830,7 @@ fn apply_retype(outcome: &mut PairCheckOutcome, answer: &RetypeOutcome) {
             outcome.diagnostic = None;
             outcome.resolved = true;
             outcome.unresolved_reason = None;
-            outcome.notes.push(RETYPE_NOTE.to_string());
+            outcome.notes.push(form.note.to_string());
         }
         // Not a break, so nothing rides `diagnostic` (a reason is read as a
         // mismatch); the places the published type fails are a note.
@@ -3188,15 +4849,19 @@ fn apply_retype(outcome: &mut PairCheckOutcome, answer: &RetypeOutcome) {
                 "{PRODUCER_WIDER_NOTE}; against the declared type: {}",
                 places.join("; ")
             ));
-            outcome.notes.push(RETYPE_NOTE.to_string());
+            outcome.notes.push(form.note.to_string());
         }
         RetypeVerdict::Abstain => {
+            // An item the retype never judged (out of time, no process, a
+            // request that failed) is judged again by the next run.
+            if answer.run_failed {
+                outcome.judged = false;
+            }
             let why = answer.reason.as_deref().unwrap_or("no reason given");
+            let lead = form.abstain_lead;
             outcome.unresolved_reason = Some(match outcome.unresolved_reason.take() {
-                Some(reason) => {
-                    format!("{reason}; retyping the consumer's call did not decide it: {why}")
-                }
-                None => format!("retyping the consumer's call did not decide it: {why}"),
+                Some(reason) => format!("{reason}; {lead}: {why}"),
+                None => format!("{lead}: {why}"),
             });
         }
     }
@@ -3205,13 +4870,13 @@ fn apply_retype(outcome: &mut PairCheckOutcome, answer: &RetypeOutcome) {
 /// One log line per pair the check could not establish as a fact, with the
 /// reason, so a CI run says why a pair is unverified without a second tool
 /// (carrick#1491). Only the pairs this run is answerable for are logged.
-fn log_unresolved_pairs(
+fn log_unresolved_pairs<'a>(
     outcomes: &[PairCheckOutcome],
-    pairs: &[BuiltPair],
+    pairs: impl IntoIterator<Item = &'a BuiltPair>,
     local_consumers: &LocalConsumers,
 ) {
     let worth: HashSet<&str> = pairs
-        .iter()
+        .into_iter()
         .filter(|pair| worth_logging(pair, local_consumers))
         .map(|pair| pair.spec.pair_key.as_str())
         .collect();
@@ -3221,6 +4886,148 @@ fn log_unresolved_pairs(
         .filter_map(unresolved_pair_line)
     {
         info!("{line}");
+    }
+}
+
+/// Why a pair's stored outcome reads as it does, for the run's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairReasonKind {
+    /// A fact about two known types: nothing to explain.
+    Fact,
+    /// The run did not judge the pair (the check did not run, returned no
+    /// verdict, or a stub was missing): the next run may answer differently.
+    NotJudged,
+    /// A mismatch the check found and the scanner holds back on purpose
+    /// (an unstated response case, an unwidened reading out of time, a
+    /// same-service pair), or a consumer retype that did not decide it.
+    Abstain,
+    /// The check named a side whose type it could not read.
+    UnresolvedSide(VerdictSide),
+    /// Unresolved with no side named (a pair with no capture surface, a
+    /// probe diagnostic, a walk that could not run).
+    Unresolved,
+    /// Not a fact and no reason stored: the record says so rather than
+    /// staying silent.
+    Unrecorded,
+}
+
+impl PairReasonKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fact => "fact",
+            Self::NotJudged => "not-judged",
+            Self::Abstain => "abstain",
+            Self::UnresolvedSide(VerdictSide::Producer) => "unresolved-side:producer",
+            Self::UnresolvedSide(VerdictSide::Consumer) => "unresolved-side:consumer",
+            Self::Unresolved => "unresolved",
+            Self::Unrecorded => "unrecorded",
+        }
+    }
+}
+
+fn pair_reason_kind(outcome: &PairCheckOutcome, side: Option<VerdictSide>) -> PairReasonKind {
+    let gate = outcome.gate.as_deref();
+    if !outcome.judged {
+        return PairReasonKind::NotJudged;
+    }
+    if matches!(
+        gate,
+        Some(
+            UNSTATED_MODE_GATE
+                | SAME_SERVICE_GATE
+                | UNWIDENED_OUT_OF_BUDGET_GATE
+                | CONSUMER_UNWIDENED_OUT_OF_BUDGET_GATE
+        )
+    ) || outcome
+        .unresolved_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("did not decide it"))
+    {
+        return PairReasonKind::Abstain;
+    }
+    if outcome.resolved && outcome.bucket != VerdictBucket::Unverifiable {
+        return PairReasonKind::Fact;
+    }
+    if outcome.unresolved_reason.is_none() && outcome.diagnostic.is_none() {
+        return PairReasonKind::Unrecorded;
+    }
+    match side {
+        Some(side) => PairReasonKind::UnresolvedSide(side),
+        None => PairReasonKind::Unresolved,
+    }
+}
+
+/// The run's record of one judged pair: its outcome and why, whatever the
+/// outcome is (the "Types not verified" line speaks only for an unresolved
+/// pair, so a pair stored unverifiable with nothing unresolved left no trace).
+fn pair_verdict_line(
+    outcome: &PairCheckOutcome,
+    side: Option<VerdictSide>,
+    from_main: bool,
+) -> String {
+    let kind = match outcome.type_kind {
+        ManifestTypeKind::Request => "request",
+        ManifestTypeKind::Response => "response",
+    };
+    let bucket = match outcome.bucket {
+        VerdictBucket::Compatible => "compatible",
+        VerdictBucket::Incompatible => "incompatible",
+        VerdictBucket::Unverifiable => "unverifiable",
+        VerdictBucket::GateCaughtBakedAny => "gate_caught_baked_any",
+        VerdictBucket::ProducerWider => "producer_wider",
+    };
+    let reason = outcome
+        .unresolved_reason
+        .as_deref()
+        .or(outcome.diagnostic.as_deref())
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "));
+    format!(
+        "Pair verdict: {} {} {} ({}:{} in {} against {}): {bucket} resolved={} judged={} gate={} reason_kind={}{}{}",
+        outcome.pseudo_method,
+        outcome.identity,
+        kind,
+        outcome.consumer_file,
+        outcome.consumer_line,
+        outcome.consumer_service,
+        outcome.producer_service,
+        outcome.resolved,
+        outcome.judged,
+        outcome.gate.as_deref().unwrap_or("none"),
+        pair_reason_kind(outcome, side).label(),
+        if from_main { " source=main" } else { "" },
+        reason.map(|r| format!(": {r}")).unwrap_or_default(),
+    )
+}
+
+/// One debug line per pair this run is answerable for, written to the run's
+/// log file (the file layer keeps `carrick=debug`).
+fn record_pair_verdicts<'a>(
+    outcomes: &[PairCheckOutcome],
+    pairs: impl IntoIterator<Item = &'a BuiltPair>,
+    local_consumers: &LocalConsumers,
+    sides: &HashMap<String, VerdictSide>,
+    settled: &HashSet<String>,
+) {
+    let local: HashSet<&str> = pairs
+        .into_iter()
+        .filter(|pair| {
+            local_consumers.contains_key(&pair.producer_service)
+                || local_consumers.contains_key(&pair.consumer_service)
+        })
+        .map(|pair| pair.spec.pair_key.as_str())
+        .collect();
+    for outcome in outcomes
+        .iter()
+        .filter(|o| local.contains(o.pair_key.as_str()))
+    {
+        debug!(
+            "{}",
+            pair_verdict_line(
+                outcome,
+                sides.get(&outcome.pair_key).copied(),
+                settled.contains(&outcome.pair_key)
+            )
+        );
     }
 }
 
@@ -3287,6 +5094,15 @@ fn unresolved_pair_line(outcome: &PairCheckOutcome) -> Option<String> {
 /// inferrer's reading of the source), so they are `resolved`.
 fn pre_verdict_outcome(pair: &BuiltPair, pre_verdict: &PreVerdict) -> PairCheckOutcome {
     match pre_verdict {
+        PreVerdict::NoSurface { reason } => not_judged(outcome_for(
+            pair,
+            VerdictBucket::Unverifiable,
+            None,
+            Some(reason.clone()),
+            false,
+            Some(reason.clone()),
+            Vec::new(),
+        )),
         PreVerdict::NotCompared { reason } => outcome_for(
             pair,
             VerdictBucket::Unverifiable,
@@ -3306,6 +5122,96 @@ fn pre_verdict_outcome(pair: &BuiltPair, pre_verdict: &PreVerdict) -> PairCheckO
             vec![NO_BODY_EITHER_SIDE_NOTE.to_string()],
         ),
     }
+}
+
+/// The check's gates that say how the run went, not what the two types are
+/// (carrick#3104): the install did not finish (`install:timeout`,
+/// `install:registry-unreachable`, `install:failed`), no isolated install was
+/// possible (`isolation:unavailable`), the compiler ended abnormally
+/// (`tsc:abnormal-termination`) or did not finish reading the pairs' types
+/// (`walk:timeout`, `walk:failed`), or the run had no stub for a side
+/// (`missing:stub`). The next run may answer differently on the same types.
+///
+/// Every other gate comes from the two types and settles: the capture's
+/// pre-gate (`capture:<side>:<kind>`), the probe gates (`<side>:any`,
+/// `:unknown`, `:never`, `:void`, `:form`, `:bytes`, `:text`, `:envelope`,
+/// `:wire_form`, `:undeclared_selection`, `:union`), `poison:<side>`, `foreign:<side>`, `import:<side>`, `assignment:other`, and the
+/// gates this module sets (`producer:mode`, `same_service`, `retype:consumer`,
+/// `producer:` and `consumer:unwidened_out_of_budget`, whose mark is stored
+/// in the blob and so read alike by every run of it).
+fn gate_from_run(gate: &str) -> bool {
+    gate.starts_with("install:")
+        || gate.starts_with("walk:")
+        || matches!(
+            gate,
+            "isolation:unavailable" | "tsc:abnormal-termination" | "missing:stub"
+        )
+}
+
+/// Whether a check verdict comes from how the run went: the check run itself
+/// failed (every verdict it returned, whatever its gate), or the verdict's
+/// gate is one [`gate_from_run`] names (carrick#3104).
+fn run_caused(check_succeeded: bool, gate: Option<&str>) -> bool {
+    !check_succeeded || gate.is_some_and(gate_from_run)
+}
+
+/// `outcome`, marked as coming from how the run went rather than from the
+/// two types (carrick#3104).
+fn not_judged(mut outcome: PairCheckOutcome) -> PairCheckOutcome {
+    outcome.judged = false;
+    outcome
+}
+
+/// `CARRICK_JOIN_SETTLE=verify` (carrick#3884): how many settled pairs the
+/// join's own judge answered differently, one line per pair. A pair the
+/// stored outcome left to the consumer agrees when the join's judge leaves it
+/// to the consumer too: the join reads no consumer code to retype it with.
+fn log_join_settle_differences(settled: &[PairCheckOutcome], judged_again: &[PairCheckOutcome]) {
+    let by_key: HashMap<&str, &PairCheckOutcome> = judged_again
+        .iter()
+        .map(|outcome| (outcome.pair_key.as_str(), outcome))
+        .collect();
+    let mut differ = 0usize;
+    for stored in settled {
+        let Some(join) = by_key.get(stored.pair_key.as_str()) else {
+            continue;
+        };
+        let agrees = if stored.left_to_consumer {
+            join.left_to_consumer
+        } else {
+            join.bucket == stored.bucket
+        };
+        if !agrees {
+            differ += 1;
+            info!(
+                "join settle verify differs: {} stored={:?} join={:?}",
+                stored.pair_key, stored.bucket, join.bucket
+            );
+        }
+    }
+    info!(
+        "join settle verify: {} settled, {differ} differ",
+        settled.len()
+    );
+}
+
+/// A settled pair's outcome: this run's pair, main's verdict (carrick#3104).
+fn stored_outcome(
+    pair: &BuiltPair,
+    stored: &crate::cloud_storage::StoredPairOutcome,
+) -> PairCheckOutcome {
+    let mut outcome = outcome_for(
+        pair,
+        stored.bucket,
+        stored.gate.clone(),
+        stored.diagnostic.clone(),
+        stored.resolved,
+        stored.unresolved_reason.clone(),
+        stored.notes.clone(),
+    );
+    outcome.consumer_reads = stored.consumer_reads.clone();
+    outcome.left_to_consumer = stored.left_to_consumer;
+    outcome
 }
 
 fn outcome_for(
@@ -3342,6 +5248,13 @@ fn outcome_for(
         unresolved_reason,
         notes,
         consumer_reads: Vec::new(),
+        spec_hash: super::pair_settle::spec_hash(pair),
+        judged: true,
+        producer_surface_hash: pair.producer_surface_hash.clone(),
+        consumer_surface_hash: pair.consumer_surface_hash.clone(),
+        left_to_consumer: false,
+        decided_by_pr_diff: false,
+        judgement: None,
     }
 }
 
@@ -3385,6 +5298,7 @@ mod tests {
                 infer_kind: InferKind::ResponseBody,
                 is_explicit: false,
                 type_state,
+                value_spans: Vec::new(),
             },
             resolved_definition: None,
             expanded_definition: None,
@@ -3395,7 +5309,9 @@ mod tests {
             unwidened_out_of_budget: false,
             response_modes: None,
             stated_values: Default::default(),
-            v1_state_before_demotion: None,
+            graphql_root: None,
+            v1_before_demotion: None,
+            anchor_origin: None,
         }
     }
 
@@ -3406,6 +5322,9 @@ mod tests {
         capture_stub: Option<CaptureStubArtifact>,
     ) -> CloudRepoData {
         CloudRepoData {
+            implementation_answers: None,
+            library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo_name.to_string(),
             service_name: service_name.map(str::to_string),
             endpoints: Vec::new(),
@@ -3436,6 +5355,12 @@ mod tests {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub,
             external_call_candidates: None,
             sdk_surface: None,
@@ -3445,11 +5370,125 @@ mod tests {
             scanner_build: None,
             boundary: None,
             dispatch_tables: None,
+            graphql_types: None,
             possible_calls: None,
             possible_calls_omitted: None,
+            unread_sites: None,
+            unread_sites_total: None,
+            unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
+            unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
+            memory_peaks: None,
+            unfollowed_member_calls: Vec::new(),
+            unfollowed_member_calls_total: 0,
+            type_reach: None,
+            position_rows: None,
+            pair_outcomes: None,
         }
+    }
+
+    /// One route of a mount graph, as a scan states it at `site`
+    /// (`file:line`).
+    fn route_at(
+        method: &str,
+        full_path: &str,
+        site: &str,
+        dispatch: Option<crate::dispatch::Dispatch>,
+    ) -> crate::mount_graph::ResolvedEndpoint {
+        crate::mount_graph::ResolvedEndpoint {
+            declared_at: None,
+            procedure: None,
+            view_module: false,
+            method: method.to_string(),
+            path: full_path.to_string(),
+            full_path: full_path.to_string(),
+            handler: None,
+            owner: "app".to_string(),
+            file_location: site.to_string(),
+            middleware_chain: vec![],
+            repo_name: None,
+            service_name: None,
+            provenance: Default::default(),
+            evidence: carrick_match::MatchEvidence::RouteDefinition,
+            resolution_source: None,
+            dispatch,
+            handler_span: None,
+            handler_file: None,
+            address: None,
+        }
+    }
+
+    /// The fixtures in this module state a manifest and, mostly, no mount
+    /// graph. A scan builds every HTTP producer entry from a mount-graph
+    /// route at the entry's site (`build_type_manifest_entries`), one route
+    /// per dispatch case its endpoint rows carry. This gives each repo that
+    /// states no graph the one its manifest was built from, so the check
+    /// pairs over the routes as a scan states them (carrick#3496 R10). A
+    /// repo that states its own graph keeps it.
+    fn with_route_graphs(repos: &[CloudRepoData]) -> Vec<CloudRepoData> {
+        repos
+            .iter()
+            .cloned()
+            .map(|mut repo| {
+                if repo.mount_graph.is_some() {
+                    return repo;
+                }
+                let mut graph = crate::mount_graph::MountGraph::new();
+                let mut seen = HashSet::new();
+                for entry in repo.type_manifest.iter().flatten() {
+                    let Some((method, path)) = entry.key.as_http() else {
+                        continue;
+                    };
+                    if entry.role != ManifestRole::Producer {
+                        continue;
+                    }
+                    let site = format!("{}:{}", entry.file_path, entry.line_number);
+                    let mut cases: Vec<Option<crate::dispatch::Dispatch>> = repo
+                        .endpoints
+                        .iter()
+                        .filter(|row| {
+                            row.key.as_http() == Some((method, path))
+                                && row.file_path.as_path() == std::path::Path::new(&site)
+                        })
+                        .map(|row| row.dispatch.clone())
+                        .collect();
+                    if cases.is_empty() {
+                        cases.push(None);
+                    }
+                    for dispatch in cases {
+                        let key = crate::dispatch::Dispatch::key_of(dispatch.as_ref());
+                        if seen.insert((method.to_string(), path.to_string(), site.clone(), key)) {
+                            graph
+                                .endpoints
+                                .push(route_at(method, path, &site, dispatch));
+                        }
+                    }
+                }
+                repo.mount_graph = Some(graph);
+                repo
+            })
+            .collect()
+    }
+
+    /// [`super::build_check_pairs`] over [`with_route_graphs`].
+    fn build_check_pairs(repos: &[CloudRepoData]) -> Vec<BuiltPair> {
+        super::build_check_pairs(&with_route_graphs(repos))
+    }
+
+    /// [`super::run_check`] over [`with_route_graphs`].
+    fn run_check(
+        sidecar: &TypeSidecar,
+        repos: &[CloudRepoData],
+        local_consumers: &LocalConsumers,
+        settle: Option<&super::super::pair_settle::SettleFrom>,
+    ) -> Vec<PairCheckOutcome> {
+        super::run_check(sidecar, &with_route_graphs(repos), local_consumers, settle)
     }
 
     /// A peer that last uploaded under an older artifact schema is not judged
@@ -3496,13 +5535,123 @@ mod tests {
 
         let pairs = build_check_pairs(&[producer, consumer]);
         assert_eq!(pairs.len(), 1);
-        let Some(PreVerdict::NotCompared { reason }) = pairs[0].pre_verdict.as_ref() else {
+        let Some(PreVerdict::NoSurface { reason }) = pairs[0].pre_verdict.as_ref() else {
             panic!(
                 "expected a not-compared pre-verdict: {:?}",
                 pairs[0].pre_verdict
             );
         };
         assert!(reason.contains("no v2 type surface"), "{reason}");
+    }
+
+    /// A claim row whose base is unresolved gets no type pair against a
+    /// matching route; an env-base row at the same site does (W3).
+    #[test]
+    fn an_unresolved_claim_row_gets_no_type_pair() {
+        use crate::claim_queue::Definition;
+        use crate::house_claims::{BaseRead, ClaimMark};
+        let pairs_for = |base: BaseRead| {
+            let key = OperationKey::http("GET", "/health");
+            let producer = repo(
+                "api",
+                None,
+                vec![entry(
+                    key.clone(),
+                    ManifestRole::Producer,
+                    ManifestTypeKind::Response,
+                    "P",
+                    "src/routes.ts",
+                    3,
+                    ManifestTypeState::Explicit,
+                )],
+                Some(fake_artifact()),
+            );
+            let mut consumer = repo(
+                "web",
+                None,
+                vec![entry(
+                    key.clone(),
+                    ManifestRole::Consumer,
+                    ManifestTypeKind::Response,
+                    "C",
+                    "src/client.ts",
+                    8,
+                    ManifestTypeState::Explicit,
+                )],
+                Some(fake_artifact()),
+            );
+            consumer.calls.push(crate::analyzer::ApiEndpointDetails {
+                key,
+                file_path: std::path::PathBuf::from("src/client.ts:8"),
+                claim: Some(ClaimMark {
+                    definition: Definition {
+                        file: "src/net.ts".to_string(),
+                        name: "Client.get".to_string(),
+                        occurrence: 1,
+                        line: 1,
+                        sha256: String::new(),
+                    },
+                    base,
+                }),
+                ..Default::default()
+            });
+            build_check_pairs(&[producer, consumer]).len()
+        };
+        assert_eq!(pairs_for(BaseRead::Unresolved), 0);
+        assert_eq!(pairs_for(BaseRead::Env), 1);
+    }
+
+    /// A claim row whose base the code injects at run time pairs like any
+    /// other row with an injected base (R11a).
+    #[test]
+    fn an_injected_claim_row_gets_a_type_pair() {
+        use crate::claim_queue::Definition;
+        use crate::house_claims::{BaseRead, ClaimMark};
+        let key = OperationKey::http("GET", "/health");
+        let producer = repo(
+            "api",
+            None,
+            vec![entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeKind::Response,
+                "P",
+                "src/routes.ts",
+                3,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        let mut consumer = repo(
+            "web",
+            None,
+            vec![entry(
+                key.clone(),
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                "C",
+                "src/client.ts",
+                8,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        consumer.calls.push(crate::analyzer::ApiEndpointDetails {
+            key,
+            file_path: std::path::PathBuf::from("src/client.ts:8"),
+            claim: Some(ClaimMark {
+                definition: Definition {
+                    file: "src/net.ts".to_string(),
+                    name: "Client.get".to_string(),
+                    occurrence: 1,
+                    line: 1,
+                    sha256: String::new(),
+                },
+                base: BaseRead::Injected,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(build_check_pairs(&[producer, consumer]).len(), 1);
     }
 
     fn fake_artifact() -> CaptureStubArtifact {
@@ -3563,6 +5712,10 @@ mod tests {
                         span_end: None,
                         expression_text: Some("api.post('/p')".to_string()),
                         expression_line: Some(8),
+                        prescreen: None,
+                        prescreen_fresh_type: None,
+                        prescreen_undefined_free: None,
+                        procedure_path: None,
                     },
                 )]),
             },
@@ -3576,7 +5729,7 @@ mod tests {
         let blamed = HashSet::from([pair.spec.pair_key.clone()]);
 
         let pairs = [pair];
-        let items = retype_items(&pairs, &blamed, &local);
+        let (items, _) = retype_items(&pairs, &blamed, &local);
         let web = &items["web"];
         assert_eq!(web.len(), 1);
         assert_eq!(web[0].item_id, pairs[0].spec.pair_key);
@@ -3586,9 +5739,13 @@ mod tests {
         assert!(web[0].wire, "an http response is judged in its wire form");
 
         // The producer, not the consumer, left it unresolved.
-        assert!(retype_items(&pairs, &HashSet::new(), &local).is_empty());
+        assert!(retype_items(&pairs, &HashSet::new(), &local).0.is_empty());
         // The consumer is a peer: its file is not on this machine.
-        assert!(retype_items(&pairs, &blamed, &LocalConsumers::new()).is_empty());
+        assert!(
+            retype_items(&pairs, &blamed, &LocalConsumers::new())
+                .0
+                .is_empty()
+        );
 
         // A producer type with a top type in it would let any read agree.
         let loose = [retype_pair(
@@ -3596,11 +5753,11 @@ mod tests {
             Some("{ id: string; meta: any; }"),
         )];
         let blamed_loose = HashSet::from([loose[0].spec.pair_key.clone()]);
-        assert!(retype_items(&loose, &blamed_loose, &local).is_empty());
+        assert!(retype_items(&loose, &blamed_loose, &local).0.is_empty());
         // No published producer type at all.
         let absent = [retype_pair(ManifestTypeKind::Response, None)];
         let blamed_absent = HashSet::from([absent[0].spec.pair_key.clone()]);
-        assert!(retype_items(&absent, &blamed_absent, &local).is_empty());
+        assert!(retype_items(&absent, &blamed_absent, &local).0.is_empty());
 
         // A request body is what the consumer SENDS; retyping its call says
         // nothing about it.
@@ -3609,7 +5766,349 @@ mod tests {
             Some("{ id: string; }"),
         )];
         let blamed_request = HashSet::from([request[0].spec.pair_key.clone()]);
-        assert!(retype_items(&request, &blamed_request, &local).is_empty());
+        assert!(retype_items(&request, &blamed_request, &local).0.is_empty());
+    }
+
+    /// carrick#3132: a call the consumer's analysis prescreened is not sent;
+    /// it abstains with the prescreen's reason. A pair that would not have
+    /// been sent takes no reason, and a producer text the retype refuses
+    /// before it reads the call is still sent, so its own reason stands.
+    #[test]
+    fn prescreen_line_splits_add_and_answer_time_with_counts_only() {
+        let line = prescreened_line(
+            "svc",
+            &PrescreenStats {
+                decided: 3,
+                object_literal: 2,
+                undefined_free: 1,
+                calls: 10,
+                carried: 4,
+                asked_files: 7,
+                added_files: 5,
+                add_ms: 1234,
+                answer_ms: 567,
+                took_secs: 1.8,
+            },
+        );
+        assert!(
+            line.ends_with(
+                "took 1.8s (asked to add 7 files, added 5, add 1234 ms, answer 567 ms, reached 6, carried 4)"
+            ),
+            "{line}"
+        );
+        assert!(line.starts_with("Prescreened svc's consumer calls: 3 of 10 abstain"));
+        assert!(!line.contains('/'), "no paths in the line: {line}");
+    }
+
+    #[test]
+    fn retype_items_decide_a_prescreened_call_without_sending_it() {
+        const WHY: &str = "the consumer never reads the response";
+        let mut local = web_consumer();
+        local
+            .get_mut("web")
+            .unwrap()
+            .calls
+            .get_mut("C")
+            .unwrap()
+            .prescreen = Some(WHY.to_string());
+
+        let pairs = [retype_pair(
+            ManifestTypeKind::Response,
+            Some("{ id: string; }"),
+        )];
+        let blamed = HashSet::from([pairs[0].spec.pair_key.clone()]);
+        let (items, decided) = retype_items(&pairs, &blamed, &local);
+        assert!(items.is_empty(), "nothing is sent: {items:?}");
+        assert_eq!(
+            decided,
+            vec![RetypeOutcome {
+                item_id: pairs[0].spec.pair_key.clone(),
+                outcome: RetypeVerdict::Abstain,
+                diagnostics: Vec::new(),
+                reason: Some(WHY.to_string()),
+                run_failed: false,
+            }]
+        );
+
+        // Not the consumer's to settle: no reason is written on it.
+        let (items, decided) = retype_items(&pairs, &HashSet::new(), &local);
+        assert!(items.is_empty() && decided.is_empty());
+
+        for refused in [
+            "{ id: string; // note\n }",
+            "{ /* c */ id: string; }",
+            " ; ",
+        ] {
+            let pairs = [retype_pair(ManifestTypeKind::Response, Some(refused))];
+            let blamed = HashSet::from([pairs[0].spec.pair_key.clone()]);
+            let (items, decided) = retype_items(&pairs, &blamed, &local);
+            assert!(decided.is_empty(), "{refused:?} keeps the retype's reason");
+            assert_eq!(items["web"].len(), 1, "{refused:?} is sent");
+        }
+    }
+
+    /// carrick#3158: which producer texts are one new object type.
+    #[test]
+    fn states_new_object_type_accepts_only_a_non_empty_object_literal() {
+        for yes in [
+            "{ a: string }",
+            "{ a: string; }",
+            "{ a: string }[]",
+            "{ a: string }[][]",
+            "({ a: string })",
+            "{ a: string };",
+            "{ a: '}' }",
+            "{ a: \"}\" }",
+            "{ a: `${string}}` }",
+            "{ a: `x${ { b: 1 }['b'] }y` }",
+            "{\n  a: string;\n  b: number;\n}",
+            "{ a: { b: string } }",
+        ] {
+            assert!(states_new_object_type(yes), "{yes:?}");
+        }
+        for no in [
+            "{}",
+            "{ }",
+            "{ ; }",
+            "{ a: string } | null",
+            "{ a: 1 } | { b: 2 }",
+            "string",
+            "true",
+            "string | undefined",
+            "Response | undefined",
+            "{ a: string }[\"a\"]",
+            "{ toJSON(): string }",
+            "{ a: string; toJSON(): string }",
+            "Foo",
+            "{ a: string } & Bar",
+            "Array<{ a: string }>",
+            "({ a: string })[]",
+            "{ a: string",
+            "never",
+            "",
+            "   ",
+        ] {
+            assert!(!states_new_object_type(no), "{no:?}");
+        }
+    }
+
+    /// carrick#3158: a call the consumer's analysis found to state no type at
+    /// its result is decided without being sent, with the same reason the
+    /// retype gives, when the producer's type is one new object type.
+    #[test]
+    fn retype_items_decide_a_fresh_type_call_without_sending_it() {
+        const WHY: &str = "the call's type argument does not reach its result ('X'), so it does not state the response";
+        let mut local = web_consumer();
+        local
+            .get_mut("web")
+            .unwrap()
+            .calls
+            .get_mut("C")
+            .unwrap()
+            .prescreen_fresh_type = Some(WHY.to_string());
+
+        // carrick-cloud#3503: the stored text of an http producer response is
+        // its wire form, so a member class with `toJSON(): { v: number }`
+        // reads as what it returns and no longer carries `toJSON`. The
+        // prescreen now decides that pair, and its answer is still Abstain.
+        for literal in [
+            "{ id: string; }",
+            "{ id: string; }[]",
+            "({ id: string })",
+            "{ price: { v: number; }; at: string; }",
+        ] {
+            let pairs = [retype_pair(ManifestTypeKind::Response, Some(literal))];
+            let blamed = HashSet::from([pairs[0].spec.pair_key.clone()]);
+            let (items, decided) = retype_items(&pairs, &blamed, &local);
+            assert!(items.is_empty(), "{literal:?}: nothing is sent: {items:?}");
+            assert_eq!(
+                decided,
+                vec![RetypeOutcome {
+                    item_id: pairs[0].spec.pair_key.clone(),
+                    outcome: RetypeVerdict::Abstain,
+                    diagnostics: Vec::new(),
+                    reason: Some(WHY.to_string()),
+                    run_failed: false,
+                }]
+            );
+        }
+
+        // Not the consumer's to settle: no reason is written on it.
+        let pairs = [retype_pair(
+            ManifestTypeKind::Response,
+            Some("{ id: string; }"),
+        )];
+        let (items, decided) = retype_items(&pairs, &HashSet::new(), &local);
+        assert!(items.is_empty() && decided.is_empty());
+    }
+
+    /// carrick#3158: the same call with a producer type that is not one new
+    /// object type can reach a slot, so it is sent to the retype as before.
+    #[test]
+    fn retype_items_send_a_fresh_type_call_whose_producer_type_is_not_an_object_literal() {
+        let mut local = web_consumer();
+        local
+            .get_mut("web")
+            .unwrap()
+            .calls
+            .get_mut("C")
+            .unwrap()
+            .prescreen_fresh_type = Some("does not reach".to_string());
+
+        for producer in [
+            "true",
+            "string | undefined",
+            "{}",
+            "{ a: string } | null",
+            "{ toJSON(): string }",
+            "{ id: string; // note\n }",
+        ] {
+            let pairs = [retype_pair(ManifestTypeKind::Response, Some(producer))];
+            let blamed = HashSet::from([pairs[0].spec.pair_key.clone()]);
+            let (items, decided) = retype_items(&pairs, &blamed, &local);
+            assert!(decided.is_empty(), "{producer:?} is not decided");
+            assert_eq!(items["web"].len(), 1, "{producer:?} is sent");
+        }
+    }
+
+    /// carrick#3165: the gate for a deferred result accepts only texts that
+    /// cannot have a top-level `undefined`.
+    #[test]
+    fn states_no_top_level_undefined_accepts_only_never_undefined_shapes() {
+        for yes in [
+            "{ a: string }",
+            "{}",
+            "{ a: string }[]",
+            "never[]",
+            "Foo[]",
+            "null | { a: string }",
+            "{ a: 1 } | { b: 2 }",
+            "({ a: string })",
+            "(\"a\" | \"b\")[]",
+            "\"x\" | \"y\"",
+            "`id-${string}`",
+            "string",
+            "true",
+            "never",
+            "[string, number]",
+            "{ a: 1 } & { b: 2 }",
+            "{ a: string | undefined }",
+            "{ a: '|' }",
+            "{ a: string };",
+            "{\n  a: string;\n  b: number;\n}",
+            "Map<string, number>[]",
+            "{ (): void; a: string }",
+            "{ a: () => void }",
+            "42",
+        ] {
+            assert!(states_no_top_level_undefined(yes), "{yes:?}");
+        }
+        for no in [
+            "undefined",
+            "{ a: string } | undefined",
+            "undefined | null",
+            "void",
+            "string | undefined",
+            "Foo",
+            "Foo | null",
+            "Response | undefined",
+            "{ toJSON(): undefined }",
+            "{ a: { toJSON(): string } }",
+            "Array<{ a: string }>",
+            "any",
+            "unknown",
+            "typeof x",
+            "keyof X",
+            "X[\"a\"]",
+            "() => void",
+            "A extends B ? C : D[]",
+            "{ a: string } & Bar",
+            "(undefined)",
+            "| { a: string }",
+            "{ a: string",
+            "",
+            "   ",
+        ] {
+            assert!(!states_no_top_level_undefined(no), "{no:?}");
+        }
+    }
+
+    /// carrick#3165: a call whose result stays deferred is decided without
+    /// being sent when the producer's text has no top-level `undefined`.
+    #[test]
+    fn retype_items_decide_an_undefined_free_call_without_sending_it() {
+        const WHY: &str = "the call's type argument does not reach its result ('X'), so it does not state the response";
+        let mut local = web_consumer();
+        local
+            .get_mut("web")
+            .unwrap()
+            .calls
+            .get_mut("C")
+            .unwrap()
+            .prescreen_undefined_free = Some(WHY.to_string());
+
+        // carrick-cloud#3503: the wire-form print of a member class with
+        // `toJSON()` carries no `toJSON`, so it is decided here too, and
+        // still as Abstain.
+        for producer in [
+            "{ id: string; }",
+            "never[]",
+            "{ a: string } | null",
+            "{}",
+            "{ price: { v: number; }; at: string; }",
+        ] {
+            let pairs = [retype_pair(ManifestTypeKind::Response, Some(producer))];
+            let blamed = HashSet::from([pairs[0].spec.pair_key.clone()]);
+            let (items, decided) = retype_items(&pairs, &blamed, &local);
+            assert!(items.is_empty(), "{producer:?}: nothing is sent: {items:?}");
+            assert_eq!(
+                decided,
+                vec![RetypeOutcome {
+                    item_id: pairs[0].spec.pair_key.clone(),
+                    outcome: RetypeVerdict::Abstain,
+                    diagnostics: Vec::new(),
+                    reason: Some(WHY.to_string()),
+                    run_failed: false,
+                }]
+            );
+        }
+
+        // Not the consumer's to settle: no reason is written on it.
+        let pairs = [retype_pair(
+            ManifestTypeKind::Response,
+            Some("{ id: string; }"),
+        )];
+        let (items, decided) = retype_items(&pairs, &HashSet::new(), &local);
+        assert!(items.is_empty() && decided.is_empty());
+    }
+
+    /// carrick#3165: a producer text that can be `undefined` reaches a slot
+    /// of the same call, so it is sent to the retype as before.
+    #[test]
+    fn retype_items_send_an_undefined_free_call_whose_producer_text_is_not_undefined_free() {
+        let mut local = web_consumer();
+        local
+            .get_mut("web")
+            .unwrap()
+            .calls
+            .get_mut("C")
+            .unwrap()
+            .prescreen_undefined_free = Some("does not reach".to_string());
+
+        for producer in [
+            "string | undefined",
+            "Foo",
+            "{ a: 1 } | undefined",
+            "void",
+            "{ toJSON(): undefined }",
+            "{ id: string; // note\n }",
+        ] {
+            let pairs = [retype_pair(ManifestTypeKind::Response, Some(producer))];
+            let blamed = HashSet::from([pairs[0].spec.pair_key.clone()]);
+            let (items, decided) = retype_items(&pairs, &blamed, &local);
+            assert!(decided.is_empty(), "{producer:?} is not decided");
+            assert_eq!(items["web"].len(), 1, "{producer:?} is sent");
+        }
     }
 
     /// A pool size of `n` processes, for [`retype_service`].
@@ -3644,11 +6143,145 @@ mod tests {
             .collect()
     }
 
+    /// Two consumer services retype at once, each on a process of its own
+    /// under the scan's one ceiling, and every answer is the one the
+    /// services' serial retype gives, in the services' order. The stand-in
+    /// spends at least 150 ms a request, so three requests keep a service
+    /// busy for about half a second: run one after the other, the second
+    /// would start after the first ended.
+    #[test]
+    fn two_services_retype_at_once_under_one_ceiling() {
+        use crate::services::sidecar_pool::test_support::{base_at, retype_item};
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().unwrap();
+        let root_of = |name: &str| {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            dir.path().join(name).canonicalize().unwrap()
+        };
+        let web = root_of("web");
+        let admin = root_of("admin");
+        let sidecar = base_at(&web);
+        let calls = |root: &std::path::Path, prefix: &str| -> Vec<RetypeItem> {
+            (0..3)
+                .map(|n| {
+                    retype_item(
+                        &root
+                            .join(format!("src/{prefix}{n}.ts"))
+                            .display()
+                            .to_string(),
+                        &format!("{prefix}-{n}0"),
+                    )
+                })
+                .collect()
+        };
+        let by_service: BTreeMap<&str, Vec<RetypeItem>> =
+            BTreeMap::from([("admin", calls(&admin, "a")), ("web", calls(&web, "w"))]);
+        let local_consumers: LocalConsumers = HashMap::from([
+            ("admin".to_string(), consumer_at(&admin)),
+            ("web".to_string(), consumer_at(&web)),
+        ]);
+        let ceiling = RetypeCeiling::starting_now(std::time::Duration::from_secs(600));
+        let memory = RetypeMemory {
+            claimed_mb: Mutex::new(0),
+            available: Box::new(|| Some(64_000)),
+            cores: 8,
+        };
+        let spans: Mutex<Vec<(String, bool, std::time::Instant)>> = Mutex::new(Vec::new());
+        let answered = retype_services(
+            &sidecar,
+            &by_service,
+            &local_consumers,
+            &ceiling,
+            &memory,
+            &|service, started| {
+                spans.lock().unwrap().push((
+                    service.to_string(),
+                    started,
+                    std::time::Instant::now(),
+                ));
+            },
+        );
+
+        let spans = spans.into_inner().unwrap();
+        let at = |service: &str, started: bool| {
+            spans
+                .iter()
+                .find(|(name, start, _)| name == service && *start == started)
+                .map(|(_, _, instant)| *instant)
+                .unwrap()
+        };
+        assert!(
+            at("admin", true) < at("web", false) && at("web", true) < at("admin", false),
+            "the two services' retypes overlapped in time"
+        );
+
+        // The serial run's answers, one service at a time on the one process.
+        let serial = |service: &str, root: &std::path::Path| {
+            read_answers(&retype_service(
+                &sidecar,
+                service,
+                &consumer_at(root),
+                &by_service[service],
+                &ceiling,
+                processes(1),
+            ))
+            .into_iter()
+            .map(|(id, (verdict, _))| (id, verdict))
+            .collect::<BTreeMap<_, _>>()
+        };
+        let verdicts = |answers: &HashMap<String, RetypeOutcome>| {
+            read_answers(answers)
+                .into_iter()
+                .map(|(id, (verdict, _))| (id, verdict))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(answered.len(), 2);
+        assert_eq!(
+            verdicts(&answered[0]),
+            serial("admin", &admin),
+            "admin, first"
+        );
+        assert_eq!(verdicts(&answered[1]), serial("web", &web), "web, second");
+        assert_eq!(answered[0].len(), 3);
+        assert_eq!(
+            *memory.claimed_mb.lock().unwrap(),
+            0,
+            "every claim on the memory is given back"
+        );
+    }
+
+    /// Services sizing their pools together share the free memory: what one
+    /// has claimed is not free to the next, so together they never take more
+    /// extra processes than the memory holds. 4,096 MB free, 2,048 MB kept
+    /// back and 1,024 MB a process holds two more processes in all.
+    #[test]
+    fn services_retyping_together_cannot_both_spend_the_same_free_memory() {
+        let memory = RetypeMemory {
+            claimed_mb: std::sync::Mutex::new(0),
+            available: Box::new(|| Some(4096)),
+            cores: 8,
+        };
+        let (first, claimed_first) = memory.claim_pool(1024);
+        let (second, claimed_second) = memory.claim_pool(1024);
+        let extra = (first.processes - 1) + (second.processes - 1);
+        assert!(extra <= 2, "{first:?} then {second:?}");
+        assert_eq!(first.processes, 3, "the first sees all the free memory");
+        assert_eq!(second.processes, 1, "the second sees none of it");
+        memory.release(claimed_first);
+        memory.release(claimed_second);
+        assert_eq!(
+            memory.claim_pool(1024).0.processes,
+            3,
+            "released memory is free again"
+        );
+    }
+
     /// carrick#1945, carrick#1996: a service's retype goes one file a
     /// request, and a request that fails costs only its own items. The
     /// stand-in fails the request that holds `fail-1`. The other files keep
     /// their answers, whether one process or three take them, and the
-    /// failed file's two calls abstain and say why. A file is never split:
+    /// failed file's two calls abstain and say why. A file below the split
+    /// floor is never split:
     /// `x-4` shares the failed request with `fail-1`.
     ///
     /// Sending every item in one request again fails this: all five come
@@ -3773,6 +6406,83 @@ mod tests {
         let pids = answered_by(&pooled);
         assert_eq!(pids.len(), 3, "three processes answered: {pooled:?}");
         assert!(pids.contains(&sidecar.pid().to_string()));
+    }
+
+    /// A file's calls are shared by the pool: 8 calls in one file, three
+    /// processes. The stand-in names the process that answered; more than
+    /// one did, and the verdicts equal one process's.
+    #[test]
+    fn one_files_calls_are_shared_by_the_pool() {
+        use crate::services::sidecar_pool::test_support::{base_at, retype_item};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sidecar = base_at(&root);
+        let consumer = consumer_at(&root);
+        let file = root.join("src/a.ts").display().to_string();
+        let items: Vec<RetypeItem> = (0..8)
+            .map(|n| retype_item(&file, &format!("item-{n}")))
+            .collect();
+        let judge = |n: usize| {
+            read_answers(&retype_service(
+                &sidecar,
+                "cli",
+                &consumer,
+                &items,
+                &RetypeCeiling::starting_now(std::time::Duration::from_secs(600)),
+                processes(n),
+            ))
+        };
+        let verdicts = |answers: &BTreeMap<String, (RetypeVerdict, Option<String>)>| {
+            answers
+                .iter()
+                .map(|(id, (verdict, _))| (id.clone(), *verdict))
+                .collect::<Vec<_>>()
+        };
+        let answered_by = |answers: &BTreeMap<String, (RetypeVerdict, Option<String>)>| {
+            answers
+                .values()
+                .filter_map(|(_, pid)| pid.clone())
+                .collect::<std::collections::BTreeSet<String>>()
+        };
+        let one = judge(1);
+        let pooled = judge(3);
+        assert_eq!(one.len(), 8);
+        assert_eq!(verdicts(&pooled), verdicts(&one));
+        assert_eq!(answered_by(&one), [sidecar.pid().to_string()].into());
+        assert!(
+            answered_by(&pooled).len() >= 2,
+            "more than one process answered: {pooled:?}"
+        );
+    }
+
+    /// The split floor: a file with fewer than two calls for each process is
+    /// not cut, so three calls on three processes are one request, answered
+    /// by the scan's own process.
+    #[test]
+    fn a_small_file_is_not_split() {
+        use crate::services::sidecar_pool::test_support::{base_at, retype_item};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sidecar = base_at(&root);
+        let consumer = consumer_at(&root);
+        let file = root.join("src/a.ts").display().to_string();
+        let items: Vec<RetypeItem> = (0..3)
+            .map(|n| retype_item(&file, &format!("item-{n}")))
+            .collect();
+        let answers = read_answers(&retype_service(
+            &sidecar,
+            "cli",
+            &consumer,
+            &items,
+            &RetypeCeiling::starting_now(std::time::Duration::from_secs(600)),
+            processes(3),
+        ));
+        let pids: std::collections::BTreeSet<String> = answers
+            .values()
+            .filter_map(|(_, pid)| pid.clone())
+            .collect();
+        assert_eq!(answers.len(), 3);
+        assert_eq!(pids, [sidecar.pid().to_string()].into());
     }
 
     /// carrick#1996: a process that is gone takes no more requests, and a
@@ -3908,8 +6618,15 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             consumer_reads: Vec::new(),
+            spec_hash: String::new(),
+            judged: true,
+            producer_surface_hash: None,
+            consumer_surface_hash: None,
+            left_to_consumer: false,
+            decided_by_pr_diff: false,
+            judgement: None,
         };
-        apply_retype(&mut outcome, answer);
+        apply_retype(&mut outcome, answer, STATED_FORM);
         outcome
     }
 
@@ -4051,6 +6768,7 @@ mod tests {
             outcome: RetypeVerdict::Abstain,
             diagnostics: Vec::new(),
             reason: Some(reason),
+            run_failed: false,
         };
         let counted = crate::time_limits::from_check_outcomes(&[retyped_outcome("web", &answer)]);
         assert!(counted.is_empty(), "{counted:?}");
@@ -4065,7 +6783,7 @@ mod tests {
         pair.producer_unwidened = Some("{ scope: \"all\" | \"specific\"; }".to_string());
         let blamed = HashSet::from([pair.spec.pair_key.clone()]);
         let pairs = [pair];
-        let items = retype_items(&pairs, &blamed, &local);
+        let (items, _) = retype_items(&pairs, &blamed, &local);
         assert_eq!(
             items["web"][0].producer_unwidened_type.as_deref(),
             Some("{ scope: \"all\" | \"specific\"; }")
@@ -4075,7 +6793,7 @@ mod tests {
         loose.producer_unwidened = Some("{ scope: \"all\"; meta: any; }".to_string());
         let blamed = HashSet::from([loose.spec.pair_key.clone()]);
         let loose = [loose];
-        let items = retype_items(&loose, &blamed, &local);
+        let (items, _) = retype_items(&loose, &blamed, &local);
         assert_eq!(
             items["web"][0].producer_unwidened_type, None,
             "a reading with a top type in it could agree with anything"
@@ -4100,6 +6818,12 @@ mod tests {
             infer_kind: InferKind::ResponseBody,
             alias: Some("Endpoint_a_Response".to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let with = |unwidened: Option<&str>| {
             let mut inf = inferred("Endpoint_a_Response", "{ scope: string; }", None, None);
@@ -4139,6 +6863,43 @@ mod tests {
         assert_eq!(with(Some("{ scope: any; }")).len(), 1);
     }
 
+    /// A symbol anchor whose declaring file is not on disk (a framework
+    /// hint such as `Response`) is not emitted; the alias keeps its infer
+    /// anchor.
+    #[test]
+    fn a_symbol_anchor_in_a_missing_file_is_not_emitted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("types.ts"), "export interface Order {}\n").unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let explicit = |file: &str| SymbolRequest {
+            symbol_name: "Order".to_string(),
+            source_file: file.to_string(),
+            alias: Some("Endpoint_a_Response".to_string()),
+            array_depth: Some(1),
+            payload_borrow_witness: false,
+            consumer_response: false,
+        };
+        let run = |file: &str| {
+            derive_capture_anchors(
+                &[explicit(file)],
+                &[],
+                &[],
+                &[],
+                &["Endpoint_a_Response".to_string()],
+                &root,
+            )
+        };
+        let is_symbol = |anchors: &[CaptureAnchor]| {
+            anchors
+                .iter()
+                .any(|a| matches!(a, CaptureAnchor::Symbol { .. }))
+        };
+        assert!(is_symbol(&run(&format!("{root}/types.ts"))));
+        assert!(!is_symbol(&run(&format!(
+            "{root}/node_modules/express/index.d.ts"
+        ))));
+    }
+
     /// carrick#1842: a body the call site reads as raw text marks the literal
     /// anchor that publishes the inference's text, and no other anchor.
     #[test]
@@ -4155,6 +6916,12 @@ mod tests {
             infer_kind: InferKind::CallResult,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let mut text_read = inferred("Endpoint_a_Response_Call1", "string", None, None);
         text_read.infer_kind = InferKind::CallResult;
@@ -4218,6 +6985,12 @@ mod tests {
             infer_kind: InferKind::RequestBody,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let mut tolerant = inferred("Endpoint_a_Request", "{ limit?: number }", None, None);
         tolerant.infer_kind = InferKind::RequestBody;
@@ -4278,6 +7051,7 @@ mod tests {
                 unresolved_reason: Some("why".to_string()),
                 unresolved_side: side,
                 notes: Vec::new(),
+                foreign_kind: None,
             }
         };
         let consumer = Some(VerdictSide::Consumer);
@@ -4317,6 +7091,62 @@ mod tests {
             consumer,
             Some("consumer:text")
         )));
+        // Its type reads another service's declaration (carrick#1047): the
+        // retype would read it a second time across services.
+        assert!(!consumer_to_blame(&verdict(
+            consumer,
+            Some("foreign:consumer")
+        )));
+    }
+
+    #[test]
+    fn a_foreign_gate_settles_and_is_counted() {
+        // It comes from the two types and the stubs loaded beside them, not
+        // from how the run went (carrick#1047).
+        assert!(!gate_from_run("foreign:producer"));
+        assert!(!gate_from_run("foreign:consumer"));
+        use crate::services::type_sidecar::ForeignKind;
+        let verdict = |gate: Option<&str>, kind: Option<ForeignKind>| {
+            crate::services::type_sidecar::CheckVerdict {
+                pair_id: "id".to_string(),
+                pair_key: "key".to_string(),
+                bucket: VerdictBucket::Unverifiable,
+                gate: gate.map(str::to_string),
+                diagnostic: None,
+                codes: Vec::new(),
+                resolved: false,
+                unresolved_reason: None,
+                unresolved_side: None,
+                notes: Vec::new(),
+                foreign_kind: kind,
+            }
+        };
+        assert_eq!(
+            foreign_gate_line(&[
+                verdict(Some("foreign:producer"), Some(ForeignKind::Hit)),
+                verdict(Some("foreign:producer"), Some(ForeignKind::Budget)),
+                verdict(Some("foreign:consumer"), Some(ForeignKind::Hit)),
+                verdict(Some("foreign:consumer"), Some(ForeignKind::NoProgram)),
+                verdict(Some("poison:producer"), None),
+                verdict(None, None),
+            ])
+            .as_deref(),
+            Some(
+                "v2 check foreign: 4 pair(s) read another service's declaration (2 producer, 2 consumer; hits 2, budget 1, no_program 1)"
+            )
+        );
+        // The kind reads off the wire as the compiler engine writes it.
+        let wire: crate::services::type_sidecar::CheckVerdict =
+            serde_json::from_value(serde_json::json!({
+                "pair_id": "id", "pair_key": "key", "bucket": "unverifiable",
+                "gate": "foreign:consumer", "codes": [], "foreign_kind": "no_program"
+            }))
+            .unwrap();
+        assert_eq!(wire.foreign_kind, Some(ForeignKind::NoProgram));
+        assert_eq!(
+            foreign_gate_line(&[verdict(Some("poison:consumer"), None)]),
+            None
+        );
     }
 
     #[test]
@@ -4375,10 +7205,15 @@ mod tests {
                 message: "Property 'x' does not exist on type '{ y: number; }'.".to_string(),
             }],
             reason: reason.map(str::to_string),
+            run_failed: false,
         };
 
         let mut mismatch = unresolved();
-        apply_retype(&mut mismatch, &answer(RetypeVerdict::Mismatch, None));
+        apply_retype(
+            &mut mismatch,
+            &answer(RetypeVerdict::Mismatch, None),
+            STATED_FORM,
+        );
         assert_eq!(mismatch.bucket, VerdictBucket::Incompatible);
         assert!(mismatch.resolved);
         assert_eq!(mismatch.unresolved_reason, None);
@@ -4394,7 +7229,11 @@ mod tests {
         assert_eq!(mismatch.consumer_reads, vec![9]);
 
         let mut agrees = unresolved();
-        apply_retype(&mut agrees, &answer(RetypeVerdict::Agrees, None));
+        apply_retype(
+            &mut agrees,
+            &answer(RetypeVerdict::Agrees, None),
+            STATED_FORM,
+        );
         assert_eq!(agrees.bucket, VerdictBucket::Compatible);
         assert!(agrees.resolved);
         assert_eq!((agrees.gate, agrees.diagnostic), (None, None));
@@ -4402,7 +7241,7 @@ mod tests {
         // carrick#1516: its own class, a fact, and never a mismatch reason:
         // what the declared type fails on is a note.
         let mut wider = unresolved();
-        apply_retype(&mut wider, &answer(RetypeVerdict::Wider, None));
+        apply_retype(&mut wider, &answer(RetypeVerdict::Wider, None), STATED_FORM);
         assert_eq!(wider.bucket, VerdictBucket::ProducerWider);
         assert!(wider.resolved);
         assert_eq!(wider.unresolved_reason, None);
@@ -4425,6 +7264,7 @@ mod tests {
                 RetypeVerdict::Abstain,
                 Some("the consumer never reads the response"),
             ),
+            STATED_FORM,
         );
         assert_eq!(abstain.bucket, VerdictBucket::Unverifiable);
         assert!(!abstain.resolved);
@@ -4466,6 +7306,7 @@ mod tests {
             unresolved_reason: Some("the consumer type carries 'any' at 'meta'".to_string()),
             unresolved_side: Some(VerdictSide::Consumer),
             notes: Vec::new(),
+            foreign_kind: None,
         };
         assert!(
             !consumer_to_blame(&verdict),
@@ -4487,7 +7328,9 @@ mod tests {
                 outcome: RetypeVerdict::Agrees,
                 diagnostics: Vec::new(),
                 reason: None,
+                run_failed: false,
             },
+            STATED_FORM,
         );
         assert_eq!(outcome.bucket, VerdictBucket::Incompatible);
         assert_eq!(
@@ -4527,7 +7370,7 @@ mod tests {
             verdict.notes.clone(),
         );
         let mut outcomes = vec![outcome];
-        hold_back_same_service_mismatches(&mut outcomes);
+        hold_back_same_service_mismatches(&mut outcomes, &HashSet::new());
         abstain_on_unstated_modes(std::slice::from_ref(&pair), &mut outcomes);
         assert_eq!(outcomes[0].bucket, VerdictBucket::ProducerWider);
 
@@ -4536,6 +7379,97 @@ mod tests {
         assert!(half.producer_wider);
         assert!(half.resolved);
         assert_eq!(half.reason, None);
+    }
+
+    /// T4a: every judged pair carries its outcome and why in
+    /// the run's record, one reason kind per way the code can leave a pair
+    /// unverifiable.
+    #[test]
+    fn a_pair_verdict_record_states_the_outcome_and_the_reason_kind() {
+        let pair = retype_pair(ManifestTypeKind::Response, Some("{ y: number; }"));
+        let mk = |bucket, gate: Option<&str>, resolved, reason: Option<&str>| {
+            outcome_for(
+                &pair,
+                bucket,
+                gate.map(str::to_string),
+                None,
+                resolved,
+                reason.map(str::to_string),
+                Vec::new(),
+            )
+        };
+        let head = "Pair verdict: POST /p response (src/client.ts:8 in web against api)";
+
+        // Unresolved side: the check named it, the outcome does not carry it.
+        let unresolved = mk(
+            VerdictBucket::Unverifiable,
+            Some("capture:consumer:any"),
+            false,
+            Some("the consumer type is 'unknown'"),
+        );
+        assert_eq!(
+            pair_verdict_line(&unresolved, Some(VerdictSide::Consumer), false),
+            format!(
+                "{head}: unverifiable resolved=false judged=true gate=capture:consumer:any reason_kind=unresolved-side:consumer: the consumer type is 'unknown'"
+            )
+        );
+
+        // Abstain: a held-back same-service mismatch.
+        let mut held = vec![same_service_outcome(
+            VerdictBucket::Incompatible,
+            Some("Property 'y' is missing"),
+            Vec::new(),
+        )];
+        hold_back_same_service_mismatches(&mut held, &HashSet::new());
+        let line = pair_verdict_line(&held[0], None, false);
+        assert!(line.contains("unverifiable resolved=false judged=true gate=same_service reason_kind=abstain: a mismatch between"), "{line}");
+
+        // The run did not judge it: no verdict returned.
+        let not_judged = not_judged(mk(
+            VerdictBucket::Unverifiable,
+            None,
+            false,
+            Some("the check returned no verdict for this pair"),
+        ));
+        let line = pair_verdict_line(&not_judged, None, false);
+        assert!(
+            line.contains(
+                "judged=false gate=none reason_kind=not-judged: the check returned no verdict"
+            ),
+            "{line}"
+        );
+
+        // Unresolved with no side: a pre-verdicted pair.
+        let pre = pre_verdict_outcome(
+            &pair,
+            &PreVerdict::NotCompared {
+                reason: "no capture surface".to_string(),
+            },
+        );
+        let line = pair_verdict_line(&pre, None, true);
+        assert!(
+            line.contains("reason_kind=unresolved source=main: no capture surface"),
+            "{line}"
+        );
+
+        // Stored unverifiable, nothing unresolved and no reason: the record
+        // says so (the "Types not verified" line stayed silent for it).
+        let silent = mk(VerdictBucket::Unverifiable, None, true, None);
+        assert_eq!(unresolved_pair_line(&silent), None);
+        let line = pair_verdict_line(&silent, None, false);
+        assert!(
+            line.contains(
+                "unverifiable resolved=true judged=true gate=none reason_kind=unrecorded"
+            ),
+            "{line}"
+        );
+
+        // A fact.
+        let fact = mk(VerdictBucket::Compatible, None, true, None);
+        assert!(
+            pair_verdict_line(&fact, None, false)
+                .contains("compatible resolved=true judged=true gate=none reason_kind=fact")
+        );
     }
 
     /// The CI log states each unverified pair and why (carrick#1491): the
@@ -4585,6 +7519,12 @@ mod tests {
             infer_kind: kind,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let calls = consumer_call_locators(&[
             item(InferKind::RequestBody, "Req", 3),
@@ -4596,94 +7536,19 @@ mod tests {
         assert_eq!(calls["C"].span_start, Some(80));
     }
 
-    /// carrick#2567: a consumer's call locators survive the stored blob, as
-    /// the inference had them (by text or by span), at the clone's root.
-    #[test]
-    fn stored_call_locators_read_back_what_the_capture_stored() {
-        let consumer = |alias: &str, line: u32| {
-            let mut e = entry(
-                OperationKey::http("GET", "/orders"),
-                ManifestRole::Consumer,
-                ManifestTypeKind::Response,
-                alias,
-                "web/src/client.ts",
-                line,
-                ManifestTypeState::Unknown,
-            );
-            e.evidence.infer_kind = InferKind::CallResult;
-            e
-        };
-        let mut producer = consumer("P", 3);
-        producer.role = ManifestRole::Producer;
-        let mut manifest = vec![
-            consumer("ByText", 8),
-            consumer("BySpan", 12),
-            consumer("Unlocated", 16),
-            producer,
-        ];
-        let at = |line: u32| CallLocator {
-            file_path: "/scan/web/src/client.ts".to_string(),
-            line_number: line,
-            span_start: None,
-            span_end: None,
-            expression_text: None,
-            expression_line: None,
-        };
-        let calls = HashMap::from([
-            (
-                "ByText".to_string(),
-                CallLocator {
-                    expression_text: Some("api.get(\"/orders\")".to_string()),
-                    expression_line: Some(8),
-                    ..at(8)
-                },
-            ),
-            (
-                "BySpan".to_string(),
-                CallLocator {
-                    span_start: Some(120),
-                    span_end: Some(140),
-                    ..at(12)
-                },
-            ),
-            (
-                "P".to_string(),
-                CallLocator {
-                    span_start: Some(1),
-                    span_end: Some(2),
-                    ..at(3)
-                },
-            ),
-        ]);
-        store_call_locators(&mut manifest, &calls);
-        assert_eq!(
-            manifest[3].evidence.span_start, None,
-            "a producer entry carries no consumer locator"
-        );
-
-        let read = stored_call_locators(&manifest, Path::new("/clone"));
-        assert_eq!(read.len(), 2, "an unlocated call is left out: {read:?}");
-        assert_eq!(
-            read["ByText"],
-            CallLocator {
-                file_path: "/clone/web/src/client.ts".to_string(),
-                expression_text: Some("api.get(\"/orders\")".to_string()),
-                expression_line: Some(8),
-                ..at(8)
-            }
-        );
-        assert_eq!(
-            read["BySpan"],
-            CallLocator {
-                file_path: "/clone/web/src/client.ts".to_string(),
-                span_start: Some(120),
-                span_end: Some(140),
-                ..at(12)
-            }
-        );
-    }
-
     // ---- derive_capture_anchors -------------------------------------------
+
+    /// A declaring file that exists on disk, so a symbol anchor in a test is
+    /// not dropped as unbundleable (`derive_capture_anchors`).
+    fn types_file() -> String {
+        static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("types.ts"), "export interface Order {}\n").unwrap();
+            dir
+        });
+        dir.path().join("types.ts").to_string_lossy().into_owned()
+    }
 
     /// Precedence per alias mirrors the v1 bundle: symbol wins over infer,
     /// infer wins over literal; aliases pass through byte-identical.
@@ -4691,7 +7556,7 @@ mod tests {
     fn derive_anchors_precedence_and_alias_passthrough() {
         let explicit = vec![SymbolRequest {
             symbol_name: "Order".to_string(),
-            source_file: "src/types.ts".to_string(),
+            source_file: types_file(),
             alias: Some("Endpoint_a_Response".to_string()),
             array_depth: Some(1),
             payload_borrow_witness: false,
@@ -4710,6 +7575,12 @@ mod tests {
                 infer_kind: InferKind::ResponseBody,
                 alias: Some("Endpoint_a_Response".to_string()),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             },
             crate::services::type_sidecar::InferRequestItem {
                 member: None,
@@ -4723,6 +7594,12 @@ mod tests {
                 infer_kind: InferKind::ResponseBody,
                 alias: Some("Endpoint_b_Response".to_string()),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             },
         ];
         let inline = vec![
@@ -4745,7 +7622,7 @@ mod tests {
             } => {
                 assert_eq!(alias, "Endpoint_a_Response");
                 assert_eq!(*array_depth, Some(1));
-                assert_eq!(source_file, "src/types.ts");
+                assert_eq!(*source_file, types_file());
             }
             other => panic!("expected symbol anchor, got {:?}", other),
         }
@@ -4777,6 +7654,7 @@ mod tests {
         array_depth: Option<u32>,
     ) -> crate::services::type_sidecar::InferredType {
         crate::services::type_sidecar::InferredType {
+            body_member: None,
             alias: alias.to_string(),
             type_string: type_string.to_string(),
             is_explicit: false,
@@ -4790,7 +7668,7 @@ mod tests {
             infer_kind: InferKind::ResponseBody,
             primary_type_symbol: primary_type_symbol.map(str::to_string),
             array_depth,
-            primary_type_symbol_source: None,
+            type_home: None,
             declaring_package: None,
             member_return_type: None,
             any_provenance: Vec::new(),
@@ -4799,16 +7677,20 @@ mod tests {
             stated_body: None,
             printed_names: Vec::new(),
             raw_text_read: false,
+            place_member_read: false,
             absent_body_tolerated: false,
             response_modes: None,
             model_symbol_relation: None,
+            machinery: false,
+            anchor_machinery: false,
+            read_spans: Vec::new(),
         }
     }
 
     fn order_explicit(alias: &str) -> SymbolRequest {
         SymbolRequest {
             symbol_name: "Order".to_string(),
-            source_file: "src/types.ts".to_string(),
+            source_file: types_file(),
             alias: Some(alias.to_string()),
             // The join found no depth to copy — the LLM anchor is bare by
             // schema contract, so this is the state every unjoined alias is in.
@@ -4826,11 +7708,19 @@ mod tests {
             line_number: 7,
             span_start: Some(10),
             span_end: Some(20),
-            expression_text: None,
+            // A located send: the text names the payload (a span alone at a
+            // registration call does not, carrick#4079).
+            expression_text: Some("res.json(body)".to_string()),
             expression_line: None,
             infer_kind: InferKind::ResponseBody,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         }
     }
 
@@ -4972,6 +7862,47 @@ mod tests {
             ],
             "sorted, so the surface order follows the manifest and not a hash walk"
         );
+    }
+
+    /// carrick#4154: a call whose result label went unanswered is published
+    /// `unknown` with `site_unreadable`, even beside an inference for its
+    /// alias (the envelope read without the label), and is never retyped.
+    #[test]
+    fn an_unanswered_result_label_publishes_the_call_unread() {
+        let mut call = response_body_infer("Endpoint_call_Response");
+        call.infer_kind = InferKind::CallResult;
+        call.result_unanswered = true;
+        let envelope = inferred(
+            "Endpoint_call_Response",
+            "{ data: { id: string; }; status: number; }",
+            None,
+            None,
+        );
+
+        let anchors = derive_capture_anchors(
+            &[],
+            std::slice::from_ref(&call),
+            &[],
+            &[envelope],
+            &[],
+            "/repo",
+        );
+
+        assert_eq!(anchors.len(), 1, "{anchors:#?}");
+        let CaptureAnchor::Literal {
+            alias,
+            type_text,
+            unread_cause,
+            ..
+        } = &anchors[0]
+        else {
+            panic!("expected an unread literal, got {:?}", anchors[0]);
+        };
+        assert_eq!(
+            (alias.as_str(), type_text.as_str(), *unread_cause),
+            ("Endpoint_call_Response", "unknown", Some("site_unreadable"))
+        );
+        assert!(consumer_call_locators(&[call]).is_empty());
     }
 
     /// carrick#1836: the sidecar's printer writes some names bare, and only the
@@ -5204,6 +8135,35 @@ mod tests {
             )
         );
 
+        // carrick#2372: an argument of a shared function decides the body,
+        // whatever the call states, and the reason says so.
+        let mut argument = modes.clone();
+        argument.reads = vec![MessageRead {
+            location: MessageSource::Argument,
+            field: "mode".to_string(),
+        }];
+        argument.cases.clear();
+        assert_eq!(
+            select_mode(Some(&argument), &query("a")),
+            ModeSelection::Unstated(
+                "Not compared: this route's response depends on what it passes for `mode` to a function it shares with other callers, and Carrick cannot tell which body it sends.".to_string()
+            )
+        );
+        argument.reads.push(MessageRead {
+            location: MessageSource::Argument,
+            field: "id".to_string(),
+        });
+        argument.reads.push(MessageRead {
+            location: MessageSource::Query,
+            field: "view".to_string(),
+        });
+        assert_eq!(
+            select_mode(Some(&argument), &none),
+            ModeSelection::Unstated(
+                "Not compared: this route's response depends on what it passes for `id` and `mode` to a function it shares with other callers, and Carrick cannot tell which body it sends.".to_string()
+            )
+        );
+
         assert_eq!(select_mode(None, &query("a")), ModeSelection::NoModes);
         let mut no_reads = modes.clone();
         no_reads.reads.clear();
@@ -5296,6 +8256,410 @@ mod tests {
         assert_eq!(request.spec.producer.alias, "P");
         assert_eq!(request.unstated_mode, None);
     }
+    /// carrick#4402: a producer entry whose row at its site is a procedure of
+    /// an RPC router stamps `procedure` on the pair it builds, so the judge
+    /// reads its wire form as unknown and the retype compares it as declared.
+    /// A plain route at the same site stamps nothing.
+    #[test]
+    fn build_pair_stamps_a_procedure_producer_and_not_a_plain_route() {
+        let key = OperationKey::http("GET", "/rows");
+        let pair_with = |procedure: bool| {
+            let producer = entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeKind::Response,
+                "P",
+                "src/routes.ts",
+                3,
+                ManifestTypeState::Implicit,
+            );
+            let consumer = entry(
+                key.clone(),
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                "C",
+                "src/client.ts",
+                8,
+                ManifestTypeState::Unknown,
+            );
+            let mut row = dispatch_row("GET", "/rows", "src/routes.ts:3", None);
+            row.procedure = procedure.then(carrick_match::ProcedureKey::default);
+            let mut api = repo("api", None, vec![producer], Some(fake_artifact()));
+            api.endpoints = vec![row];
+            let mut pairs = build_check_pairs(&[
+                api,
+                repo("web", None, vec![consumer], Some(fake_artifact())),
+            ]);
+            assert_eq!(pairs.len(), 1);
+            pairs.remove(0)
+        };
+        assert!(pair_with(true).spec.procedure);
+        assert!(!pair_with(false).spec.procedure);
+    }
+
+    // ---- procedure pairs (carrick#937) --------------------------------------
+
+    fn procedure_key(path: &str) -> carrick_match::ProcedureKey {
+        carrick_match::ProcedureKey {
+            path: path.to_string(),
+            router: carrick_match::RouterId {
+                repo: "api".to_string(),
+                file: "src/router.ts".to_string(),
+                binding: "appRouter".to_string(),
+            },
+        }
+    }
+
+    /// A client call to the procedure `path`, written at `file`:`line`.
+    fn procedure_call(path: &str, file: &str, line: u32) -> crate::analyzer::ApiEndpointDetails {
+        let mut row = dispatch_row("GET", "", &format!("{file}:{line}"), None);
+        row.procedure = Some(procedure_key(path));
+        row
+    }
+
+    /// `api` serves the procedure `served` and `web`, which has no manifest,
+    /// holds `calls`. Both are stamped as this build's.
+    fn procedure_repos(
+        served: &str,
+        calls: Vec<crate::analyzer::ApiEndpointDetails>,
+    ) -> Vec<CloudRepoData> {
+        let path = format!("/api/trpc/{served}");
+        let mut producer = entry(
+            OperationKey::http("GET", &path),
+            ManifestRole::Producer,
+            ManifestTypeKind::Response,
+            "P",
+            "src/router.ts",
+            3,
+            ManifestTypeState::Explicit,
+        );
+        producer.expanded_definition = Some("{ id: string; }[]".to_string());
+        let mut row = dispatch_row("GET", &path, "src/router.ts:3", None);
+        row.procedure = Some(procedure_key(served));
+        let mut served_route = route_at("GET", &path, "src/router.ts:3", None);
+        served_route.procedure = Some(procedure_key(served));
+        let mut graph = crate::mount_graph::MountGraph::new();
+        graph.endpoints.push(served_route);
+        let mut api = repo("api", None, vec![producer], Some(fake_artifact()));
+        api.endpoints = vec![row];
+        api.mount_graph = Some(graph);
+        let mut web = repo("web", None, Vec::new(), Some(fake_artifact()));
+        web.calls = calls;
+        let mut repos = vec![api, web];
+        for blob in &mut repos {
+            blob.cache_version = Some(crate::engine::CACHE_VERSION);
+            blob.scanner_build = crate::cloud_storage::ScannerBuild::current();
+        }
+        repos
+    }
+
+    const VIEW: &str = "src/web/orders-view.ts";
+
+    #[test]
+    fn a_procedure_call_pairs_with_its_procedure_left_to_the_consumer() {
+        let call = procedure_call("orders.list", VIEW, 7);
+        let pairs = build_check_pairs(&procedure_repos("orders.list", vec![call.clone()]));
+        assert_eq!(pairs.len(), 1, "one pair for the one call");
+        let pair = &pairs[0];
+        assert!(pair.consumer_procedure);
+        assert!(pair.spec.procedure, "the producer's row stamps the pair");
+        assert_eq!(
+            pair.pre_verdict,
+            Some(PreVerdict::NotCompared {
+                reason: PROCEDURE_PAIR_REASON.to_string()
+            })
+        );
+        assert_eq!(pair.pre_verdict_side, Some(VerdictSide::Consumer));
+        assert_eq!(pair.consumer_service, "web");
+        assert_eq!(pair.consumer_file, VIEW);
+        assert_eq!(pair.consumer_line, 7);
+        assert_eq!(
+            Some(pair.consumer_alias.clone()),
+            procedure_call_alias(&call, ".")
+        );
+        assert_eq!(pair.producer_expanded.as_deref(), Some("{ id: string; }[]"));
+    }
+
+    #[test]
+    fn a_procedure_no_row_serves_builds_no_pair_and_two_calls_build_two() {
+        let call = procedure_call("orders.list", VIEW, 7);
+        let unserved = build_check_pairs(&procedure_repos("orders.other", vec![call.clone()]));
+        assert!(unserved.is_empty(), "{} pair(s)", unserved.len());
+
+        let two = build_check_pairs(&procedure_repos(
+            "orders.list",
+            vec![call, procedure_call("orders.list", VIEW, 9)],
+        ));
+        assert_eq!(two.len(), 2);
+        assert_ne!(two[0].consumer_alias, two[1].consumer_alias);
+    }
+
+    #[test]
+    fn procedure_call_locators_key_by_the_pair_alias() {
+        let relative = procedure_call("orders.list", VIEW, 7);
+        let pair = &build_check_pairs(&procedure_repos("orders.list", vec![relative.clone()]))[0];
+        // A scan reads the calls under the checkout's root and relativizes
+        // them only at the end: the locator keys by the same alias.
+        let mut absolute = relative;
+        absolute.file_path = PathBuf::from(format!("/repo/{VIEW}:7"));
+        let locators = procedure_call_locators(&[absolute], "/repo", Path::new("/repo"));
+        let locator = locators
+            .get(&pair.consumer_alias)
+            .expect("keyed by the pair's alias");
+        assert_eq!(locator.file_path, format!("/repo/{VIEW}"));
+        assert_eq!(locator.line_number, 7);
+        assert_eq!(locator.procedure_path.as_deref(), Some("orders.list"));
+        assert_eq!(locator.prescreen, None);
+        assert_eq!(locators.len(), 1);
+    }
+
+    fn procedure_consumers(pair: &BuiltPair) -> LocalConsumers {
+        let call = procedure_call("orders.list", VIEW, 7);
+        let calls = procedure_call_locators(&[call], ".", Path::new("/repo"));
+        assert!(calls.contains_key(&pair.consumer_alias));
+        LocalConsumers::from([(
+            "web".to_string(),
+            LocalConsumer {
+                root: PathBuf::from("/repo"),
+                tsconfig: None,
+                calls,
+            },
+        )])
+    }
+
+    #[test]
+    fn retype_items_sends_the_procedure_path() {
+        let pair = build_check_pairs(&procedure_repos(
+            "orders.list",
+            vec![procedure_call("orders.list", VIEW, 7)],
+        ))
+        .remove(0);
+        let blamed = HashSet::from([pair.spec.pair_key.clone()]);
+        let pairs = [pair];
+        let consumers = procedure_consumers(&pairs[0]);
+        let (by_service, decided) = retype_items(&pairs, &blamed, &consumers);
+        assert!(decided.is_empty(), "{decided:?}");
+        let items = &by_service["web"];
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].procedure_path.as_deref(), Some("orders.list"));
+        assert_eq!(items[0].producer_type, "{ id: string; }[]");
+        assert_eq!(
+            serde_json::to_value(&items[0]).unwrap()["procedure_path"],
+            "orders.list"
+        );
+
+        // An item of a plain call is byte-identical to what it was.
+        let plain = retype_pair(ManifestTypeKind::Response, Some("{ id: string; }"));
+        let plain_blamed = HashSet::from([plain.spec.pair_key.clone()]);
+        let plain_pairs = [plain];
+        let (plain_items, _) = retype_items(&plain_pairs, &plain_blamed, &web_consumer());
+        let json = serde_json::to_value(&plain_items["web"][0]).unwrap();
+        assert!(json.get("procedure_path").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_procedure_pair_whose_consumer_is_not_local_says_so() {
+        let pair = build_check_pairs(&procedure_repos(
+            "orders.list",
+            vec![procedure_call("orders.list", VIEW, 7)],
+        ))
+        .remove(0);
+        let blamed = HashSet::from([pair.spec.pair_key.clone()]);
+        let pairs = [pair];
+        let (sent, decided) = retype_items(&pairs, &blamed, &LocalConsumers::new());
+        assert!(sent.is_empty());
+        assert_eq!(decided.len(), 1);
+        assert_eq!(
+            decided[0].reason.as_deref(),
+            Some("the consumer's code was not on disk in this run")
+        );
+
+        let mut outcome = pre_verdict_outcome(
+            &pairs[0],
+            pairs[0].pre_verdict.as_ref().expect("pre-verdicted"),
+        );
+        apply_retype(&mut outcome, &decided[0], PROCEDURE_FORM);
+        assert_eq!(
+            outcome.unresolved_reason.as_deref(),
+            Some(
+                "a procedure call's type is its router's own, so only type-checking the \
+                 consumer's code can judge the pair; type-checking the consumer's code was \
+                 inconclusive: the consumer's code was not on disk in this run"
+            )
+        );
+        assert_eq!(outcome.bucket, VerdictBucket::Unverifiable);
+
+        // A plain HTTP pair stays silent when its consumer is not local.
+        let plain = retype_pair(ManifestTypeKind::Response, Some("{ id: string; }"));
+        let plain_blamed = HashSet::from([plain.spec.pair_key.clone()]);
+        let (_, silent) = retype_items(&[plain], &plain_blamed, &LocalConsumers::new());
+        assert!(silent.is_empty());
+    }
+
+    /// An empty or top-typed published output cannot be carried by the call's
+    /// result, so the pair says so instead of dropping out of the run.
+    #[test]
+    fn a_procedure_pair_with_an_unusable_output_says_so() {
+        let mut pair = build_check_pairs(&procedure_repos(
+            "orders.list",
+            vec![procedure_call("orders.list", VIEW, 7)],
+        ))
+        .remove(0);
+        pair.producer_expanded = Some("{ id: any; }[]".to_string());
+        let blamed = HashSet::from([pair.spec.pair_key.clone()]);
+        let pairs = [pair];
+        let consumers = procedure_consumers(&pairs[0]);
+        let (sent, decided) = retype_items(&pairs, &blamed, &consumers);
+        assert!(sent.is_empty());
+        assert_eq!(decided.len(), 1);
+        assert!(
+            decided[0]
+                .reason
+                .as_deref()
+                .is_some_and(|why| why.contains("empty or holds 'any' or 'unknown'")),
+            "{decided:?}"
+        );
+    }
+
+    /// carrick#937: a mismatch the procedure form finds is the consumer's own
+    /// compile against the router's type, so the same-service hold-back does
+    /// not apply to it. An HTTP mismatch inside one service is still held back.
+    #[test]
+    fn a_procedure_mismatch_in_one_service_is_not_held_back() {
+        let mut procedure = same_service_outcome(
+            VerdictBucket::Incompatible,
+            Some("the consumer uses what the producer's response does not provide"),
+            Vec::new(),
+        );
+        procedure.pair_key = "judged-by-the-consumer".to_string();
+        let mut http = same_service_outcome(VerdictBucket::Incompatible, Some("x"), Vec::new());
+        http.pair_key = "judged-by-the-probe".to_string();
+        let mut outcomes = vec![procedure, http];
+        hold_back_same_service_mismatches(
+            &mut outcomes,
+            &HashSet::from(["judged-by-the-consumer".to_string()]),
+        );
+        assert_eq!(outcomes[0].bucket, VerdictBucket::Incompatible);
+        assert_eq!(outcomes[0].gate, None);
+        assert_eq!(outcomes[1].bucket, VerdictBucket::Unverifiable);
+        assert_eq!(outcomes[1].gate.as_deref(), Some(SAME_SERVICE_GATE));
+    }
+
+    /// carrick#937: main's verdict of a procedure pair holds only when the
+    /// consumer service changed no file. A consumer-only edit keeps main's
+    /// types (no alias reached), and it may read what the procedure no longer
+    /// returns.
+    #[test]
+    fn a_procedure_pair_is_judged_again_when_its_consumer_service_changed() {
+        let repos = procedure_repos("orders.list", vec![procedure_call("orders.list", VIEW, 7)]);
+        let pairs = build_check_pairs(&repos);
+        let mut outcome = pre_verdict_outcome(&pairs[0], pairs[0].pre_verdict.as_ref().unwrap());
+        outcome.left_to_consumer = true;
+        let mut blobs = repos.clone();
+        crate::cloud_storage::attach_pair_outcomes(
+            &mut blobs,
+            &[outcome],
+            "test",
+            crate::cloud_storage::ScannerBuild::current().as_ref(),
+        );
+        let kept_main_types = HashMap::from([(
+            "web".to_string(),
+            super::super::type_reach::ReachDecision::Partial {
+                reached: Default::default(),
+                unreached: [pairs[0].consumer_alias.clone()].into(),
+                unread_asks: Default::default(),
+            },
+        )]);
+        // `web` changed (it kept main's types), `api` is carried.
+        let changed = settle_from(&blobs, &["api"], kept_main_types.clone());
+        assert!(changed.settled(&pairs[0]).is_none());
+        // Neither changed: main's verdict stands.
+        let carried = settle_from(&blobs, &["api", "web"], kept_main_types);
+        assert_eq!(
+            carried.settled(&pairs[0]).map(|(_, how)| how),
+            Some(super::super::pair_settle::Settled::Unreached)
+        );
+    }
+
+    /// carrick#4403: a GraphQL producer response's root travels on the pair
+    /// spec and its service's type table on that service's stub input, in
+    /// the shape the sidecar's validator reads; a pair that reads no table
+    /// sends neither key. Two tables under one root are two kept answers.
+    #[test]
+    fn a_graphql_producer_s_root_and_type_table_reach_the_judge() {
+        let table = |amount: &str| -> crate::graphql::GraphqlTypes {
+            serde_json::from_value(serde_json::json!({
+                "Query": { "fields": { "invoice": { "type": "Invoice" } } },
+                "Invoice": { "fields": { "amountMinor": { "non_null": { "scalar": amount } } } },
+            }))
+            .unwrap()
+        };
+        let built = |key: OperationKey, types: Option<crate::graphql::GraphqlTypes>| {
+            let mut producer = entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeKind::Response,
+                "P",
+                "src/schema.ts",
+                3,
+                ManifestTypeState::Implicit,
+            );
+            if key.as_http().is_none() {
+                producer.graphql_root = Some(crate::graphql::GraphqlRoot {
+                    type_name: "Query".to_string(),
+                    field: "invoice".to_string(),
+                });
+            }
+            let consumer = entry(
+                key,
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                "C",
+                "src/client.ts",
+                8,
+                ManifestTypeState::Unknown,
+            );
+            let mut api = repo("api", None, vec![producer], Some(fake_artifact()));
+            api.graphql_types = types;
+            let repos = vec![
+                api,
+                repo("web", None, vec![consumer], Some(fake_artifact())),
+            ];
+            let mut pairs = build_check_pairs(&repos);
+            assert_eq!(pairs.len(), 1);
+            let dir = tempfile::tempdir().unwrap();
+            let stubs = materialize_stubs(&judge_stubs(&repos), dir.path());
+            let api_stub = stubs.iter().find(|s| s.service_name == "api").unwrap();
+            (pairs.remove(0), serde_json::to_value(api_stub).unwrap())
+        };
+        let graphql =
+            OperationKey::graphql(crate::operation::GraphqlOperationKind::Query, "invoice");
+
+        let (pair, stub) = built(graphql.clone(), Some(table("String")));
+        assert_eq!(
+            serde_json::to_value(&pair.spec).unwrap()["graphql_root"],
+            serde_json::json!({ "type": "Query", "field": "invoice" })
+        );
+        assert_eq!(
+            stub["graphql_types"]["Invoice"],
+            serde_json::json!({ "fields": { "amountMinor": { "non_null": { "scalar": "String" } } } })
+        );
+        assert!(pair.producer_graphql_types.is_some());
+
+        let (other, _) = built(graphql, Some(table("Int")));
+        assert_ne!(
+            super::super::pair_settle::spec_hash(&pair),
+            super::super::pair_settle::spec_hash(&other),
+            "a changed table is a changed pair"
+        );
+
+        let (plain, plain_stub) = built(OperationKey::http("GET", "/invoice"), None);
+        let spec = serde_json::to_value(&plain.spec).unwrap();
+        assert!(spec.get("graphql_root").is_none(), "{spec}");
+        assert!(plain_stub.get("graphql_types").is_none(), "{plain_stub}");
+        assert_eq!(plain.producer_graphql_types, None);
+    }
+
     /// carrick#2100: a pair whose producer response lost its unwidened
     /// reading to the time budget is published unverifiable when the check
     /// found it incompatible, and kept when compatible. A pair whose producer
@@ -5530,7 +8894,7 @@ mod tests {
         ];
         let compatible = format!("{:?}", outcomes[1]);
         abstain_on_unstated_modes(&pairs, &mut outcomes);
-        hold_back_same_service_mismatches(&mut outcomes);
+        hold_back_same_service_mismatches(&mut outcomes, &HashSet::new());
 
         for held in [&outcomes[0], &outcomes[2]] {
             assert_eq!(held.bucket, VerdictBucket::Unverifiable, "{held:?}");
@@ -5633,6 +8997,12 @@ mod tests {
             infer_kind: InferKind::CallResult,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         }];
         let text = "{ members: { id: string; name: string; email: string; }[]; }";
         let mut inf = inferred(alias, text, None, None);
@@ -5716,6 +9086,13 @@ mod tests {
             let mut request = response_body_infer(alias);
             request.span_start = None;
             request.span_end = None;
+            request.expression_text = None;
+            request.infer_kind = kind;
+            request
+        };
+        let span_only = |alias: &str, kind: InferKind| {
+            let mut request = response_body_infer(alias);
+            request.expression_text = None;
             request.infer_kind = kind;
             request
         };
@@ -5727,12 +9104,33 @@ mod tests {
             with_text,
             line_only("Endpoint_call_Response", InferKind::CallResult),
             line_only("Endpoint_return_Response", InferKind::FunctionReturn),
+            span_only("Endpoint_span_Response", InferKind::ResponseBody),
+            span_only("Endpoint_resolver_Response", InferKind::FunctionReturn),
+            span_only("Endpoint_span_Request", InferKind::RequestBody),
+            // carrick#4204: a request body asked at the registration call.
+            InferRequestItem {
+                at_registration: true,
+                ..span_only("Endpoint_registration_Request", InferKind::RequestBody)
+            },
         ];
 
         let anchors = derive_capture_anchors(&[], &infer, &[], &[], &[], "/repo");
 
-        assert_eq!(anchors.len(), 5, "{anchors:?}");
-        for anchor in &anchors[..2] {
+        assert_eq!(anchors.len(), 9, "{anchors:?}");
+        assert!(
+            matches!(
+                &anchors[8],
+                CaptureAnchor::Literal {
+                    unread_cause: Some("not_located"),
+                    ..
+                }
+            ),
+            "{:?}",
+            anchors[8]
+        );
+        let placeholders: Vec<&CaptureAnchor> =
+            [0, 1, 4, 5, 8].iter().map(|i| &anchors[*i]).collect();
+        for anchor in placeholders {
             match anchor {
                 CaptureAnchor::Literal {
                     type_text,
@@ -5749,10 +9147,11 @@ mod tests {
                 }
             }
         }
-        for anchor in &anchors[2..] {
+        for i in [2, 3, 6, 7] {
             assert!(
-                matches!(anchor, CaptureAnchor::Infer { .. }),
-                "a located or non-body request keeps its infer anchor, got {anchor:?}"
+                matches!(&anchors[i], CaptureAnchor::Infer { .. }),
+                "a located or non-body request keeps its infer anchor, got {:?}",
+                anchors[i]
             );
         }
     }
@@ -5766,7 +9165,7 @@ mod tests {
     #[serial(v2_capture_sidecar)]
     fn a_line_only_registration_request_is_not_answered_by_the_registration_call() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -5836,7 +9235,13 @@ mod tests {
             infer_kind: InferKind::ResponseBody,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            through_call: None,
+            handler_lines: None,
             result: None,
+            result_unanswered: false,
+            place: None,
         };
         let items = vec![
             request("src/items.routes.ts", 6, "Route_imported_Response"),
@@ -5893,6 +9298,103 @@ mod tests {
         );
     }
 
+    /// A consumer whose generated document module is not on the scanned tree
+    /// states `unresolved_import` on its placeholder, only when it is one of
+    /// the aliases the engine named; an alias another anchor answers keeps
+    /// that anchor.
+    #[test]
+    fn a_placeholder_for_an_absent_document_module_is_read_from_the_schema_or_states_why_not() {
+        let absent = "C_GraphqlResponse_absent".to_string();
+        let other = "C_GraphqlResponse_other".to_string();
+        let answered = "C_GraphqlResponse_answered".to_string();
+        let literal = |alias: &str| CaptureAnchor::Literal {
+            alias: alias.to_string(),
+            type_text: "{ id: string }".to_string(),
+            anchor_origin: AnchorOrigin::LlmSymbol,
+            source_file: None,
+            printed_names: Vec::new(),
+            raw_text_read: false,
+            absent_body_tolerated: false,
+            unread_cause: None,
+        };
+        let read = "C_GraphqlResponse_read".to_string();
+        let manifest = [
+            absent.clone(),
+            other.clone(),
+            answered.clone(),
+            read.clone(),
+        ];
+        let mut anchors = derive_capture_anchors(
+            &[],
+            &[],
+            &[(answered.clone(), "{ id: string }".to_string())],
+            &[],
+            &manifest,
+            "/repo",
+        );
+        anchors.push(literal("C_GraphqlResponse_literal"));
+        let none = || super::super::AbsentModuleType::default();
+        let named: std::collections::BTreeMap<String, super::super::AbsentModuleType> = [
+            (absent.clone(), none()),
+            (
+                read.clone(),
+                super::super::AbsentModuleType {
+                    schema_text: Some("{ id: string } | null".to_string()),
+                    ..none()
+                },
+            ),
+            (answered.clone(), none()),
+            ("C_GraphqlResponse_literal".to_string(), none()),
+        ]
+        .into();
+        state_absent_document_modules(&mut anchors, &named);
+        let cause = |wanted: &str| {
+            anchors.iter().find_map(|anchor| match anchor {
+                CaptureAnchor::Literal {
+                    alias,
+                    unread_cause,
+                    ..
+                } if alias == wanted => Some(*unread_cause),
+                _ => None,
+            })
+        };
+        assert_eq!(cause(&absent), Some(Some("unresolved_import")));
+        let (text, origin) = anchors
+            .iter()
+            .find_map(|anchor| match anchor {
+                CaptureAnchor::Literal {
+                    alias,
+                    type_text,
+                    anchor_origin,
+                    ..
+                } if *alias == read => Some((type_text.clone(), *anchor_origin)),
+                _ => None,
+            })
+            .expect("the read alias keeps its literal");
+        assert_eq!(text, "{ id: string } | null");
+        assert_eq!(origin, AnchorOrigin::GraphqlSchema);
+        assert_eq!(
+            cause(&read),
+            Some(None),
+            "a printed type has no unread cause"
+        );
+        assert_eq!(
+            cause(&other),
+            Some(Some("not_located")),
+            "an alias the engine did not name keeps its reason"
+        );
+        assert_eq!(
+            cause(&answered),
+            Some(None),
+            "an alias another anchor answers has no placeholder"
+        );
+        assert_eq!(
+            cause("C_GraphqlResponse_literal"),
+            Some(None),
+            "a stated literal is no placeholder"
+        );
+    }
+
     /// carrick#2674 P3-1a: a `request_config` question asks whether an
     /// options literal writes a body key. A null answer must take the
     /// placeholder: an infer anchor at the literal would publish the options
@@ -5937,6 +9439,61 @@ mod tests {
                 other => panic!("a request_config answer must be a literal unknown, got {other:?}"),
             }
         }
+    }
+
+    /// carrick#3995: a literal the driver sends because no request located a
+    /// value (an unrequested manifest alias, a line-only body request) says
+    /// `not_located`. A decided abstain, a `request_config` answer and an
+    /// inferred text carry no cause.
+    #[test]
+    fn derive_anchors_marks_the_literals_no_request_located() {
+        let mut line_only = response_body_infer("Endpoint_line_Response");
+        line_only.span_start = None;
+        line_only.span_end = None;
+        line_only.expression_text = None;
+        let mut config = response_body_infer("Endpoint_spread_Request");
+        config.infer_kind = InferKind::RequestConfig;
+        config.member = Some("body".to_string());
+        let mut decided = inferred("Endpoint_redirect_Response", "unknown", None, None);
+        decided.any_provenance = vec![crate::services::type_sidecar::TypeProvenance {
+            path: String::new(),
+            kind: "unknown".to_string(),
+            reason: "no_success_payload".to_string(),
+            detail: None,
+        }];
+        let text = inferred("Endpoint_text_Response", "{ id: string; }", None, None);
+        let infer = vec![
+            line_only,
+            config,
+            response_body_infer("Endpoint_redirect_Response"),
+            response_body_infer("Endpoint_text_Response"),
+        ];
+        let manifest = vec!["Endpoint_unrequested_Response".to_string()];
+
+        let anchors =
+            derive_capture_anchors(&[], &infer, &[], &[decided, text], &manifest, "/repo");
+
+        let causes: Vec<(&str, Option<&str>)> = anchors
+            .iter()
+            .map(|anchor| match anchor {
+                CaptureAnchor::Literal {
+                    alias,
+                    unread_cause,
+                    ..
+                } => (alias.as_str(), *unread_cause),
+                other => panic!("expected a literal, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![
+                ("Endpoint_line_Response", Some("not_located")),
+                ("Endpoint_spread_Request", None),
+                ("Endpoint_redirect_Response", None),
+                ("Endpoint_text_Response", None),
+                ("Endpoint_unrequested_Response", Some("not_located")),
+            ]
+        );
     }
 
     /// carrick#2200: a handler that returns a status and a body string it
@@ -5994,6 +9551,102 @@ mod tests {
             inference_decided_no_contract(&decided),
             "a body a chain callback reshapes is a decided abstain"
         );
+    }
+
+    /// The vocabulary words `bound_by_callers` and `body_member_undecided`
+    /// are decided on a bare top type at a call result and a response body,
+    /// and never beside a printed shape.
+    #[test]
+    fn the_caller_bound_and_undecided_member_words_are_decided_abstains() {
+        for reason in ["bound_by_callers", "body_member_undecided"] {
+            for kind in [InferKind::CallResult, InferKind::ResponseBody] {
+                let finding = || crate::services::type_sidecar::TypeProvenance {
+                    path: String::new(),
+                    kind: "unknown".to_string(),
+                    reason: reason.to_string(),
+                    detail: None,
+                };
+                let mut decided = inferred("Endpoint_x_Response", "unknown", None, None);
+                decided.infer_kind = kind.clone();
+                decided.any_provenance = vec![finding()];
+                assert!(inference_decided_no_contract(&decided), "{reason} {kind:?}");
+
+                let mut shaped = inferred("Endpoint_x_Response", "{ a: string }", None, None);
+                shaped.infer_kind = kind.clone();
+                shaped.any_provenance = vec![finding()];
+                assert!(!inference_decided_no_contract(&shaped), "{reason} {kind:?}");
+            }
+        }
+    }
+
+    /// carrick#4231: the decision reads `type-reasons.json` and nothing else.
+    /// Every word in the list decides a bare root `unknown` exactly as its
+    /// `decided` value says, at a call result and at a response body, and never
+    /// beside a printed shape. Literal pins keep the test from passing on a
+    /// list that reads back what the function reads.
+    #[test]
+    fn every_listed_reason_decides_as_the_list_says() {
+        let list: BTreeMap<String, serde_json::Value> = serde_json::from_str(TYPE_REASONS).unwrap();
+        assert_eq!(list.len(), 35, "{:?}", list.keys());
+        for (reason, row) in &list {
+            let decided = row["decided"].as_str().unwrap();
+            for kind in [InferKind::CallResult, InferKind::ResponseBody] {
+                let finding = || crate::services::type_sidecar::TypeProvenance {
+                    path: String::new(),
+                    kind: "unknown".to_string(),
+                    reason: reason.clone(),
+                    detail: None,
+                };
+                let mut bare = inferred("Endpoint_x_Response", "unknown", None, None);
+                bare.infer_kind = kind.clone();
+                bare.any_provenance = vec![finding()];
+                let want = match decided {
+                    "always" => true,
+                    "at_call_result" => kind == InferKind::CallResult,
+                    "never" => false,
+                    other => panic!("{reason}: decided is {other}"),
+                };
+                assert_eq!(
+                    inference_decided_no_contract(&bare),
+                    want,
+                    "{reason} {kind:?}"
+                );
+
+                let mut shaped = inferred("Endpoint_x_Response", "{ a: string }", None, None);
+                shaped.infer_kind = kind.clone();
+                shaped.any_provenance = vec![finding()];
+                assert!(!inference_decided_no_contract(&shaped), "{reason} {kind:?}");
+            }
+        }
+        assert!(reason_decided("reply_state", &InferKind::RequestBody));
+        let mut reply_state = inferred("Endpoint_x_Request", "unknown", None, None);
+        reply_state.infer_kind = InferKind::RequestBody;
+        reply_state.any_provenance = vec![crate::services::type_sidecar::TypeProvenance {
+            path: String::new(),
+            kind: "unknown".to_string(),
+            reason: "reply_state".to_string(),
+            detail: None,
+        }];
+        assert!(inference_decided_no_contract(&reply_state));
+        assert!(reason_decided(
+            "no_success_payload",
+            &InferKind::ResponseBody
+        ));
+        assert!(reason_decided("no_success_payload", &InferKind::CallResult));
+        assert!(reason_decided("machinery_envelope", &InferKind::CallResult));
+        assert!(!reason_decided(
+            "machinery_envelope",
+            &InferKind::ResponseBody
+        ));
+        assert!(!reason_decided("declared", &InferKind::CallResult));
+        // A stop is passing, never a decision that there is no contract
+        // (carrick#5770).
+        assert!(!reason_decided("compiler_stopped", &InferKind::CallResult));
+        assert!(!reason_decided(
+            "compiler_stopped",
+            &InferKind::ResponseBody
+        ));
+        assert!(!reason_decided("not_a_listed_word", &InferKind::CallResult));
     }
 
     /// carrick#2628: a request locator on an argument of a call into a
@@ -6318,8 +9971,15 @@ mod tests {
             infer_kind: InferKind::Expression,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let inferred_type = |alias: &str, text: &str| crate::services::type_sidecar::InferredType {
+            body_member: None,
             alias: alias.to_string(),
             type_string: text.to_string(),
             is_explicit: false,
@@ -6333,7 +9993,7 @@ mod tests {
             infer_kind: InferKind::Expression,
             primary_type_symbol: None,
             array_depth: None,
-            primary_type_symbol_source: None,
+            type_home: None,
             declaring_package: None,
             member_return_type: None,
             any_provenance: Vec::new(),
@@ -6342,9 +10002,13 @@ mod tests {
             stated_body: None,
             printed_names: Vec::new(),
             raw_text_read: false,
+            place_member_read: false,
             absent_body_tolerated: false,
             response_modes: None,
             model_symbol_relation: None,
+            machinery: false,
+            anchor_machinery: false,
+            read_spans: Vec::new(),
         };
 
         let infer = vec![
@@ -6408,6 +10072,12 @@ mod tests {
                 infer_kind: kind,
                 alias: Some(alias.to_string()),
                 param_name: param.map(str::to_string),
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             }
         };
 
@@ -6438,6 +10108,23 @@ mod tests {
         assert_eq!(param_of(0).as_deref(), Some("msg"));
         assert_eq!(param_of(1).as_deref(), Some("{ orderId, total }"));
         assert_eq!(param_of(2), None);
+        // carrick#4232: every anchor carries its request's kind, so the
+        // capture applies the call-result rule the inferrer does.
+        let kinds: Vec<Option<InferKind>> = anchors
+            .iter()
+            .map(|anchor| match anchor {
+                CaptureAnchor::Infer { infer_kind, .. } => infer_kind.clone(),
+                other => panic!("expected an infer anchor, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                Some(InferKind::FunctionParam),
+                Some(InferKind::FunctionParam),
+                Some(InferKind::Expression),
+            ]
+        );
     }
 
     /// An infer-request alias whose v1 inference produced a real shape rides
@@ -6457,8 +10144,15 @@ mod tests {
             infer_kind: InferKind::Expression,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let inferred_type = |alias: &str, text: &str| crate::services::type_sidecar::InferredType {
+            body_member: None,
             alias: alias.to_string(),
             type_string: text.to_string(),
             is_explicit: false,
@@ -6472,7 +10166,7 @@ mod tests {
             infer_kind: InferKind::Expression,
             primary_type_symbol: None,
             array_depth: None,
-            primary_type_symbol_source: None,
+            type_home: None,
             declaring_package: None,
             member_return_type: None,
             any_provenance: Vec::new(),
@@ -6481,9 +10175,13 @@ mod tests {
             stated_body: None,
             printed_names: Vec::new(),
             raw_text_read: false,
+            place_member_read: false,
             absent_body_tolerated: false,
             response_modes: None,
             model_symbol_relation: None,
+            machinery: false,
+            anchor_machinery: false,
+            read_spans: Vec::new(),
         };
 
         let infer = vec![infer_item("Pub_Resolved"), infer_item("Pub_Unresolved")];
@@ -6548,126 +10246,13 @@ mod tests {
             dangling_specifiers: Vec::new(),
             undeclared_names: Vec::new(),
             unresolved_in_tree: Vec::new(),
+            surface_hash: None,
+            unread_cause: None,
         }
-    }
-
-    fn symbol_anchor(alias: &str) -> CaptureAnchor {
-        CaptureAnchor::Symbol {
-            alias: alias.to_string(),
-            symbol_name: "Notification".to_string(),
-            source_file: "src/routes.ts".to_string(),
-            anchor_origin: AnchorOrigin::LlmSymbol,
-            array_depth: None,
-            consumer_response: false,
-            absent_body_tolerated: false,
-        }
-    }
-
-    /// Only a DEMOTED alias (capture_failure_reason present) with an
-    /// available literal text is re-anchored, as a literal at
-    /// `anchor-backfill` origin; healthy siblings, demoted aliases without
-    /// text, and already-literal anchors pass through untouched.
-    #[test]
-    fn backfill_anchors_replaces_only_demoted_with_text() {
-        let anchors = vec![
-            symbol_anchor("A_demoted"),
-            symbol_anchor("B_healthy"),
-            symbol_anchor("C_demoted_no_text"),
-            CaptureAnchor::Literal {
-                alias: "D_literal_demoted".to_string(),
-                type_text: "{ ok: boolean }".to_string(),
-                anchor_origin: AnchorOrigin::DeterministicInfer,
-                source_file: None,
-                printed_names: Vec::new(),
-                raw_text_read: false,
-                absent_body_tolerated: false,
-            },
-        ];
-        let records = vec![
-            record(
-                "A_demoted",
-                "symbol",
-                "decayed_internal",
-                Some("emit skipped"),
-            ),
-            record("B_healthy", "symbol", "ok", None),
-            record(
-                "C_demoted_no_text",
-                "symbol",
-                "decayed_internal",
-                Some("emit skipped"),
-            ),
-            record(
-                "D_literal_demoted",
-                "literal",
-                "decayed_internal",
-                Some("bad text"),
-            ),
-        ];
-        let mut texts = HashMap::new();
-        texts.insert(
-            "A_demoted".to_string(),
-            "{ id: string; read: boolean; }".to_string(),
-        );
-        texts.insert(
-            "B_healthy".to_string(),
-            "{ never: string }".to_string(), // healthy alias: text must be ignored
-        );
-        texts.insert(
-            "D_literal_demoted".to_string(),
-            "{ ok: boolean }".to_string(), // literal anchors are never re-anchored
-        );
-
-        let (rerun, backfilled) =
-            backfill_anchors(&anchors, &records, &texts).expect("one backfillable alias");
-        assert_eq!(backfilled.len(), 1);
-        assert!(backfilled.contains("A_demoted"));
-        assert_eq!(rerun.len(), anchors.len());
-        match &rerun[0] {
-            CaptureAnchor::Literal {
-                alias,
-                type_text,
-                anchor_origin,
-                source_file,
-                ..
-            } => {
-                assert_eq!(alias, "A_demoted");
-                assert_eq!(type_text, "{ id: string; read: boolean; }");
-                assert_eq!(*anchor_origin, AnchorOrigin::AnchorBackfill);
-                assert_eq!(
-                    source_file.as_deref(),
-                    Some("src/routes.ts"),
-                    "the backfill keeps the replaced anchor's file"
-                );
-            }
-            other => panic!("demoted alias must become a backfill literal, got {other:?}"),
-        }
-        assert_eq!(rerun[1], anchors[1], "healthy anchor untouched");
-        assert_eq!(rerun[2], anchors[2], "no-text demotion keeps its anchor");
-        assert_eq!(rerun[3], anchors[3], "literal anchor never re-anchored");
-    }
-
-    /// No demoted alias with text -> no re-run at all.
-    #[test]
-    fn backfill_anchors_none_without_candidates() {
-        let anchors = vec![symbol_anchor("A")];
-        let healthy = vec![record("A", "symbol", "ok", None)];
-        let mut texts = HashMap::new();
-        texts.insert("A".to_string(), "{ ok: boolean }".to_string());
-        assert!(backfill_anchors(&anchors, &healthy, &texts).is_none());
-
-        let demoted = vec![record(
-            "A",
-            "symbol",
-            "decayed_internal",
-            Some("emit skipped"),
-        )];
-        assert!(backfill_anchors(&anchors, &demoted, &HashMap::new()).is_none());
     }
 
     fn death(phase: Option<(&str, &str)>, end: Option<ProcessEnd>) -> CaptureDeath {
         CaptureDeath {
-            error: "Sidecar process died unexpectedly".to_string(),
             progress: phase.map(|(phase, message)| OperationProgress {
                 phase: phase.to_string(),
                 message: message.to_string(),
@@ -6681,48 +10266,41 @@ mod tests {
     }
 
     const ABORTED: Option<ProcessEnd> = Some(ProcessEnd::Signal(ProcessEnd::SIGABRT));
-    const TWICE: &str = "the type sidecar process ended during the capture (Sidecar process \
-                         died unexpectedly) and again when the capture was retried in a fresh \
-                         process (Sidecar process died unexpectedly)";
+    const TWICE: &str =
+        "the compiler engine ended during the capture and again on the retry in a fresh process";
 
-    /// Two processes that aborted before any anchor was resolved are a
-    /// program that does not fit the heap, and the failure says so with the
-    /// cap (carrick#1916).
+    /// Two processes that aborted before any type was resolved are a
+    /// program that does not fit the memory limit, and the failure says so
+    /// with the limit (carrick#1916).
     #[test]
-    fn two_aborts_while_building_the_program_say_the_program_did_not_fit() {
+    fn two_aborts_while_building_the_program_say_the_limit() {
         let building = death(Some(("program", "building the program")), ABORTED);
         assert_eq!(
             two_deaths(&building, &building, Some(2048)),
             format!(
-                "{TWICE}; both were aborted (SIGABRT), as Node aborts when its heap is full, \
-                 while building the service's program, before any anchor was resolved: the \
-                 service's program did not fit the 2048 MB heap it was given"
+                "{TWICE}; both ran out of memory while building the service's program, \
+                 before any type was resolved, with a memory limit of 2048 MB"
             )
         );
     }
 
-    /// The stage is the last one the capture reported. A capture that got
-    /// through every anchor and aborted on its last stage ran out of heap on
-    /// what that stage holds, which is not the anchors.
+    /// The stage is the last one the capture reported.
     #[test]
-    fn two_aborts_name_the_stage_they_reached_and_what_it_held() {
+    fn two_aborts_name_the_stage_they_reached() {
         let checking = death(Some(("self-check", "checking the stub")), ABORTED);
         assert_eq!(
             two_deaths(&checking, &checking, Some(8192)),
             format!(
-                "{TWICE}; both were aborted (SIGABRT), as Node aborts when its heap is full, \
-                 while type-checking the emitted declarations, after every anchor was \
-                 resolved: the emitted declarations and the packages they import did not fit \
-                 the 8192 MB heap it was given"
+                "{TWICE}; both ran out of memory while type-checking the emitted \
+                 declarations, with a memory limit of 8192 MB"
             )
         );
         let resolving = death(Some(("anchors", "412 of 817")), ABORTED);
         assert_eq!(
             two_deaths(&resolving, &resolving, None),
             format!(
-                "{TWICE}; both were aborted (SIGABRT), as Node aborts when its heap is full, \
-                 while resolving anchors (last report: 412 of 817): the service's program \
-                 and the types of its anchors did not fit V8's default heap"
+                "{TWICE}; both ran out of memory while resolving types (last report 412 of \
+                 817), with the default memory limit"
             )
         );
     }
@@ -6738,8 +10316,8 @@ mod tests {
         assert_eq!(
             two_deaths(&killed, &killed, Some(8192)),
             format!(
-                "{TWICE}; both were killed (SIGKILL) while emitting declarations, after every \
-                 anchor was resolved, under a heap cap of 8192 MB"
+                "{TWICE}; both were killed by the system while emitting declarations, with a \
+                 memory limit of 8192 MB"
             )
         );
         // A sidecar that writes no frames, and a platform that reports no
@@ -6748,15 +10326,15 @@ mod tests {
         assert_eq!(
             two_deaths(&silent, &silent, Some(8192)),
             format!(
-                "{TWICE}; both ended with exit code 134 before reporting any progress, under \
-                 a heap cap of 8192 MB"
+                "{TWICE}; both ended with exit code 134 before reporting any progress, with \
+                 a memory limit of 8192 MB"
             )
         );
         let unknown = death(None, None);
         assert_eq!(
             two_deaths(&unknown, &unknown, None),
             format!(
-                "{TWICE}; both ended before reporting any progress, under V8's default heap cap"
+                "{TWICE}; both ended before reporting any progress, with the default memory limit"
             )
         );
     }
@@ -6770,10 +10348,9 @@ mod tests {
         assert_eq!(
             two_deaths(&building, &resolving, Some(4096)),
             format!(
-                "{TWICE}; the first was aborted (SIGABRT), as Node aborts when its heap is \
-                 full, while building the service's program, before any anchor was resolved, \
-                 the retry was killed (SIGKILL) while resolving anchors (last report: 3 of 9), \
-                 under a heap cap of 4096 MB"
+                "{TWICE}; the first ran out of memory while building the service's program, \
+                 before any type was resolved, the retry was killed by the system while \
+                 resolving types (last report 3 of 9), with a memory limit of 4096 MB"
             )
         );
     }
@@ -6822,6 +10399,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             }],
             &HashMap::new(),
             None,
@@ -6829,8 +10407,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         .expect_err("a capture whose process dies twice produces no stub");
 
         let under = match crate::services::type_sidecar::heap_cap_mb() {
-            Some(mb) => format!("under a heap cap of {mb} MB"),
-            None => "under V8's default heap cap".to_string(),
+            Some(mb) => format!("with a memory limit of {mb} MB"),
+            None => "with the default memory limit".to_string(),
         };
         // Unix says which signal; elsewhere the end is an exit code.
         let CaptureFailure::SidecarDied { detail, deaths } = failure else {
@@ -6839,10 +10417,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         #[cfg(unix)]
         assert_eq!(
             detail,
-            format!(
-                "{TWICE}; both were killed (SIGKILL) while emitting declarations, after every \
-                 anchor was resolved, {under}"
-            )
+            format!("{TWICE}; both were killed by the system while emitting declarations, {under}")
         );
         assert_eq!(deaths.len(), 2, "both deaths ride the failure");
         assert!(
@@ -6883,7 +10458,10 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 ..death(program, end)
             };
             assert_eq!(
-                retries_after(&death, fail_on_memory),
+                crate::services::type_sidecar::retries_after(
+                    &death.process_death(),
+                    fail_on_memory
+                ),
                 retried,
                 "end {end:?}, heap line {heap_line}, OOM kills rose {oom_kills_rose}, \
                  fail_on_memory {fail_on_memory}"
@@ -6891,33 +10469,34 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         }
     }
 
-    /// A memory death returned without its retry says so, with the stage,
-    /// what did not fit and the cap.
+    /// A memory death returned without its retry says so, with the stage
+    /// and the limit.
     #[test]
-    fn one_memory_death_names_the_stage_and_what_did_not_fit() {
+    fn one_memory_death_names_the_stage_and_the_limit() {
         let building = death(Some(("program", "building the program")), ABORTED);
         assert_eq!(
             one_memory_death(&building, Some(8192)),
-            "the type sidecar process ended during the capture (Sidecar process died \
-             unexpectedly) and was not retried at the same size, as this run stops on a \
-             memory death; it was aborted (SIGABRT), as Node aborts when its heap is full, \
-             while building the service's program, before any anchor was resolved: the \
-             service's program did not fit the 8192 MB heap it was given"
+            "the compiler engine ran out of memory during the capture while building the \
+             service's program, before any type was resolved, with a memory limit of 8192 MB, \
+             so it was not retried at the same size"
         );
         let killed = death(
             Some(("program", "building the program")),
             Some(ProcessEnd::Signal(9)),
         );
         assert!(
-            one_memory_death(&killed, Some(8192))
-                .ends_with("before any anchor was resolved, under a heap cap of 8192 MB"),
-            "a kill is not V8's heap: {}",
+            one_memory_death(&killed, Some(8192)).starts_with(
+                "the compiler engine was killed by the system during the capture while building"
+            ),
+            "a kill is not the memory limit: {}",
             one_memory_death(&killed, Some(8192))
         );
         let silent = death(None, ABORTED);
         assert!(
-            one_memory_death(&silent, None)
-                .ends_with("before reporting any progress, under V8's default heap cap"),
+            one_memory_death(&silent, None).ends_with(
+                "before reporting any progress, with the default memory limit, so it was not \
+                 retried at the same size"
+            ),
             "{}",
             one_memory_death(&silent, None)
         );
@@ -6968,6 +10547,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             printed_names: Vec::new(),
             raw_text_read: false,
             absent_body_tolerated: false,
+            unread_cause: None,
         }];
         let asked = || {
             std::fs::read_to_string(&attempts)
@@ -6976,17 +10556,29 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 .count()
         };
 
-        let failure = capture_in_a_fresh_process(&sidecar, &root, "fixture", &anchors, None, true)
-            .expect_err("a capture whose process dies produces no stub");
+        let failure = capture_in_a_fresh_process(
+            &sidecar,
+            &root,
+            "fixture",
+            &anchors,
+            &HashMap::new(),
+            None,
+            true,
+            None,
+        )
+        .expect_err("a capture whose process dies produces no stub");
         let CaptureFailure::SidecarDied { detail, deaths } = failure else {
             panic!("expected a death, got {failure:?}");
         };
         assert_eq!(asked(), 1, "no same-size retry after a memory death");
         assert_eq!(deaths.len(), 1);
-        assert!(deaths[0].is_memory_death(), "{deaths:?}");
         assert!(
-            detail.contains("was not retried at the same size")
-                && detail.contains("the service's program did not fit"),
+            deaths[0].process_death().memory_death().is_some(),
+            "{deaths:?}"
+        );
+        assert!(
+            detail.contains("so it was not retried at the same size")
+                && detail.contains("while building the service's program"),
             "{detail}"
         );
         assert!(
@@ -6995,8 +10587,17 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         );
 
         std::fs::remove_file(&attempts).unwrap();
-        let failure = capture_in_a_fresh_process(&sidecar, &root, "fixture", &anchors, None, false)
-            .expect_err("a capture whose process dies twice produces no stub");
+        let failure = capture_in_a_fresh_process(
+            &sidecar,
+            &root,
+            "fixture",
+            &anchors,
+            &HashMap::new(),
+            None,
+            false,
+            None,
+        )
+        .expect_err("a capture whose process dies twice produces no stub");
         let CaptureFailure::SidecarDied { detail, deaths } = failure else {
             panic!("expected the two deaths, got {failure:?}");
         };
@@ -7007,6 +10608,258 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             sidecar.is_ready(),
             "a live sidecar is left for the rest of the scan"
         );
+    }
+
+    /// A stand-in sidecar that writes `action pid` to `log` for every request
+    /// it gets. A `warm_capture` is answered after `warm_ms` (never, with
+    /// `None`); a `capture_v2` is answered with a stub that names the process
+    /// that wrote it.
+    fn recording_stand_in(root: &Path, log: &Path, warm_ms: Option<u64>) -> PathBuf {
+        let script = root.join("recording-stand-in.cjs");
+        let warm = match warm_ms {
+            Some(ms) => format!(
+                "setTimeout(() => write({{ request_id, status: 'success', kept: 3 }}), {ms});"
+            ),
+            None => String::new(),
+        };
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+const fs = require('fs');
+const write = (frame) => fs.writeSync(1, JSON.stringify(frame) + '\n');
+require('readline').createInterface({{ input: process.stdin, terminal: false }}).on('line', (line) => {{
+  const request = JSON.parse(line);
+  const request_id = request.request_id;
+  if (request.action === 'shutdown') process.exit(0);
+  fs.appendFileSync({log:?}, request.action + ' ' + process.pid + '\n');
+  if (request.action === 'init') return write({{ request_id, status: 'ready' }});
+  if (request.action === 'warm_capture') {{ {warm} return; }}
+  if (request.action === 'capture_v2') {{
+    return write({{ request_id, status: 'success', result: {{
+      success: true, stub_dir: '/stub/' + process.pid, package_name: '@carrick/fixture',
+      fidelity: {{ total_aliases: 1, by_serialization: {{}}, by_self_check: {{}}, by_anchor_origin: {{}}, usable_rate: 1 }},
+      bare_checkout: false, ts_version: 'test' }} }});
+  }}
+  write({{ request_id, status: 'success', files: [] }});
+}});
+"#
+            ),
+        )
+        .unwrap();
+        script
+    }
+
+    fn logged(log: &Path) -> Vec<(String, String)> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(action, pid)| (action.to_string(), pid.to_string()))
+            .collect()
+    }
+
+    fn a_literal_anchor() -> [CaptureAnchor; 1] {
+        [CaptureAnchor::Literal {
+            alias: "Only".to_string(),
+            type_text: "string".to_string(),
+            anchor_origin: AnchorOrigin::DeterministicInfer,
+            source_file: None,
+            printed_names: Vec::new(),
+            raw_text_read: false,
+            absent_body_tolerated: false,
+            unread_cause: None,
+        }]
+    }
+
+    /// carrick#5422: the warm-up is asked while the sidecar stays free for
+    /// the types stage, and the capture is then asked of the process that
+    /// read the files, not of a fresh one; the stub's answer is the same in
+    /// both orders.
+    #[test]
+    fn a_capture_is_asked_of_the_process_that_read_its_files_while_the_types_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("requests.log");
+        let script = recording_stand_in(&root, &log, Some(600));
+        let anchors = a_literal_anchor();
+        let ready = || {
+            let sidecar = TypeSidecar::spawn(&script).unwrap();
+            sidecar.start_init(&root, None);
+            sidecar
+                .wait_ready(std::time::Duration::from_secs(20))
+                .unwrap();
+            sidecar
+        };
+
+        // Serial, as before: a fresh process answers.
+        let serial_sidecar = ready();
+        let (serial, _) = capture_in_a_fresh_process(
+            &serial_sidecar,
+            &root,
+            "fixture",
+            &anchors,
+            &HashMap::new(),
+            None,
+            false,
+            None,
+        )
+        .expect("the capture answers");
+        let serial_log = logged(&log);
+        std::fs::remove_file(&log).unwrap();
+
+        // Overlapped: the warm-up is sent and the sidecar answers meanwhile.
+        let sidecar = ready();
+        let started = std::time::Instant::now();
+        let warmup = sidecar
+            .start_capture_warmup(
+                root.to_str().unwrap(),
+                None,
+                vec!["a.ts".to_string()],
+                Box::new(()),
+            )
+            .unwrap()
+            .expect("a second process is started");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "starting the warm-up does not wait for it ({:?})",
+            started.elapsed()
+        );
+        sidecar
+            .program_files()
+            .expect("the first process answers while the warm-up runs");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(600),
+            "the warm-up (600 ms) was still running when the first process answered"
+        );
+        let (warmed, _) = capture_in_a_fresh_process(
+            &sidecar,
+            &root,
+            "fixture",
+            &anchors,
+            &HashMap::new(),
+            None,
+            false,
+            Some(warmup),
+        )
+        .expect("the capture answers");
+        let lines = logged(&log);
+
+        let warm_pid = &lines
+            .iter()
+            .find(|(action, _)| action == "warm_capture")
+            .expect("the warm-up was asked")
+            .1;
+        let capture_pid = &lines
+            .iter()
+            .find(|(action, _)| action == "capture_v2")
+            .expect("a capture was asked")
+            .1;
+        assert_eq!(
+            capture_pid, warm_pid,
+            "the capture went to the process that read the files"
+        );
+        let inits: Vec<&String> = lines
+            .iter()
+            .filter(|(action, _)| action == "init")
+            .map(|(_, pid)| pid)
+            .collect();
+        assert_eq!(
+            inits.len(),
+            3,
+            "the sidecar, the warm-up's process, and the sidecar's replacement: {lines:?}"
+        );
+        assert!(
+            sidecar.is_ready(),
+            "a live sidecar is left for the rest of the scan"
+        );
+        // The stub resolves only in the process that captured it: the
+        // definitions asked next reach that process (a request to any other
+        // reads the stub with nothing installed, and package types turn `any`).
+        sidecar
+            .resolve_definitions(
+                &warmed.stub_dir,
+                &[crate::services::type_sidecar::DefinitionAlias {
+                    alias: "Only".to_string(),
+                    protocol: ProbeProtocol::Http,
+                    type_kind: crate::cloud_storage::ManifestTypeKind::Response,
+                    side: ManifestRole::Producer,
+                    procedure: false,
+                    graphql_root: None,
+                }],
+                None,
+            )
+            .expect("the definitions answer");
+        let definitions_pid = &logged(&log)
+            .into_iter()
+            .find(|(action, _)| action == "resolve_definitions")
+            .expect("the definitions were asked")
+            .1;
+        assert_eq!(
+            definitions_pid, capture_pid,
+            "the definitions went to the process that captured the stub"
+        );
+        // Serial asked a fresh process, with no warm-up at all.
+        assert!(
+            !serial_log
+                .iter()
+                .any(|(action, _)| action == "warm_capture")
+        );
+
+        assert_eq!(warmed.package_name, serial.package_name);
+        assert_eq!(warmed.ts_version, serial.ts_version);
+        assert_eq!(warmed.success, serial.success);
+        assert_eq!(warmed.fidelity.total_aliases, serial.fidelity.total_aliases);
+        assert_eq!(warmed.emitted_files, serial.emitted_files);
+    }
+
+    /// carrick#5422: a warm-up process that never answers is dropped, and the
+    /// capture is asked of the fresh process, as it was without one.
+    #[test]
+    fn a_warm_up_that_never_answers_leaves_the_capture_to_a_fresh_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("requests.log");
+        let script = recording_stand_in(&root, &log, None);
+        let sidecar = TypeSidecar::spawn(&script)
+            .unwrap()
+            .with_operation_timeout(std::time::Duration::from_secs(1));
+        sidecar.start_init(&root, None);
+        sidecar
+            .wait_ready(std::time::Duration::from_secs(20))
+            .unwrap();
+        let warmup = sidecar
+            .start_capture_warmup(
+                root.to_str().unwrap(),
+                None,
+                vec!["a.ts".to_string()],
+                Box::new(()),
+            )
+            .unwrap()
+            .expect("a second process is started");
+        capture_in_a_fresh_process(
+            &sidecar,
+            &root,
+            "fixture",
+            &a_literal_anchor(),
+            &HashMap::new(),
+            None,
+            false,
+            Some(warmup),
+        )
+        .expect("the capture answers");
+        let lines = logged(&log);
+        let warm_pid = &lines
+            .iter()
+            .find(|(action, _)| action == "warm_capture")
+            .unwrap()
+            .1;
+        let capture_pid = &lines
+            .iter()
+            .find(|(action, _)| action == "capture_v2")
+            .unwrap()
+            .1;
+        assert_ne!(capture_pid, warm_pid, "the silent process was not asked");
     }
 
     /// Acceptance is fail-closed: adopt only a clean backfill self-check with
@@ -7169,9 +11022,10 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         let entry = |alias: &str| ManifestEntry {
             alias: alias.to_string(),
             original_name: "Order".to_string(),
-            source_file: "src/types.ts".to_string(),
+            source_file: types_file(),
             type_string: "{ id: string; total: number; }".to_string(),
             is_explicit: true,
+            home: None,
         };
         let manifest = vec![
             entry("Untyped"),
@@ -7203,23 +11057,10 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         offered.sort_unstable();
         assert_eq!(offered, ["Listed", "Named", "Unasked"]);
 
-        // And nothing is re-anchored for an alias with no text: its infer
-        // anchor demoted, and it stays the honest unknown it was.
-        let anchors = derive_capture_anchors(
-            &[order_explicit("Untyped")],
-            &[response_body_infer("Untyped")],
-            &[],
-            &[inferred("Untyped", "unknown", Some("Response"), None)],
-            &[],
-            "/repo",
-        );
-        let demoted = vec![record(
-            "Untyped",
-            "infer",
-            "decayed_internal",
-            Some("locator resolved a top type"),
-        )];
-        assert!(backfill_anchors(&anchors, &demoted, &texts).is_none());
+        // And nothing is re-anchored for an alias with no text: the capture
+        // is sent no text for it, and its demoted anchor stays the honest
+        // unknown it was.
+        assert!(!texts.contains_key("Untyped"));
     }
 
     #[test]
@@ -7227,11 +11068,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         let manifest_entry = |alias: &str, text: &str| ManifestEntry {
             alias: alias.to_string(),
             original_name: "T".to_string(),
-            source_file: "src/types.ts".to_string(),
+            source_file: types_file(),
             type_string: text.to_string(),
             is_explicit: true,
+            home: None,
         };
         let inferred_type = |alias: &str, text: &str| crate::services::type_sidecar::InferredType {
+            body_member: None,
             alias: alias.to_string(),
             type_string: text.to_string(),
             is_explicit: false,
@@ -7245,7 +11088,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             infer_kind: InferKind::ResponseBody,
             primary_type_symbol: None,
             array_depth: None,
-            primary_type_symbol_source: None,
+            type_home: None,
             declaring_package: None,
             member_return_type: None,
             any_provenance: Vec::new(),
@@ -7254,9 +11097,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             stated_body: None,
             printed_names: Vec::new(),
             raw_text_read: false,
+            place_member_read: false,
             absent_body_tolerated: false,
             response_modes: None,
             model_symbol_relation: None,
+            machinery: false,
+            anchor_machinery: false,
+            read_spans: Vec::new(),
         };
 
         let explicit = vec![
@@ -7314,6 +11161,273 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     }
 
     // ---- build_check_pairs ------------------------------------------------
+
+    /// The `(producer alias, identity)` of each pair a `web` call
+    /// `method path` builds against `api`'s routes, each route with a
+    /// producer entry at its own site.
+    fn http_pairs(routes: &[(&str, &str)], method: &str, path: &str) -> Vec<(String, String)> {
+        let producers = routes
+            .iter()
+            .enumerate()
+            .map(|(index, (route_method, route_path))| {
+                entry(
+                    OperationKey::http(route_method, *route_path),
+                    ManifestRole::Producer,
+                    ManifestTypeKind::Response,
+                    &format!("P{index}"),
+                    "src/routes.ts",
+                    index as u32 + 1,
+                    ManifestTypeState::Explicit,
+                )
+            })
+            .collect();
+        let consumer = entry(
+            OperationKey::http(method, path),
+            ManifestRole::Consumer,
+            ManifestTypeKind::Response,
+            "C",
+            "src/client.ts",
+            12,
+            ManifestTypeState::Explicit,
+        );
+        build_check_pairs(&[
+            repo("api", None, producers, Some(fake_artifact())),
+            repo("web", None, vec![consumer], Some(fake_artifact())),
+        ])
+        .into_iter()
+        .map(|pair| (pair.producer_alias, pair.identity))
+        .collect()
+    }
+
+    /// carrick#3496 slice 3: the check pairs a call with the route the
+    /// pairing pool says it reaches, so a route registered for every method
+    /// serves a `POST` call (cloud#962), and the verdict lands on the edge
+    /// the analyzer draws to it (`http|ALL|/graphql`).
+    #[test]
+    fn build_pairs_an_all_route_pairs_a_post_call_and_its_verdict_joins_the_edge() {
+        let pairs = build_check_pairs(&[
+            repo(
+                "api",
+                None,
+                vec![entry(
+                    OperationKey::http("ALL", "/graphql"),
+                    ManifestRole::Producer,
+                    ManifestTypeKind::Response,
+                    "P_graphql",
+                    "src/server.ts",
+                    4,
+                    ManifestTypeState::Explicit,
+                )],
+                Some(fake_artifact()),
+            ),
+            repo(
+                "web",
+                None,
+                vec![entry(
+                    OperationKey::http("POST", "/graphql"),
+                    ManifestRole::Consumer,
+                    ManifestTypeKind::Response,
+                    "C_graphql",
+                    "src/client.ts",
+                    12,
+                    ManifestTypeState::Explicit,
+                )],
+                Some(fake_artifact()),
+            ),
+        ]);
+        assert_eq!(pairs.len(), 1, "the ALL route serves the POST call");
+        assert_eq!(pairs[0].producer_alias, "P_graphql");
+        assert_eq!(pairs[0].pseudo_method, "ALL");
+
+        let outcome = outcome_for(
+            &pairs[0],
+            VerdictBucket::Compatible,
+            None,
+            None,
+            true,
+            None,
+            Vec::new(),
+        );
+        let key = OperationKey::http("ALL", "/graphql").canonical();
+        let mut edges = vec![crate::analyzer::CrossRepoMatch {
+            producer_repo: "api".to_string(),
+            producer_key: key.clone(),
+            consumer_repo: "web".to_string(),
+            consumer_key: key,
+            consumer_location: Some("src/client.ts:12".to_string()),
+            match_score: 1.0,
+            type_compatible: None,
+            type_verdict: None,
+            mismatch_reason: None,
+            producer_provenance: Default::default(),
+            relationship: carrick_match::MatchRelationship::ProducerConsumer,
+        }];
+        crate::analyzer::apply_pair_outcomes(&[outcome], &mut edges);
+        assert_eq!(edges[0].type_compatible, Some(true));
+    }
+
+    /// Routes the pairing pool says a call reaches are paired: a prefixed
+    /// catch-all over a placeholder tail (a literal tail is not compared,
+    /// carrick#4186), an optional placeholder the call leaves out, and a
+    /// placeholder spelled `<id>` (carrick#3496 slice 3).
+    #[test]
+    fn build_pairs_pair_the_routes_the_pool_reaches() {
+        for (route, call) in [
+            ("/api/*", "/api/:userId"),
+            ("/users/:id?", "/users"),
+            ("/orders/<id>", "/orders/9"),
+        ] {
+            assert_eq!(
+                http_pairs(&[("GET", route)], "GET", call),
+                vec![("P0".to_string(), route.to_string())],
+                "{route} serves {call}"
+            );
+        }
+    }
+
+    /// carrick#5658: a call keyed with a literal host that ANOTHER repo's
+    /// carrick.json declares internal pairs by its path (carrick#3441 D2/D3),
+    /// as the analyzer's join pairs it. The entry keeps its host. An
+    /// undeclared host stays a third party and builds no pair.
+    #[test]
+    fn build_pairs_a_host_another_repo_declares_internal_pairs_by_its_path() {
+        let pairs_for = |call_path: &str| {
+            let mut api = repo(
+                "api",
+                None,
+                vec![entry(
+                    OperationKey::http("POST", "/oauth/register"),
+                    ManifestRole::Producer,
+                    ManifestTypeKind::Response,
+                    "P_register",
+                    "src/register.ts",
+                    4,
+                    ManifestTypeState::Explicit,
+                )],
+                Some(fake_artifact()),
+            );
+            api.config_json =
+                Some(r#"{"internalDomains":["https://app.ledger.example"]}"#.to_string());
+            build_check_pairs(&[
+                api,
+                repo(
+                    "cli",
+                    None,
+                    vec![entry(
+                        OperationKey::http("POST", call_path),
+                        ManifestRole::Consumer,
+                        ManifestTypeKind::Response,
+                        "C_register",
+                        "src/oauth.ts",
+                        129,
+                        ManifestTypeState::Explicit,
+                    )],
+                    Some(fake_artifact()),
+                ),
+            ])
+            .into_iter()
+            .map(|pair| (pair.producer_alias, pair.consumer_alias, pair.identity))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs_for("https://app.ledger.example/oauth/register"),
+            vec![(
+                "P_register".to_string(),
+                "C_register".to_string(),
+                "/oauth/register".to_string()
+            )],
+            "a declared-internal host pairs by its path"
+        );
+        assert!(
+            pairs_for("https://api.mailer.example/oauth/register").is_empty(),
+            "an undeclared host is a third party"
+        );
+    }
+
+    /// Routes the pairing pool says a call does not reach, or reaches
+    /// without corroborating a literal, build no pair: a param-only route,
+    /// another case, a literal hole inside a segment, a trailing slash the
+    /// call does not write (carrick#3496 slice 3).
+    #[test]
+    fn build_pairs_skip_the_routes_the_pool_does_not_pair() {
+        for (route, call) in [
+            ("/:slug", "/about"),
+            ("/Users/Me", "/users/me"),
+            ("/v${n}/users", "/v2/users"),
+            ("/api/users/", "/api/users"),
+        ] {
+            assert_eq!(
+                http_pairs(&[("GET", route)], "GET", call),
+                Vec::<(String, String)>::new(),
+                "{route} is not paired with {call}"
+            );
+        }
+    }
+
+    /// The call's placeholder stands where the most literal route states a
+    /// literal (carrick#2004): that route wins the call, and is not
+    /// compared. The all-placeholder route it outranks is not compared
+    /// either: the call does not reach it.
+    #[test]
+    fn build_pairs_a_flagged_literal_route_outranks_an_all_param_route() {
+        assert_eq!(
+            http_pairs(&[("GET", "/a/b"), ("GET", "/:p/:q")], "GET", "/a/:x"),
+            Vec::<(String, String)>::new()
+        );
+    }
+
+    /// R10 (carrick#3496): the check ranks the routes the analyzer ranks,
+    /// so a specific route with no producer entry wins the call over a
+    /// vaguer route that has one, and nothing is compared: the call never
+    /// reaches the vaguer route.
+    #[test]
+    fn build_pairs_rank_every_route_not_only_the_typed_ones() {
+        let mut api = repo(
+            "api",
+            None,
+            vec![entry(
+                OperationKey::http("GET", "/users/:id"),
+                ManifestRole::Producer,
+                ManifestTypeKind::Response,
+                "P_param",
+                "src/routes.ts",
+                9,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        let mut graph = crate::mount_graph::MountGraph::new();
+        graph
+            .endpoints
+            .push(route_at("GET", "/users/me", "src/routes.ts:5", None));
+        graph
+            .endpoints
+            .push(route_at("GET", "/users/:id", "src/routes.ts:9", None));
+        api.mount_graph = Some(graph);
+        let web = repo(
+            "web",
+            None,
+            vec![entry(
+                OperationKey::http("GET", "/users/me"),
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                "C_me",
+                "src/client.ts",
+                12,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        let pairs = build_check_pairs(&[api, web]);
+        assert!(
+            pairs.is_empty(),
+            "{:?}",
+            pairs
+                .iter()
+                .map(|pair| &pair.producer_alias)
+                .collect::<Vec<_>>()
+        );
+    }
 
     /// HTTP keeps only the most specific producer for a consumer, and the
     /// consumer's own service is ranked with the rest (carrick#1945): a
@@ -7426,6 +11540,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             } else {
                 Vec::new()
             },
+            spec_hash: String::new(),
+            judged: true,
+            producer_surface_hash: None,
+            consumer_surface_hash: None,
+            left_to_consumer: false,
+            decided_by_pr_diff: false,
+            judgement: None,
         };
         let before = vec![
             outcome("app", "app", VerdictBucket::Incompatible),
@@ -7434,7 +11555,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             outcome("api", "web", VerdictBucket::Incompatible),
         ];
         let mut after = before.clone();
-        hold_back_same_service_mismatches(&mut after);
+        hold_back_same_service_mismatches(&mut after, &HashSet::new());
 
         let held = &after[0];
         assert_eq!(held.bucket, VerdictBucket::Unverifiable);
@@ -7555,7 +11676,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             Some("Property 'y' is missing in type '{ x: string; }'."),
             vec!["a note the check made".to_string()],
         )];
-        hold_back_same_service_mismatches(&mut outcomes);
+        hold_back_same_service_mismatches(&mut outcomes, &HashSet::new());
 
         assert_eq!(
             outcomes[0].diagnostic.as_deref(),
@@ -7570,6 +11691,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 unresolved_reason: Some(SAME_SERVICE_MISMATCH_NOT_REPORTED.to_string()),
                 notes: Vec::new(),
                 producer_wider: false,
+                model: None,
             }
         );
     }
@@ -7603,11 +11725,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                     },
                 ],
                 reason: None,
+                run_failed: false,
             },
+            STATED_FORM,
         );
         assert_eq!(outcome.consumer_reads, vec![9, 14]);
         let mut outcomes = vec![outcome];
-        hold_back_same_service_mismatches(&mut outcomes);
+        hold_back_same_service_mismatches(&mut outcomes, &HashSet::new());
 
         let held = &outcomes[0];
         assert_eq!(held.bucket, VerdictBucket::Unverifiable);
@@ -7638,7 +11762,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 diagnostic,
                 Vec::new(),
             )];
-            hold_back_same_service_mismatches(&mut outcomes);
+            hold_back_same_service_mismatches(&mut outcomes, &HashSet::new());
             assert_eq!(outcomes[0].bucket, VerdictBucket::Unverifiable);
             assert_eq!(outcomes[0].diagnostic, None, "{diagnostic:?}");
         }
@@ -7654,7 +11778,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             Some("Property 'y' is missing"),
             Vec::new(),
         )];
-        hold_back_same_service_mismatches(&mut held);
+        hold_back_same_service_mismatches(&mut held, &HashSet::new());
         assert_eq!(
             unresolved_pair_line(&held[0]).as_deref(),
             Some(
@@ -7672,7 +11796,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             Some(chain),
             Vec::new(),
         )];
-        hold_back_same_service_mismatches(&mut chained);
+        hold_back_same_service_mismatches(&mut chained, &HashSet::new());
         let line = unresolved_pair_line(&chained[0]).expect("a line");
         assert!(!line.contains('\n'), "{line}");
         assert!(
@@ -7689,7 +11813,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             None,
             Vec::new(),
         )];
-        hold_back_same_service_mismatches(&mut nothing_found);
+        hold_back_same_service_mismatches(&mut nothing_found, &HashSet::new());
         assert_eq!(
             unresolved_pair_line(&nothing_found[0]).as_deref(),
             Some(
@@ -7799,6 +11923,8 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         value: Option<&str>,
     ) -> crate::analyzer::ApiEndpointDetails {
         crate::analyzer::ApiEndpointDetails {
+            declared_at: None,
+            procedure: None,
             view_module: false,
             owner: None,
             key: OperationKey::http(method, path),
@@ -7819,10 +11945,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 value: value.to_string(),
             }),
             schema_binding: None,
+            undeclared_selection: None,
             handler_span: None,
+            handler_file: None,
             name_scope: None,
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         }
     }
 
@@ -8024,6 +12153,115 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         assert_eq!(pairs[0].consumer_service, "orders-engine");
     }
 
+    /// An operation row at a manifest entry's site, stating `scope`.
+    fn scoped_row(
+        key: OperationKey,
+        file: &str,
+        line: u32,
+        scope: Option<&str>,
+    ) -> crate::analyzer::ApiEndpointDetails {
+        crate::analyzer::ApiEndpointDetails {
+            declared_at: None,
+            procedure: None,
+            view_module: false,
+            owner: None,
+            key,
+            params: vec![],
+            request_body: None,
+            response_body: None,
+            handler_name: None,
+            request_type: None,
+            response_type: None,
+            file_path: PathBuf::from(format!("{file}:{line}")),
+            repo_name: None,
+            service_name: None,
+            provenance: Default::default(),
+            resolution_source: None,
+            dispatch: None,
+            schema_binding: None,
+            undeclared_selection: None,
+            handler_span: None,
+            handler_file: None,
+            name_scope: scope.map(|scope| carrick_match::NameScope {
+                scope: scope.to_string(),
+                namespace: None,
+            }),
+            library_semantics: Vec::new(),
+            inference: None,
+            claim: None,
+        }
+    }
+
+    /// A producer in one service and a consumer in another, both on `key`,
+    /// each stating `scope` on its operation row.
+    fn two_service_repos(key: OperationKey, scope: Option<&str>) -> [CloudRepoData; 2] {
+        let mut producer = repo(
+            "worker",
+            Some("billing"),
+            vec![entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeKind::Response,
+                "P",
+                "src/subscriber.ts",
+                4,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        producer
+            .endpoints
+            .push(scoped_row(key.clone(), "src/subscriber.ts", 4, scope));
+        let mut consumer = repo(
+            "orders",
+            Some("orders-engine"),
+            vec![entry(
+                key.clone(),
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                "C",
+                "src/publisher.ts",
+                21,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        consumer
+            .calls
+            .push(scoped_row(key, "src/publisher.ts", 21, scope));
+        [producer, consumer]
+    }
+
+    /// A name scoped to its own service pairs inside that service only, as the
+    /// scanner's edges pair it (carrick#3520): the type check builds no pair
+    /// across two services for a socket event or a topic. A global name, and a
+    /// row that states no scope, still pair.
+    #[test]
+    fn build_pairs_service_scoped_names_do_not_cross_services() {
+        let keys = [
+            OperationKey::socket(
+                "order:placed",
+                crate::operation::SocketDirection::ClientToServer,
+            ),
+            OperationKey::pubsub("order.placed"),
+        ];
+        for key in keys {
+            let scoped = two_service_repos(key.clone(), Some("service"));
+            assert!(
+                build_check_pairs(&scoped).is_empty(),
+                "{key:?} pairs across services though its name is service-scoped"
+            );
+            for control in [Some("global"), None] {
+                let repos = two_service_repos(key.clone(), control);
+                assert_eq!(
+                    build_check_pairs(&repos).len(),
+                    1,
+                    "{key:?} with scope {control:?} must still pair"
+                );
+            }
+        }
+    }
+
     /// A missing capture surface — and ONLY a missing surface — pre-verdicts
     /// the pair unverifiable before any probe. A manifest `type_state ==
     /// Unknown` on a side that HAS a surface no longer pre-verdicts: the
@@ -8063,7 +12301,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         );
         let pairs = build_check_pairs(&[no_surface_producer, consumer_ok.clone()]);
         assert_eq!(pairs.len(), 1);
-        let Some(PreVerdict::NotCompared { reason }) = pairs[0].pre_verdict.as_ref() else {
+        let Some(PreVerdict::NoSurface { reason }) = pairs[0].pre_verdict.as_ref() else {
             panic!(
                 "expected a not-compared pre-verdict: {:?}",
                 pairs[0].pre_verdict
@@ -8095,6 +12333,96 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             "an Unknown-state side WITH a surface must probe, not pre-verdict: {:?}",
             pairs[0].pre_verdict
         );
+    }
+
+    /// The two sides of one `GET /orders` pair, the producer without a surface
+    /// and with `degraded` as what its scan recorded of the loss.
+    fn surfaceless_producer_pair(
+        degraded: Option<crate::cloud_storage::TypeDegradation>,
+    ) -> Vec<BuiltPair> {
+        let key = OperationKey::http("GET", "/orders");
+        let mut api = repo(
+            "api",
+            None,
+            vec![entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeKind::Response,
+                "P",
+                "src/routes.ts",
+                3,
+                ManifestTypeState::Unknown,
+            )],
+            None,
+        );
+        api.types_degraded = degraded;
+        let web = repo(
+            "web",
+            None,
+            vec![entry(
+                key,
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                "C",
+                "src/client.ts",
+                8,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        build_check_pairs(&[api, web])
+    }
+
+    /// LED-2: a side whose scan lost its types says at which stage and why,
+    /// and not that the scan is old; a side with no record says what it did.
+    #[test]
+    fn a_pair_whose_producer_lost_its_types_names_the_stage() {
+        let pairs = surfaceless_producer_pair(Some(crate::cloud_storage::TypeDegradation {
+            stage: "resolve".to_string(),
+            detail: "the process ran out of memory".to_string(),
+        }));
+        let Some(PreVerdict::NoSurface { reason }) = pre_verdict_of(&pairs) else {
+            panic!(
+                "expected a no-surface pre-verdict: {:?}",
+                pairs[0].pre_verdict
+            );
+        };
+        assert_eq!(
+            reason,
+            "producer service 'api' has no type surface because its types were lost (the \
+             process ran out of memory)"
+        );
+        let pairs = surfaceless_producer_pair(None);
+        let Some(PreVerdict::NoSurface { reason }) = pre_verdict_of(&pairs) else {
+            panic!(
+                "expected a no-surface pre-verdict: {:?}",
+                pairs[0].pre_verdict
+            );
+        };
+        assert_eq!(
+            reason,
+            "producer service 'api' has no v2 type surface (older scan or capture degraded) \
+             — re-scan it"
+        );
+    }
+
+    /// LED-2: a pair that was never compared for want of a surface is how the
+    /// run went, not what the types are: stored not judged. A pair left
+    /// uncompared for a reason of its own types (an unstated case) stays judged.
+    #[test]
+    fn a_no_surface_pair_is_not_judged() {
+        let pairs = surfaceless_producer_pair(None);
+        let pre = pairs[0].pre_verdict.as_ref().unwrap();
+        let outcome = pre_verdict_outcome(&pairs[0], pre);
+        assert!(!outcome.judged);
+        assert_eq!(outcome.bucket, VerdictBucket::Unverifiable);
+        let case_unknown = pre_verdict_outcome(
+            &pairs[0],
+            &PreVerdict::NotCompared {
+                reason: "the case is unknown".to_string(),
+            },
+        );
+        assert!(case_unknown.judged);
     }
 
     // ---- the request-body pre-verdicts (carrick#2674) ----------------------
@@ -8274,6 +12602,62 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         assert_eq!(pre_verdict_of(&pairs), None);
     }
 
+    /// A `GET /notes` call (consumer request) against a route registered for
+    /// every verb (producer request), each side with its text and root reason.
+    fn get_call_against_all_route(
+        producer: (Option<&str>, Option<&str>),
+        consumer: (Option<&str>, Option<&str>),
+    ) -> Vec<BuiltPair> {
+        let side =
+            |role: ManifestRole, method: &str, (text, reason): (Option<&str>, Option<&str>)| {
+                let mut e = body_entry(role, ManifestTypeKind::Request, text, reason);
+                e.key = OperationKey::http(method, "/notes");
+                e
+            };
+        let mut api = repo(
+            "api",
+            None,
+            vec![side(ManifestRole::Producer, "ALL", producer)],
+            Some(fake_artifact()),
+        );
+        api.endpoints = vec![dispatch_row("ALL", "/notes", "src/routes.ts:3", None)];
+        let web = repo(
+            "web",
+            None,
+            vec![side(ManifestRole::Consumer, "GET", consumer)],
+            Some(fake_artifact()),
+        );
+        build_check_pairs(&[api, web])
+    }
+
+    /// The one pair the stamp moves: a GET call against an every-verb route
+    /// whose handler is itself decided to read no body now says so on both
+    /// sides, which is the compatible both-sides verdict. Before, the call's
+    /// side read `not_located` and the pair was probed.
+    #[test]
+    fn a_get_call_stating_no_body_against_a_route_reading_none_is_compatible() {
+        let before =
+            get_call_against_all_route((Some("unknown"), DECIDED), (Some("unknown"), None));
+        let after =
+            get_call_against_all_route((Some("unknown"), DECIDED), (Some("unknown"), DECIDED));
+        assert_eq!(pre_verdict_of(&before), None);
+        assert_eq!(pre_verdict_of(&after), Some(PreVerdict::NoBodyEitherSide));
+    }
+
+    /// carrick#4159: a GET call states `no_request_body` (nothing was left
+    /// unlocated). Against a route whose request type expects a body, or one
+    /// no scan read, the pair is judged exactly as it was before the call said
+    /// so: there is no both-sides verdict.
+    #[test]
+    fn a_get_call_stating_no_body_against_a_route_expecting_one_is_still_probed() {
+        for producer in [Some("{ name: string; }"), Some("unknown"), None] {
+            let before = get_call_against_all_route((producer, None), (Some("unknown"), None));
+            let after = get_call_against_all_route((producer, None), (Some("unknown"), DECIDED));
+            assert_eq!(pre_verdict_of(&before), None, "producer {producer:?}");
+            assert_eq!(pre_verdict_of(&after), None, "producer {producer:?}");
+        }
+    }
+
     #[test]
     fn a_side_with_no_surface_keeps_its_not_compared_verdict() {
         let mut api = repo(
@@ -8302,7 +12686,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         let pairs = build_check_pairs(&[api, web]);
         assert!(matches!(
             pre_verdict_of(&pairs),
-            Some(PreVerdict::NotCompared { .. })
+            Some(PreVerdict::NoSurface { .. })
         ));
     }
 
@@ -8342,6 +12726,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         std::fs::create_dir_all(dir.join("types")).unwrap();
         std::fs::write(dir.join("types/a.d.ts"), body).unwrap();
         CheckStubInput {
+            graphql_types: None,
             service_name: name.to_string(),
             stub_dir: dir.to_string_lossy().into_owned(),
         }
@@ -8349,6 +12734,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
 
     fn one_spec(key: &str) -> CheckPairSpec {
         CheckPairSpec {
+            graphql_root: None,
             pair_key: key.to_string(),
             protocol: ProbeProtocol::Http,
             type_kind: ProbeTypeKind::Response,
@@ -8361,6 +12747,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 alias: "B".to_string(),
             },
             topic: None,
+            procedure: false,
         }
     }
 
@@ -8369,6 +12756,172 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             "success": success, "isolation": "pnpm", "install_ok": true, "ts_version": ts,
         }))
         .unwrap()
+    }
+
+    /// An answer that names the pair keys it was asked about in `ts_version`,
+    /// so a test can tell which run's answer it was handed.
+    fn timed_answer(asked: &[CheckPairSpec]) -> CheckV2Result {
+        let asked: Vec<&str> = asked.iter().map(|s| s.pair_key.as_str()).collect();
+        serde_json::from_value(serde_json::json!({
+            "success": true, "isolation": "pnpm", "install_ok": true, "ts_version": asked.join(","),
+            "phase_ms": {
+                "assemble": 11, "probes": 12, "install": 13,
+                "tsc": 14, "probe_program": 15, "classify": 16
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_timing_line_names_every_phase_and_the_hash_line_counts_hashed_pairs() {
+        let answer = timed_answer(&[]);
+        let line = judge_timing_line(
+            PreJudgeMs {
+                build_and_hash: 1,
+                stubs: 2,
+            },
+            3,
+            answer.phase_ms,
+            7,
+            4,
+            None,
+        );
+        assert_eq!(
+            line,
+            "v2 check timing: build+hash 1 ms, stubs 2 ms, key 3 ms, assemble 11 ms, probes 12 ms, install 13 ms, tsc 14 ms, probe program 15 ms, classify 16 ms (7 pairs, 4 stubs)"
+        );
+        let sampled = judge_timing_line(PreJudgeMs::default(), 0, None, 2, 4, Some(2));
+        assert!(
+            sampled.contains("(sample 2, 2 pairs, 4 stubs)"),
+            "{sampled}"
+        );
+        assert!(sampled.contains("tsc n/a"), "{sampled}");
+
+        let mut hashed = built_pair_for_timing("a");
+        hashed.producer_surface_hash = Some("p".into());
+        hashed.consumer_surface_hash = Some("c".into());
+        let mut half = built_pair_for_timing("b");
+        half.producer_surface_hash = Some("p".into());
+        let none = built_pair_for_timing("c");
+        assert_eq!(
+            hash_ceiling_line(&[&hashed, &half, &none]),
+            "1 of 3 probing pair(s) carry both side hashes"
+        );
+    }
+
+    fn built_pair_for_timing(key: &str) -> BuiltPair {
+        BuiltPair {
+            spec: one_spec(key),
+            pseudo_method: "GET".into(),
+            identity: String::new(),
+            consumer_file: String::new(),
+            consumer_line: 0,
+            type_kind: ManifestTypeKind::Response,
+            producer_alias: "A".into(),
+            consumer_alias: "B".into(),
+            producer_service: "p".into(),
+            consumer_service: "c".into(),
+            pre_verdict: None,
+            pre_verdict_side: None,
+            producer_expanded: None,
+            producer_unwidened: None,
+            consumer_expanded: None,
+            unstated_mode: None,
+            unwidened_out_of_budget: false,
+            producer_surface_hash: None,
+            consumer_surface_hash: None,
+            producer_graphql_types: None,
+            consumer_procedure: false,
+        }
+    }
+
+    #[test]
+    fn a_timing_sample_judges_the_first_k_pairs_again_and_changes_no_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let stubs = [kept_stub(d.path(), "svc", "export type A = number;")];
+        let specs: Vec<CheckPairSpec> = ["c", "a", "d", "b"].iter().map(|k| one_spec(k)).collect();
+        let seen: std::cell::RefCell<Vec<Vec<String>>> = Default::default();
+        let lines: std::cell::RefCell<Vec<String>> = Default::default();
+        let run = |sample: Option<usize>| {
+            seen.borrow_mut().clear();
+            lines.borrow_mut().clear();
+            let out = judge_timed(
+                None,
+                "b",
+                &stubs,
+                &specs,
+                JudgeTiming {
+                    before: PreJudgeMs::default(),
+                    sample,
+                },
+                |l| lines.borrow_mut().push(l.to_string()),
+                |s| {
+                    seen.borrow_mut()
+                        .push(s.iter().map(|p| p.pair_key.clone()).collect());
+                    Ok(timed_answer(s))
+                },
+            )
+            .unwrap();
+            (out, seen.borrow().clone(), lines.borrow().clone())
+        };
+        let (plain, plain_calls, plain_lines) = run(None);
+        assert_eq!(plain_calls.len(), 1, "unset: nothing extra runs");
+        assert_eq!(plain_lines.len(), 1, "{plain_lines:?}");
+        assert!(
+            plain_lines[0].contains("4 pairs, 1 stubs"),
+            "{plain_lines:?}"
+        );
+        assert!(plain_lines[0].contains("tsc 14 ms"), "{plain_lines:?}");
+
+        let (sampled, calls, lines) = run(Some(2));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].len(), 4, "the normal judge sees every pair");
+        assert_eq!(calls[1], vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("sample 2, 2 pairs"), "{lines:?}");
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            serde_json::to_string(&sampled).unwrap(),
+            "the returned answer is the normal judge's, byte for byte"
+        );
+        assert_eq!(sampled.ts_version, "c,a,d,b", "not the sample's answer");
+    }
+
+    #[test]
+    fn a_reused_kept_answer_logs_a_timing_line_without_its_old_phases() {
+        let kept = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let stubs = [kept_stub(d.path(), "svc", "export type A = number;")];
+        let specs = [one_spec("k")];
+        let lines: std::cell::RefCell<Vec<String>> = Default::default();
+        let judge = || {
+            judge_once_in(Some(kept.path()), "b", &stubs, &specs, || {
+                Ok(timed_answer(&specs))
+            })
+        };
+        judge().unwrap();
+        // The second run answers from the kept file: no phases of its own.
+        let reused = judge().unwrap();
+        assert!(
+            reused.phase_ms.is_some(),
+            "the kept file holds the old phases"
+        );
+        let out = judge_timed(
+            Some(kept.path()),
+            "b",
+            &stubs,
+            &specs,
+            JudgeTiming::default(),
+            |l| lines.borrow_mut().push(l.to_string()),
+            |_| panic!("a kept answer must not be judged again"),
+        );
+        out.unwrap();
+        assert_eq!(lines.borrow().len(), 1);
+        assert!(
+            lines.borrow()[0].contains("tsc n/a"),
+            "{:?}",
+            lines.borrow()
+        );
     }
 
     #[test]
@@ -8465,7 +13018,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             return;
         };
 
-        let outcomes = run_check(&sidecar, &all_repo_data, &LocalConsumers::new());
+        let outcomes = run_check(&sidecar, &all_repo_data, &LocalConsumers::new(), None);
         assert_eq!(outcomes.len(), 1, "exactly one matched pair");
         let outcome = &outcomes[0];
         assert_eq!(
@@ -8506,7 +13059,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
 
         // Determinism: a second independent check run yields the same
         // outcomes (pair keys, buckets, diagnostics).
-        let outcomes_again = run_check(&sidecar, &all_repo_data, &LocalConsumers::new());
+        let outcomes_again = run_check(&sidecar, &all_repo_data, &LocalConsumers::new(), None);
         let flat = |v: &[PairCheckOutcome]| {
             v.iter()
                 .map(|o| {
@@ -8523,6 +13076,204 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             flat(&outcomes),
             flat(&outcomes_again),
             "check outcomes must be byte-stable across runs"
+        );
+    }
+
+    /// The split of `run_check` changes nothing. Seven pairs go through a
+    /// stand-in sidecar that answers by pair key: one with a producer that has
+    /// no surface (pre-verdict), a check that resolves, a check that leaves the
+    /// call to the retype and the retype that agrees, one that finds a
+    /// mismatch, and a same-service pair the check calls incompatible (held
+    /// back). The run is then repeated as a pull request run with main's
+    /// stored outcomes (settled pairs). What `run_check` returned for this
+    /// input on origin/main, and what the stand-in was asked, is recorded in
+    /// `tests/fixtures/run-check-pin/outcomes.txt` (the commit it came from is
+    /// in `SOURCE`); the branch returns the same. Record with
+    /// `RECORD_RUN_CHECK_PIN=1` on a checkout of the commit to pin against.
+    /// Not covered here: the real `check_v2` probe (the stand-in answers it);
+    /// the existing `run_check` tests over the real sidecar own that.
+    #[test]
+    fn run_check_returns_what_it_returned_before_the_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("asked.log");
+        let script = root.join("pin-sidecar.cjs");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+const fs = require('fs');
+const log = {log:?};
+const write = (frame) => fs.writeSync(1, JSON.stringify(frame) + '\n');
+require('readline').createInterface({{ input: process.stdin, terminal: false }}).on('line', (line) => {{
+  const request = JSON.parse(line);
+  const request_id = request.request_id;
+  if (request.action === 'shutdown') process.exit(0);
+  if (request.action === 'init') return write({{ request_id, status: 'ready' }});
+  if (request.action === 'add_program_files') return write({{ request_id, status: 'success', added: request.files.length }});
+  if (request.action === 'check_v2') {{
+    for (const pair of request.pairs) fs.appendFileSync(log, 'check ' + pair.pair_key + '\n');
+    return write({{ request_id, status: 'success', result: {{
+      success: true, isolation: 'pnpm', install_ok: true, ts_version: '5.9.0',
+      verdicts: request.pairs.map((pair) => {{
+        const key = pair.pair_key;
+        const base = {{ pair_id: key, pair_key: key, gate: null }};
+        if (key.includes('S1')) return {{ ...base, bucket: 'incompatible', resolved: true, diagnostic: 'a field is missing' }};
+        if (key.includes('C10')) return {{ ...base, bucket: 'compatible', resolved: true }};
+        return {{ ...base, bucket: 'unverifiable', resolved: false,
+          unresolved_reason: "the consumer type is 'unknown'", unresolved_side: 'consumer' }};
+      }}) }} }});
+  }}
+  if (request.action === 'retype_check') {{
+    for (const item of request.items) fs.appendFileSync(log, 'retype ' + item.item_id + '\n');
+    return write({{ request_id, status: 'success',
+      outcomes: request.items.map((item) => item.item_id.includes('C9')
+        ? {{ item_id: item.item_id, outcome: 'mismatch',
+            diagnostics: [{{ line: 9, code: 2339, message: 'Property name does not exist' }}] }}
+        : {{ item_id: item.item_id, outcome: 'agrees', diagnostics: [] }}) }});
+  }}
+  write({{ request_id, status: 'error', errors: ['unexpected ' + request.action] }});
+}});
+"#
+            ),
+        )
+        .unwrap();
+        let sidecar = TypeSidecar::spawn(&script).unwrap();
+        sidecar.start_init(&root, None);
+        sidecar
+            .wait_ready(std::time::Duration::from_secs(20))
+            .expect("the stand-in answers init");
+
+        let post = OperationKey::http("POST", "/p");
+        let consumer = |key: &OperationKey, alias: &str, line: u32, state: ManifestTypeState| {
+            let mut call = entry(
+                key.clone(),
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                alias,
+                "src/client.ts",
+                line,
+                state,
+            );
+            if state == ManifestTypeState::Explicit {
+                call.expanded_definition = Some("{ id: string; }".to_string());
+            }
+            call
+        };
+        let producer = |key: &OperationKey, alias: &str, file: &str| {
+            let mut route = entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeKind::Response,
+                alias,
+                file,
+                3,
+                ManifestTypeState::Explicit,
+            );
+            route.expanded_definition = Some("{ id: string; }".to_string());
+            route
+        };
+        let own = OperationKey::http("GET", "/self");
+        let legacy = OperationKey::http("POST", "/ns");
+        let mut repos = settle_repos();
+        repos[0].type_manifest.as_mut().unwrap().extend([
+            producer(&own, "SelfRoute", "src/self.ts"),
+            consumer(&own, "S1", 20, ManifestTypeState::Unknown),
+        ]);
+        repos[1].type_manifest.as_mut().unwrap().extend([
+            consumer(&post, "C10", 10, ManifestTypeState::Explicit),
+            consumer(&legacy, "N1", 11, ManifestTypeState::Unknown),
+        ]);
+        let mut legacy_repo = repo(
+            "mono",
+            Some("legacy"),
+            vec![producer(&legacy, "NsRoute", "src/ns.ts")],
+            None,
+        );
+        legacy_repo.cache_version = Some(crate::engine::CACHE_VERSION);
+        legacy_repo.scanner_build = crate::cloud_storage::ScannerBuild::current();
+        repos.push(legacy_repo);
+
+        let call = |file: &str, line: u32| CallLocator {
+            file_path: root.join(file).to_string_lossy().into_owned(),
+            line_number: line,
+            span_start: None,
+            span_end: None,
+            expression_text: Some("api.post('/p')".to_string()),
+            expression_line: Some(line),
+            prescreen: None,
+            prescreen_fresh_type: None,
+            prescreen_undefined_free: None,
+            procedure_path: None,
+        };
+        let local = LocalConsumers::from([
+            (
+                "web".to_string(),
+                LocalConsumer {
+                    root: root.clone(),
+                    tsconfig: None,
+                    calls: HashMap::from([
+                        ("C8".to_string(), call("src/client.ts", 8)),
+                        ("C9".to_string(), call("src/client.ts", 9)),
+                        ("N1".to_string(), call("src/client.ts", 11)),
+                    ]),
+                },
+            ),
+            (
+                "api".to_string(),
+                LocalConsumer {
+                    root: root.clone(),
+                    tsconfig: None,
+                    calls: HashMap::from([("S1".to_string(), call("src/self.ts", 20))]),
+                },
+            ),
+        ]);
+
+        let render = |label: &str, outcomes: &[PairCheckOutcome]| -> String {
+            let mut text = format!("== {label}: outcomes\n");
+            for outcome in outcomes {
+                text.push_str(&format!("{outcome:#?}\n"));
+            }
+            text.push_str(&format!("== {label}: asked\n"));
+            for line in asked(&log) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        };
+        let main = run_check(&sidecar, &repos, &local, None);
+        let mut record = render("main run", &main);
+
+        let mut blobs = repos.clone();
+        crate::cloud_storage::attach_pair_outcomes(
+            &mut blobs,
+            &main,
+            "test",
+            crate::cloud_storage::ScannerBuild::current().as_ref(),
+        );
+        let reach = HashMap::from([(
+            "web".to_string(),
+            super::super::type_reach::ReachDecision::Partial {
+                reached: ["C9"].map(String::from).into(),
+                unreached: ["C8", "C10", "N1"].map(String::from).into(),
+                unread_asks: Default::default(),
+            },
+        )]);
+        let settle = settle_from(&blobs, &["api", "legacy"], reach);
+        let pr = run_check(&sidecar, &repos, &local, Some(&settle));
+        record.push_str(&render("pull request run", &pr));
+        let record = record.replace(root.to_string_lossy().as_ref(), "<root>");
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run-check-pin");
+        if std::env::var_os("RECORD_RUN_CHECK_PIN").is_some() {
+            std::fs::create_dir_all(&fixture).unwrap();
+            std::fs::write(fixture.join("outcomes.txt"), &record).unwrap();
+            return;
+        }
+        let recorded = std::fs::read_to_string(fixture.join("outcomes.txt")).unwrap();
+        assert_eq!(
+            record, recorded,
+            "run_check no longer returns what it returned"
         );
     }
 
@@ -8548,7 +13299,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         extra: &[LiteralPair],
     ) -> Option<(TypeSidecar, OperationKey, Vec<CloudRepoData>)> {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return None;
@@ -8645,6 +13396,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             });
             billing_anchors.push(CaptureAnchor::Literal {
                 alias: consumer.clone(),
@@ -8654,6 +13406,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             });
             orders_manifest.push(entry(
                 pair.key.clone(),
@@ -8722,7 +13475,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn a_service_paired_with_itself_is_judged_by_the_same_check() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -8745,6 +13498,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             printed_names: Vec::new(),
             raw_text_read: false,
             absent_body_tolerated: false,
+            unread_cause: None,
         };
         let mut anchors = vec![literal(&producer, "{ items: { id: string; }[]; }")];
         let mut manifest = vec![entry(
@@ -8797,7 +13551,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         let _ = std::fs::remove_dir_all(&stub);
         let all_repo_data = vec![repo("app", None, manifest, Some(artifact))];
 
-        let mut outcomes = run_check(&sidecar, &all_repo_data, &LocalConsumers::new());
+        let mut outcomes = run_check(&sidecar, &all_repo_data, &LocalConsumers::new(), None);
         outcomes.sort_by_key(|outcome| outcome.consumer_line);
         // A gate that caught the `any` is stored as unverifiable too.
         let stored = |bucket: VerdictBucket| match bucket {
@@ -8874,7 +13628,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         };
         break_the_install(&mut all_repo_data);
 
-        let outcomes = run_check(&sidecar, &all_repo_data, &LocalConsumers::new());
+        let outcomes = run_check(&sidecar, &all_repo_data, &LocalConsumers::new(), None);
         assert_eq!(outcomes.len(), 1, "exactly one matched pair");
         assert_reads_the_installers_words(&outcomes[0]);
     }
@@ -8897,7 +13651,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         };
         break_the_install(&mut all_repo_data);
 
-        let outcomes = run_check(&sidecar, &all_repo_data, &LocalConsumers::new());
+        let outcomes = run_check(&sidecar, &all_repo_data, &LocalConsumers::new(), None);
         assert_eq!(outcomes.len(), 2, "two matched pairs: {outcomes:?}");
         let outcome_of = |path: &str| {
             outcomes
@@ -8971,7 +13725,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn untyped_consumer_call_is_judged_by_retyping_it() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -9023,6 +13777,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             infer_kind: InferKind::CallResult,
             alias: Some(alias.to_string()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let infer = vec![
             call(6, "api.post<{ x: number }>(\"/checkout\")", &typed_alias),
@@ -9067,13 +13827,25 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                     printed_names: Vec::new(),
                     raw_text_read: false,
                     absent_body_tolerated: false,
+                    unread_cause: None,
                 }],
                 &HashMap::new(),
                 None,
             )
             .expect("api capture");
             let expanded = sidecar
-                .resolve_definitions(dir.to_str().unwrap(), std::slice::from_ref(&producer_alias))
+                .resolve_definitions(
+                    dir.to_str().unwrap(),
+                    &[crate::services::type_sidecar::DefinitionAlias {
+                        graphql_root: None,
+                        alias: producer_alias.clone(),
+                        protocol: ProbeProtocol::Http,
+                        type_kind: ManifestTypeKind::Response,
+                        side: ManifestRole::Producer,
+                        procedure: false,
+                    }],
+                    None,
+                )
                 .expect("definitions")
                 .remove(0)
                 .expanded;
@@ -9130,7 +13902,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         let returns_y = producer("{ y: number }");
 
         // Control: no retype. Neither pair is established, which is the miss.
-        let control = by_line(&run_check(&sidecar, &returns_y, &LocalConsumers::new()));
+        let control = by_line(&run_check(
+            &sidecar,
+            &returns_y,
+            &LocalConsumers::new(),
+            None,
+        ));
         assert_eq!(control.len(), 2, "{control:#?}");
         for (line, outcome) in &control {
             assert!(
@@ -9157,7 +13934,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             .wait_ready(crate::services::type_sidecar::ready_budget())
             .expect("re-init");
 
-        let flagged = by_line(&run_check(&sidecar, &returns_y, &local));
+        let flagged = by_line(&run_check(&sidecar, &returns_y, &local, None));
         for line in [6, 11] {
             let outcome = &flagged[&line];
             assert_eq!(outcome.bucket, VerdictBucket::Incompatible, "{outcome:#?}");
@@ -9181,7 +13958,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         // retype still reads it.
         let mut no_surface = returns_y.clone();
         no_surface[1].capture_stub = None;
-        let degraded = by_line(&run_check(&sidecar, &no_surface, &local));
+        let degraded = by_line(&run_check(&sidecar, &no_surface, &local, None));
         for line in [6, 11] {
             assert_eq!(
                 degraded[&line].bucket,
@@ -9192,7 +13969,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         }
 
         let returns_x = producer("{ x: number }");
-        let agreed = by_line(&run_check(&sidecar, &returns_x, &local));
+        let agreed = by_line(&run_check(&sidecar, &returns_x, &local, None));
         for line in [6, 11] {
             let outcome = &agreed[&line];
             assert_eq!(outcome.bucket, VerdictBucket::Compatible, "{outcome:#?}");
@@ -9215,7 +13992,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn producer_type_wider_than_its_handler_returns_is_its_own_class() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -9248,6 +14025,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             infer_kind: InferKind::ResponseBody,
             alias: Some(producer_alias.clone()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         }];
         let inferred = sidecar
             .infer_types(&producer_infer, None)
@@ -9299,7 +14082,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             )],
             Some(api_artifact),
         );
-        crate::engine::resolve_per_endpoint_definitions(&sidecar, &mut api, &api_stub);
+        crate::engine::resolve_per_endpoint_definitions(
+            &sidecar,
+            &mut api,
+            &api_stub,
+            &|_| false,
+            &Default::default(),
+        );
         let _ = std::fs::remove_dir_all(&api_stub);
         let published = api.type_manifest.as_ref().unwrap()[0].clone();
         assert!(
@@ -9349,6 +14138,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             infer_kind: InferKind::CallResult,
             alias: Some(consumer_alias.clone()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         }];
         let consumer_inferred = sidecar
             .infer_types(&consumer_infer, None)
@@ -9396,7 +14191,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             },
         )]);
 
-        let outcomes = run_check(&sidecar, &[api.clone(), web.clone()], &local);
+        let outcomes = run_check(&sidecar, &[api.clone(), web.clone()], &local, None);
         assert_eq!(outcomes.len(), 1, "{outcomes:#?}");
         let outcome = &outcomes[0];
         assert_eq!(outcome.bucket, VerdictBucket::ProducerWider, "{outcome:#?}");
@@ -9415,7 +14210,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         // Control: the same pair with no reading published is a mismatch.
         let mut widened_only = api.clone();
         widened_only.type_manifest.as_mut().unwrap()[0].unwidened_definition = None;
-        let control = run_check(&sidecar, &[widened_only, web], &local);
+        let control = run_check(&sidecar, &[widened_only, web], &local, None);
         assert_eq!(
             control[0].bucket,
             VerdictBucket::Incompatible,
@@ -9436,7 +14231,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn fetch_body_read_is_judged_by_retyping_it() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -9501,6 +14296,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             infer_kind: InferKind::CallResult,
             alias: Some(consumer_alias.clone()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         }];
         let inferred = sidecar
             .infer_types(&infer, None)
@@ -9539,13 +14340,25 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                     printed_names: Vec::new(),
                     raw_text_read: false,
                     absent_body_tolerated: false,
+                    unread_cause: None,
                 }],
                 &HashMap::new(),
                 None,
             )
             .expect("api capture");
             let expanded = sidecar
-                .resolve_definitions(dir.to_str().unwrap(), std::slice::from_ref(&producer_alias))
+                .resolve_definitions(
+                    dir.to_str().unwrap(),
+                    &[crate::services::type_sidecar::DefinitionAlias {
+                        graphql_root: None,
+                        alias: producer_alias.clone(),
+                        protocol: ProbeProtocol::Http,
+                        type_kind: ManifestTypeKind::Response,
+                        side: ManifestRole::Producer,
+                        procedure: false,
+                    }],
+                    None,
+                )
                 .expect("definitions")
                 .remove(0)
                 .expanded;
@@ -9594,13 +14407,18 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         let returns_y = producer("{ y: number }");
 
         // Control: no retype. The body read is `any`, so nothing is compared.
-        let control = only(run_check(&sidecar, &returns_y, &LocalConsumers::new()));
+        let control = only(run_check(
+            &sidecar,
+            &returns_y,
+            &LocalConsumers::new(),
+            None,
+        ));
         assert!(
             !control.resolved && control.bucket != VerdictBucket::Incompatible,
             "unverified without the retype: {control:#?}"
         );
 
-        let flagged = only(run_check(&sidecar, &returns_y, &local));
+        let flagged = only(run_check(&sidecar, &returns_y, &local, None));
         assert_eq!(flagged.bucket, VerdictBucket::Incompatible, "{flagged:#?}");
         assert!(flagged.resolved, "{flagged:#?}");
         assert_eq!(flagged.gate.as_deref(), Some("retype:consumer"));
@@ -9611,7 +14429,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             "the read of the missing field is named at its line: {diagnostic}"
         );
 
-        let agreed = only(run_check(&sidecar, &producer("{ x: number }"), &local));
+        let agreed = only(run_check(
+            &sidecar,
+            &producer("{ x: number }"),
+            &local,
+            None,
+        ));
         assert_eq!(agreed.bucket, VerdictBucket::Compatible, "{agreed:#?}");
         assert!(agreed.resolved, "{agreed:#?}");
         assert_eq!(agreed.diagnostic, None);
@@ -9628,7 +14451,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn a_body_read_as_raw_text_is_not_judged_against_a_json_body() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -9689,6 +14512,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             infer_kind: InferKind::CallResult,
             alias: Some(consumer_alias.clone()),
             param_name: None,
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         }];
         let inferred = sidecar
             .infer_types(&infer, None)
@@ -9711,6 +14540,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             }],
             &HashMap::new(),
             None,
@@ -9778,7 +14608,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             outcomes.into_iter().next().unwrap()
         };
 
-        let text = only(run_check(&sidecar, &[api.clone(), web(&inferred)], &local));
+        let text = only(run_check(
+            &sidecar,
+            &[api.clone(), web(&inferred)],
+            &local,
+            None,
+        ));
         assert_eq!(text.bucket, VerdictBucket::Unverifiable, "{text:#?}");
         assert_eq!(text.gate.as_deref(), Some("consumer:text"), "{text:#?}");
         assert!(!text.resolved, "{text:#?}");
@@ -9787,7 +14622,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         // false incompatible the ticket reports.
         let mut unmarked = inferred.clone();
         unmarked[0].raw_text_read = false;
-        let control = only(run_check(&sidecar, &[api, web(&unmarked)], &local));
+        let control = only(run_check(&sidecar, &[api, web(&unmarked)], &local, None));
         assert_eq!(control.bucket, VerdictBucket::Incompatible, "{control:#?}");
     }
 
@@ -9805,7 +14640,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     fn a_moded_response_is_judged_against_the_case_each_call_states() {
         use crate::services::type_sidecar::MessageSource;
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -9911,6 +14746,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 infer_kind: InferKind::ResponseBody,
                 alias: Some(producer_alias(key)),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             })
             .collect();
         let api_inferred = api_sidecar
@@ -9966,9 +14807,9 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         )
         .expect("api capture");
         let records = crate::engine::read_capture_records(&api_stub);
-        let aliases = crate::engine::aliases_to_resolve(&api_manifest, &records);
+        let aliases = crate::engine::aliases_to_resolve(&api_manifest, &records, &[]);
         let resolved = api_sidecar
-            .resolve_definitions(api_stub.to_str().unwrap(), &aliases)
+            .resolve_definitions(api_stub.to_str().unwrap(), &aliases, None)
             .expect("definitions");
         crate::engine::apply_resolved_definitions(&mut api_manifest, resolved, &records);
         let _ = std::fs::remove_dir_all(&api_stub);
@@ -10033,6 +14874,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 infer_kind: InferKind::CallResult,
                 alias: Some(consumer_alias(key, *line)),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             })
             .collect();
         let web_inferred = web_sidecar
@@ -10103,7 +14950,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             repo("api", None, api_manifest, Some(api_artifact)),
             repo("web", None, web_manifest, Some(web_artifact)),
         ];
-        let outcomes = run_check(&web_sidecar, &repos, &local);
+        let outcomes = run_check(&web_sidecar, &repos, &local, None);
         let at = |line: u32| -> &PairCheckOutcome {
             outcomes
                 .iter()
@@ -10160,8 +15007,8 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[test]
     #[serial(v2_capture_sidecar)]
     fn a_subscriber_anchor_is_captured_by_the_parameter_it_names() {
-        let sidecar_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        let sidecar_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -10217,6 +15064,12 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             infer_kind: InferKind::FunctionParam,
             alias: Some(alias.to_string()),
             param_name: Some(param_name.to_string()),
+            route_path: None,
+            at_registration: false,
+            result_unanswered: false,
+            through_call: None,
+            handler_lines: None,
+            place: None,
         };
         let infer = vec![request(named, "message"), request(unnamed, "message.data")];
         let anchors = derive_capture_anchors(
@@ -10277,8 +15130,8 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[test]
     #[serial(v2_capture_sidecar)]
     fn explicit_config_survives_initial_capture_and_backfill() {
-        let sidecar_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        let sidecar_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built");
             return;
@@ -10348,7 +15201,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn demoted_alias_literal_backfill_end_to_end() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -10517,6 +15370,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 consumer_repo_data.clone(),
             ],
             &LocalConsumers::new(),
+            None,
         );
         assert_eq!(outcomes.len(), 1, "exactly one matched pair");
         assert_eq!(
@@ -10540,6 +15394,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 consumer_repo_data,
             ],
             &LocalConsumers::new(),
+            None,
         );
         assert_eq!(control_outcomes.len(), 1);
         assert_eq!(
@@ -10571,7 +15426,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn unknown_state_producer_with_resolved_surface_verifies_end_to_end() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -10621,6 +15476,8 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 expression_text: None,
                 param_name: None,
                 result: None,
+                infer_kind: None,
+                handler_lines: None,
             }],
             &HashMap::new(),
             None,
@@ -10654,6 +15511,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 printed_names: Vec::new(),
                 raw_text_read: false,
                 absent_body_tolerated: false,
+                unread_cause: None,
             }],
             &HashMap::new(),
             None,
@@ -10702,6 +15560,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 ),
             ],
             &LocalConsumers::new(),
+            None,
         );
         assert_eq!(outcomes.len(), 1, "exactly one matched pair");
         assert_eq!(
@@ -10802,6 +15661,10 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                                 span_end: None,
                                 expression_text: None,
                                 expression_line: None,
+                                prescreen: None,
+                                prescreen_fresh_type: None,
+                                prescreen_undefined_free: None,
+                                procedure_path: None,
                             },
                         )
                     })
@@ -10815,7 +15678,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             repo("web", None, calls, None),
         ];
         let scanned = |sidecar: &TypeSidecar| {
-            let outcomes = run_check(sidecar, &all_repo_data, &local);
+            let outcomes = run_check(sidecar, &all_repo_data, &local, None);
             let mut boundaries = vec![(
                 "web".to_string(),
                 crate::boundary::ServiceBoundary::default(),
@@ -10839,5 +15702,983 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
 
         let finished = stand_in("finished.cjs", "outcome: 'agrees'");
         assert_eq!(scanned(&finished), (Vec::new(), serde_json::json!({})));
+    }
+
+    // ---- settling from main's stored outcomes (carrick#3104) ---------------
+
+    /// `api` publishes `POST /p` and `web` calls it on lines 8 and 9, each
+    /// call its own pair: `web/C8` and `web/C9`.
+    fn settle_repos() -> Vec<CloudRepoData> {
+        let key = OperationKey::http("POST", "/p");
+        let mut producer = entry(
+            key.clone(),
+            ManifestRole::Producer,
+            ManifestTypeKind::Response,
+            "P",
+            "src/routes.ts",
+            3,
+            ManifestTypeState::Explicit,
+        );
+        producer.expanded_definition = Some("{ id: string; }".to_string());
+        let consumer = |alias: &str, line: u32| {
+            entry(
+                key.clone(),
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                alias,
+                "src/client.ts",
+                line,
+                ManifestTypeState::Unknown,
+            )
+        };
+        let mut repos = vec![
+            repo("mono", Some("api"), vec![producer], Some(fake_artifact())),
+            repo(
+                "mono",
+                Some("web"),
+                vec![consumer("C8", 8), consumer("C9", 9)],
+                Some(fake_artifact()),
+            ),
+        ];
+        for blob in &mut repos {
+            blob.cache_version = Some(crate::engine::CACHE_VERSION);
+            blob.scanner_build = crate::cloud_storage::ScannerBuild::current();
+        }
+        repos
+    }
+
+    /// Both calls of [`settle_repos`] as the retype finds them.
+    fn settle_consumers(root: &Path) -> LocalConsumers {
+        let call = |line: u32| CallLocator {
+            file_path: root.join("src/client.ts").to_string_lossy().into_owned(),
+            line_number: line,
+            span_start: None,
+            span_end: None,
+            expression_text: Some("api.post('/p')".to_string()),
+            expression_line: Some(line),
+            prescreen: None,
+            prescreen_fresh_type: None,
+            prescreen_undefined_free: None,
+            procedure_path: None,
+        };
+        LocalConsumers::from([(
+            "web".to_string(),
+            LocalConsumer {
+                root: root.to_path_buf(),
+                tsconfig: None,
+                calls: HashMap::from([("C8".to_string(), call(8)), ("C9".to_string(), call(9))]),
+            },
+        )])
+    }
+
+    /// A stand-in sidecar that writes each pair key the check and the retype
+    /// are asked about to `log`, one `check <key>` or `retype <key>` line
+    /// each. The check leaves every pair to the consumer, and the retype
+    /// finds every call agrees.
+    fn recording_sidecar(root: &Path, log: &Path) -> TypeSidecar {
+        recording_sidecar_with(root, log, true, None)
+    }
+
+    /// [`recording_sidecar`] whose check run reports `success` and stamps
+    /// every verdict with `gate`.
+    fn recording_sidecar_with(
+        root: &Path,
+        log: &Path,
+        success: bool,
+        gate: Option<&str>,
+    ) -> TypeSidecar {
+        let gate = serde_json::to_string(&gate).unwrap();
+        let script = root.join("recording-sidecar.cjs");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+const fs = require('fs');
+const log = {log:?};
+const write = (frame) => fs.writeSync(1, JSON.stringify(frame) + '\n');
+require('readline').createInterface({{ input: process.stdin, terminal: false }}).on('line', (line) => {{
+  const request = JSON.parse(line);
+  const request_id = request.request_id;
+  if (request.action === 'shutdown') process.exit(0);
+  if (request.action === 'init') return write({{ request_id, status: 'ready' }});
+  if (request.action === 'check_v2') {{
+    for (const pair of request.pairs) fs.appendFileSync(log, 'check ' + pair.pair_key + '\n');
+    return write({{ request_id, status: 'success', result: {{
+      success: {success}, isolation: 'pnpm', install_ok: {success}, ts_version: '5.9.0',
+      verdicts: request.pairs.map((pair) => ({{
+        pair_id: pair.pair_key, pair_key: pair.pair_key, bucket: 'unverifiable', gate: {gate},
+        resolved: false, unresolved_reason: "the consumer type is 'unknown'",
+        unresolved_side: 'consumer' }})) }} }});
+  }}
+  if (request.action === 'add_program_files') return write({{ request_id, status: 'success', added: request.files.length }});
+  if (request.action === 'retype_check') {{
+    for (const item of request.items) fs.appendFileSync(log, 'retype ' + item.item_id + '\n');
+    return write({{ request_id, status: 'success',
+      outcomes: request.items.map((item) => ({{ item_id: item.item_id, outcome: 'agrees', diagnostics: [] }})) }});
+  }}
+  write({{ request_id, status: 'error', errors: ['unexpected ' + request.action] }});
+}});
+"#
+            ),
+        )
+        .unwrap();
+        let sidecar = TypeSidecar::spawn(&script).unwrap();
+        sidecar.start_init(root, None);
+        sidecar
+            .wait_ready(std::time::Duration::from_secs(20))
+            .expect("the stand-in answers init");
+        sidecar
+    }
+
+    fn asked(log: &Path) -> Vec<String> {
+        let mut lines: Vec<String> = std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.to_string())
+            .collect();
+        lines.sort();
+        let _ = std::fs::remove_file(log);
+        lines
+    }
+
+    /// Main's blobs of [`settle_repos`] with the outcomes of `outcomes` stored
+    /// as a main scan stores them.
+    fn main_blobs(outcomes: &[PairCheckOutcome]) -> Vec<CloudRepoData> {
+        let mut blobs = settle_repos();
+        crate::cloud_storage::attach_pair_outcomes(
+            &mut blobs,
+            outcomes,
+            "test",
+            crate::cloud_storage::ScannerBuild::current().as_ref(),
+        );
+        blobs
+    }
+
+    fn settle_from(
+        blobs: &[CloudRepoData],
+        carried: &[&str],
+        reach: HashMap<String, super::super::type_reach::ReachDecision>,
+    ) -> super::super::pair_settle::SettleFrom {
+        super::super::pair_settle::SettleFrom::new(
+            blobs,
+            carried.iter().map(|id| id.to_string()),
+            reach,
+            crate::cloud_storage::ScannerBuild::current().as_ref(),
+            crate::engine::CACHE_VERSION,
+        )
+    }
+
+    fn web_partial(unreached: &[&str]) -> HashMap<String, super::super::type_reach::ReachDecision> {
+        let all = ["C8", "C9"];
+        HashMap::from([(
+            "web".to_string(),
+            super::super::type_reach::ReachDecision::Partial {
+                reached: all
+                    .iter()
+                    .filter(|alias| !unreached.contains(alias))
+                    .map(|alias| alias.to_string())
+                    .collect(),
+                unreached: unreached.iter().map(|alias| alias.to_string()).collect(),
+                unread_asks: Default::default(),
+            },
+        )])
+    }
+
+    /// carrick#3104 end to end through a stand-in sidecar: the pair whose two
+    /// sides no change reaches takes main's stored outcome and is never sent
+    /// to the check or the retype; the pair whose call the change reaches is
+    /// judged and retyped as before, and both come out as the unsettled run's.
+    #[test]
+    fn a_settled_pair_is_neither_judged_nor_retyped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("asked.log");
+        let sidecar = recording_sidecar(&root, &log);
+        let local = settle_consumers(&root);
+        let repos = settle_repos();
+
+        let main = run_check(&sidecar, &repos, &local, None);
+        assert_eq!(main.len(), 2, "{main:#?}");
+        assert!(
+            main.iter()
+                .all(|o| o.judged && o.bucket == VerdictBucket::Compatible)
+        );
+        assert!(
+            main.iter().all(|o| o.left_to_consumer),
+            "the check left both calls to the retype (carrick#3135)"
+        );
+        assert_eq!(
+            asked(&log),
+            [
+                "check api/P~web/C8",
+                "check api/P~web/C9",
+                "retype api/P~web/C8",
+                "retype api/P~web/C9"
+            ]
+        );
+        let blobs = main_blobs(&main);
+        let record = blobs[1]
+            .pair_outcomes
+            .as_ref()
+            .expect("web stores its outcomes");
+        assert_eq!(record.outcomes.len(), 2);
+        assert!(blobs[0].pair_outcomes.is_none(), "api consumes nothing");
+
+        // `api` carried, `web` analysed with the call on line 9 reached.
+        let settle = settle_from(&blobs, &["api"], web_partial(&["C8"]));
+        let pr = run_check(&sidecar, &repos, &local, Some(&settle));
+        assert_eq!(
+            asked(&log),
+            ["check api/P~web/C9", "retype api/P~web/C9"],
+            "only the reached pair is judged and retyped"
+        );
+        assert_eq!(format!("{pr:?}"), format!("{main:?}"));
+
+        // Both services carried: nothing is asked at all.
+        let settle = settle_from(&blobs, &["api", "web"], HashMap::new());
+        let pr = run_check(&sidecar, &repos, &local, Some(&settle));
+        assert_eq!(asked(&log), Vec::<String>::new(), "every pair settles");
+        assert_eq!(format!("{pr:?}"), format!("{main:?}"));
+    }
+
+    /// carrick#5783: main's outcome is not taken when an end of the pair was
+    /// lost for a passing reason; an end lost for a lasting one settles.
+    #[test]
+    fn a_pair_whose_end_main_lost_for_a_passing_reason_is_judged_again() {
+        let pairs = build_check_pairs(&settle_repos());
+        let c8 = pairs
+            .iter()
+            .find(|pair| pair.consumer_alias == "C8")
+            .unwrap();
+        let outcome = outcome_for(
+            c8,
+            VerdictBucket::Compatible,
+            None,
+            None,
+            true,
+            None,
+            Vec::new(),
+        );
+        let settles = |blobs: &[CloudRepoData]| {
+            settle_from(blobs, &["api", "web"], HashMap::new())
+                .settled(c8)
+                .is_some()
+        };
+        let lose = |blob: usize, alias: &str, reason: &str| {
+            let mut blobs = main_blobs(std::slice::from_ref(&outcome));
+            let rows = blobs[blob].type_manifest.as_mut().unwrap();
+            rows.retain(|row| row.type_alias != alias);
+            rows.push(crate::passing_loss::fixtures::row(
+                alias,
+                "src/x.ts",
+                1,
+                Some(reason),
+            ));
+            blobs
+        };
+        assert!(settles(&main_blobs(std::slice::from_ref(&outcome))));
+        for reason in crate::passing_loss::PASSING {
+            assert!(!settles(&lose(0, "P", reason)), "producer end, {reason}");
+            assert!(!settles(&lose(1, "C8", reason)), "consumer end, {reason}");
+        }
+        assert!(settles(&lose(0, "P", "not_located")), "a lasting reason");
+        assert!(
+            settles(&lose(1, "C9", "compiler_stopped")),
+            "another call's row is not this pair's end"
+        );
+    }
+
+    /// carrick#3127: main's side settles the pairs of main's own copy from
+    /// main's stored outcomes and judges a pair whose other side is a peer, or
+    /// whose stored outcome was not judged.
+    #[test]
+    fn main_side_settles_mains_own_pairs_and_judges_a_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("asked.log");
+        let sidecar = recording_sidecar(&root, &log);
+        let local = settle_consumers(&root);
+        let repos = settle_repos();
+        let main = run_check(&sidecar, &repos, &local, None);
+        let mut blobs = main_blobs(&main);
+        asked(&log);
+        let build = crate::cloud_storage::ScannerBuild::current();
+        let settle_main = |blobs: &[CloudRepoData], held: &[CloudRepoData]| {
+            let settle = super::super::pair_settle::SettleFrom::main_side(
+                held,
+                build.as_ref(),
+                crate::engine::CACHE_VERSION,
+            );
+            run_check(&sidecar, blobs, &LocalConsumers::new(), Some(&settle))
+        };
+
+        let out = settle_main(&blobs, &blobs);
+        assert_eq!(asked(&log), Vec::<String>::new(), "every pair settles");
+        assert_eq!(format!("{out:?}"), format!("{main:?}"));
+
+        // `api` is a peer: main's copy holds `web` alone.
+        settle_main(&blobs, &blobs[1..]);
+        assert_eq!(asked(&log), ["check api/P~web/C8", "check api/P~web/C9"]);
+
+        // A stored outcome that was not judged is judged again.
+        let record = blobs[1].pair_outcomes.as_mut().unwrap();
+        for outcome in &mut record.outcomes {
+            if outcome.pair_key.contains("C8") {
+                outcome.judged = false;
+            }
+        }
+        settle_main(&blobs, &blobs);
+        assert_eq!(asked(&log), ["check api/P~web/C8"]);
+    }
+
+    /// carrick#3104: what keeps a pair from settling. Each is judged.
+    #[test]
+    fn a_pair_settles_only_on_mains_own_judged_outcome_for_the_same_spec() {
+        let pairs = build_check_pairs(&settle_repos());
+        let c8 = pairs
+            .iter()
+            .find(|pair| pair.consumer_alias == "C8")
+            .unwrap();
+        let outcome = |judged: bool| PairCheckOutcome {
+            judged,
+            ..outcome_for(
+                c8,
+                VerdictBucket::Compatible,
+                None,
+                None,
+                true,
+                None,
+                Vec::new(),
+            )
+        };
+        let settles = |blobs: &[CloudRepoData], carried: &[&str], reach| {
+            settle_from(blobs, carried, reach).settled(c8).is_some()
+        };
+        let both = ["api", "web"];
+
+        let blobs = main_blobs(&[outcome(true)]);
+        assert!(
+            settles(&blobs, &both, HashMap::new()),
+            "two carried services"
+        );
+        assert!(
+            settles(&blobs, &["api"], web_partial(&["C8"])),
+            "unreached alias"
+        );
+        assert!(
+            !settles(&blobs, &["api"], web_partial(&["C9"])),
+            "the call is reached"
+        );
+        assert!(
+            !settles(&blobs, &["web"], HashMap::new()),
+            "api has no decision"
+        );
+        // A service that kept main's types (carrick#3103) has main's rows,
+        // whose aliases need not be the ones its decision named: it settles
+        // as a carried service does.
+        let kept = HashMap::from([(
+            "web".to_string(),
+            super::super::type_reach::ReachDecision::Partial {
+                reached: Default::default(),
+                unreached: ["C8 as this run spelled it".to_string()].into(),
+                unread_asks: Default::default(),
+            },
+        )]);
+        assert!(settles(&blobs, &["api"], kept), "web kept main's types");
+        assert!(
+            !settles(&main_blobs(&[outcome(false)]), &both, HashMap::new()),
+            "an outcome the run caused"
+        );
+
+        let mut moved = outcome(true);
+        moved.spec_hash = super::super::pair_settle::spec_hash(&retype_pair(
+            ManifestTypeKind::Response,
+            Some("{ id: number; }"),
+        ));
+        assert!(
+            !settles(&main_blobs(&[moved]), &both, HashMap::new()),
+            "spec_hash"
+        );
+
+        let mut other_commit = main_blobs(&[outcome(true)]);
+        other_commit[0].commit_hash = "older".to_string();
+        assert!(
+            !settles(&other_commit, &both, HashMap::new()),
+            "sides at two commits"
+        );
+
+        let mut restamped = main_blobs(&[outcome(true)]);
+        for blob in &mut restamped {
+            blob.commit_hash = "newer".to_string();
+        }
+        assert!(
+            !settles(&restamped, &both, HashMap::new()),
+            "record of another commit"
+        );
+
+        let mut other_build = main_blobs(&[outcome(true)]);
+        other_build[1].pair_outcomes.as_mut().unwrap().scanner_build =
+            Some(crate::cloud_storage::ScannerBuild {
+                commit: "another".to_string(),
+                dirty: false,
+            });
+        assert!(
+            !settles(&other_build, &both, HashMap::new()),
+            "record of another build"
+        );
+
+        let mut old_format = main_blobs(&[outcome(true)]);
+        old_format[1].cache_version = Some(0);
+        assert!(
+            !settles(&old_format, &both, HashMap::new()),
+            "blob of another format"
+        );
+
+        let mut dirty = main_blobs(&[outcome(true)]);
+        dirty[0].dirty = Some(true);
+        assert!(
+            !settles(&dirty, &both, HashMap::new()),
+            "blob of a dirty tree"
+        );
+
+        let mut twice = main_blobs(&[outcome(true)]);
+        let record = twice[1].pair_outcomes.as_mut().unwrap();
+        record.outcomes.push(record.outcomes[0].clone());
+        assert!(
+            !settles(&twice, &both, HashMap::new()),
+            "a key stored twice"
+        );
+    }
+
+    // ---- the join settles from the scans' stored outcomes (carrick#3884) ----
+
+    fn join_from(blobs: &[CloudRepoData]) -> super::super::pair_settle::SettleFrom {
+        super::super::pair_settle::SettleFrom::join(
+            blobs,
+            crate::cloud_storage::ScannerBuild::current().as_ref(),
+            false,
+        )
+    }
+
+    /// The C8 pair of [`settle_repos`], and a stored outcome for it that the
+    /// judge left to the consumer and the retype decided.
+    fn join_c8() -> (BuiltPair, PairCheckOutcome) {
+        let c8 = build_check_pairs(&settle_repos())
+            .into_iter()
+            .find(|pair| pair.consumer_alias == "C8")
+            .unwrap();
+        let mut outcome = outcome_for(
+            &c8,
+            VerdictBucket::Incompatible,
+            Some("retype:consumer".to_string()),
+            None,
+            true,
+            None,
+            Vec::new(),
+        );
+        outcome.left_to_consumer = true;
+        (c8, outcome)
+    }
+
+    /// A `check --changed` tree is dirty and a retype-decided pair is left to
+    /// the consumer: a pull request's terms refuse both, the join's take it.
+    #[test]
+    fn join_side_settles_a_dirty_tree_outcome_left_to_the_consumer() {
+        let (c8, outcome) = join_c8();
+        let mut blobs = main_blobs(&[outcome]);
+        for blob in &mut blobs {
+            blob.dirty = Some(true);
+        }
+        assert!(
+            settle_from(&blobs, &["api", "web"], HashMap::new())
+                .settled(&c8)
+                .is_none(),
+            "a pull request's terms refuse a dirty tree"
+        );
+        let join = join_from(&blobs);
+        let (stored, how) = join.settled(&c8).expect("the join settles it");
+        assert_eq!(how, super::super::pair_settle::Settled::ThisRun);
+        assert_eq!(stored.bucket, VerdictBucket::Incompatible);
+        assert!(stored.left_to_consumer);
+    }
+
+    /// What keeps the join from taking a stored outcome. Each is judged.
+    #[test]
+    fn join_side_refuses_each_guard() {
+        use super::super::pair_settle::JoinMiss;
+        let (c8, outcome) = join_c8();
+        let miss = |blobs: &[CloudRepoData]| join_from(blobs).join_settled(&c8).err();
+        assert_eq!(
+            miss(&main_blobs(std::slice::from_ref(&outcome))),
+            None,
+            "the control"
+        );
+
+        let mut moved = outcome.clone();
+        moved.spec_hash = "another".to_string();
+        assert_eq!(miss(&main_blobs(&[moved])), Some(JoinMiss::Hash));
+
+        let unjudged = PairCheckOutcome {
+            judged: false,
+            ..outcome.clone()
+        };
+        assert_eq!(miss(&main_blobs(&[unjudged])), Some(JoinMiss::NotJudged));
+
+        let mut other_build = main_blobs(std::slice::from_ref(&outcome));
+        other_build[1].pair_outcomes.as_mut().unwrap().scanner_build =
+            Some(crate::cloud_storage::ScannerBuild {
+                commit: "another".to_string(),
+                dirty: false,
+            });
+        assert_eq!(miss(&other_build), Some(JoinMiss::OtherBuild));
+
+        let mut other_commit = main_blobs(std::slice::from_ref(&outcome));
+        other_commit[1].commit_hash = "newer".to_string();
+        assert_eq!(miss(&other_commit), Some(JoinMiss::Unreadable));
+
+        let mut twice = main_blobs(std::slice::from_ref(&outcome));
+        let record = twice[1].pair_outcomes.as_mut().unwrap();
+        record.outcomes.push(record.outcomes[0].clone());
+        assert_eq!(miss(&twice), Some(JoinMiss::Unreadable));
+
+        let mut old_format = main_blobs(std::slice::from_ref(&outcome));
+        old_format[1].pair_outcomes.as_mut().unwrap().version = 0;
+        assert_eq!(miss(&old_format), Some(JoinMiss::Unreadable));
+
+        let blobs = main_blobs(std::slice::from_ref(&outcome));
+        assert_eq!(miss(&blobs[1..]), Some(JoinMiss::NoProducer));
+
+        let mut doubled = main_blobs(std::slice::from_ref(&outcome));
+        doubled.push(doubled[1].clone());
+        assert_eq!(
+            miss(&doubled),
+            Some(JoinMiss::Unreadable),
+            "one id, two blobs"
+        );
+
+        let mut none = main_blobs(&[outcome]);
+        none[1].pair_outcomes = None;
+        assert_eq!(miss(&none), Some(JoinMiss::NoRecord));
+    }
+
+    /// The four kinds of consumer blob a join reads (carrick#3884 R3), each
+    /// built as the scan writes it. Each settles; a carried consumer the
+    /// child did not rewrite, whose record another build wrote, does not.
+    #[test]
+    fn join_side_reads_every_kind_of_consumer_blob() {
+        let (c8, outcome) = join_c8();
+        let build = crate::cloud_storage::ScannerBuild::current();
+        let settles = |blobs: &[CloudRepoData]| join_from(blobs).join_settled(&c8).is_ok();
+
+        // Analysed by this run: a dirty tree at head, its record this run's.
+        let mut analysed = settle_repos();
+        for blob in &mut analysed {
+            blob.commit_hash = "head".to_string();
+            blob.dirty = Some(true);
+        }
+        crate::cloud_storage::attach_pair_outcomes(
+            &mut analysed,
+            std::slice::from_ref(&outcome),
+            "head",
+            build.as_ref(),
+        );
+        assert!(settles(&analysed), "analysed");
+
+        // Carried and rewritten: the stored blob restamped at head, dirty.
+        let mut rewritten = main_blobs(std::slice::from_ref(&outcome));
+        crate::cloud_storage::attach_pair_outcomes(
+            &mut rewritten,
+            std::slice::from_ref(&outcome),
+            "head",
+            build.as_ref(),
+        );
+        crate::change_scope::stamp_carried(&mut rewritten[1], "head", true);
+        assert!(settles(&rewritten), "carried and rewritten");
+
+        // Carried and not rewritten: the index's blob and record as stored,
+        // at an older commit than the producer's.
+        let mut kept = main_blobs(std::slice::from_ref(&outcome));
+        kept[0].commit_hash = "head".to_string();
+        kept[0].dirty = Some(true);
+        assert!(settles(&kept), "carried, not rewritten, same build");
+        kept[1].pair_outcomes.as_mut().unwrap().scanner_build =
+            Some(crate::cloud_storage::ScannerBuild {
+                commit: "another".to_string(),
+                dirty: false,
+            });
+        assert!(!settles(&kept), "carried, not rewritten, another build");
+
+        // Retained: a repo the run did not scan, as the index holds it.
+        assert!(settles(&main_blobs(&[outcome])), "retained");
+    }
+
+    /// carrick#3884 through a stand-in compiler engine: a pair the join
+    /// settles is never sent to the check, and comes out with the stored
+    /// bucket. `verify` judges it as well and still returns the stored one.
+    #[test]
+    fn a_pair_the_join_settles_is_never_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("asked.log");
+        let sidecar = recording_sidecar(&root, &log);
+        let repos = settle_repos();
+        let main = run_check(&sidecar, &repos, &settle_consumers(&root), None);
+        asked(&log);
+        // The scan's retype decided C8 a break; C9 stays as judged.
+        let decided: Vec<PairCheckOutcome> = main
+            .iter()
+            .cloned()
+            .map(|mut outcome| {
+                if outcome.pair_key.ends_with("C8") {
+                    outcome.bucket = VerdictBucket::Incompatible;
+                }
+                outcome
+            })
+            .collect();
+        let mut blobs = main_blobs(&decided);
+        for blob in &mut blobs {
+            blob.dirty = Some(true);
+        }
+        let joined = run_check(
+            &sidecar,
+            &blobs,
+            &LocalConsumers::new(),
+            Some(&join_from(&blobs)),
+        );
+        assert_eq!(asked(&log), Vec::<String>::new(), "no pair is judged");
+        assert_eq!(format!("{joined:?}"), format!("{decided:?}"));
+
+        let unsettled = run_check(&sidecar, &blobs, &LocalConsumers::new(), None);
+        assert_eq!(asked(&log), ["check api/P~web/C8", "check api/P~web/C9"]);
+        assert!(
+            unsettled
+                .iter()
+                .all(|o| o.bucket == VerdictBucket::Unverifiable),
+            "without the settle the join leaves both to the consumer"
+        );
+
+        let verify = super::super::pair_settle::SettleFrom::join(
+            &blobs,
+            crate::cloud_storage::ScannerBuild::current().as_ref(),
+            true,
+        );
+        let verified = run_check(&sidecar, &blobs, &LocalConsumers::new(), Some(&verify));
+        assert_eq!(asked(&log), ["check api/P~web/C8", "check api/P~web/C9"]);
+        assert_eq!(format!("{verified:?}"), format!("{decided:?}"));
+    }
+
+    /// [`settle_repos`] with each stub's capture records carrying `hashes`
+    /// (alias -> surface hash) and `package` as its `package.json`.
+    fn hashed_repos(hashes: &[(&str, &str)], package: &str) -> Vec<CloudRepoData> {
+        let manifest = serde_json::json!({
+            "aliases": hashes.iter().map(|(alias, hash)| serde_json::json!({
+                "alias": alias,
+                "anchor_kind": "symbol",
+                "source_file": "src/x.ts",
+                "anchor_origin": "llm-symbol",
+                "serialization": "node_builder",
+                "self_check": "ok",
+                "top_type_at_self_check": false,
+                "surface_hash": hash,
+            })).collect::<Vec<_>>()
+        })
+        .to_string();
+        let mut repos = settle_repos();
+        for blob in &mut repos {
+            let stub = blob.capture_stub.as_mut().unwrap();
+            stub.files
+                .insert("carrick-manifest.json".to_string(), manifest.clone());
+            stub.files
+                .insert("package.json".to_string(), package.to_string());
+        }
+        repos
+    }
+
+    /// carrick#3135: a pair with a reached side settles when the judge would
+    /// read main's input for it, and is judged when any of that input moved.
+    #[test]
+    fn a_reached_pair_settles_only_when_its_judge_input_is_mains() {
+        let base = [("P", "p1"), ("C8", "c8"), ("C9", "c9")];
+        let repos = hashed_repos(&base, "{}");
+        let main_pairs = build_check_pairs(&repos);
+        let outcomes: Vec<PairCheckOutcome> = main_pairs
+            .iter()
+            .map(|pair| {
+                outcome_for(
+                    pair,
+                    VerdictBucket::Compatible,
+                    None,
+                    None,
+                    true,
+                    None,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| o.producer_surface_hash.is_some() && o.consumer_surface_hash.is_some()),
+            "{outcomes:#?}"
+        );
+        let mut blobs = repos.clone();
+        crate::cloud_storage::attach_pair_outcomes(
+            &mut blobs,
+            &outcomes,
+            "test",
+            crate::cloud_storage::ScannerBuild::current().as_ref(),
+        );
+        // `api` analysed and reached whole; `web` with the call on line 8
+        // reached. No pair has an unreached pair of sides.
+        let reach = || {
+            let mut reach = web_partial(&["C9"]);
+            reach.insert(
+                "api".to_string(),
+                super::super::type_reach::ReachDecision::Partial {
+                    reached: ["P".to_string()].into(),
+                    unreached: Default::default(),
+                    unread_asks: Default::default(),
+                },
+            );
+            reach
+        };
+        let settles = |blobs: &[CloudRepoData],
+                       pr: &[CloudRepoData]|
+         -> Option<super::super::pair_settle::Settled> {
+            let pairs = build_check_pairs(pr);
+            let c8 = pairs
+                .iter()
+                .find(|pair| pair.consumer_alias == "C8")
+                .unwrap();
+            settle_from(blobs, &[], reach())
+                .settled(c8)
+                .map(|(_, how)| how)
+        };
+
+        assert_eq!(
+            settles(&blobs, &repos),
+            Some(super::super::pair_settle::Settled::SameJudgeInput),
+            "same hashes on both sides"
+        );
+        assert_eq!(
+            settles(
+                &blobs,
+                &hashed_repos(&[("P", "p1"), ("C8", "c8"), ("C9", "moved")], "{}")
+            ),
+            Some(super::super::pair_settle::Settled::SameJudgeInput),
+            "another call's hash moved"
+        );
+        assert_eq!(
+            settles(
+                &blobs,
+                &hashed_repos(&[("P", "moved"), ("C8", "c8"), ("C9", "c9")], "{}")
+            ),
+            None,
+            "the producer's hash moved"
+        );
+        assert_eq!(
+            settles(
+                &blobs,
+                &hashed_repos(&[("P", "p1"), ("C8", "moved"), ("C9", "c9")], "{}")
+            ),
+            None,
+            "the consumer's hash moved"
+        );
+        let unwidened = super::unwidened_alias("P");
+        assert_eq!(
+            settles(
+                &blobs,
+                &hashed_repos(
+                    &[("P", "p1"), (&unwidened, "u"), ("C8", "c8"), ("C9", "c9")],
+                    "{}"
+                )
+            ),
+            None,
+            "the producer gained an unwidened reading"
+        );
+        assert_eq!(
+            settles(
+                &blobs,
+                &hashed_repos(&base, r#"{"dependencies":{"zod":"3.0.0"}}"#)
+            ),
+            None,
+            "a stub's pins moved"
+        );
+        assert_eq!(settles(&blobs, &settle_repos()), None, "no hash recorded");
+
+        let mut left = blobs.clone();
+        for outcome in &mut left[1].pair_outcomes.as_mut().unwrap().outcomes {
+            outcome.left_to_consumer = true;
+        }
+        assert_eq!(settles(&left, &repos), None, "main left it to the consumer");
+    }
+
+    /// carrick#3104: a consumer stores the outcomes of pairs with a producer
+    /// written in the same run, and a stored clone's record never survives a
+    /// run that has none for it.
+    #[test]
+    fn a_main_scan_stores_same_run_pairs_and_replaces_every_record() {
+        let pairs = build_check_pairs(&settle_repos());
+        let outcomes: Vec<PairCheckOutcome> = pairs
+            .iter()
+            .map(|pair| {
+                outcome_for(
+                    pair,
+                    VerdictBucket::Compatible,
+                    None,
+                    None,
+                    true,
+                    None,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let blobs = main_blobs(&outcomes);
+        let record = blobs[1].pair_outcomes.clone().expect("web's record");
+        assert_eq!(
+            record
+                .outcomes
+                .iter()
+                .map(|row| row.pair_key.as_str())
+                .collect::<Vec<_>>(),
+            ["api/P~web/C8", "api/P~web/C9"]
+        );
+        assert_eq!(record.commit, "test");
+        assert_eq!(record.outcomes[0].spec_hash, outcomes[0].spec_hash);
+        assert_eq!(record.outcomes[0].spec_hash.len(), 64);
+
+        // `api` written by another repo's run: no pair of web's is stored.
+        let mut web_alone = vec![blobs[1].clone()];
+        crate::cloud_storage::attach_pair_outcomes(&mut web_alone, &outcomes, "next", None);
+        assert_eq!(web_alone[0].pair_outcomes, None);
+    }
+
+    /// carrick#3104: an outcome from how the run went is marked so; one
+    /// from the types is not.
+    #[test]
+    fn outcomes_the_run_caused_are_not_judged() {
+        let mut outcome = outcome_for(
+            &retype_pair(ManifestTypeKind::Response, Some("{ id: string; }")),
+            VerdictBucket::Unverifiable,
+            None,
+            None,
+            false,
+            Some("the consumer type is 'unknown'".to_string()),
+            Vec::new(),
+        );
+        assert!(outcome.judged);
+        let item = RetypeItem {
+            item_id: outcome.pair_key.clone(),
+            file_path: "/repo/web/src/client.ts".to_string(),
+            line_number: 8,
+            span_start: None,
+            span_end: None,
+            expression_text: None,
+            expression_line: None,
+            producer_type: "{ id: string; }".to_string(),
+            producer_unwidened_type: None,
+            wire: true,
+            procedure_path: None,
+        };
+        let mut decided = outcome.clone();
+        apply_retype(
+            &mut decided,
+            &RetypeOutcome {
+                item_id: item.item_id.clone(),
+                outcome: RetypeVerdict::Abstain,
+                diagnostics: Vec::new(),
+                reason: Some("the consumer never reads the response".to_string()),
+                run_failed: false,
+            },
+            STATED_FORM,
+        );
+        assert!(decided.judged, "the call decided it");
+        apply_retype(
+            &mut outcome,
+            &abstained(&[item], RETYPE_UNSENT)[0],
+            STATED_FORM,
+        );
+        assert!(!outcome.judged, "no process was left to judge it");
+    }
+
+    /// carrick#3104: main's check returned `success`, every verdict stamped
+    /// `gate`; each stored outcome is `judged: false`, and a pull request
+    /// run with both services carried judges the pairs again rather than
+    /// settling them.
+    fn a_run_caused_check_is_judged_again(success: bool, gate: Option<&str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("asked.log");
+        let sidecar = recording_sidecar_with(&root, &log, success, gate);
+        let local = settle_consumers(&root);
+        let repos = settle_repos();
+
+        let main = run_check(&sidecar, &repos, &local, None);
+        assert_eq!(main.len(), 2, "{main:#?}");
+        assert!(
+            main.iter().all(|o| !o.judged),
+            "a verdict the run caused is not judged: {main:#?}"
+        );
+        let blobs = main_blobs(&main);
+        let record = blobs[1].pair_outcomes.as_ref().expect("web's record");
+        assert!(record.outcomes.iter().all(|row| !row.judged));
+        let _ = asked(&log);
+
+        let settle = settle_from(&blobs, &["api", "web"], HashMap::new());
+        let _pr = run_check(&sidecar, &repos, &local, Some(&settle));
+        let pr_asked = asked(&log);
+        assert!(
+            pr_asked.contains(&"check api/P~web/C8".to_string())
+                && pr_asked.contains(&"check api/P~web/C9".to_string()),
+            "both pairs are judged again: {pr_asked:?}"
+        );
+    }
+
+    /// carrick#3104: a check run that failed (its compiler ended abnormally,
+    /// say) says how the run went, whatever gate a verdict carries.
+    #[test]
+    fn a_failed_check_run_stores_no_judged_outcome() {
+        a_run_caused_check_is_judged_again(false, None);
+    }
+
+    /// carrick#3104: an install the registry could not serve says how the
+    /// run went, not what the types are, even on a run that reports success.
+    #[test]
+    fn an_install_gate_stores_no_judged_outcome() {
+        a_run_caused_check_is_judged_again(true, Some("install:registry-unreachable"));
+    }
+
+    /// carrick#3104: the gates from the two types settle; the run's do not.
+    #[test]
+    fn only_the_runs_gates_are_run_caused() {
+        for gate in [
+            "install:timeout",
+            "install:registry-unreachable",
+            "install:failed",
+            "isolation:unavailable",
+            "tsc:abnormal-termination",
+            "walk:timeout",
+            "walk:failed",
+            "missing:stub",
+        ] {
+            assert!(run_caused(true, Some(gate)), "{gate}");
+        }
+        for gate in [
+            "capture:consumer:unknown",
+            "capture:producer:any",
+            "consumer:any",
+            "producer:unknown",
+            "poison:producer",
+            "import:consumer",
+            "assignment:other",
+            "producer:mode",
+            "same_service",
+            "retype:consumer",
+            "producer:unwidened_out_of_budget",
+        ] {
+            assert!(!run_caused(true, Some(gate)), "{gate}");
+        }
+        assert!(!run_caused(true, None));
+        assert!(run_caused(false, Some("capture:consumer:unknown")));
     }
 }

@@ -235,7 +235,7 @@ fn census_repo(root: &Path, positions: &Path) -> RepoCensus {
         if links.open() {
             census
                 .open_services
-                .push(format!("{label}: {}", links.describe()));
+                .push(format!("{label}: {}", links.describe(&root)));
         }
         let mut files: Vec<&PathBuf> = inputs.files.keys().collect();
         files.sort();
@@ -561,7 +561,7 @@ fn copy_tree(from: &Path, to: &Path) {
 #[test]
 fn the_reader_answers_each_lookup_or_says_why_not() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let script = manifest.join("src/sidecar/dist/src/index.js");
+    let script = manifest.join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists()
         || std::process::Command::new("node")
             .arg("--version")
@@ -600,6 +600,7 @@ fn the_reader_answers_each_lookup_or_says_why_not() {
             tsconfig: Some("tsconfig.json"),
             scan_root: &repo,
             files: &files,
+            program_files: None,
             out: &out,
             service: "api",
         },

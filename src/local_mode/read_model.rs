@@ -11,7 +11,9 @@
 //! index to rebuild, not one to migrate.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use super::checkout::Tree;
 
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +142,15 @@ pub struct IndexedItem {
     pub actual_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
+    /// Which side sends, on a message pair only (carrick#4770), as
+    /// [`super::contract::Item::sent_by`] publishes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_by: Option<String>,
+    /// The per-edit re-check's judge stated this row as the edit's problem
+    /// (`changed.rs`, `Problem::stated`). Relative to one `before`, so it is
+    /// never read from or written to `.carrick/index.json`.
+    #[serde(skip)]
+    pub stated: bool,
 }
 
 /// One service of one repo, as the index recorded it.
@@ -163,6 +174,12 @@ pub struct IndexedService {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
     pub commit: String,
+    /// The tree this service was read from carried changes `commit` does not
+    /// describe. `check --changed` answers from the index without a re-scan
+    /// only when it does not (carrick#3245). Absent on an index written
+    /// before the field existed, which reads as clean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dirty: bool,
     /// RFC 3339, when this service was last indexed or refreshed.
     pub indexed_at: String,
     pub boundary: Option<ServiceBoundary>,
@@ -223,12 +240,25 @@ pub struct IndexedRepo {
     /// `.carrick/index.json` still reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uses: Option<BTreeMap<String, FileUses>>,
+    /// Repo-relative path -> the call sites of that file the scan considered
+    /// and did not state as a row, in line order (carrick#3688 U4), folded
+    /// from the blobs' `unread_sites` by [`super::unread::fold`]. A file with
+    /// none has no entry; an index written before the field reads as none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unread: BTreeMap<String, Vec<IndexedUnread>>,
     /// Whether this repo's services were read in from the hosted index, whose
     /// types were captured with dependencies installed, rather than scanned on
     /// this machine (carrick#2839). Absent on an index written before the
     /// field existed, which reads as scanned here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_from_hosted: bool,
+}
+
+/// One call site the scan did not read: where, and the one reason it stopped.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct IndexedUnread {
+    pub line: u32,
+    pub reason: crate::request_summary::Stop,
 }
 
 /// What other files of the same repo use from one file.
@@ -274,6 +304,9 @@ pub struct IndexedTypeUse {
     pub symbol: String,
     /// Where the type is declared.
     pub line: u32,
+    /// What the declaration is, where it is not a type (carrick#2148 H3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::cloud_storage::TypeHomeKind>,
     pub operations: Vec<IndexedTypeOperation>,
 }
 
@@ -292,6 +325,11 @@ pub struct IndexedTypeOperation {
     pub path: String,
     pub file: String,
     pub line: u32,
+    /// The side's type was read at a place a model found (model-built index
+    /// T3): a stated type, which a reader shows as such and never treats as
+    /// a fact. Absent on every other operation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stated: bool,
 }
 
 impl IndexedRepo {
@@ -326,6 +364,20 @@ impl IndexedRepo {
             }
         }
         best
+    }
+
+    /// The commit every indexed service of this repo was read at, from a clean
+    /// tree: the one commit an edit since the index is listed against. `None`
+    /// when a service recorded no commit, the services disagree, or one was
+    /// read from a dirty tree (carrick#3245, carrick#4412).
+    pub fn clean_commit(&self) -> Option<&str> {
+        let commit = self.services.first()?.commit.as_str();
+        (!commit.is_empty()
+            && self
+                .services
+                .iter()
+                .all(|service| service.commit == commit && !service.dirty))
+        .then_some(commit)
     }
 }
 
@@ -364,8 +416,7 @@ pub struct LocalIndex {
 }
 
 /// What a build's type check did, kept where `carrick status` reads it: a
-/// detached build's output is a log nobody may open, and a skipped check or a
-/// verdict the upload missed must never be silent (carrick#1490).
+/// skipped check must never be silent (carrick#1490).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TypeCheckSummary {
     /// Why the check did not run. Absent when it ran.
@@ -375,31 +426,12 @@ pub struct TypeCheckSummary {
     pub pairs: usize,
     /// Of those, the pairs the check reached a verdict on.
     pub judged: usize,
-    /// Verdicts judged here that a consumer's upload does not carry, so
-    /// Carrick Cloud reports those pairs as not compared.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub not_stored: Vec<UnstoredVerdicts>,
-}
-
-/// The verdicts one consumer's upload is missing for one producer.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct UnstoredVerdicts {
-    pub consumer: String,
-    pub producer: String,
-    pub verdicts: usize,
-    /// The consumer was scanned before the producer in this build, so its
-    /// upload had no producer to pair with.
-    pub indexed_before_producer: bool,
-    /// Why the consumer's own scan did not run its type check, when it did
-    /// not: the skip that scan logged, which the indexer otherwise swallows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_skipped: Option<String>,
 }
 
 impl TypeCheckSummary {
     /// The sentences a build and `carrick status` print, one per line.
     pub fn lines(&self) -> Vec<String> {
-        let mut lines = vec![match &self.skipped {
+        vec![match &self.skipped {
             Some(reason) => {
                 format!("type check skipped: {reason}. No pair in this index has a type verdict.")
             }
@@ -407,27 +439,7 @@ impl TypeCheckSummary {
                 "type check: {} of {} pair(s) judged",
                 self.judged, self.pairs
             ),
-        }];
-        for gap in &self.not_stored {
-            lines.push(if gap.indexed_before_producer {
-                format!(
-                    "{} verdict(s) for {} are not in Carrick Cloud: it was indexed before {}.",
-                    gap.verdicts, gap.consumer, gap.producer
-                )
-            } else if let Some(reason) = &gap.check_skipped {
-                format!(
-                    "{} verdict(s) for {} are not in Carrick Cloud: its type check was skipped: \
-                     {reason}.",
-                    gap.verdicts, gap.consumer
-                )
-            } else {
-                format!(
-                    "{} verdict(s) for {} against {} are not in Carrick Cloud.",
-                    gap.verdicts, gap.consumer, gap.producer
-                )
-            });
-        }
-        lines
+        }]
     }
 }
 
@@ -454,7 +466,7 @@ impl LocalIndex {
         if index.version != READ_MODEL_VERSION {
             return Err(format!(
                 "{} was written by a different scanner (index format {}, this build reads {}). \
-                 Re-run `carrick index`.",
+                 Run `carrick refresh` to download it again.",
                 path.display(),
                 index.version,
                 READ_MODEL_VERSION
@@ -475,13 +487,50 @@ impl LocalIndex {
         result
     }
 
-    /// The repo a file belongs to, and the file's path relative to it.
+    /// The repo a file belongs to, the file's path relative to it, and the
+    /// checkout it is read from.
     ///
     /// Longest prefix wins, so a repo nested inside another (a workspace that
     /// lists both a monorepo and one of its packages) resolves to the nearest
     /// one rather than the first match.
-    pub fn locate_file(&self, file: &Path) -> Option<(&IndexedRepo, String)> {
+    ///
+    /// A file in a linked git worktree of an indexed repo is that repo's file,
+    /// at the same path, read from the worktree (carrick#3595): it is placed
+    /// as its twin in the repo's own folder would be, and the checkout is the
+    /// matching folder of the worktree. A worktree the workspace itself lists
+    /// as a repo is that repo.
+    pub fn locate_file(&self, file: &Path) -> Option<(&IndexedRepo, String, Tree)> {
         let absolute = file.canonicalize().unwrap_or_else(|_| absolutize(file));
+        let linked = absolute
+            .ancestors()
+            .find(|dir| dir.exists())
+            .and_then(super::checkout::linked_checkout)
+            .filter(|linked| {
+                !self
+                    .repos
+                    .iter()
+                    .any(|repo| super::checkout::same_dir(Path::new(&repo.path), &linked.top))
+            });
+        if let Some(linked) = linked
+            && let Ok(inside) = absolute.strip_prefix(&linked.top)
+            && let Some((repo, relative)) = self.by_prefix(&linked.main.join(inside))
+        {
+            let offset = Path::new(&repo.path)
+                .strip_prefix(&linked.main)
+                .unwrap_or(Path::new(""));
+            let tree = Tree {
+                repo: PathBuf::from(&repo.path),
+                checkout: linked.top.join(offset),
+            };
+            return Some((repo, relative, tree));
+        }
+        self.by_prefix(&absolute)
+            .map(|(repo, relative)| (repo, relative, Tree::at(Path::new(&repo.path))))
+    }
+
+    /// The indexed repo whose root is the longest prefix of `absolute`, and
+    /// the path relative to it.
+    fn by_prefix(&self, absolute: &Path) -> Option<(&IndexedRepo, String)> {
         let mut best: Option<(&IndexedRepo, String)> = None;
         for repo in &self.repos {
             let root = Path::new(&repo.path);
@@ -548,6 +597,7 @@ mod tests {
             services: Vec::new(),
             files: BTreeMap::new(),
             uses: None,
+            unread: BTreeMap::new(),
             read_from_hosted: false,
         }
     }
@@ -571,11 +621,39 @@ mod tests {
             repos: vec![repo("/w/mono", "mono"), repo("/w/mono/packages/api", "api")],
             type_check: None,
         };
-        let (found, relative) = index
+        let (found, relative, tree) = index
             .locate_file(Path::new("/w/mono/packages/api/src/routes.ts"))
             .unwrap();
         assert_eq!(found.name, "api");
         assert_eq!(relative, "src/routes.ts");
+        assert_eq!(tree, Tree::at(Path::new("/w/mono/packages/api")));
+    }
+
+    /// An `index.json` written while the cloud sent the matched answer still
+    /// reads, and an index with none writes no key.
+    #[test]
+    fn an_index_that_still_holds_the_old_matched_answer_reads() {
+        let index = LocalIndex {
+            hosted_identity: None,
+            hosted_workspace: None,
+            repos_detected_by: None,
+            repos_added: Vec::new(),
+            repos_excluded: Vec::new(),
+            hosted_checked_at: None,
+            hosted_source_key: None,
+            version: READ_MODEL_VERSION,
+            scanner_version: "test".to_string(),
+            scanner_build: None,
+            indexed_at: "2026-09-06T00:00:00Z".to_string(),
+            repos: vec![repo("/w/api", "api")],
+            type_check: None,
+        };
+        let mut written = serde_json::to_value(&index).unwrap();
+        assert!(written.get("matched").is_none(), "{written}");
+        written["matched"] =
+            serde_json::json!([{"schema": "carrick.matched-answer/1", "rows": []}]);
+        let read: LocalIndex = serde_json::from_value(written).expect("an older index reads");
+        assert_eq!(read.repos.len(), 1);
     }
 
     #[test]
@@ -667,13 +745,19 @@ mod tests {
             LibraryClaim,
             Model,
             DeclaredOperation,
+            GraphqlSchema,
+            GraphqlDocument,
+            SocketCall,
+            EventBus,
+            RequestDescriptor,
         ];
         for source in &all {
             match source {
                 RequestSpec | SameFileWrapper | ImportedMember | RequestSummary | WholeUrlEnv
                 | EnvBasePath | LiteralBasePath | NewUrl | FileBasedRoute | DescriptorRoute
                 | ClassController | DecoratorRoute | ReceiverType | InlineLiteral
-                | LibraryClaim | Model | DeclaredOperation => {}
+                | LibraryClaim | Model | DeclaredOperation | GraphqlSchema | GraphqlDocument
+                | SocketCall | EventBus | RequestDescriptor => {}
             }
         }
         all
@@ -697,10 +781,14 @@ mod tests {
                 assert_eq!(local, Source::Fact, "{source:?}");
             }
         }
-        // The cloud's `isCandidateSource` names exactly these two.
+        // The cloud's `isCandidateSource` names exactly these three.
         assert_eq!(
             candidates,
-            vec![ResolutionSource::InlineLiteral, ResolutionSource::Model]
+            vec![
+                ResolutionSource::InlineLiteral,
+                ResolutionSource::Model,
+                ResolutionSource::RequestDescriptor
+            ]
         );
     }
 }

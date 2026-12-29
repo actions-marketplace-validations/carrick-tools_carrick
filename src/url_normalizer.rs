@@ -42,6 +42,7 @@
 //! [`UrlNormalizer::consumer_call_path`] is where that rule lives, with the
 //! shapes that keep their strip for want of a host to read.
 
+use crate::call_base::{CallBaseKind, CallBaseResolution};
 use crate::config::Config;
 use crate::env_alias::is_loopback_origin;
 use std::collections::BTreeSet;
@@ -84,6 +85,26 @@ impl UrlNormalizer {
             internal_env_vars: config.internal_env_vars.clone(),
             external_env_vars: config.external_env_vars.clone(),
         }
+    }
+
+    /// This normaliser with `names` read as internal too, as a declared
+    /// `internalEnvVars` entry is: the variables a scan learned are this
+    /// repository's own address (`crate::engine`'s served bases).
+    pub fn with_internal_env_vars<'n>(
+        mut self,
+        names: impl IntoIterator<Item = &'n String>,
+    ) -> Self {
+        self.internal_env_vars.extend(names.into_iter().cloned());
+        self
+    }
+
+    /// The environment variable a consumer key's leading interpolation reads,
+    /// in either env spelling (`${process.env.X}/p`, `${import.meta.env.X}/p`);
+    /// `None` for any other key.
+    pub fn leading_env_name(path: &str) -> Option<&str> {
+        let inner = path.strip_prefix("${")?;
+        let end = inner.find('}')?;
+        crate::call_base::env_prefixed_name(&inner[..end])
     }
 
     /// Drop each env-var alias whose own name the config declares internal
@@ -159,7 +180,12 @@ impl UrlNormalizer {
         }
 
         // Handle process.env patterns (e.g., process.env.API_URL + "/users")
-        if url.contains("process.env.") {
+        // An env read after a `/` is one segment of the path, not the base
+        // (carrick#4514).
+        if url
+            .find("process.env.")
+            .is_some_and(|at| !url[..at].contains('/'))
+        {
             return self.normalize_process_env_pattern(url, original);
         }
 
@@ -307,11 +333,14 @@ impl UrlNormalizer {
             && let Some(end) = url.find('}')
         {
             let var_name = &url[2..end];
+            // The declared name is the one after an env prefix
+            // (`import.meta.env.X`), else the text itself.
+            let declared_name = crate::call_base::env_prefixed_name(var_name).unwrap_or(var_name);
             // Check if this is a known env var
-            if self.internal_env_vars.contains(var_name) {
+            if self.internal_env_vars.contains(declared_name) {
                 is_internal = true;
                 stripped_host = Some(format!("${{{}}}", var_name));
-            } else if self.external_env_vars.contains(var_name) {
+            } else if self.external_env_vars.contains(declared_name) {
                 is_external = true;
                 stripped_host = Some(format!("${{{}}}", var_name));
             }
@@ -382,7 +411,25 @@ impl UrlNormalizer {
     /// Reduce an interpolation expression to a single clean param identifier.
     /// `row.pr_number` -> `pr_number`, `userId` -> `userId`; an expression with no
     /// usable leading-alpha identifier (empty, numeric, operators) -> `param`.
+    ///
+    /// Text inside a string literal is a value, never a name, so it is dropped
+    /// first; an expression that holds a choice (`?` that is neither `??` nor
+    /// `?.`) names none of its values: `param` (carrick#4514).
     fn clean_param_name(expr: &str) -> String {
+        let mut code = String::new();
+        let mut quote: Option<char> = None;
+        for c in expr.chars() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if matches!(c, '"' | '\'' | '`') => quote = Some(c),
+                None => code.push(c),
+            }
+        }
+        if code.replace("??", "").replace("?.", "").contains('?') {
+            return "param".to_string();
+        }
+        let expr = code.as_str();
         // Take the final run of identifier characters: for a member/bracket/call
         // expression that is the accessed key, which is the meaningful name.
         let mut last = String::new();
@@ -462,6 +509,20 @@ impl UrlNormalizer {
         Self::host_matches_domains(host, &self.external_domains)
     }
 
+    /// Whether a consumer call keyed `canonical_path` gets a type anchor: a
+    /// bare route, or an origin outside this service ([`Self::outside_origin`])
+    /// it does not declare external. Another repo's carrick.json may declare
+    /// that host internal, and the join then pairs the call by its path
+    /// (carrick#3441); the key keeps the host because this scan cannot know
+    /// that. A loopback origin is this machine, never another repo's domain,
+    /// and an unread `${HOST}/path` base has no host to place (carrick#5658).
+    pub fn anchors_call_type(&self, canonical_path: &str) -> bool {
+        canonical_path.starts_with('/')
+            || self
+                .outside_origin(canonical_path)
+                .is_some_and(|host| !self.is_external_host(&host))
+    }
+
     /// The literal hostname a target carries when it is written as an absolute
     /// URL, or `None` when it carries none.
     ///
@@ -489,42 +550,32 @@ impl UrlNormalizer {
             .filter(|host| !host.is_empty() && !host.contains('$') && !host.contains('{'))
     }
 
-    /// True if `host` exactly equals, or is a subdomain of, one of `domains`.
+    /// The host of a call target that names an origin outside this system, or
+    /// `None`: a literal `http(s)://` host that is not loopback and not
+    /// declared internal.
     ///
-    /// Comparison is case-insensitive because DNS hostnames are. We deliberately do
-    /// NOT do substring matching (the old `domain.contains(host)` clause): it was
-    /// backwards and could flip internal/external classification — e.g. host `company`
-    /// would spuriously match a configured `api.company.com`, and `api.com` would fail
-    /// to match `api.company.com`.
-    fn host_matches_domains(host: &str, domains: &BTreeSet<String>) -> bool {
-        // Strip port if present, then lowercase.
-        let host_without_port = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-
-        domains.iter().any(|domain| {
-            let domain = Self::domain_host(domain);
-            host_without_port == domain || host_without_port.ends_with(&format!(".{}", domain))
-        })
+    /// This is the one statement of that rule. [`Self::consumer_call_path`]
+    /// keeps such a target whole on the key; the analyzer's join and the
+    /// wrong-verb lookup read the same answer, with every service's
+    /// declarations merged, and skip the call: a third party is neither a
+    /// pair, a gap nor a wrong verb (carrick#3468, carrick-cloud#656). A host
+    /// any service declares internal is not outside and still pairs by path.
+    pub fn outside_origin(&self, url: &str) -> Option<String> {
+        let trimmed = url.trim_matches(|c| c == '`' || c == '"' || c == '\'');
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return None;
+        }
+        let host = self.absolute_host(trimmed)?;
+        if is_loopback_origin(trimmed) || self.is_internal_host(&host) {
+            return None;
+        }
+        Some(host)
     }
 
-    /// Reduce a configured domain entry to a bare, comparable hostname.
-    ///
-    /// carrick.json lets users write `externalDomains`/`internalDomains` either
-    /// as bare hosts (`api.resend.com`) or full URLs (`https://api.resend.com`).
-    /// Incoming call hosts are always bare, so we normalize config entries the
-    /// same way — strip the scheme, any path/query, and the port — before
-    /// comparing. Without this, a `https://`-prefixed entry never matches and
-    /// the call is misclassified as internal (reported as a missing endpoint).
-    fn domain_host(domain: &str) -> String {
-        // Lowercase first so a mixed-case scheme (`HTTPS://`) still strips —
-        // URL schemes are case-insensitive.
-        let lower = domain.to_ascii_lowercase();
-        let without_scheme = lower
-            .strip_prefix("https://")
-            .or_else(|| lower.strip_prefix("http://"))
-            .unwrap_or(&lower);
-        // Drop anything from the first '/' (path) onward, then the port.
-        let host = without_scheme.split('/').next().unwrap_or(without_scheme);
-        host.split(':').next().unwrap_or(host).to_string()
+    /// True if `host` exactly equals, or is a subdomain of, one of `domains`.
+    /// The rule lives in `carrick_match::host_matches_domains` (carrick#3441).
+    fn host_matches_domains(host: &str, domains: &BTreeSet<String>) -> bool {
+        carrick_match::host_matches_domains(host, domains)
     }
 
     /// Clean up a path by removing query strings, fragments, and normalizing slashes
@@ -547,22 +598,9 @@ impl UrlNormalizer {
             .trim_end_matches(['`', '"', '\''])
             .to_string();
 
-        // Ensure path starts with /
-        if !result.starts_with('/') {
-            result = format!("/{}", result);
-        }
-
-        // Remove trailing slash (unless it's just "/")
-        if result.len() > 1 && result.ends_with('/') {
-            result.pop();
-        }
-
-        // Normalize multiple slashes
-        while result.contains("//") {
-            result = result.replace("//", "/");
-        }
-
-        result
+        // Leading slash, no trailing slash, no empty segment: the crate's
+        // one canonical form (carrick#3496).
+        carrick_match::canonical_path(&result)
     }
 
     /// Extract just the path from a URL, suitable for endpoint matching
@@ -606,22 +644,26 @@ impl UrlNormalizer {
     /// config-suggestion still see the raw var. A DECLARED-external base
     /// (`externalEnvVars`) is kept verbatim whatever its shape.
     ///
-    /// A leading interpolation that is NOT env-var-shaped is a different animal
-    /// (#467): a base held on a class property or a local binding
-    /// (`${this.apiUrl}/api/v1/widgets`, `${opts.baseUrl}/catalog`) is
-    /// dependency-injected, not read from the environment, so there is no env
-    /// var for the user to declare and no `internalEnvVars` entry that could
-    /// ever rescue the key — the "declare it to classify it" escape hatch the
-    /// verbatim rule assumes simply does not exist. That is the ordinary shape
-    /// of an internal client in a TS monorepo, so the base is stripped and the
-    /// bare route becomes the key. The residual collision risk is bounded by
-    /// shape: third-party bases are overwhelmingly `SCREAMING_SNAKE` or
-    /// `process.env.*`, both of which still stay verbatim, and the #307
-    /// literal-segment gate still drops keys with nothing to match on.
+    /// A base the call states is INJECTED (`base.kind` is
+    /// [`CallBaseKind::Injected`], #467) is a different animal: a base held on
+    /// a class property or a local binding (`${this.apiUrl}/api/v1/widgets`,
+    /// `${opts.baseUrl}/catalog`) is dependency-injected, not read from the
+    /// environment, so there is no env var for the user to declare and no
+    /// `internalEnvVars` entry that could ever rescue the key. That is the
+    /// ordinary shape of an internal client in a TS monorepo, so the base is
+    /// stripped and the bare route becomes the key. The residual collision
+    /// risk is bounded by the base being read from where its value ends, not
+    /// from how it is spelled (carrick#3387), and the #307 literal-segment
+    /// gate still drops keys with nothing to match on. A row that states no
+    /// base keeps its target verbatim: nothing says the base is injected.
+    ///
+    /// `base` is the base the ROW states ([`crate::call_base`]): a consumer
+    /// row's `DataCall.base`, a site row's `SiteRow.base`. Both key an
+    /// injected base the same way.
     ///
     /// The raw target is always retained separately on the call (`target_url`)
     /// for per-call classification/display; only the MATCH key is canonicalized.
-    pub fn consumer_call_path(&self, url: &str) -> String {
+    pub fn consumer_call_path(&self, url: &str, base: Option<&CallBaseResolution>) -> String {
         let trimmed = url.trim_matches(|c| c == '`' || c == '"' || c == '\'');
         let is_relative_path = trimmed.starts_with('/') && !trimmed.starts_with("//");
         let has_scheme = trimmed.starts_with("http://") || trimmed.starts_with("https://");
@@ -633,7 +675,7 @@ impl UrlNormalizer {
         // A literal host that is not this machine keeps its origin. The origin
         // IS the classification: stripped, the key is a bare `/user` that
         // reads exactly like an internal call, so every downstream consumer of
-        // the key (`find_matching_endpoints_with_normalizer`, the uploaded call
+        // the key (the analyzer's HTTP pairing, the uploaded call
         // in `mount_graph_to_api_details`) reports a working third-party call
         // as a missing endpoint.
         //
@@ -660,11 +702,8 @@ impl UrlNormalizer {
         // as external. And an origin whose host is interpolated
         // (`https://${apiHost}/v1`) names no host at all — `absolute_host`
         // returns `None` for it — so there is nothing to classify by.
-        if has_scheme
-            && self
-                .absolute_host(trimmed)
-                .is_some_and(|_| !is_loopback_origin(trimmed))
-        {
+        // (`Self::outside_origin` states the rule; the join reads it too.)
+        if self.outside_origin(trimmed).is_some() {
             return trimmed.to_string();
         }
         if is_relative_path || is_absolute_url {
@@ -673,47 +712,38 @@ impl UrlNormalizer {
         // A base the user DECLARED external stays verbatim whatever its shape —
         // `externalEnvVars` is tested against the raw interpolation text, so it
         // can name a property base just as well as an env var.
-        if !normalized.is_external && Self::has_injected_base(trimmed) {
+        if !normalized.is_external
+            && base.is_some_and(|base| base.kind == CallBaseKind::Injected)
+            && Self::has_route_after_base(trimmed)
+        {
             return normalized.path;
         }
         url.to_string()
     }
 
-    /// Whether `url` is `${<base>}/<route…>` where `<base>` is NOT env-var-shaped
-    /// — i.e. a dependency-injected base (class property, local binding) rather
-    /// than an environment variable the user could classify in carrick.json.
-    ///
-    /// Env-var shape is defined POSITIVELY, so no property name is special-cased:
-    /// a `process.env.` / `import.meta.env.` read, or a bare `SCREAMING_SNAKE`
-    /// identifier. Everything else — `this.apiUrl`, `opts.baseUrl`, `clientBase`
-    /// — is an injected base. A route remainder (a leading `/` after the closing
-    /// brace) is required, which is the same structural test #378 applies: a
-    /// whole-URL opaque variable (`${url}`, `${base}${path}`) has no path to key
-    /// on and stays raw.
-    fn has_injected_base(url: &str) -> bool {
-        let Some(inner_start) = url.strip_prefix("${") else {
-            return false;
-        };
-        let Some(end) = inner_start.find('}') else {
-            return false;
-        };
-        // `${ PAYMENTS_URL }` is valid JS: trim before the shape test so a
-        // spaced env-var base is not misread as injected.
-        let base = inner_start[..end].trim();
-        if !inner_start[end + 1..].starts_with('/') {
-            return false;
-        }
-        // A `process.env.X` anywhere else in the target routes `normalize`
-        // through `normalize_process_env_pattern` rather than the template
-        // branch, so its `path` is not this base's remainder. Leave those raw.
-        if url.contains("process.env.") || url.contains("import.meta.env.") {
-            return false;
-        }
-        let is_screaming_snake = !base.is_empty()
-            && base
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit());
-        !is_screaming_snake
+    /// [`Self::consumer_call_path`] for a test that states only a target: the
+    /// base is read off the target's text, as a call site that wrote it would
+    /// state it, with no environment bindings in scope.
+    #[cfg(test)]
+    pub(crate) fn consumer_call_path_read(&self, url: &str) -> String {
+        let base = crate::call_base::resolve_call_base(
+            url,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        self.consumer_call_path(url, base.as_ref())
+    }
+
+    /// Whether `url` opens with an interpolated base and then a route
+    /// (`${<base>}/<route…>`). A route remainder (a leading `/` after the
+    /// closing brace) is required, which is the same structural test #378
+    /// applies: a whole-URL opaque variable (`${url}`, `${base}${path}`) has
+    /// no path to key on and stays raw.
+    fn has_route_after_base(url: &str) -> bool {
+        url.strip_prefix("${")
+            .and_then(|rest| rest.find('}').map(|end| &rest[end + 1..]))
+            .is_some_and(|remainder| remainder.starts_with('/'))
     }
 
     /// Whether a canonical consumer path carries at least one LITERAL segment —
@@ -806,7 +836,7 @@ mod tests {
             normalizer.keep_declared_alias_names(&mut aliases);
             let target = crate::env_alias::resolve_target_env_alias(target, &aliases)
                 .unwrap_or_else(|| target.to_string());
-            normalizer.consumer_call_path(&target)
+            normalizer.consumer_call_path_read(&target)
         };
         let target = "${env.API_URL}/v1/register/search";
         // The written name is declared, the linked variable is not.
@@ -820,6 +850,31 @@ mod tests {
         assert_eq!(
             canonical(&["OTHER_URL"], target),
             "${process.env.VITE_API_BASE_URL}/v1/register/search"
+        );
+    }
+
+    /// An env read spelled `import.meta.env.X` strips when `X` is declared
+    /// internal, as `process.env.X` does.
+    #[test]
+    fn a_declared_variable_read_through_import_meta_env_strips() {
+        let config = Config {
+            internal_env_vars: ["VITE_ORDERS_URL".to_string()].into(),
+            ..Config::default()
+        };
+        let normalizer = UrlNormalizer::new(&config);
+        assert_eq!(
+            normalizer.consumer_call_path("${import.meta.env.VITE_ORDERS_URL}/v1/orders", None),
+            "/v1/orders"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_import_meta_env_base_stays_verbatim() {
+        let config = Config::default();
+        let normalizer = UrlNormalizer::new(&config);
+        assert_eq!(
+            normalizer.consumer_call_path("${import.meta.env.VITE_ORDERS_URL}/v1/orders", None),
+            "${import.meta.env.VITE_ORDERS_URL}/v1/orders"
         );
     }
 
@@ -1175,20 +1230,23 @@ mod tests {
 
         // Declared-internal env-var base: host stripped to the bare path.
         assert_eq!(
-            normalizer.consumer_call_path("${process.env.API_URL}/users"),
+            normalizer.consumer_call_path_read("${process.env.API_URL}/users"),
             "/users"
         );
-        assert_eq!(normalizer.consumer_call_path("${API_URL}/users"), "/users");
+        assert_eq!(
+            normalizer.consumer_call_path_read("${API_URL}/users"),
+            "/users"
+        );
 
         // Plain relative path: kept as its clean path.
-        assert_eq!(normalizer.consumer_call_path("/track"), "/track");
+        assert_eq!(normalizer.consumer_call_path_read("/track"), "/track");
 
         // Unknown/external env-var base (STRIPE_URL is not in internalEnvVars):
         // VERBATIM, so a third-party call can't collide with an internal
         // producer's path and the "unclassified env var" config-suggestion still
         // sees the raw var. There is no concrete origin to strip here.
         assert_eq!(
-            normalizer.consumer_call_path("${process.env.STRIPE_URL}/charges"),
+            normalizer.consumer_call_path_read("${process.env.STRIPE_URL}/charges"),
             "${process.env.STRIPE_URL}/charges"
         );
 
@@ -1198,25 +1256,26 @@ mod tests {
         // surface canonicalize to its bare path and match its own endpoint. The
         // raw target is retained separately on the call (`target_url`).
         assert_eq!(
-            normalizer.consumer_call_path("http://localhost:4002/api/orders?user=${userId}"),
+            normalizer.consumer_call_path_read("http://localhost:4002/api/orders?user=${userId}"),
             "/api/orders"
         );
         // A loopback origin with `${...}` PATH segments → bare param path.
         assert_eq!(
-            normalizer.consumer_call_path("http://localhost:4002/warehouses/${wid}/stock/${sku}"),
+            normalizer
+                .consumer_call_path_read("http://localhost:4002/warehouses/${wid}/stock/${sku}"),
             "/warehouses/:wid/stock/:sku"
         );
         // Any other literal host is kept whole, declared or not
         // (carrick-cloud#656): see
         // `consumer_call_path_keeps_an_undeclared_absolute_host_verbatim`.
         assert_eq!(
-            normalizer.consumer_call_path("https://orders.internal/api/orders?user=${userId}"),
+            normalizer.consumer_call_path_read("https://orders.internal/api/orders?user=${userId}"),
             "https://orders.internal/api/orders?user=${userId}"
         );
 
         // A declared-internal base with a param interpolation collapses to a clean
         // `:`-param segment and never leaks the raw `process.env` var.
-        let param = normalizer.consumer_call_path("${process.env.API_URL}/users/${id}");
+        let param = normalizer.consumer_call_path_read("${process.env.API_URL}/users/${id}");
         assert!(
             param.starts_with("/users/:"),
             "expected clean param path, got {param}"
@@ -1235,6 +1294,38 @@ mod tests {
     /// destroys the only evidence downstream has that the call leaves the
     /// system — the key becomes `/user`, indistinguishable from an internal
     /// call to a producer nobody declares, and the call is reported missing.
+    /// `outside_origin` names only a literal `http(s)://` host that is not
+    /// loopback and not declared internal. The `//host` and `${host}` cases
+    /// are today's behaviour kept (`consumer_call_path` strips both, so no such
+    /// key reaches the join), not a new decision.
+    #[test]
+    fn outside_origin_names_only_literal_undeclared_hosts() {
+        let config = Config {
+            internal_domains: ["https://api.ledger.test".to_string()]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let normalizer = UrlNormalizer::new(&config);
+
+        assert_eq!(
+            normalizer.outside_origin("https://api.vendor.test/x"),
+            Some("api.vendor.test".to_string())
+        );
+        for none in [
+            "http://localhost:7100/x",
+            "http://127.0.0.1/x",
+            "https://api.ledger.test/x",
+            "https://eu.api.ledger.test/x",
+            "https://${host}/v1",
+            "//cdn.vendor.test/x",
+            "/rel",
+            "${API_URL}/x",
+        ] {
+            assert_eq!(normalizer.outside_origin(none), None, "{none}");
+        }
+    }
+
     #[test]
     fn consumer_call_path_keeps_declared_external_absolute_url_verbatim() {
         // Written as full URLs, exactly as carrick.json allows.
@@ -1251,16 +1342,16 @@ mod tests {
         let normalizer = UrlNormalizer::new(&config);
 
         assert_eq!(
-            normalizer.consumer_call_path("https://api.github.com/user"),
+            normalizer.consumer_call_path_read("https://api.github.com/user"),
             "https://api.github.com/user"
         );
         assert_eq!(
-            normalizer.consumer_call_path("https://github.com/login/oauth/access_token"),
+            normalizer.consumer_call_path_read("https://github.com/login/oauth/access_token"),
             "https://github.com/login/oauth/access_token"
         );
         // A declared-external host with `${...}` PATH segments stays whole too.
         assert_eq!(
-            normalizer.consumer_call_path(
+            normalizer.consumer_call_path_read(
                 "https://api.github.com/user/installations/${installationId}/repositories"
             ),
             "https://api.github.com/user/installations/${installationId}/repositories"
@@ -1270,7 +1361,7 @@ mod tests {
         // reaches here already resolved to its literal URL, so it is the same
         // case — no separate const resolution runs in this crate.
         assert_eq!(
-            normalizer.consumer_call_path("https://api.resend.com/emails"),
+            normalizer.consumer_call_path_read("https://api.resend.com/emails"),
             "https://api.resend.com/emails"
         );
 
@@ -1278,11 +1369,11 @@ mod tests {
         // and `is_valid_route_shape` both gate on a bare `http(s)://` prefix, so
         // a retained wrapper quote would silently drop the call as noise.
         assert_eq!(
-            normalizer.consumer_call_path("\"https://api.github.com/user\""),
+            normalizer.consumer_call_path_read("\"https://api.github.com/user\""),
             "https://api.github.com/user"
         );
         assert_eq!(
-            normalizer.consumer_call_path("`https://api.github.com/user`"),
+            normalizer.consumer_call_path_read("`https://api.github.com/user`"),
             "https://api.github.com/user"
         );
 
@@ -1292,7 +1383,7 @@ mod tests {
         // is part of the verbatim target, so it is retained rather than
         // trimmed to a bare path.
         assert_eq!(
-            normalizer.consumer_call_path("https://api.github.com/user/emails?per_page=100"),
+            normalizer.consumer_call_path_read("https://api.github.com/user/emails?per_page=100"),
             "https://api.github.com/user/emails?per_page=100"
         );
 
@@ -1300,14 +1391,14 @@ mod tests {
         // key would fail the `http(s)://` test every reader applies, so it
         // keeps its existing strip rather than gaining an unrecognised shape.
         assert_eq!(
-            normalizer.consumer_call_path("//api.github.com/user"),
+            normalizer.consumer_call_path_read("//api.github.com/user"),
             "/user"
         );
 
         // A loopback origin is still stripped, which is what lets a self-call
         // match.
         assert_eq!(
-            normalizer.consumer_call_path("http://localhost:4002/warehouses/${wid}"),
+            normalizer.consumer_call_path_read("http://localhost:4002/warehouses/${wid}"),
             "/warehouses/:wid"
         );
     }
@@ -1331,7 +1422,7 @@ mod tests {
         let normalizer = UrlNormalizer::default_permissive();
 
         assert_eq!(
-            normalizer.consumer_call_path("https://api.resend.com/emails"),
+            normalizer.consumer_call_path_read("https://api.resend.com/emails"),
             "https://api.resend.com/emails"
         );
         // A host that IS internal but undeclared is kept too. It reads as
@@ -1339,7 +1430,7 @@ mod tests {
         // bare path that could collide with any producer. `internalDomains` is
         // the declaration that says otherwise, and it still wins.
         assert_eq!(
-            normalizer.consumer_call_path("https://orders.internal/api/orders"),
+            normalizer.consumer_call_path_read("https://orders.internal/api/orders"),
             "https://orders.internal/api/orders"
         );
         let declared_internal = UrlNormalizer::new(&Config {
@@ -1347,7 +1438,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            declared_internal.consumer_call_path("https://orders.internal/api/orders"),
+            declared_internal.consumer_call_path_read("https://orders.internal/api/orders"),
             "/api/orders"
         );
 
@@ -1360,7 +1451,7 @@ mod tests {
             "http://[::1]:3000/api/orders",
         ] {
             assert_eq!(
-                normalizer.consumer_call_path(loopback),
+                normalizer.consumer_call_path_read(loopback),
                 "/api/orders",
                 "loopback origin {loopback}"
             );
@@ -1369,7 +1460,7 @@ mod tests {
         // An origin whose HOST is interpolated names no host, so there is
         // nothing to classify by and the existing strip stands.
         assert_eq!(
-            normalizer.consumer_call_path("https://${apiHost}/api/orders"),
+            normalizer.consumer_call_path_read("https://${apiHost}/api/orders"),
             "/api/orders"
         );
     }
@@ -1384,7 +1475,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            UrlNormalizer::new(&config).consumer_call_path("https://api.company.com/users"),
+            UrlNormalizer::new(&config).consumer_call_path_read("https://api.company.com/users"),
             "/users"
         );
     }
@@ -1399,21 +1490,21 @@ mod tests {
         let normalizer = UrlNormalizer::new(&config);
 
         assert_eq!(
-            normalizer.consumer_call_path("${this.someBase}/api/v1/widgets/${id}"),
+            normalizer.consumer_call_path_read("${this.someBase}/api/v1/widgets/${id}"),
             "/api/v1/widgets/:id"
         );
         assert_eq!(
-            normalizer.consumer_call_path("${this.apiUrl}/engine/v1/worker-actions/heartbeat"),
+            normalizer.consumer_call_path_read("${this.apiUrl}/engine/v1/worker-actions/heartbeat"),
             "/engine/v1/worker-actions/heartbeat"
         );
         // A plain camelCase local/injected base behaves the same — the rule is
         // about SHAPE, not about the `this.` receiver.
         assert_eq!(
-            normalizer.consumer_call_path("${opts.baseUrl}/catalog/items"),
+            normalizer.consumer_call_path_read("${opts.baseUrl}/catalog/items"),
             "/catalog/items"
         );
         assert_eq!(
-            normalizer.consumer_call_path("${clientBase}/catalog/items"),
+            normalizer.consumer_call_path_read("${clientBase}/catalog/items"),
             "/catalog/items"
         );
 
@@ -1422,17 +1513,17 @@ mod tests {
         // producer's path and the "unclassified env var" config suggestion
         // still sees the raw var name.
         assert_eq!(
-            normalizer.consumer_call_path("${process.env.STRIPE_URL}/charges"),
+            normalizer.consumer_call_path_read("${process.env.STRIPE_URL}/charges"),
             "${process.env.STRIPE_URL}/charges"
         );
         assert_eq!(
-            normalizer.consumer_call_path("${PAYMENTS_URL}/charges"),
+            normalizer.consumer_call_path_read("${PAYMENTS_URL}/charges"),
             "${PAYMENTS_URL}/charges"
         );
         // `${ PAYMENTS_URL }` is valid JS — internal whitespace must not
         // reclassify an env-var-shaped base as injected (Copilot review find).
         assert_eq!(
-            normalizer.consumer_call_path("${ PAYMENTS_URL }/charges"),
+            normalizer.consumer_call_path_read("${ PAYMENTS_URL }/charges"),
             "${ PAYMENTS_URL }/charges"
         );
         // A DECLARED-external base stays verbatim regardless of its shape.
@@ -1442,18 +1533,18 @@ mod tests {
         };
         let external_normalizer = UrlNormalizer::new(&external);
         assert_eq!(
-            external_normalizer.consumer_call_path("${billing.baseUrl}/charges"),
+            external_normalizer.consumer_call_path_read("${billing.baseUrl}/charges"),
             "${billing.baseUrl}/charges"
         );
 
         // A whole-URL opaque variable has no route remainder to key on and is
         // still returned verbatim (the #307 literal-segment gate drops it).
         assert_eq!(
-            normalizer.consumer_call_path("${this.someBase}"),
+            normalizer.consumer_call_path_read("${this.someBase}"),
             "${this.someBase}"
         );
         assert_eq!(
-            normalizer.consumer_call_path("${this.someBase}${path}"),
+            normalizer.consumer_call_path_read("${this.someBase}${path}"),
             "${this.someBase}${path}"
         );
     }
@@ -1512,6 +1603,32 @@ mod tests {
                 .normalize("https://api.stripe.com/v1/charges")
                 .is_internal
         );
+    }
+
+    #[test]
+    fn env_read_after_a_slash_is_a_segment_not_the_base() {
+        let config = create_test_config();
+        let n = UrlNormalizer::new(&config);
+        assert_eq!(n.normalize("/a/${process.env.V}/b").path, "/a/:V/b");
+        assert_eq!(n.normalize("${base}/a/${process.env.V}").path, "/a/:V");
+        assert_eq!(
+            n.normalize("(process.env.A || 'http://x') + '/users'").path,
+            "/users"
+        );
+        assert_eq!(
+            n.normalize("`${process.env.ORDER_SERVICE_URL}/api/orders/101`")
+                .path,
+            "/api/orders/101"
+        );
+    }
+
+    #[test]
+    fn a_choice_segment_is_param_and_no_name_comes_from_a_literal() {
+        let config = create_test_config();
+        let n = UrlNormalizer::new(&config);
+        assert_eq!(n.normalize("/k/${a ? \"x\" : \"y\"}").path, "/k/:param");
+        assert_eq!(n.normalize("/k/${name ?? ''}").path, "/k/:name");
+        assert_eq!(n.normalize("/k/${row.pr_number}").path, "/k/:pr_number");
     }
 
     #[test]
@@ -1607,6 +1724,27 @@ mod tests {
     /// `stripped_host` is a variable expression standing in for the origin
     /// returns `None`, so a caller retaining the host never records
     /// `${API_URL}` as a domain.
+    #[test]
+    fn a_type_anchor_is_kept_for_a_route_or_a_host_another_repo_may_declare() {
+        let config = Config {
+            external_domains: ["https://registry.example".to_string()]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let normalizer = UrlNormalizer::new(&config);
+        for (key, anchored) in [
+            ("/oauth/register", true),
+            ("https://app.ledger.example/oauth/register", true),
+            ("https://registry.example/-/package/x", false),
+            ("http://localhost:4100/${url}", false),
+            ("http://127.0.0.1:8080/json", false),
+            ("${API_BASE}/types/check", false),
+        ] {
+            assert_eq!(normalizer.anchors_call_type(key), anchored, "{key}");
+        }
+    }
+
     #[test]
     fn absolute_host_retains_only_literal_hosts() {
         let config = create_test_config();

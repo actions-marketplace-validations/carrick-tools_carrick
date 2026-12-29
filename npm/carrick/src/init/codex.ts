@@ -15,18 +15,19 @@
 // the same reason: entries whose command is this CLI are the only ones touched,
 // and a hooks file a user already has keeps everything else in it.
 //
-// Three entries, which is the whole nudge on this host:
+// Three entries:
 //
 // * `SessionStart`, which puts the index map in front of the agent before its
 //   first move (carrick#2848). `hook session-start` prints it as
 //   `hookSpecificOutput.additionalContext` when Codex runs it.
-// * `PostToolUse` on `apply_patch`, which records what an edit added. The
+// * `PostToolUse` on `apply_patch`, which re-checks the patched files. The
 //   matcher is a regex (`codex-rs/hooks/src/engine/dispatcher.rs`) and
 //   `apply_patch` is the canonical tool name Codex puts on the payload.
-// * `UserPromptSubmit`, which speaks the accumulated set once. Codex's `Stop`
-//   event cannot emit `additionalContext` at all, so this is the only
-//   non-blocking way to reach the model there — and the cost is that the line
-//   arrives with the next prompt.
+// * `UserPromptSubmit`, which delivers the background re-checks that finished
+//   since. Codex's `Stop` event cannot emit `additionalContext` at all, so
+//   this is the only non-blocking way to reach the model there — and the cost
+//   is that an answer arrives with the next prompt. It names no function a
+//   task added, as Claude Code's Stop hook does not (carrick#3436).
 //
 // One thing this file cannot do for the user: a project hook is untrusted until
 // Codex records its hash, and an untrusted hook is discovered and not run
@@ -34,12 +35,13 @@
 // start in the TUI only; `codex exec` and the editor extensions skip it without
 // a message. `carrick init` says so; nothing here can answer it.
 //
-// Reference: `docs/reference/task-skills.md`, "The reuse nudge".
+// Reference: `docs/reference/task-skills.md`, "What the hooks deliver".
 
 import fs from "node:fs";
 import path from "node:path";
 
 import { writeIfChanged } from "./files.ts";
+import { CODEX_LAUNCHER_CALL, removeLauncher, writeLauncher } from "./launcher.ts";
 import {
   flattenHooks,
   installedCarrickHooks,
@@ -56,7 +58,7 @@ export const CODEX_DIR = ".codex";
 export const CODEX_HOOKS_FILE = path.join(CODEX_DIR, "hooks.json");
 
 /** What this package registers with Codex, and the only entries it removes. */
-export function codexHooks(command = "carrick"): Record<string, HookGroup[]> {
+export function codexHooks(command = CODEX_LAUNCHER_CALL): Record<string, HookGroup[]> {
   return {
     // No matcher, timeout 30 as the Claude entry has it. Without this entry the
     // agent is never told the index exists and starts without calling Carrick.
@@ -87,7 +89,7 @@ export function codexHooks(command = "carrick"): Record<string, HookGroup[]> {
 }
 
 /** What `codexHooks` writes, flattened the way `installedCarrickHooks` reads. */
-export function expectedCodexHooks(command = "carrick"): InstalledHook[] {
+export function expectedCodexHooks(command = CODEX_LAUNCHER_CALL): InstalledHook[] {
   return flattenHooks(codexHooks(command));
 }
 
@@ -132,9 +134,11 @@ export type CodexWrite = "written" | "unchanged";
  * file somebody hand-edited into something unparseable is reported, never
  * overwritten.
  */
-export function writeCodexHooks(workspace: string, command: string): CodexWrite {
+export function writeCodexHooks(workspace: string): CodexWrite {
   const existing = readHooksFile(workspace);
-  const merged = mergeHookSet(existing, codexHooks(command));
+  const merged = mergeHookSet(existing, codexHooks());
+  // The launcher the entries call, beside them (carrick#4759).
+  writeLauncher(path.join(workspace, CODEX_DIR));
   return writeIfChanged(path.join(workspace, CODEX_HOOKS_FILE), merged.body);
 }
 
@@ -177,6 +181,7 @@ export function uninstallCodexHooks(workspace: string): CodexRemoval {
   const cleaned = removeCarrickHooks(existing);
   if (!cleaned.changed) return null;
   const target = path.join(workspace, CODEX_HOOKS_FILE);
+  removeLauncher(path.join(workspace, CODEX_DIR));
   if (!isEmptyHooksDocument(cleaned.body)) {
     fs.writeFileSync(target, cleaned.body);
     return "removed";

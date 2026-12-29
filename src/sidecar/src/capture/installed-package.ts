@@ -27,6 +27,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { sidecarCompilerOptions } from './compiler-options.js';
 import { isPublishedSemver } from './lockfile.js';
+import { packageNameOf } from './specifiers.js';
 
 export interface InstalledPackageSpecifier {
   /** Bare specifier: public package name plus subpath, e.g. `pkg/sub`. */
@@ -63,7 +64,7 @@ const RESOLUTION_OPTIONS: ts.CompilerOptions = sidecarCompilerOptions({
 });
 
 /** DefinitelyTyped packages are imported by the runtime name (TS6137). */
-function publicNameOf(name: string): string {
+export function publicNameOf(name: string): string {
   if (!name.startsWith('@types/')) return name;
   const bare = name.slice('@types/'.length);
   const scoped = /^([^_]+)__(.+)$/.exec(bare);
@@ -79,7 +80,7 @@ export function typesPackageOf(name: string): string {
   return scoped ? `@types/${scoped[1]}__${scoped[2]}` : `@types/${name}`;
 }
 
-function toPosix(p: string): string {
+export function toPosix(p: string): string {
   return p.split(path.sep).join('/');
 }
 
@@ -138,7 +139,7 @@ export function withoutExtension(subpath: string): string {
 }
 
 /** Every string target an exports value names, whatever its conditions. */
-function exportTargets(value: unknown): string[] {
+export function exportTargets(value: unknown): string[] {
   if (typeof value === 'string') return [value];
   if (Array.isArray(value)) return value.flatMap(exportTargets);
   if (value && typeof value === 'object') return Object.values(value).flatMap(exportTargets);
@@ -252,7 +253,7 @@ export function withInstalledPackages(
         ? fallback([name], containingFile, reused?.slice(index, index + 1), redirected, compilerOptions, containingSourceFile)[0]
         : ts.resolveModuleName(name, containingFile, compilerOptions, base).resolvedModule;
       if (resolved || name.startsWith('.') || name.startsWith('/')) return resolved;
-      const packageName = packageNameOfSpecifier(name);
+      const packageName = packageNameOf(name);
       for (const owner of [packageName, typesPackageOf(packageName)]) {
         const root = installs[owner];
         if (root) {
@@ -263,11 +264,6 @@ export function withInstalledPackages(
       return undefined;
     });
   return base;
-}
-
-function packageNameOfSpecifier(spec: string): string {
-  const parts = spec.split('/');
-  return spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
 }
 
 /** Entry subpaths of a package that a consumer can import. */
@@ -286,34 +282,49 @@ function entrySubpaths(manifest: PackageManifest): string[] {
   return [''];
 }
 
-/**
- * Declaration keys (`file\0declaredName`) of what `file` exports as `name`.
- * A chunk can declare a type under its public name and export it under a
- * short one (`export { type OmitKeyof as O }`), so the name read off the
- * import is not the name the declaration carries.
- */
-function declarationKeysOfExport(file: string, name: string): string[] {
-  const program = ts.createProgram([file], RESOLUTION_OPTIONS);
-  const checker = program.getTypeChecker();
-  const source = program.getSourceFile(file);
-  const moduleSymbol = source && checker.getSymbolAtLocation(source);
-  const symbol = moduleSymbol && checker.getExportsOfModule(moduleSymbol).find((s) => s.getName() === name);
-  if (!symbol) return [];
+/** Alias chain of an exported symbol followed to the symbol that declares it. */
+function resolveAliasTarget(checker: ts.TypeChecker, symbol: ts.Symbol): ts.Symbol {
   let target = symbol;
   for (let hops = 0; target.flags & ts.SymbolFlags.Alias && hops < 16; hops++) {
     const next = checker.getAliasedSymbol(target);
     if (next === target) break;
     target = next;
   }
-  const keys: string[] = [];
-  for (const declaration of target.declarations ?? []) {
-    try {
-      keys.push(`${fs.realpathSync(declaration.getSourceFile().fileName)}\0${target.getName()}`);
-    } catch {
-      // declaration outside the real file system: ignore
+  return target;
+}
+
+const declarationKeysCache = new Map<string, Map<string, string[]>>();
+
+/**
+ * Declaration keys (`file\0declaredName`) of what `file` exports as `name`.
+ * A chunk can declare a type under its public name and export it under a
+ * short one (`export { type OmitKeyof as O }`), so the name read off the
+ * import is not the name the declaration carries. One program per file answers
+ * every name asked of it (carrick#3117).
+ */
+function declarationKeysOfExport(file: string, name: string): string[] {
+  let byName = declarationKeysCache.get(file);
+  if (!byName) {
+    byName = new Map();
+    const program = ts.createProgram([file], RESOLUTION_OPTIONS);
+    const checker = program.getTypeChecker();
+    const source = program.getSourceFile(file);
+    const moduleSymbol = source && checker.getSymbolAtLocation(source);
+    for (const symbol of moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : []) {
+      const target = resolveAliasTarget(checker, symbol);
+      const keys: string[] = [];
+      for (const declaration of target.declarations ?? []) {
+        try {
+          keys.push(`${fs.realpathSync(declaration.getSourceFile().fileName)}\0${target.getName()}`);
+        } catch {
+          // declaration outside the real file system: ignore
+        }
+      }
+      if (!byName.has(symbol.getName())) byName.set(symbol.getName(), keys);
     }
+    declarationKeysCache.set(file, byName);
   }
-  return keys;
+  return byName.get(name) ?? [];
 }
 
 interface EntryExports {
@@ -324,6 +335,16 @@ interface EntryExports {
 }
 
 const moduleExportsCache = new Map<string, EntryExports>();
+
+/**
+ * Forget every installed package's exports this process read. A workspace
+ * package linked under `node_modules` is the repo's own source, which a
+ * diff set as text (changed-files.ts) can change.
+ */
+export function forgetInstalledPackageExports(): void {
+  declarationKeysCache.clear();
+  moduleExportsCache.clear();
+}
 
 /**
  * Exports of `entryFile`: by exported name (with the real files declaring it)
@@ -339,13 +360,8 @@ function exportsOf(entryFile: string): EntryExports {
   const source = program.getSourceFile(entryFile);
   const moduleSymbol = source && checker.getSymbolAtLocation(source);
   for (const symbol of moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : []) {
-    let target = symbol;
     // Follow the alias chain until it stops (an entry can re-export a re-export).
-    for (let hops = 0; target.flags & ts.SymbolFlags.Alias && hops < 16; hops++) {
-      const next = checker.getAliasedSymbol(target);
-      if (next === target) break;
-      target = next;
-    }
+    const target = resolveAliasTarget(checker, symbol);
     const files = new Set<string>();
     for (const declaration of target.declarations ?? []) {
       try {

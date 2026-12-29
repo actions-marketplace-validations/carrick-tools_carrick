@@ -35,7 +35,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::agents::file_orchestrator::FileOrchestrator;
 use crate::module_aliases::{
-    AliasTarget, ModuleAliases, TS_CONFIG_NAMES, collect_string_leaves, match_pattern,
+    AliasTarget, ModuleAliases, ServiceScope, TS_CONFIG_NAMES, collect_string_leaves, match_pattern,
 };
 use crate::packages::{MANIFEST_SKIP_DIRS, deno_workspace_manifest_paths, read_manifest};
 
@@ -92,6 +92,11 @@ pub struct MissingAliasTarget {
     /// resolve. A build step that never ran looks like this; a single
     /// mis-spelled import does not.
     pub directory_missing: bool,
+    /// The repo-relative paths every mapping that claimed the specifier
+    /// probed, in probe order, as written (no extension added). Empty when a
+    /// mapping named none. What a change would have to touch to make the
+    /// import resolve (change scope reads it, carrick#5345).
+    pub probed: Vec<String>,
 }
 
 /// The answer for a specifier no package accounted for: the mapping that
@@ -170,6 +175,9 @@ const NODE_BUILTINS: &[&str] = &[
     "zlib",
 ];
 
+/// Dependency version prefixes that name code in the repo, not a registry.
+const LOCAL_PROTOCOLS: &[&str] = &["file:", "link:", "portal:", "workspace:"];
+
 /// The Node builtins that exist only under `node:`.
 const NODE_PREFIXED_BUILTINS: &[&str] = &["sea", "sqlite", "test", "test/reporters"];
 
@@ -234,6 +242,10 @@ pub struct WorkspaceIndex {
     /// egress, so not in `external_packages`; still a package, not one of the
     /// repo's own modules ([`WorkspaceIndex::names_an_unknown_module`]).
     dev_packages: BTreeSet<String>,
+    /// Every name a manifest declares at a path or workspace version
+    /// (`file:`, `link:`, `portal:`, `workspace:`): its code is in the repo,
+    /// so it is no package a registry serves ([`WorkspaceIndex::names_only_a_package`]).
+    local_protocol_packages: BTreeSet<String>,
     /// Workspace package name -> its directory.
     internal_packages: BTreeMap<String, InternalPackage>,
     /// The aliases the repo's config declares. `None` for an index built by
@@ -258,23 +270,24 @@ impl WorkspaceIndex {
     }
 
     /// [`WorkspaceIndex::build`], plus the aliases the repo's config files
-    /// declare (carrick#1104). `service_tsconfig` is the service directory and
-    /// the `tsconfig` its `carrick.json` entry names, both relative to the
-    /// repo root; it governs every file under that directory in place of the
-    /// nearest config.
+    /// declare (carrick#1104). `scope` is the service the index is built for
+    /// ([`crate::config::Config::alias_scope`]): its files are read under the
+    /// config the one rule picks for them (carrick#3497), every other file
+    /// under the nearest config above it.
     ///
     /// Used by the surfaces that feed no analyzer input: the call graph's
     /// edges, the GraphQL named-resolver hop, and every type request the
     /// sidecar is sent (`engine::service_module_index`, carrick#1416). The
     /// analyzer-input path keeps [`WorkspaceIndex::build`] until carrick#474.
     /// See `docs/reference/module-resolution.md`.
-    pub fn build_with_aliases(repo_root: &Path, service_tsconfig: Option<(&Path, &Path)>) -> Self {
-        Self::build_inner(repo_root, Some(service_tsconfig))
+    pub fn build_with_aliases(repo_root: &Path, scope: Option<&ServiceScope>) -> Self {
+        Self::build_inner(repo_root, Some(scope))
     }
 
-    fn build_inner(repo_root: &Path, aliases: Option<Option<(&Path, &Path)>>) -> Self {
+    fn build_inner(repo_root: &Path, aliases: Option<Option<&ServiceScope>>) -> Self {
         let mut declared: BTreeSet<String> = BTreeSet::new();
         let mut dev_declared: BTreeSet<String> = BTreeSet::new();
+        let mut local_protocol: BTreeSet<String> = BTreeSet::new();
         let mut internal_names: BTreeSet<String> = BTreeSet::new();
         let mut internal_packages: BTreeMap<String, InternalPackage> = BTreeMap::new();
 
@@ -293,6 +306,22 @@ impl WorkspaceIndex {
             declared.extend(facts.package.peer_dependencies.keys().cloned());
             declared.extend(facts.package.optional_dependencies.keys().cloned());
             dev_declared.extend(facts.package.dev_dependencies.keys().cloned());
+            for map in [
+                &facts.package.dependencies,
+                &facts.package.peer_dependencies,
+                &facts.package.optional_dependencies,
+                &facts.package.dev_dependencies,
+            ] {
+                local_protocol.extend(
+                    map.iter()
+                        .filter(|(_, version)| {
+                            LOCAL_PROTOCOLS
+                                .iter()
+                                .any(|protocol| version.trim_start().starts_with(protocol))
+                        })
+                        .map(|(name, _)| name.clone()),
+                );
+            }
             let Some(name) = facts.package.name.as_deref() else {
                 continue;
             };
@@ -326,7 +355,7 @@ impl WorkspaceIndex {
             declared.remove(name);
         }
 
-        let aliases = aliases.map(|service_tsconfig| {
+        let aliases = aliases.map(|scope| {
             let configs: Vec<PathBuf> = tree
                 .iter()
                 .filter_map(|path| path.strip_prefix(repo_root).ok().map(Path::to_path_buf))
@@ -335,7 +364,7 @@ impl WorkspaceIndex {
                 .iter()
                 .map(|(name, package)| (name.clone(), package.dir.clone()))
                 .collect();
-            ModuleAliases::build(repo_root, &configs, &package_dirs, service_tsconfig)
+            ModuleAliases::build(repo_root, &configs, &package_dirs, scope)
         });
 
         WorkspaceIndex {
@@ -345,9 +374,17 @@ impl WorkspaceIndex {
                 .unwrap_or_else(|_| repo_root.to_path_buf()),
             external_packages: declared,
             dev_packages: dev_declared,
+            local_protocol_packages: local_protocol,
             internal_packages,
             aliases,
         }
+    }
+
+    /// The config the service's rule reads `file` (repo-relative) under,
+    /// repo-relative (carrick#3497). `None` for a file outside the service,
+    /// an index built without a service, or a file no config governs.
+    pub fn governing_config(&self, file: &Path) -> Option<PathBuf> {
+        self.aliases.as_ref()?.governing_config(file)
     }
 
     /// `extends` values an alias-reading index could not follow to a config
@@ -502,6 +539,40 @@ impl WorkspaceIndex {
         }
     }
 
+    /// Whether `specifier`, as `from_file` writes it, names only a package: a
+    /// runtime builtin, or a name some manifest declares as a registry
+    /// dependency. Such an import cannot reach a module of the repo
+    /// (a declared package's code is not ours), whatever the compiler could
+    /// read of it. Anything else that may be one of the repo's own modules is
+    /// not: a relative or `#` specifier, one an alias claims (even with its
+    /// target missing: a generated module may sit there), a workspace member,
+    /// an undeclared name, and a name declared at a `file:`, `link:`,
+    /// `portal:` or `workspace:` version. `resolve` answering `External` is
+    /// not enough: it also answers so for an alias claim whose target is
+    /// missing ([`WorkspaceIndex::resolve`]).
+    pub fn names_only_a_package(&self, from_file: &Path, specifier: &str) -> bool {
+        if specifier.is_empty()
+            || specifier.starts_with(['.', '/', '#'])
+            || !matches!(
+                self.resolve_alias(from_file, specifier),
+                AliasOutcome::Unclaimed
+            )
+            || longest_match(specifier, self.internal_packages.keys()).is_some()
+        {
+            return false;
+        }
+        if is_runtime_builtin(specifier) {
+            return true;
+        }
+        longest_match(
+            specifier,
+            self.external_packages
+                .iter()
+                .chain(self.dev_packages.iter()),
+        )
+        .is_some_and(|name| !self.local_protocol_packages.contains(&name))
+    }
+
     /// Whether an alias the repo's config declares maps `specifier` onto a
     /// file that is there, whatever its extension (`@/styles/globals.css`).
     /// The module resolver itself reads source files only.
@@ -589,7 +660,20 @@ impl WorkspaceIndex {
         };
         let from_file = self.repo_relative(from_file);
         let mut claimed: Option<MissingAliasTarget> = None;
+        let mut probed: Vec<String> = Vec::new();
         for matched in aliases.resolve(&from_file, specifier) {
+            match &matched.target {
+                AliasTarget::Paths(candidates) => probed.extend(
+                    candidates
+                        .iter()
+                        .map(|candidate| candidate.to_string_lossy().replace('\\', "/")),
+                ),
+                AliasTarget::Leaves { dir, leaves } => probed.extend(
+                    leaves
+                        .iter()
+                        .map(|leaf| dir.join(leaf).to_string_lossy().replace('\\', "/")),
+                ),
+            }
             let resolved = match &matched.target {
                 AliasTarget::Paths(candidates) => candidates
                     .iter()
@@ -604,7 +688,10 @@ impl WorkspaceIndex {
             }
         }
         match claimed {
-            Some(missing) => AliasOutcome::Missing(missing),
+            Some(mut missing) => {
+                missing.probed = probed;
+                AliasOutcome::Missing(missing)
+            }
             None => AliasOutcome::Unclaimed,
         }
     }
@@ -630,6 +717,7 @@ impl WorkspaceIndex {
             declared_by: declared.key,
             target_root: declared.target_root,
             directory_missing,
+            probed: Vec::new(),
         }
     }
 
@@ -1263,6 +1351,82 @@ mod tests {
         WorkspaceIndex::build_with_aliases(repo.path(), None).resolve(Path::new(from), specifier)
     }
 
+    /// A name only a package can be: a declared dependency of any kind or a
+    /// builtin. Anything that may be one of the repo's own modules is not.
+    #[test]
+    fn names_only_a_package_is_true_for_a_declared_dependency_or_a_builtin_only() {
+        let repo = tree(&[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"claimed-pkg":["./src/gen/claimed"]}}}"#,
+            ),
+            (
+                "package.json",
+                r#"{"name":"app","dependencies":{"reg-pkg":"^1.0.0","claimed-pkg":"^1.0.0","local-pkg":"file:../local","linked-pkg":"link:../l","moved-pkg":"portal:../p","ws-dep":"workspace:*"},"devDependencies":{"dev-pkg":"^2.0.0"}}"#,
+            ),
+            ("lib/package.json", r#"{"name":"member"}"#),
+            ("src/app.ts", "export const app = 1;"),
+        ]);
+        let index = WorkspaceIndex::build_with_aliases(repo.path(), None);
+        let from = Path::new("src/app.ts");
+        for yes in ["reg-pkg", "reg-pkg/sub", "dev-pkg", "fs", "node:fs"] {
+            assert!(index.names_only_a_package(from, yes), "{yes}");
+        }
+        for no in [
+            "undeclared",
+            "./x",
+            "../x",
+            "/x",
+            "#x",
+            "member",
+            "member/sub",
+            "claimed-pkg",
+            "local-pkg",
+            "linked-pkg",
+            "moved-pkg",
+            "ws-dep",
+            "",
+        ] {
+            assert!(!index.names_only_a_package(from, no), "{no}");
+        }
+    }
+
+    /// A bare builtin without the `node:` prefix, in every import form.
+    #[test]
+    fn names_only_a_package_is_true_for_a_bare_builtin_in_every_import_form() {
+        let repo = tree(&[
+            ("package.json", r#"{"name":"app"}"#),
+            ("src/app.ts", "export const app = 1;"),
+        ]);
+        let index = WorkspaceIndex::build_with_aliases(repo.path(), None);
+        // The specifier is the same whether the file writes a named,
+        // namespace, default or type-only import of it.
+        for specifier in ["crypto", "fs/promises", "node:crypto", "path"] {
+            assert!(
+                index.names_only_a_package(Path::new("src/app.ts"), specifier),
+                "{specifier}"
+            );
+        }
+    }
+
+    /// A dependency declared only in the repo root manifest, imported from a
+    /// service directory with no manifest of its own.
+    #[test]
+    fn names_only_a_package_reads_the_root_manifest_for_a_manifestless_service() {
+        let repo = tree(&[
+            (
+                "package.json",
+                r#"{"name":"root","dependencies":{"root-dep":"^1.0.0"}}"#,
+            ),
+            ("apps/svc/src/main.ts", "export const main = 1;"),
+        ]);
+        let index = WorkspaceIndex::build_with_aliases(repo.path(), None);
+        let from = Path::new("apps/svc/src/main.ts");
+        assert!(index.names_only_a_package(from, "root-dep"));
+        assert!(index.names_only_a_package(from, "root-dep/sub"));
+        assert!(!index.names_only_a_package(from, "undeclared"));
+    }
+
     fn internal(path: &str) -> Resolution {
         Resolution::Internal(PathBuf::from(path))
     }
@@ -1286,6 +1450,7 @@ mod tests {
                 declared_by: "@gen/*".to_string(),
                 target_root: "src/generated/".to_string(),
                 directory_missing: true,
+                probed: vec!["src/generated/client".to_string()],
             }),
             "the mapping is named as written, not the specifier that went through it"
         );
@@ -1311,6 +1476,7 @@ mod tests {
                 declared_by: "@generated-client/".to_string(),
                 target_root: "src/db/generated/client/".to_string(),
                 directory_missing: true,
+                probed: vec!["src/db/generated/client/models.ts".to_string()],
             })
         );
     }
@@ -1334,6 +1500,7 @@ mod tests {
                 declared_by: "@/*".to_string(),
                 target_root: "src/".to_string(),
                 directory_missing: false,
+                probed: vec!["src/absent".to_string()],
             })
         );
     }
@@ -1543,7 +1710,10 @@ mod tests {
         );
         let service = WorkspaceIndex::build_with_aliases(
             repo.path(),
-            Some((Path::new("api"), Path::new("tsconfig.app.json"))),
+            Some(&ServiceScope {
+                dir: PathBuf::from("api"),
+                named: Some(PathBuf::from("api/tsconfig.app.json")),
+            }),
         );
         assert_eq!(
             service.resolve(Path::new("api/src/x.ts"), "@/m"),

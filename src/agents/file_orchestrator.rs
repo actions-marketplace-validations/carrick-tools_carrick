@@ -1,9 +1,5 @@
 //! File-centric orchestrator for processing files using the FileAnalyzerAgent.
 //!
-//! NOTE: This module is part of a refactoring effort. The public API will be integrated
-//! with the main orchestrator in subsequent commits.
-#![allow(dead_code)]
-//!
 //! This orchestrator implements the AST-Gated File-Centric architecture:
 //! 1. **Gatekeeper:** Run SWC Scanner to find potential API call sites
 //! 2. **Check Relevance:** If no candidates found → SKIP file (Cost: $0)
@@ -21,7 +17,8 @@ use crate::{
     agents::{
         file_analyzer_agent::{
             AnalysisPrompt, DataCallResult, EmissionStyle, EndpointResult, FileAnalysisResult,
-            FileAnalyzerAgent, MountResult, PubsubOperation, ResolutionSource,
+            FileAnalyzerAgent, HeldRequestLine, MountResult, PubsubOperation, RequestLineAnchors,
+            ResolutionSource,
         },
         framework_guidance_agent::ProtocolGuidance,
         source_parts::{Limits, ShownLines, SourceCut, SourcePart},
@@ -36,7 +33,7 @@ use crate::{
         resolve_target_env_alias, resolve_target_literal_base, resolve_whole_url_target,
         whole_url_local_default, whole_url_target_binding,
     },
-    file_based_router::{MethodSource, RoutingConvention, builtin_conventions, derive_route},
+    file_based_router::{MethodSource, RoutingConvention, conventions_for_service, derive_route},
     forwarded_body::CallBody,
     framework_detector::DetectionResult,
     import_bindings::BindingResolver,
@@ -49,15 +46,15 @@ use crate::{
     operation::{OperationKey, Protocol},
     parser::parse_file,
     receiver_origin::{ReceiverOrigins, collect_receiver_origins},
-    request_summary::{RequestSummaryIndex, SummaryRow},
+    request_summary::{RequestSummaryIndex, StatedVerb, SummaryRow},
     services::type_sidecar::{
         ExtractionConfig, InferKind, InferRequestItem, SymbolRequest, TypeResolutionResult,
         TypeSidecar,
     },
     swc_scanner::{
-        CandidateTarget, ControllerRouteBinding, DecoratorRoute, PubsubAnchorOp,
-        RouteDescriptorEndpoint, SwcScanner, collect_import_sources, is_producer_route_path,
-        normalize_path_params,
+        CandidateTarget, ControllerRouteBinding, DecoratorRoute, DescriptorDataArray,
+        PubsubAnchorOp, RouteDescriptorEndpoint, RouteDescriptors, SwcScanner,
+        collect_import_sources, is_producer_route_path, normalize_path_params,
     },
     type_manifest::{
         build_manifest_type_alias, build_manifest_type_alias_with_site_id, build_site_id,
@@ -78,10 +75,10 @@ use swc_common::{
 };
 use swc_ecma_ast::{
     BinExpr, BinaryOp, BindingIdent, ExportSpecifier, Expr, Ident, Lit, ModuleDecl, ModuleItem,
-    Pat, Str, Tpl, TsEntityName, TsType, VarDeclarator,
+    Str, Tpl, TsEntityName,
 };
 use swc_ecma_visit::{Visit, VisitWith};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// File-analyzer calls this stage queues at once.
 ///
@@ -417,6 +414,34 @@ struct PartedFile<'a> {
     wrapper_imports: &'a BTreeMap<String, Vec<usize>>,
 }
 
+/// A file's whole ask, sent on a task of its own before the analysis's
+/// dispatch reaches it ([`FileOrchestrator::send_first_asks`]).
+struct SentWhole {
+    answer: tokio::task::JoinHandle<
+        Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>>,
+    >,
+    prompt_bytes: usize,
+}
+
+impl Drop for SentWhole {
+    /// An ask whose analysis was dropped before it read the answer is
+    /// stopped with it, as an ask made inline would be.
+    fn drop(&mut self) {
+        self.answer.abort();
+    }
+}
+
+/// Ends with the analysis however it ends: tells the engine it may compose
+/// the summaries ([`SummarySource::asks_out`]), so an analysis that returns
+/// before its asks never leaves the composing waiting on it.
+struct AsksOutOnExit<'a>(&'a SummarySource);
+
+impl Drop for AsksOutOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.asks_out();
+    }
+}
+
 impl PartedFile<'_> {
     /// Whether the file's prompt carries a GraphQL section, where a type can
     /// be the thing a row locates.
@@ -534,6 +559,11 @@ fn modules_named_by_candidates(file: &PartedFile<'_>) -> Option<Vec<BTreeSet<usi
     )
 }
 
+/// Per request line held at its module-level calls, by file and span start:
+/// the summary callers stating it ([`HeldRequestLine::stating`],
+/// carrick#4121).
+type HeldStating = HashMap<(String, u32), Vec<(String, u32, bool, String)>>;
+
 /// Complete result of file-centric analysis
 #[derive(Debug)]
 pub struct FileCentricAnalysisResult {
@@ -557,6 +587,12 @@ pub struct FileCentricAnalysisResult {
     pub raw_model_results: HashMap<String, FileAnalysisResult>,
     /// Aggregated mount graph
     pub mount_graph: MountGraph,
+    /// Whether any file of the service builds a GraphQL schema in code: the
+    /// per-file answer of [`crate::graphql_schema_builder`] that admits a
+    /// module to the model, kept for the service. Every schema file the
+    /// service serves is then a possible printed copy of that code, however
+    /// it came to sit in a walked folder (carrick#3200).
+    pub builds_graphql_schema_in_code: bool,
     /// Processing statistics
     pub stats: ProcessingStats,
     /// Inline-plugin registrations whose prefix the source does not state as
@@ -565,6 +601,16 @@ pub struct FileCentricAnalysisResult {
     /// (`stats.mount_prefixes_corroborated`), so a record here is an input to
     /// the graph, not a verdict that the prefix stayed unread.
     pub unread_mount_prefixes: Vec<crate::registration_scope::UnreadPrefix>,
+    /// Route sites the route readers found and could not read: elements of a
+    /// decorator's array of paths that are no literal
+    /// ([`crate::unread_sites::of_decorator_path`]), and route files a
+    /// convention matched with no handler located
+    /// ([`FileRouteDerivation::handler_not_located`]). The engine adds them
+    /// to the site pass's unread sites.
+    pub unread_route_sites: Vec<crate::unread_sites::UnreadSite>,
+    /// The request lines held at their module-level calls (carrick#4121),
+    /// keyed as `file_results` is. The site fold decides whether each goes.
+    pub held_at_module_calls: Vec<HeldRequestLine>,
     /// Bundled type definitions (if sidecar was used)
     pub bundled_types: Option<String>,
     /// Type resolution result from sidecar
@@ -583,7 +629,9 @@ pub struct FileCentricAnalysisResult {
 #[derive(Debug, Default)]
 pub struct FileRouteDerivation {
     /// Whether a convention claimed this file AND states its whole route set
-    /// from the module's exports. False for a file no convention matched; for
+    /// from the module's structure (its exports, or the one route of a
+    /// [`MethodSource::ModuleCall`] module, handler located or not). False
+    /// for a file no convention matched; for
     /// a convention that routes a single default export, where the served
     /// methods are a runtime branch; and for a module that re-exports another
     /// wholesale, where the export list is a lower bound rather than the whole
@@ -594,7 +642,66 @@ pub struct FileRouteDerivation {
     /// handlers. Empty when nothing was claimed, and empty when a claimed
     /// module exports no handler.
     pub endpoints: Vec<EndpointResult>,
+    /// Where a convention stated a file's route but located no handler for
+    /// it: a [`MethodSource::ModuleCall`] module whose top-level calls are
+    /// not one call handed one function it declares. Saved as an unread
+    /// producer site ([`crate::unread_sites::unplaced_producer`]).
+    pub handler_not_located: Option<HandlerNotLocated>,
+    /// Whether the claim came from a [`MethodSource::ModuleCall`] convention:
+    /// the file states one route for every method, so the join matches a
+    /// model row's method the way a consumer's method matches a route.
+    pub module_call: bool,
 }
+
+/// What claimed a file's route set, as the join reads it
+/// ([`FileRouteDerivation::claimed`], [`FileRouteDerivation::module_call`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteClaim {
+    /// No convention states this file's whole route set.
+    Unclaimed,
+    /// A convention states it from the module's exports: a model row folds
+    /// onto a derived row only on an equal method.
+    Exports,
+    /// A [`MethodSource::ModuleCall`] convention states it: the derived row
+    /// may be `ALL`, which every method a model row names reaches.
+    ModuleCall,
+}
+
+impl RouteClaim {
+    fn of(derivation_claimed: bool, module_call: bool) -> Self {
+        match (derivation_claimed, module_call) {
+            (false, _) => Self::Unclaimed,
+            (true, false) => Self::Exports,
+            (true, true) => Self::ModuleCall,
+        }
+    }
+
+    fn is_claimed(self) -> bool {
+        self != Self::Unclaimed
+    }
+}
+
+/// The place of a route whose handler was not located
+/// ([`FileRouteDerivation::handler_not_located`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerNotLocated {
+    /// 1-based line: the call handed something other than a function the
+    /// module declares, else line 1.
+    pub line: u32,
+    /// Byte offset of that call, else 0.
+    pub offset: u32,
+    /// What the call was handed, as written (`importedHandler`,
+    /// `wrap(...)`), when there is a call.
+    pub passed: Option<String>,
+}
+
+/// `handler_name` of a file-based row whose handler was not located: the row
+/// states the route and no handler, and asks the type layer for nothing.
+const FILE_ROUTE_HANDLER_NOT_LOCATED: &str = "__handler_not_located__";
+
+/// The request members a file's calls joined, by call span, each with the
+/// module it was read from (carrick#4120).
+type JoinedMembers = HashMap<u32, (PathBuf, ResolvedMember)>;
 
 /// Statistics about the file-centric analysis
 #[derive(Debug, Default)]
@@ -632,7 +739,7 @@ pub struct ProcessingStats {
     pub files_skipped_unrouted_protocol: usize,
     /// Files sent to the reader because the fact layer found a site, a lead
     /// or an unanswered-package call in them and no signal raised a
-    /// candidate there (carrick#2613, `CARRICK_FACT_FILES=1`).
+    /// candidate there (carrick#2613).
     pub fact_layer_files: usize,
     /// Register-signal candidates kept for the reader at a call discovery
     /// could not follow, by signal (`C2`-`C4`): the old path's selection
@@ -646,6 +753,10 @@ pub struct ProcessingStats {
     /// fact with two provenances. A subset of `total_endpoints` +
     /// `total_data_calls`. See [`ResolutionSource`].
     pub deterministic_rows_emitted: BTreeMap<ResolutionSource, usize>,
+    /// Imported-member joins refused because the compiler says the call
+    /// reaches a function that does not send the member's request
+    /// (carrick#4120).
+    pub imported_members_refused: usize,
     /// Model rows withdrawn at call sites whose callee provably sends nothing
     /// (carrick#1555).
     pub summary_rows_withdrawn: usize,
@@ -664,6 +775,19 @@ pub struct ProcessingStats {
     /// a literal (carrick#2092). Each is logged with its site; the scope's
     /// routes are served without a prefix rather than under a guessed one.
     pub mount_prefixes_unread: usize,
+    /// Decorator routes whose URI version was stated and could not be read
+    /// (an array, an identifier from elsewhere): their path is left without a
+    /// version segment (carrick#3422).
+    pub uri_version_unread: usize,
+    /// Services whose `enableVersioning` prefix could not be read at all, so
+    /// no route of theirs takes a version segment (carrick#3422).
+    pub uri_version_prefix_unread: usize,
+    /// Services whose prefix has an unread piece before its literal tail and
+    /// was read as the tail (carrick#3422).
+    pub uri_version_prefix_unread_lead: usize,
+    /// Services whose URI `enableVersioning` calls disagree, so none applies
+    /// (carrick#3422).
+    pub uri_versioning_conflicts: usize,
     /// Of those, the ones whose prefix was read after all: the registration's
     /// other arguments read to one route path, and the service's own route
     /// descriptors state the scope's routes under it (carrick#2092).
@@ -703,6 +827,10 @@ pub struct ProcessingStats {
     /// states at the same span (carrick-cloud#1365). Without it the row would
     /// have been indexed as a GET, the default for a missing method.
     pub model_methods_supplied: usize,
+    /// Model data-call rows whose verb the calls they make settle for the
+    /// requests they reach, and that disagreed with it (carrick#2676). The
+    /// row keeps its target.
+    pub model_methods_from_reached_requests: usize,
     /// Model endpoint rows discarded because they joined no convention row in
     /// a file a routing convention CLAIMED (carrick#703). In such a file the
     /// route set is the module's exported handlers, so a row the model states
@@ -722,17 +850,16 @@ pub struct ProcessingStats {
     /// Model rows kept as rows of their own: the only record of a shape no
     /// deterministic source reads.
     pub model_only_rows: usize,
-    /// Offered HTTP candidates that carry a route-shaped literal (a request
-    /// verb is not required) and that neither the deterministic layer nor the
-    /// model produced a row for, or a mount on the same line. A bare
-    /// `x.verb("/lit", arg)` states no producer/consumer role, so emitting it
-    /// would need a classification rule the scanner does not have; this counts
-    /// the gap rather than guessing at it.
-    pub unemitted_literal_candidates: usize,
-    /// Where those sites are, `file:line`, in the order they were counted. A
-    /// count of something nobody can point at is a number to argue with, not a
-    /// fact to act on (carrick#997 item 7).
-    pub unemitted_literal_sites: Vec<String>,
+    /// Model rows withdrawn at a request line whose callers' rows state the
+    /// request (carrick#3961). Logged only.
+    pub model_rows_stated_at_callers: usize,
+    /// Of those, the ones whose type anchors went to their callers' rows
+    /// (carrick#3961). Logged only.
+    pub request_lines_carried_to_callers: usize,
+    /// Base-path rows dropped at a request line whose callers' rows state
+    /// the request (carrick#4531): the model's row there is then withdrawn
+    /// as any is. Logged only.
+    pub base_path_rows_stated_at_callers: usize,
     /// Candidates in files the model was never asked about — local mode, where
     /// no model runs — that no deterministic row covers. What the paid scan
     /// would classify, counted so a free pass is distinguishable from an empty
@@ -779,6 +906,42 @@ type DataCallLookup = HashMap<(String, u32), Vec<(String, String, String)>>;
 struct SymbolTable {
     local_types: HashSet<String>,
     imported_symbols: HashMap<String, ImportedSymbol>,
+}
+
+/// Where a pub/sub type symbol is named in its own file.
+enum SymbolScope<'a> {
+    /// Declared in the file (no import source).
+    Local,
+    /// Imported, from this source.
+    Imported(&'a str),
+    /// Neither declared nor imported: a name the reader borrowed.
+    Unnamed,
+}
+
+impl SymbolTable {
+    /// Where `symbol` (a type name, or `Namespace.Member`) is named in the
+    /// file this table reads: the AST check `validate_type_hints` applies.
+    fn scope_of(&self, symbol: &str) -> SymbolScope<'_> {
+        let (root, has_member) = symbol
+            .split_once('.')
+            .map(|(root, _)| (root, true))
+            .unwrap_or((symbol, false));
+        if self.local_types.contains(root) {
+            if !has_member {
+                return SymbolScope::Local;
+            }
+        } else if let Some(imported) = self.imported_symbols.get(root) {
+            let namespace_ok = if imported.kind == SymbolKind::Namespace {
+                has_member
+            } else {
+                !has_member
+            };
+            if namespace_ok {
+                return SymbolScope::Imported(imported.source.as_str());
+            }
+        }
+        SymbolScope::Unnamed
+    }
 }
 
 /// One workspace package's published request members, folded across every
@@ -864,51 +1027,31 @@ impl DispatchWitnesses {
     }
 }
 
-/// Reduce a TS type annotation to its primary symbol, stripping the same
-/// wrappers `primary_type_symbol` strips (`Promise<User[]>` -> `User`). Arrays
-/// and the `Promise`/`Array`/`ReadonlyArray` container generics unwrap to their
-/// element; a qualified name (`ns.Foo`) or a builtin has no borrowable symbol.
-/// Used to compare a request payload's declared type against the model's
-/// emitted response symbol.
-fn base_type_symbol(ty: &TsType) -> Option<String> {
-    match ty {
-        TsType::TsArrayType(arr) => base_type_symbol(&arr.elem_type),
-        TsType::TsParenthesizedType(inner) => base_type_symbol(&inner.type_ann),
-        TsType::TsTypeRef(type_ref) => {
-            let name = match &type_ref.type_name {
-                TsEntityName::Ident(id) => id.sym.to_string(),
-                TsEntityName::TsQualifiedName(_) => return None,
-            };
-            if matches!(name.as_str(), "Promise" | "Array" | "ReadonlyArray") {
-                return type_ref
-                    .type_params
-                    .as_ref()
-                    .and_then(|p| p.params.first())
-                    .and_then(|p| base_type_symbol(p));
-            }
-            Some(name)
-        }
-        _ => None,
-    }
-}
-
-/// Is `expr` a call, or an await/paren/cast wrapping one? Identifies a binding
-/// whose value comes FROM a call, so its type annotation is response-side
-/// evidence (`const r: AuditEvent = await axios.post(...)`).
-fn expr_is_call_like(expr: &Expr) -> bool {
-    match expr {
-        Expr::Await(a) => expr_is_call_like(&a.arg),
-        Expr::Paren(p) => expr_is_call_like(&p.expr),
-        Expr::TsAs(a) => expr_is_call_like(&a.expr),
-        Expr::TsNonNull(a) => expr_is_call_like(&a.expr),
-        Expr::Call(_) => true,
-        _ => false,
-    }
-}
-
 /// The payload expression text as a bare identifier (`event`), or `None` when
 /// it is anything else (`{ ... }`, `event.data`, `build()`) — the only shape
 /// whose declared type we can resolve from the binding table.
+/// The Response alias of a socket operation's manifest entry. An emitter is a
+/// call, so its alias carries its site id (`build_site_id` over the same file,
+/// line and key `append_protocol_manifest_entries` hashes); a listener keeps
+/// the plain per-event alias (carrick#4779).
+fn socket_alias(op: &crate::socket_io::SocketOp, role: ManifestRole, repo_path: &str) -> String {
+    let site_id = match role {
+        ManifestRole::Consumer => Some(build_site_id(
+            &op.file_path.to_string_lossy(),
+            op.line,
+            &op.key,
+            repo_path,
+        )),
+        ManifestRole::Producer => None,
+    };
+    build_manifest_type_alias_with_site_id(
+        &op.key,
+        role,
+        ManifestTypeKind::Response,
+        site_id.as_deref(),
+    )
+}
+
 fn payload_bare_ident(text: &str) -> Option<&str> {
     let t = text.trim();
     let mut chars = t.chars();
@@ -919,18 +1062,6 @@ fn payload_bare_ident(text: &str) -> Option<&str> {
         Some(t)
     } else {
         None
-    }
-}
-
-/// Does the verbatim call text carry an explicit type-argument list (before the
-/// call's argument parens) naming `symbol`? Detects a response generic like
-/// `axios.post<AuditEvent>(...)` without re-parsing.
-fn call_text_has_type_generic(call_text: &str, symbol: &str) -> bool {
-    let head_end = call_text.find('(').unwrap_or(call_text.len());
-    let head = &call_text[..head_end];
-    match head.find('<') {
-        Some(lt) => contains_word(&head[lt..], symbol),
-        None => false,
     }
 }
 
@@ -1072,53 +1203,12 @@ impl Visit for TypeRefIdentCollector<'_> {
     }
 }
 
-/// Collects the AST evidence `suppress_borrowed_request_types` needs from one
-/// file in a single walk: every binding's declared primary type (params and
-/// typed `const`/`let`), and every type symbol MENTIONED in the annotation of a
-/// call-initialized binding (response-side evidence).
-#[derive(Default)]
-struct BindingTypeCollector {
-    /// binding identifier -> its declared primary type symbol.
-    binding_types: HashMap<String, String>,
-    /// All named type refs (any nesting depth) appearing in the annotation of a
-    /// call-initialized binding: `const r: Response<AuditEvent> = await
-    /// axios.post(...)` contributes `Response` and `AuditEvent`. Membership is
-    /// response-side evidence for that symbol — deliberately mention-based, not
-    /// primary-symbol equality, so a framework envelope never hides a real
-    /// response annotation (and never via a hardcoded wrapper-name list).
-    call_annotated_syms: HashSet<String>,
-}
-
-impl Visit for BindingTypeCollector {
-    fn visit_binding_ident(&mut self, n: &BindingIdent) {
-        if let Some(type_ann) = &n.type_ann
-            && let Some(sym) = base_type_symbol(&type_ann.type_ann)
-        {
-            self.binding_types.insert(n.id.sym.to_string(), sym);
-        }
-        n.visit_children_with(self);
-    }
-
-    fn visit_var_declarator(&mut self, n: &VarDeclarator) {
-        if let Pat::Ident(binding) = &n.name
-            && let (Some(type_ann), Some(init)) = (&binding.type_ann, n.init.as_deref())
-            && expr_is_call_like(init)
-        {
-            type_ann.type_ann.visit_with(&mut TypeRefIdentCollector {
-                syms: &mut self.call_annotated_syms,
-            });
-        }
-        n.visit_children_with(self);
-    }
-}
-
 /// Collects the per-binding annotation evidence the pub/sub borrow witness
 /// checks an explicit `primary_type_symbol` against (#413): for every
 /// annotated binding in the file (params and typed `const`/`let`), the set of
 /// type symbols MENTIONED at any nesting depth in that binding's annotation.
 ///
-/// Mention-based on purpose, mirroring `call_annotated_syms` in the HTTP
-/// sibling: `envelope: Envelope<OrderPlaced>` credits BOTH `Envelope` and
+/// Mention-based on purpose: `envelope: Envelope<OrderPlaced>` credits BOTH `Envelope` and
 /// `OrderPlaced` to `envelope`, so an explicit anchor that correctly names
 /// the INNER contract type of a wrapped payload is never witnessed as a
 /// borrow by its own wrapper annotation (the corpus-2 `order.placed`
@@ -1149,8 +1239,7 @@ impl Visit for AnnotationMentionsCollector {
 
 /// Deterministic borrow witness for a pub/sub explicit anchor (#413): AST
 /// evidence that `symbol` structurally cannot be the type of the payload the
-/// op's locator names. The pub/sub analogue of
-/// `suppress_borrowed_request_types`' binding-type check.
+/// op's locator names.
 ///
 /// Fires only when BOTH hold:
 /// 1. The payload binding itself is annotated, and that annotation never
@@ -1388,6 +1477,18 @@ pub struct FileOrchestrator {
     /// the labelled call (carrick#2819). Empty unless the engine hands one
     /// over.
     result_index: crate::result_shapes::ResultIndex,
+    /// The calls that execute a GraphQL document, read through the value
+    /// resolver before the analysis (carrick#3504 S9): their HTTP twins are
+    /// dropped (phase 5c). Empty unless the engine hands them over.
+    document_sites: crate::graphql_document_sites::DocumentSites,
+    /// Whether this service's answers were asked ahead of its analysis, and
+    /// which side of that this orchestrator is (carrick#3131).
+    ahead: crate::agents::asked_ahead::AheadRole,
+    /// As the lane, what it asks through: `file_analyzer` sending each
+    /// request once. A lane ask that fails is asked again by the analysis
+    /// with its own retries, so the lane adds at most the requests of one
+    /// first ask per file (one, or one per part for a file over the line).
+    ahead_analyzer: Option<FileAnalyzerAgent>,
 }
 
 /// The fact layer's file set for one analysis (carrick#2613): not recorded,
@@ -1535,26 +1636,56 @@ pub enum SummarySource {
     /// Sent by the engine once the service's library semantics are settled.
     /// The engine always sends: a dropped sender is a bug, never an empty
     /// index, because an empty index would silently drop every summary row.
-    Later(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<RequestSummaryIndex>>>),
+    Later {
+        summaries: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<RequestSummaryIndex>>>,
+        /// Told once the model's first asks are out, or once none will be:
+        /// the engine composes the summaries only then. Composing runs the
+        /// type checker on the analysis's own task, so composed first it
+        /// held every ask back until it ended. Dropped untold (an analysis
+        /// that ends early) it tells the same.
+        asks_out: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    },
 }
 
 impl SummarySource {
-    /// Summaries that arrive over `receiver`.
-    pub fn later(receiver: tokio::sync::oneshot::Receiver<RequestSummaryIndex>) -> Self {
-        Self::Later(std::sync::Mutex::new(Some(receiver)))
+    /// Summaries that arrive over `summaries`, composed once `asks_out` is
+    /// told the model's first asks are out.
+    pub fn later(
+        summaries: tokio::sync::oneshot::Receiver<RequestSummaryIndex>,
+        asks_out: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
+        Self::Later {
+            summaries: std::sync::Mutex::new(Some(summaries)),
+            asks_out: std::sync::Mutex::new(Some(asks_out)),
+        }
+    }
+
+    /// The model's first asks are out, or none will be: the summaries may
+    /// be composed. Said once; later calls say nothing.
+    fn asks_out(&self) {
+        if let Self::Later { asks_out, .. } = self
+            && let Some(asks_out) = asks_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = asks_out.send(());
+        }
     }
 
     /// The summaries, waiting for them if they are still being composed.
     /// Read once per analysis.
     async fn take(&self) -> RequestSummaryIndex {
+        // Nothing composes them before this is said.
+        self.asks_out();
         match self {
             Self::Ready(summaries) => summaries
                 .lock()
                 .expect("the summary lock is never poisoned")
                 .take()
                 .expect("an analysis reads its request summaries once"),
-            Self::Later(receiver) => {
-                let receiver = receiver
+            Self::Later { summaries, .. } => {
+                let receiver = summaries
                     .lock()
                     .expect("the summary receiver lock is never poisoned")
                     .take()
@@ -1624,8 +1755,8 @@ struct Resolved {
     source: ResolutionSource,
     /// Whether this statement is a ROW when the model returns nothing at
     /// its span. False for a statement that can only qualify a row the
-    /// model returns: the path a `new URL` gives a call whose verb is
-    /// unreadable has no verb to be indexed under.
+    /// model returns: a bare `{ method, url }` object, which can equally be a
+    /// producer's route descriptor.
     emits: bool,
     row: ResolvedRow,
 }
@@ -1643,7 +1774,7 @@ impl ResolutionSource {
     /// is logged, never merged. The order is the one the pass sequence had
     /// before this consolidation: the whole-URL correction ran last and
     /// overwrote, the imported member ran before the request spec, and the
-    /// request spec overruled the `new URL` path.
+    /// request spec overruled the (since deleted) `new URL` path.
     fn precedence(self) -> u8 {
         match self {
             Self::WholeUrlEnv => 8,
@@ -1678,7 +1809,14 @@ impl ResolutionSource {
             | Self::ClassController
             | Self::DecoratorRoute
             | Self::ReceiverType => 1,
+            // The GraphQL, socket and bus passes (carrick#3091) read their own
+            // rows and never claim an HTTP call site, so they do not compete;
+            // ranked with the route sources, which also never share a site.
+            Self::GraphqlSchema | Self::GraphqlDocument | Self::SocketCall | Self::EventBus => 1,
             Self::InlineLiteral | Self::Model => 0,
+            // A built request (carrick#3470) is a site row at an object
+            // literal, never a call site the reader's passes compete for.
+            Self::RequestDescriptor => 0,
             // Never arbitrated here: a declared operation (carrick#831) is
             // not a statement about a call SITE, so it never competes for one.
             // The rows it produces are materialised into the graph after every
@@ -1721,6 +1859,59 @@ impl ResolutionSource {
     }
 }
 
+/// The request for the response of a route no payload was located for
+/// (carrick#4071): a line-only `response_body` at the route's registration
+/// line, under the alias the manifest gives the operation at that site
+/// (`site_id` is [`build_site_id`] of the same file, line and key). The
+/// type layer follows the handler the registration names. The
+/// `NoPayload` arm of `collect_type_requests` and the rows the receiver
+/// trace writes both ask through this one function. Never by span (the
+/// registration call contains the handler) and with no `route_path`.
+pub(crate) fn route_response_request(
+    file_abs: &str,
+    line: u32,
+    key: &OperationKey,
+    site_id: &str,
+) -> InferRequestItem {
+    InferRequestItem {
+        member: None,
+        result: None,
+        file_path: file_abs.to_string(),
+        line_number: line,
+        infer_kind: InferKind::ResponseBody,
+        span_start: None,
+        span_end: None,
+        expression_text: None,
+        expression_line: None,
+        alias: Some(build_manifest_type_alias_with_site_id(
+            key,
+            ManifestRole::Producer,
+            ManifestTypeKind::Response,
+            Some(site_id),
+        )),
+        param_name: None,
+        route_path: None,
+        at_registration: false,
+        result_unanswered: false,
+        through_call: None,
+        handler_lines: None,
+        place: None,
+    }
+}
+
+/// [`FileOrchestrator::collect_type_requests_and_body_asks`]'s answer: the
+/// explicit requests, the infer requests, the inline aliases, and the asks a
+/// caller row's response waits on (carrick#4196), and how many such rows were
+/// not asked because their function holds no transport response
+/// (carrick#4270).
+pub type TypeRequestsAndBodyAsks = (
+    Vec<SymbolRequest>,
+    Vec<InferRequestItem>,
+    Vec<(String, String)>,
+    Vec<InferRequestItem>,
+    usize,
+);
+
 impl FileOrchestrator {
     pub fn new(agent_service: AgentService) -> Self {
         Self {
@@ -1730,7 +1921,30 @@ impl FileOrchestrator {
             request_summaries: RequestSummaryIndex::default().into(),
             fact_files: FactFileSource::None,
             result_index: crate::result_shapes::ResultIndex::default(),
+            document_sites: crate::graphql_document_sites::DocumentSites::default(),
+            ahead: crate::agents::asked_ahead::AheadRole::None,
+            ahead_analyzer: None,
         }
+    }
+
+    /// Which side of a service's answers asked ahead this orchestrator works
+    /// for (carrick#3131). As [`AheadRole::Lane`] it builds the prompts,
+    /// publishes them to the slot, sends each file's first ask once, and
+    /// returns an empty result.
+    ///
+    /// [`AheadRole::Lane`]: crate::agents::asked_ahead::AheadRole::Lane
+    pub fn with_answers_ahead(mut self, ahead: crate::agents::asked_ahead::AheadRole) -> Self {
+        self.ahead_analyzer = ahead.is_lane().then(|| self.file_analyzer.once());
+        self.ahead = ahead;
+        self
+    }
+
+    /// The policy the lane's requests retry under, when this orchestrator is
+    /// the lane.
+    pub fn ahead_retry_policy(&self) -> Option<crate::agent_service::RetryPolicy> {
+        self.ahead_analyzer
+            .as_ref()
+            .map(FileAnalyzerAgent::retry_policy)
     }
 
     /// The fact layer's files for this service (carrick#2613), arriving
@@ -1744,6 +1958,17 @@ impl FileOrchestrator {
     /// the consumer response requests built for them (carrick#2819).
     pub fn with_result_index(mut self, result_index: crate::result_shapes::ResultIndex) -> Self {
         self.result_index = result_index;
+        self
+    }
+
+    /// The calls of this service that execute a GraphQL document
+    /// ([`crate::graphql_document_sites::read_document_sites`]), whose HTTP
+    /// twins the analysis drops.
+    pub fn with_document_sites(
+        mut self,
+        document_sites: crate::graphql_document_sites::DocumentSites,
+    ) -> Self {
+        self.document_sites = document_sites;
         self
     }
 
@@ -1802,6 +2027,171 @@ impl FileOrchestrator {
         );
         self.plan_parts(file, guidance, WHOLE_PROMPT_MAX_BYTES)
             .map(|plan| Asking::Parts(Box::new(plan)))
+    }
+
+    /// Ask the reader about `file`, as one file's asks always run.
+    ///
+    /// A file at or under the line is asked whole, and only the cloud's
+    /// final verdict that its answer does not fit one response
+    /// (carrick#1898) or that the request is too large to ask (carrick#2310)
+    /// asks it again, in parts. A file over the line is asked in parts from
+    /// its first request, and one that cannot be cut under it is not asked
+    /// (carrick#2309). Every other outcome is what it was: an answer is the
+    /// file's answer, and any other failure is the file's failure. Records
+    /// nothing: what a failure costs the index is the caller's to say.
+    async fn ask_file(
+        &self,
+        file: &PartedFile<'_>,
+        guidance: &crate::agents::framework_guidance_agent::FrameworkGuidance,
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+        match self.asking(file, guidance) {
+            Ok(Asking::Nothing) => Ok(FileAnalysisResult::default()),
+            Ok(Asking::Parts(plan)) => self.ask_parts(file, guidance, *plan).await,
+            Err(too_large) => Err(Box::new(too_large)),
+            Ok(Asking::Whole(prompt)) => {
+                let answered = self
+                    .file_analyzer
+                    .analyze_prompt(file.prompt_path, &prompt, guidance)
+                    .await;
+                self.after_whole(file, guidance, answered, prompt.text.len())
+                    .await
+            }
+        }
+    }
+
+    /// What `file`'s whole ask came to, once its answer is in: the answer,
+    /// or the file asked again in parts or smaller on the cloud's verdict
+    /// that its answer or its request does not fit, or the failure.
+    async fn after_whole(
+        &self,
+        file: &PartedFile<'_>,
+        guidance: &crate::agents::framework_guidance_agent::FrameworkGuidance,
+        answered: Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>>,
+        prompt_bytes: usize,
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+        match answered {
+            Ok(answer) => Ok(answer),
+            Err(error) => {
+                if let Some(verdict) = cut_verdict(error.as_ref()).cloned() {
+                    self.ask_in_parts(file, guidance, verdict).await
+                } else if let Some(verdict) = size_verdict(error.as_ref()).cloned() {
+                    self.ask_smaller(file, guidance, &verdict, prompt_bytes)
+                        .await
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Send the whole asks of the first `depth` of `files` now, each on a
+    /// task of its own, so they go on while this analysis's task is held by
+    /// other work (the summaries the engine composes once the asks are out
+    /// run the type checker on it). Only a file asked whole, and not held by
+    /// a lane's ask ahead, is sent: its bytes and its retries are the ones
+    /// [`Self::ask_file`] sends, and [`Self::after_whole`] reads the outcome.
+    /// Keyed by `path_str`.
+    fn send_first_asks<'f>(
+        &self,
+        files: impl Iterator<Item = (&'f str, PartedFile<'f>)>,
+        guidance: &crate::agents::framework_guidance_agent::FrameworkGuidance,
+        ahead: Option<&crate::agents::asked_ahead::AskedAhead>,
+        depth: usize,
+    ) -> HashMap<String, SentWhole> {
+        let mut sent = HashMap::new();
+        for (path_str, file) in files.take(depth) {
+            if let Some(ahead) = ahead
+                && let Some((key, _)) = self.asked_ahead_as(&file, guidance)
+                && ahead.holds(&key)
+            {
+                continue;
+            }
+            let Ok(Asking::Whole(prompt)) = self.asking(&file, guidance) else {
+                continue;
+            };
+            let analyzer = self.file_analyzer.clone();
+            let guidance = guidance.clone();
+            let prompt_path = file.prompt_path.to_string();
+            let prompt_bytes = prompt.text.len();
+            let carried = crate::current_service::Carried::capture();
+            let answer = tokio::spawn(carried.future(async move {
+                analyzer
+                    .analyze_prompt(&prompt_path, &prompt, &guidance)
+                    .await
+            }));
+            sent.insert(
+                path_str.to_string(),
+                SentWhole {
+                    answer,
+                    prompt_bytes,
+                },
+            );
+        }
+        sent
+    }
+
+    /// What `file`'s answer asked ahead is held under (carrick#3131), and
+    /// what a lane sends for it: the requests of its first ask, its whole
+    /// prompt or each of its parts, held under every byte of them, guidance
+    /// included. `None` for a file asked nothing or too large to ask.
+    fn asked_ahead_as(
+        &self,
+        file: &PartedFile<'_>,
+        guidance: &crate::agents::framework_guidance_agent::FrameworkGuidance,
+    ) -> Option<(crate::agents::asked_ahead::AheadKey, Asking)> {
+        let asking = self.asking(file, guidance).ok()?;
+        let texts: Vec<&str> = match &asking {
+            Asking::Whole(prompt) => vec![prompt.text.as_str()],
+            Asking::Parts(plan) => plan
+                .parts
+                .iter()
+                .map(|(_, prompt)| prompt.text.as_str())
+                .collect(),
+            Asking::Nothing => return None,
+        };
+        let key = crate::agents::asked_ahead::AheadKey {
+            prompt_path: file.prompt_path.to_string(),
+            prompt_id: crate::analysis_job::body_id(&texts.join("\u{0}")),
+        };
+        Some((key, asking))
+    }
+
+    /// A lane's ask of `file` (carrick#3131): each request of its first ask
+    /// sent once, through `analyzer`, which retries nothing. No part is
+    /// halved and no file cut: any failure is `None`, a miss the analysis
+    /// asks with its own retries and cuts. So the lane adds at most the
+    /// requests of one first ask per file to what the analysis sends.
+    async fn ask_ahead_once(
+        &self,
+        analyzer: &FileAnalyzerAgent,
+        file: &PartedFile<'_>,
+        guidance: &crate::agents::framework_guidance_agent::FrameworkGuidance,
+        asking: Asking,
+    ) -> Option<FileAnalysisResult> {
+        match asking {
+            Asking::Whole(prompt) => analyzer
+                .analyze_prompt(file.prompt_path, &prompt, guidance)
+                .await
+                .ok(),
+            Asking::Parts(plan) => {
+                let labels: Vec<String> = plan.parts.iter().map(|(part, _)| part.label()).collect();
+                let outcomes = futures::future::join_all(plan.parts.iter().zip(&labels).map(
+                    |((_, prompt), label)| {
+                        analyzer.analyze_part_prompt(file.prompt_path, label, prompt, guidance)
+                    },
+                ))
+                .await;
+                let mut answers = Vec::new();
+                for ((part, _), outcome) in plan.parts.iter().zip(outcomes) {
+                    answers.push(PartAnswer {
+                        window: part.window(),
+                        answer: outcome.ok()?,
+                    });
+                }
+                Some(merge_part_answers(file.listed, answers))
+            }
+            Asking::Nothing => None,
+        }
     }
 
     /// The parts `file` is asked in so that no request carries more than
@@ -2227,6 +2617,9 @@ impl FileOrchestrator {
         // a `@scope/pkg` specifier names is a property of the whole tree's
         // manifests, not of one service's directory (carrick#666).
         repo_root: &Path,
+        // The service's module index: aliases resolve under the tsconfig that
+        // governs the service, as its other passes read them (carrick#3497).
+        service_modules: &WorkspaceIndex,
         // Package names the service's own package.json declares. Second input to
         // the routing-convention bootstrap, so a file-routed service is
         // recognized from its manifest even when framework detection names only
@@ -2245,6 +2638,13 @@ impl FileOrchestrator {
         let guidance = guidance
             .get(&Protocol::Http)
             .ok_or("missing HTTP guidance: guidance map must contain the http protocol")?;
+        // Where the time before, during and after the model's asks goes,
+        // stated as one `answers:` line at the end (`model join` names the
+        // whole branch only). The join's branches share one task, so a lap
+        // that awaits (`facts`, `asks`) also holds whatever time another
+        // branch's own work held the task meanwhile.
+        let mut laps = crate::phase_timing::Laps::start();
+        let _asks_out = AsksOutOnExit(&self.request_summaries);
 
         let mut file_results: HashMap<String, FileAnalysisResult> = HashMap::new();
         // Files that raise no candidate and still hold request-summary rows,
@@ -2273,10 +2673,10 @@ impl FileOrchestrator {
         let handler = Handler::with_tty_emitter(ColorConfig::Auto, true, false, Some(cm.clone()));
 
         // Routing conventions for file-based routes (Next.js app/pages router,
-        // etc.). Empty when neither the detected frameworks nor the declared
-        // dependencies name a convention-bearing framework, in which case the
-        // file-based pass below is a no-op.
-        let conventions = builtin_conventions(&framework_detection.frameworks, dependency_names);
+        // functions served one per folder, etc.). Empty when neither the
+        // declared dependencies nor a platform config file in the repository
+        // select one, in which case the file-based pass below is a no-op.
+        let conventions = conventions_for_service(dependency_names, repo_root, service_root);
         debug!(
             "File-based routing conventions active: {:?}",
             conventions.iter().map(|c| &c.name).collect::<Vec<_>>()
@@ -2339,7 +2739,7 @@ impl FileOrchestrator {
             /// True independently of `route_endpoints` being empty — a claimed
             /// module that exports no handler serves no route, which is a
             /// statement, not a silence.
-            route_module_claimed: bool,
+            route_module_claimed: RouteClaim,
             /// Endpoints derived deterministically from route-descriptor data
             /// (`{ method, path, handler }`), merged in after the LLM pass. The
             /// LLM ignores route-as-data, so these are the authoritative source
@@ -2390,8 +2790,10 @@ impl FileOrchestrator {
             /// same-repo module, keyed by the site's call-expression start
             /// offset (carrick#588). The member states the whole request, so
             /// its method and URL are applied to the site after the LLM pass.
-            /// Empty for files that import no such module.
-            resolved_members: HashMap<u32, ResolvedMember>,
+            /// Empty for files that import no such module. Each member is
+            /// kept with the module it was read from, which the compiler's
+            /// answer for the call is read against (carrick#4120).
+            resolved_members: HashMap<u32, (PathBuf, ResolvedMember)>,
             /// Call sites in this file that named an indexed request member
             /// and did NOT resolve to it (carrick#656), as (span, member
             /// name). Aggregated per member once every file's join is in, and
@@ -2502,7 +2904,7 @@ impl FileOrchestrator {
             /// exports no handler is exactly the file that reaches here: it
             /// raises no candidate of its own, and a wrapper import is what
             /// rescues it into the model pass (carrick#704).
-            route_module_claimed: bool,
+            route_module_claimed: RouteClaim,
         }
 
         /// Every pass over ONE file's rows that runs after the model's answer
@@ -2523,7 +2925,6 @@ impl FileOrchestrator {
         fn run_post_join_passes(
             adjusted: &mut FileAnalysisResult,
             pf: &mut PendingFile,
-            framework_detection: &DetectionResult,
             env_schema: &EnvSchemaIndex,
             stats: &mut ProcessingStats,
             member_deficits: &mut HashMap<String, u32>,
@@ -2555,16 +2956,18 @@ impl FileOrchestrator {
                 &pf.whole_url_fallbacks,
                 &pf.literal_bases,
             );
+            // A hint naming a module, a namespace or a value (a framework's
+            // default export, a service object) is not dropped here: the
+            // bundler fails it (`not_a_type`, or an installed package it
+            // never bundles), and the inference asked for the same alias
+            // defines it (blueprint row N10c).
             FileOrchestrator::validate_type_hints(adjusted, &pf.symbol_table);
-            FileOrchestrator::normalize_unusable_types(adjusted, &framework_detection.frameworks);
 
-            // Deterministic extraction-flake guards (#361): drop a
-            // data-call response symbol that borrows the request type,
-            // and repair a graphql-over-HTTP target reported as the
-            // transport URL. Both re-parse the file, so both are gated
-            // on a candidate data call being present.
+            // Deterministic extraction-flake guard (#361): repair a
+            // graphql-over-HTTP target reported as the transport URL. A
+            // response symbol that borrows the request type is dropped by
+            // the sidecar's relation instead (blueprint row N27 (i)).
             let file_path = Path::new(&pf.path_str);
-            FileOrchestrator::suppress_borrowed_request_types(adjusted, file_path);
             FileOrchestrator::rewrite_graphql_document_targets(adjusted, file_path);
 
             // Read how each call's base resolves (carrick#649). LAST
@@ -2655,7 +3058,7 @@ impl FileOrchestrator {
                     pf.path_str.clone(),
                     pf.resolved_members
                         .iter()
-                        .map(|(span, resolved)| (*span, resolved.name.clone()))
+                        .map(|(span, (_, resolved))| (*span, resolved.name.clone()))
                         .collect(),
                 );
             }
@@ -2735,12 +3138,6 @@ impl FileOrchestrator {
             file_results.insert(path_str, FileAnalysisResult::default());
         }
 
-        // Whether the fact layer chooses the reader's files (carrick#2613,
-        // ticket T3): the switch is on and the engine sends the fact layer's
-        // files. Without them the gate below is today's.
-        let choosing_files = crate::request_summary::fact_files::enabled()
-            && !matches!(self.fact_files, FactFileSource::None);
-
         // PHASE 1 (serial, CPU-bound): run the SWC gatekeeper on every file and build the
         // work list of files that actually need an LLM call. Zero-cost skips are recorded here.
         let mut pending: Vec<PendingFile> = Vec::new();
@@ -2755,15 +3152,24 @@ impl FileOrchestrator {
         let mut schema_builder_reader = (graphql_producer_hints.has_schema_fields()
             && !framework_detection.data_fetchers.is_empty())
         .then(|| {
-            crate::graphql_schema_builder::PackageValueReader::new(Some(
-                WorkspaceIndex::build_with_aliases(repo_root, None),
-            ))
+            crate::graphql_schema_builder::PackageValueReader::new(Some(service_modules.clone()))
         });
+        // Whether any file answered yes above (carrick#3200).
+        let mut builds_graphql_schema_in_code = false;
         // Route tables that bind a path to an imported handler (#580 part b).
         // Collected here, where the file's content is already in hand, and
         // resolved after the whole pass: the endpoints belong to the CONTROLLER
         // modules, whose own results are not final until then.
         let mut controller_route_bindings: Vec<(PathBuf, Vec<ControllerRouteBinding>)> = Vec::new();
+        // carrick#3422: the service's URI versioning statements and each file's
+        // decorator routes with the version they state. Applied once every
+        // file is in, because the bootstrap that enables versioning is another
+        // file than the controllers it versions.
+        let mut uri_statements: Vec<crate::uri_versioning::AppVersioning> = Vec::new();
+        let mut versioned_routes: Vec<(String, Vec<DecoratorRoute>)> = Vec::new();
+        // Array elements of a verb decorator's path that are no literal: no
+        // route, saved as unread sites for the engine to attach.
+        let mut unread_route_sites: Vec<crate::unread_sites::UnreadSite> = Vec::new();
         // carrick#656, filled per file and read once every file is in.
         // `member_deficits` counts, per member name, the sites that named it
         // and did not resolve to it; `resolved_member_rows` says which spans in
@@ -2781,11 +3187,17 @@ impl FileOrchestrator {
         // The deterministic pass over the files is the long phase of a scan
         // with no model in it, and the only one that can state how far through
         // it is; it ticks for a parent that renders a line (carrick#955).
-        let mut reading = crate::progress::Ticker::new(crate::progress::Phase::Files, files.len());
+        // A lane asking ahead (carrick#3131) reads the service's files before
+        // its analysis does, and says neither: the analysis reads them again.
+        let lane = self.ahead.is_lane();
+        let mut reading = (!lane)
+            .then(|| crate::progress::Ticker::new(crate::progress::Phase::Files, files.len()));
         // And how big this service turned out to be, for the record the next
         // build opens with: "N files across M services" is this count, summed
         // (carrick#1452).
-        crate::scan_timing::files_read(files.len());
+        if !lane {
+            crate::scan_timing::files_read(files.len());
+        }
         for file_path in files {
             // The one place a long CPU-bound pass can hear a signal: nothing
             // in the loop below awaits, so on a large repo this is minutes in
@@ -2793,13 +3205,25 @@ impl FileOrchestrator {
             // files, because a file half-read leaves nothing to keep and an
             // atomic load per file is not a cost.
             crate::shutdown::check()?;
-            reading.item();
+            if let Some(reading) = reading.as_mut() {
+                reading.item();
+            }
             let path_str = file_path.to_string_lossy().to_string();
 
             // Read file content
             let content = match std::fs::read_to_string(file_path) {
                 Ok(c) => c,
                 Err(e) => {
+                    // Bytes that are not UTF-8 text: no scan of them reads a
+                    // row, so the PR delta names the file when the PR
+                    // changed it (carrick#3233). A lane reads ahead and
+                    // records nothing; the analysis reads the file again.
+                    if e.kind() == std::io::ErrorKind::InvalidData && !lane {
+                        crate::scan_health::record_unread_source(
+                            &path_str,
+                            crate::findings::FileNotReadReason::NotUtf8Text,
+                        );
+                    }
                     stats
                         .errors
                         .push(format!("Failed to read {}: {}", path_str, e));
@@ -2834,7 +3258,14 @@ impl FileOrchestrator {
                      will be missing from the index",
                     path_str
                 );
-                stats.errors.push(format!("Parse failure: {}", path_str));
+                if !lane {
+                    // The PR delta names it when the PR changed it
+                    // (carrick#3233).
+                    crate::scan_health::record_unread_source(
+                        &path_str,
+                        crate::findings::FileNotReadReason::DoesNotParse,
+                    );
+                }
                 stats.files_skipped += 1;
                 stats.files_parse_failed += 1;
                 // An empty joined result, because downstream readers key on
@@ -2882,23 +3313,19 @@ impl FileOrchestrator {
             // The candidates the register signals alone raised (carrick#2613,
             // D4), decided once the fact layer's files are in.
             let held: BTreeMap<(u32, u32), BTreeSet<crate::swc_scanner::RegisterSignal>> =
-                if choosing_files {
-                    scan_result
-                        .candidates
-                        .iter()
-                        .filter(|candidate| candidate.protocol == Protocol::Http)
-                        .map(|candidate| (candidate.span_start, candidate.span_end))
-                        .filter(|span| !scan_result.kept_spans.contains(span))
-                        .filter_map(|span| {
-                            scan_result
-                                .register_signals
-                                .get(&span)
-                                .map(|signals| (span, signals.clone()))
-                        })
-                        .collect()
-                } else {
-                    BTreeMap::new()
-                };
+                scan_result
+                    .candidates
+                    .iter()
+                    .filter(|candidate| candidate.protocol == Protocol::Http)
+                    .map(|candidate| (candidate.span_start, candidate.span_end))
+                    .filter(|span| !scan_result.kept_spans.contains(span))
+                    .filter_map(|span| {
+                        scan_result
+                            .register_signals
+                            .get(&span)
+                            .map(|signals| (span, signals.clone()))
+                    })
+                    .collect();
             if !scan_result.register_signals.is_empty() {
                 register_tagged.push((
                     crate::utils::repo_relative_source_path(&path_str, &repo_root_str).to_string(),
@@ -2930,7 +3357,22 @@ impl FileOrchestrator {
             let FileRouteDerivation {
                 claimed: route_module_claimed,
                 endpoints: route_endpoints,
+                handler_not_located,
+                module_call,
             } = derivation;
+            let route_module_claimed = RouteClaim::of(route_module_claimed, module_call);
+            if let Some(at) = handler_not_located {
+                let mut site = crate::unread_sites::unplaced_producer(
+                    &crate::site_rows::relative(repo_root, &file_path.to_string_lossy()),
+                    at.line,
+                    at.offset,
+                    "http",
+                );
+                // What the serving call was handed in place of a function
+                // this module declares, so the reader sees what to follow.
+                site.callee = at.passed;
+                unread_route_sites.push(site);
+            }
 
             // Route-descriptor routes: a route declared as data
             // (`{ method, path, handler }` in a registry array) is fully
@@ -2942,11 +3384,30 @@ impl FileOrchestrator {
             // dropped from `http_candidates` below (matched by span): a file whose
             // only candidates are deterministically-owned descriptors then skips
             // the LLM entirely, like a file-based route.
-            let descriptor_endpoints =
+            //
+            // A table of `{ method, path }` records that only describes routes
+            // (carrick#3082) emits nothing, and its candidates stay off the
+            // model as well, so the model is asked exactly what it was asked
+            // before the table was read as data.
+            let (descriptor_endpoints, descriptor_data) =
                 Self::route_descriptor_endpoints(&self.swc_scanner, file_path, &content);
+            for array in &descriptor_data {
+                debug!(
+                    "Read the array at {}:{} as data, not routes ({} records): {}",
+                    file_path.display(),
+                    array.line_number,
+                    array.spans.len(),
+                    array.reason.as_str()
+                );
+            }
             let descriptor_spans: HashSet<(u32, u32)> = descriptor_endpoints
                 .iter()
                 .filter_map(|e| Some((e.call_expression_span_start?, e.call_expression_span_end?)))
+                .chain(
+                    descriptor_data
+                        .iter()
+                        .flat_map(|array| array.spans.iter().copied()),
+                )
                 .collect();
             let http_candidates: Vec<_> = http_candidates
                 .into_iter()
@@ -2959,8 +3420,19 @@ impl FileOrchestrator {
             // scanner raises for the same class are deliberately KEPT: the
             // model reading them is what supplies the owner and the type
             // anchors, and its rows fold onto these as twins.
-            let decorator_endpoints =
-                Self::decorator_route_endpoints(&self.swc_scanner, file_path, &content);
+            let decorator_reading = self.swc_scanner.decorator_routes(file_path, &content);
+            unread_route_sites.extend(decorator_reading.unread.iter().map(|at| {
+                crate::unread_sites::of_decorator_path(
+                    &crate::site_rows::relative(repo_root, &file_path.to_string_lossy()),
+                    at,
+                )
+            }));
+            let decorator_routes = decorator_reading.routes;
+            uri_statements.extend(crate::uri_versioning::app_versioning(file_path, &content));
+            let decorator_endpoints = Self::decorator_route_endpoints(decorator_routes.clone());
+            if !decorator_routes.is_empty() {
+                versioned_routes.push((file_path.to_string_lossy().into_owned(), decorator_routes));
+            }
 
             // Class-controller routes (#580 part b): a route table binding a
             // literal path to an imported handler. Collected before any of the
@@ -3043,6 +3515,7 @@ impl FileOrchestrator {
                     )
                 });
             if is_graphql_schema_builder_file {
+                builds_graphql_schema_in_code = true;
                 debug!(
                     "GraphQL schema-builder file, given the declared schema fields: {} [{} HTTP candidate(s)]",
                     path_str,
@@ -3221,9 +3694,11 @@ impl FileOrchestrator {
         // The files the fact layer sends the reader, from the store's first
         // answer (carrick#2613). Awaited here, after the serial scan above
         // has run beside the ask, and before the passes below read the
-        // candidates. Without the switch it is only logged, after the rescue.
+        // candidates. When the engine sent none, nothing is chosen here.
+        laps.lap("scan");
         let fact_files = self.fact_files.take().await;
-        if let Some(facts) = fact_files.as_ref().filter(|_| choosing_files) {
+        laps.lap("facts");
+        if let Some(facts) = fact_files.as_ref() {
             use crate::request_summary::fact_files::Followed;
             // D4: a candidate only the register signals raised is kept where
             // discovery could not follow its call, listed for the reader
@@ -3384,8 +3859,8 @@ impl FileOrchestrator {
             }
             deferred_zero_candidates = still_deferred;
         } else {
-            // The engine sent no fact files (site questions off, nothing
-            // asked, no rows): every candidate stays, and the files whose
+            // The engine sent no fact files (no fact source, nothing asked,
+            // no rows): every candidate stays, and the files whose
             // line phase 1 held back are read as today.
             for pf in pending.iter().filter(|pf| !pf.held.is_empty()) {
                 debug!(
@@ -3403,6 +3878,7 @@ impl FileOrchestrator {
         // another file would import. Keyed by canonical file path. The whole
         // (size-capped) file is the context snippet: wrappers are small client
         // modules, and slicing exact function spans buys little over the cap.
+        laps.lap("select");
         let mut wrapper_map: HashMap<PathBuf, WrapperModule> = HashMap::new();
         for pf in &pending {
             // Rescued files (graphql/messaging fall-throughs) carry no HTTP
@@ -3453,7 +3929,7 @@ impl FileOrchestrator {
         // With the fact layer choosing the reader's files, a member whose
         // request is a call through a server-framework export is a route
         // registration, not a request (carrick#2745): it never enters the cache.
-        let server_facts = fact_files.as_ref().filter(|_| choosing_files);
+        let server_facts = fact_files.as_ref();
         let mut member_cache: HashMap<PathBuf, RequestMemberIndex> = HashMap::new();
         for pf in &pending {
             if let Ok(canonical) = Path::new(&pf.path_str).canonicalize() {
@@ -3462,12 +3938,16 @@ impl FileOrchestrator {
                 member_cache.insert(canonical, index);
             }
         }
+        laps.lap("wrappers");
 
         // The repo's workspace package map, built once: which SOURCE file a
         // `@scope/pkg` specifier names is a property of the whole tree's
         // manifests (carrick#666). Empty for a repo with no workspace members,
         // where the package-surface join below is a no-op.
         let workspace_packages = WorkspaceIndex::build(repo_root);
+        laps.lap("packages");
+        // The member join's share of the `imports` lap below.
+        let mut members = std::time::Duration::ZERO;
         // The published surface of each package specifier, memoized across
         // every importer: a package name resolves the same from every file, so
         // this is repo-wide rather than per-consumer.
@@ -3567,6 +4047,7 @@ impl FileOrchestrator {
                 // member for the site. Only a file with candidates can have a
                 // site to resolve, so a rescued or candidate-less file
                 // triggers no parse.
+                let members_started = std::time::Instant::now();
                 let joinable = &pf.candidate_map;
                 if !joinable.is_empty() {
                     let nearest: BTreeSet<PathBuf> =
@@ -3610,13 +4091,14 @@ impl FileOrchestrator {
                     // The join's outcome, and the sites it declined
                     // (carrick#656) — both come back from the walk, because
                     // the module a declined site named is only known there.
-                    (pf.resolved_members, pf.unresolved_member_sites) =
-                        Self::resolve_imported_members(
-                            joinable,
-                            rings,
-                            &import_owners,
-                            &receiver_imports,
-                        );
+                    let (name_joined, declined) = Self::resolve_imported_members(
+                        joinable,
+                        rings,
+                        &import_owners,
+                        &receiver_imports,
+                    );
+                    pf.unresolved_member_sites = declined;
+                    pf.resolved_members = name_joined;
                     // A call through an imported object constant's member
                     // (carrick#1733) names its module and its object, so it
                     // answers ahead of the name join at the same site.
@@ -3695,8 +4177,10 @@ impl FileOrchestrator {
                         }
                     }
                 }
+                members += members_started.elapsed();
             }
         }
+        laps.lap("imports");
 
         // Rescue or finalize the deferred zero-candidate skips: a file that
         // imports a wrapper module is force-analyzed with the wrapper's source
@@ -3825,11 +4309,11 @@ impl FileOrchestrator {
             debug!(
                 "fact files: server-framework calls {} in {} file(s)",
                 facts
-                    .server_framework_calls
+                    .server_framework_starts
                     .values()
-                    .map(|lines| lines.len())
+                    .map(|starts| starts.len())
                     .sum::<usize>(),
-                facts.server_framework_calls.len()
+                facts.server_framework_starts.len()
             );
             log_fact_files(
                 facts,
@@ -3857,6 +4341,7 @@ impl FileOrchestrator {
             })
             .collect();
         let member_homes = Self::member_homes(&member_cache, &analysed);
+        laps.lap("rescue");
 
         // PHASE 1c (#218 — cross-file env-alias resolution). A consumer that
         // builds its URLs from an imported config-object property
@@ -3899,6 +4384,7 @@ impl FileOrchestrator {
                 );
             }
         }
+        laps.lap("aliases");
 
         // PHASE 1d: the deterministic layer. Every HTTP candidate, plus the
         // routes and same-file wrapper sites that raise none, resolved into
@@ -3937,8 +4423,11 @@ impl FileOrchestrator {
         // `raw_model_results`: an empty answer cached there would read as "the
         // model said nothing about this file" and freeze the skip for as long
         // as the cache lives (#478).
-        let (mut to_dispatch, mut not_asked): (Vec<PendingFile>, Vec<PendingFile>) =
-            if crate::local_mode::no_model() || self.model_deferred {
+        let (to_dispatch, not_asked): (Vec<PendingFile>, Vec<PendingFile>) =
+            if crate::local_mode::no_model()
+                || crate::local_mode::reader_off()
+                || self.model_deferred
+            {
                 (Vec::new(), to_dispatch)
             } else {
                 (to_dispatch, Vec::new())
@@ -3950,128 +4439,86 @@ impl FileOrchestrator {
             );
         }
 
-        // Dispatch and resume both turn on the same bytes, so both build the
-        // prompt here rather than inside the call (carrick#1229).
-        //
-        // Dispatching, the prompt is collected and the file is treated exactly
-        // as local mode treats one: not asked, not a loss, nothing cached. The
-        // run ends without an index and the bundle is what it produced.
-        //
-        // Resuming, the prompt's BODY names the answer: the hash of those bytes
-        // is the id the job answered under, so a match is this file's answer
-        // wherever and whenever it was produced, and everything else — a file
-        // edited since the dispatch, an answer the job could not produce, a
-        // truncated one — simply goes to the model below. That is why the join
-        // is content and not a commit diff: a resume has to work on a dirty
-        // tree and in a shallow clone, where a diff answers nothing.
-        let mut collected: Vec<(PendingFile, FileAnalysisResult)> = Vec::new();
-        let mut collecting = false;
-        if crate::analysis_channel::dispatching() {
-            let schema = crate::agents::schemas::AgentSchemas::file_analysis_schema();
-            let service = crate::current_service::name();
-            for pf in &to_dispatch {
-                let Some(key) = guidance.guidance_key.as_deref() else {
-                    // Without a guidance id the cloud keys the whole message,
-                    // so the block this bundle carries once is re-keyed for
-                    // every file. Refuse the job rather than ship that.
-                    crate::analysis_channel::degrade(service.as_deref().unwrap_or("this service"));
-                    break;
-                };
-                // One prompt a request the file would make: its whole prompt,
-                // or one a part when it is over the line (carrick#2309). A
-                // file that cannot be asked under the line records none, and
-                // the resume that follows decides the same.
-                let prompts: Vec<AnalysisPrompt> = match self.asking(&pf.parted(), guidance) {
-                    Ok(Asking::Whole(prompt)) => vec![prompt],
-                    Ok(Asking::Parts(plan)) => {
-                        plan.parts.into_iter().map(|(_, prompt)| prompt).collect()
+        // A lane asking ahead (carrick#3131) stops here: it holds a place for each file under the bytes of its
+        // first ask, publishes them for the service's analysis, and sends
+        // each of those requests once ([`Self::ask_ahead_once`]), at most a
+        // queue's depth of files at a time. An ask that fails, or
+        // one never sent because the run's patience is spent or nothing more
+        // is wanted for the service, is a miss the analysis asks for itself
+        // with its own retries and cuts. Nothing is recorded here: the
+        // analysis states every file it attempts and every file it loses.
+        // What the asks say (each prompt's fingerprint, a throttle, a
+        // failure) goes to the run's log under the service's name.
+        if let (crate::agents::asked_ahead::AheadRole::Lane { slot, stop, log }, Some(analyzer)) =
+            (&self.ahead, &self.ahead_analyzer)
+        {
+            use tracing::Instrument;
+            use tracing::instrument::WithSubscriber;
+            let ahead = std::sync::Arc::new(crate::agents::asked_ahead::AskedAhead::default());
+            // The lane's discovery is untraced (it holds no type checker). A
+            // file where it stopped at an unmatched networked call may list
+            // more spans in the analysis's traced discovery, so an answer
+            // asked here for this prompt's bytes would never be taken: the
+            // analysis asks it (carrick#4077 R4).
+            let held: Vec<(&PendingFile, Asking, crate::agents::asked_ahead::Hold)> = to_dispatch
+                .iter()
+                .filter(|pf| {
+                    !fact_files
+                        .as_ref()
+                        .is_some_and(|facts| facts.stops_unmatched_in(&pf.prompt_path))
+                })
+                .filter_map(|pf| {
+                    let (key, asking) = self.asked_ahead_as(&pf.parted(), guidance)?;
+                    ahead.hold(key).map(|hold| (pf, asking, hold))
+                })
+                .collect();
+            let label = crate::current_service::name().unwrap_or_else(|| "(root)".to_string());
+            if !held.is_empty() && slot.publish(ahead.clone()) {
+                tracing::dispatcher::with_default(log, || {
+                    tracing::info!(
+                        "Asking the file reader ahead for {label}: {} file(s)",
+                        held.len()
+                    )
+                });
+                let ahead = &ahead;
+                let label = &label;
+                futures::stream::iter(held.into_iter().map(|(pf, asking, hold)| async move {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst)
+                        || crate::retry_budget::remaining().is_zero()
+                    {
+                        return;
                     }
-                    Ok(Asking::Nothing) | Err(_) => Vec::new(),
-                };
-                for prompt in &prompts {
-                    crate::analysis_channel::record(service.as_deref(), key, prompt, &schema);
-                    collecting = true;
-                }
+                    hold.asking(ahead);
+                    let span = tracing::dispatcher::with_default(
+                        log,
+                        || tracing::info_span!("service", name = %label),
+                    );
+                    let answer = self
+                        .ask_ahead_once(analyzer, &pf.parted(), guidance, asking)
+                        .instrument(span)
+                        .with_subscriber(log.clone())
+                        .await;
+                    hold.answer(answer);
+                }))
+                .buffer_unordered(concurrency)
+                .collect::<Vec<()>>()
+                .await;
             }
-            not_asked.append(&mut to_dispatch);
-        } else if let Some(answers) = crate::analysis_channel::answers() {
-            let mut unanswered: Vec<PendingFile> = Vec::with_capacity(to_dispatch.len());
-            for pf in to_dispatch.drain(..) {
-                let answer_to = |prompt: &AnalysisPrompt| {
-                    answers
-                        .text_for(&crate::analysis_job::body_id(prompt.body()))
-                        .map(|text| FileAnalyzerAgent::result_from_answer(&pf.prompt_path, text))
-                };
-                // A file asked in parts is answered from the bundle only when
-                // every part is (carrick#2309); otherwise its parts are asked.
-                let replay = match self.asking(&pf.parted(), guidance) {
-                    Ok(Asking::Whole(prompt)) => answer_to(&prompt),
-                    Ok(Asking::Parts(plan)) => plan
-                        .parts
-                        .iter()
-                        .map(|(part, prompt)| {
-                            answer_to(prompt).map(|answer| {
-                                answer.map(|answer| PartAnswer {
-                                    window: part.window(),
-                                    answer,
-                                })
-                            })
-                        })
-                        .collect::<Option<Result<Vec<PartAnswer>, String>>>()
-                        .map(|answers| {
-                            answers.map(|answers| merge_part_answers(&pf.listed, answers))
-                        }),
-                    Ok(Asking::Nothing) | Err(_) => None,
-                };
-                match replay {
-                    Some(Ok(result)) => collected.push((pf, result)),
-                    Some(Err(error)) => {
-                        // An answer this scanner cannot read is a miss, not a
-                        // failure: the model can be asked the same question.
-                        warn!(
-                            "A collected answer for {} could not be read ({error}); asking the model for it",
-                            pf.prompt_path
-                        );
-                        unanswered.push(pf);
-                    }
-                    None => unanswered.push(pf),
-                }
-            }
-            debug!(
-                "Collected answers joined onto {} file(s); {} go to the model",
-                collected.len(),
-                unanswered.len()
-            );
-            to_dispatch = unanswered;
-        }
-
-        // A dispatched service's product is the bundle, and every phase from
-        // here on works on model answers it does not have. Ending here rather
-        // than walking them with an empty map saves a service's worth of
-        // parsing, a workspace index rebuilt from disk and a sidecar pass over
-        // a tree nothing will be said about. The caller ends the run at the
-        // same point and submits what was collected.
-        //
-        // A service that built no prompt is not dispatched and does not end
-        // here: it has nothing to hand over, so it finishes the way it would
-        // have without the flag, and its rows reach the index.
-        if collecting {
-            debug!(
-                "Dispatching: {} prompt(s) built for this service, no index will be written",
-                not_asked.len()
-            );
             return Ok(FileCentricAnalysisResult {
                 file_results: HashMap::new(),
                 raw_model_results: HashMap::new(),
                 mount_graph: MountGraph::new(),
+                builds_graphql_schema_in_code: false,
                 stats,
                 unread_mount_prefixes: Vec::new(),
+                unread_route_sites: Vec::new(),
+                held_at_module_calls: Vec::new(),
                 bundled_types: None,
                 type_resolution: None,
             });
         }
 
-        stats.files_model_reused = reused.len() + collected.len();
+        stats.files_model_reused = reused.len();
         stats.files_model_dispatched = to_dispatch.len();
         stats.files_model_not_asked = not_asked.len();
         // What the cache check just decided, before the first request goes
@@ -4104,44 +4551,65 @@ impl FileOrchestrator {
         // registered as it happens (#461). A file replaying a cached answer is
         // not dispatched and so is not attempted.
         crate::scan_health::record_files_attempted(to_dispatch.len());
+        // The answers a lane asked ahead for this service (carrick#3131),
+        // claimed once: a lane that has not published by now asks nothing.
+        let ahead = match &self.ahead {
+            crate::agents::asked_ahead::AheadRole::Analysis(slot) => slot.claim(),
+            _ => None,
+        };
+        let ahead = ahead.as_deref();
+        // The files the dispatch below starts with are sent now, on tasks of
+        // their own, and only then may the engine compose the summaries:
+        // that work holds this task, and the asks go on beside it.
+        let first_asks = std::sync::Mutex::new(
+            self.send_first_asks(
+                to_dispatch
+                    .iter()
+                    .map(|pf| (pf.path_str.as_str(), pf.parted())),
+                guidance,
+                ahead,
+                concurrency,
+            ),
+        );
+        self.request_summaries.asks_out();
+        let first_asks = &first_asks;
+        laps.lap("prepare");
         let dispatched: Vec<(PendingFile, Result<FileAnalysisResult, ModelAnswer>)> =
             futures::stream::iter(to_dispatch.into_iter().map(|pf| async move {
                 let file = pf.parted();
-                // A file at or under the line is asked whole, and only the
-                // cloud's final verdict that its answer does not fit one
-                // response (carrick#1898) or that the request is too large to
-                // ask (carrick#2310) asks it again, in parts. A file over the
-                // line is asked in parts from its first request, and one that
-                // cannot be cut under it is not asked (carrick#2309). Every
-                // other outcome is what it was: an answer is the file's
-                // answer, and any other failure is the file's failure.
-                let asked: Result<FileAnalysisResult, Box<dyn std::error::Error>> = match self
-                    .asking(&file, guidance)
-                {
-                    Ok(Asking::Nothing) => Ok(FileAnalysisResult::default()),
-                    Ok(Asking::Parts(plan)) => self.ask_parts(&file, guidance, *plan).await,
-                    Err(too_large) => Err(Box::new(too_large)),
-                    Ok(Asking::Whole(prompt)) => {
-                        match self
-                            .file_analyzer
-                            .analyze_prompt(&pf.prompt_path, &prompt, guidance)
-                            .await
-                        {
-                            Err(error) => {
-                                if let Some(verdict) = cut_verdict(error.as_ref()).cloned() {
-                                    self.ask_in_parts(&file, guidance, verdict).await
-                                } else if let Some(verdict) = size_verdict(error.as_ref()).cloned()
-                                {
-                                    self.ask_smaller(&file, guidance, &verdict, prompt.text.len())
-                                        .await
-                                } else {
-                                    Err(error)
-                                }
-                            }
-                            answered => answered,
-                        }
-                    }
+                let sent = first_asks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&pf.path_str);
+                // The answer asked ahead for the same bytes, waited for while
+                // it is in flight, is the file's answer: it was asked as this
+                // file is asked below. It is counted as dispatched, because
+                // this scan sent it. Any other bytes are asked here.
+                let held = match ahead {
+                    Some(ahead) => match self.asked_ahead_as(&file, guidance) {
+                        Some((key, _)) => ahead.take(&key).await,
+                        None => None,
+                    },
+                    None => None,
                 };
+                let asked: Result<FileAnalysisResult, Box<dyn std::error::Error>> =
+                    match (held, sent) {
+                        (Some(answer), _) => Ok(answer),
+                        (None, Some(mut sent)) => {
+                            let answered =
+                                match (&mut sent.answer).await {
+                                    Ok(answered) => answered,
+                                    Err(stopped) if stopped.is_panic() => {
+                                        std::panic::resume_unwind(stopped.into_panic())
+                                    }
+                                    Err(stopped) => Err(Box::new(stopped)
+                                        as Box<dyn std::error::Error + Send + Sync>),
+                                };
+                            self.after_whole(&file, guidance, answered, sent.prompt_bytes)
+                                .await
+                        }
+                        (None, None) => self.ask_file(&file, guidance).await,
+                    };
                 let result = asked.map_err(|e| {
                     // Recorded here, where the error is still typed: this
                     // file has no analysis in the index, and the run must
@@ -4181,6 +4649,17 @@ impl FileOrchestrator {
             .buffer_unordered(concurrency)
             .collect()
             .await;
+        laps.lap("asks");
+        if let Some(ahead) = ahead {
+            tracing::info!(
+                "{}",
+                ahead.line(
+                    crate::current_service::name()
+                        .as_deref()
+                        .unwrap_or("(root)")
+                )
+            );
+        }
 
         // A cached answer enters phase 3 as the model's answer, because that is
         // what it is. Everything downstream — the join, every pass over it, the
@@ -4194,14 +4673,6 @@ impl FileOrchestrator {
                     .expect("partitioned on this key being present");
                 (pf, ModelAnswer::Answered(cached))
             })
-            // A collected answer is the model's answer, and enters phase 3 as
-            // one: it is cached, joined and uploaded exactly as a fresh one is,
-            // which is what makes a resume a replay (carrick#1229).
-            .chain(
-                collected
-                    .into_iter()
-                    .map(|(pf, result)| (pf, ModelAnswer::Answered(result))),
-            )
             .chain(dispatched.into_iter().map(|(pf, result)| match result {
                 Ok(model) => (pf, ModelAnswer::Answered(model)),
                 Err(unanswered) => (pf, unanswered),
@@ -4252,13 +4723,31 @@ impl FileOrchestrator {
         }
         let store_registrations = fact_files
             .as_ref()
-            .filter(|_| choosing_files)
             .map(|facts| facts.server_framework_start_pairs())
             .unwrap_or_default();
         let withdrawn = summaries.withdraw_registrations(&registered, &store_registrations);
         if withdrawn > 0 {
             debug!(
                 "Withdrew {withdrawn} request summary row(s) made by a call the source states as an endpoint or the store labels a server framework"
+            );
+        }
+        // A request made through a labelled HTTP client sends the method the
+        // store's label states, before any summary row is written
+        // (carrick#4373).
+        let label_methods = fact_files
+            .as_ref()
+            .map(|facts| facts.label_method_starts())
+            .unwrap_or_default();
+        let relabelled = summaries.take_label_methods(&label_methods);
+        if !relabelled.is_empty() {
+            let total: usize = relabelled.values().sum();
+            let tally: Vec<String> = relabelled
+                .iter()
+                .map(|((from, to), n)| format!("{from}->{to}={n}"))
+                .collect();
+            debug!(
+                "{total} request summary row(s) take the method their store label states: {}",
+                tally.join(", ")
             );
         }
         let no_summary_rows: BTreeMap<u32, Vec<SummaryRow>> = BTreeMap::new();
@@ -4270,24 +4759,14 @@ impl FileOrchestrator {
                 continue;
             };
             let calls_before = result.data_calls.len();
-            let _ = Self::emit_resolved_rows(
+            // The base is read as the analysed path reads it: from this
+            // file's own bindings (carrick#3427).
+            let symbols = Self::extract_symbol_table(&late.file_path, &cm, &handler);
+            Self::emit_late_summary_rows(
                 result,
-                Self::resolve_candidates(
-                    &HashMap::new(),
-                    &HashMap::new(),
-                    &[],
-                    &EnvAliasMap::new(),
-                    &WholeUrlFallbackMap::new(),
-                    &EnvFallbackMap::new(),
-                    &LiteralBaseMap::new(),
-                    &[],
-                    &[],
-                    &[],
-                    summary_rows,
-                    &env_schema,
-                    // Its rows skip the passes after the join.
-                    false,
-                ),
+                summary_rows,
+                &symbols,
+                &env_schema,
                 &mut stats.deterministic_rows_emitted,
             );
             if late.counts_data_calls {
@@ -4299,6 +4778,31 @@ impl FileOrchestrator {
             let file = Path::new(&pf.path_str);
             if let Some(silent) = summaries.silent(file) {
                 pf.silent_sites = silent.clone();
+            }
+            // The name join's member at a call whose text rules out the
+            // member's request (carrick#4093): the call never sends it.
+            if let Some(ruled_out) = summaries.ruled_out(file) {
+                let canonical = |path: &Path| {
+                    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+                };
+                let before = pf.resolved_members.len();
+                pf.resolved_members.retain(|span, (module, resolved)| {
+                    !ruled_out.get(span).is_some_and(|requests| {
+                        requests.iter().any(|(request_file, start)| {
+                            *start == resolved.member.request_start
+                                && canonical(request_file) == canonical(module)
+                        })
+                    })
+                });
+                stats.imported_members_refused += before - pf.resolved_members.len();
+            }
+            if let Some(reached) = summaries.reached(file) {
+                stats.imported_members_refused += Self::refuse_members_the_compiler_contradicts(
+                    &mut pf.resolved_members,
+                    &pf.candidate_map,
+                    reached,
+                    &pf.path_str,
+                );
             }
             pf.resolved = Self::resolve_candidates(
                 &pf.candidate_map,
@@ -4316,6 +4820,99 @@ impl FileOrchestrator {
                 true,
             );
         }
+
+        // A request line its callers' rows state (carrick#3961) gives up its
+        // model row only where every one of those rows stands as a row, and
+        // each stating call holds one row for this request
+        // ([`RequestSummaryIndex::row_for`]); rows it holds for its callee's
+        // other requests do not count (carrick#4532). The line is withdrawn
+        // only where that row has its verb to itself
+        // ([`RequestSummaryIndex::anchors_fit`]): a call has one manifest
+        // entry per line, verb and side, so the anchors of one request would
+        // type the other, and the line keeps its model row as on main.
+        let summary_sites: HashSet<(PathBuf, u32)> = analyzed
+            .iter()
+            .flat_map(|(pf, _)| {
+                pf.resolved
+                    .iter()
+                    .filter(|resolved| resolved.source == ResolutionSource::RequestSummary)
+                    .filter_map(|resolved| {
+                        resolved
+                            .span
+                            .map(|(start, _)| (PathBuf::from(&pf.path_str), start))
+                    })
+            })
+            .collect();
+        let answered: HashMap<String, BTreeSet<u32>> = analyzed
+            .iter()
+            .map(|(pf, _)| {
+                let file = PathBuf::from(&pf.path_str);
+                let starts = summaries
+                    .answered_at_callers(&file)
+                    .into_iter()
+                    .filter(|start| {
+                        summaries
+                            .stating_callers(&(file.clone(), *start))
+                            .iter()
+                            .all(|(caller_file, caller_start)| {
+                                summary_sites.contains(&(caller_file.clone(), *caller_start))
+                                    && summaries
+                                        .row_for(
+                                            &(caller_file.clone(), *caller_start),
+                                            &(file.clone(), *start),
+                                        )
+                                        .is_some_and(|row| {
+                                            summaries.anchors_fit(
+                                                &(caller_file.clone(), *caller_start),
+                                                row,
+                                            )
+                                        })
+                            })
+                    })
+                    .collect();
+                (pf.path_str.clone(), starts)
+            })
+            .collect();
+        // A request line whose other callers are read so, and which direct
+        // calls made where a module is loaded also reach (carrick#4121),
+        // keeps its model row here: whether those calls' fact rows stand is
+        // known only at the site fold. Its summary callers pass the same
+        // test as above now, so the fold need only ask about the facts.
+        let mut held_open: Vec<(String, u32, crate::request_summary::HeldAtFactCalls)> = Vec::new();
+        let mut held_stating: HeldStating = HashMap::new();
+        for (pf, _) in &analyzed {
+            let file = PathBuf::from(&pf.path_str);
+            for (start, held) in summaries.held_at_fact_calls(&file) {
+                let callers = summaries.stating_callers(&(file.clone(), start));
+                let mut stating = Vec::new();
+                let mut each_one_row = true;
+                for (caller_file, caller_start) in &callers {
+                    let caller = (caller_file.clone(), *caller_start);
+                    match summaries.row_for(&caller, &(file.clone(), start)) {
+                        // Only a row whose verb is its call's alone takes
+                        // the anchors; where another row there shares the
+                        // verb the line keeps its model row (carrick#4532).
+                        Some(row)
+                            if summary_sites.contains(&caller)
+                                && summaries.anchors_fit(&caller, row) =>
+                        {
+                            stating.push((
+                                caller_file.to_string_lossy().into_owned(),
+                                *caller_start,
+                                row.returns_request_value,
+                                row.method.clone(),
+                            ));
+                        }
+                        _ => each_one_row = false,
+                    }
+                }
+                if each_one_row {
+                    held_stating.insert((pf.path_str.clone(), start), stating);
+                    held_open.push((pf.path_str.clone(), start, held));
+                }
+            }
+        }
+        let mut withdrawn_at: HashMap<(PathBuf, u32), DataCallResult> = HashMap::new();
 
         // PHASE 3 (serial): emit the deterministic rows for each file, join
         // the model's answer onto them, and fold the result into the
@@ -4335,6 +4932,12 @@ impl FileOrchestrator {
                     // whatever the model says, and the join by span decides
                     // what the model adds to it.
                     let mut adjusted = FileAnalysisResult::default();
+                    let mut withdrawn: Vec<DataCallResult> = Vec::new();
+                    Self::drop_base_path_rows_stated_at_callers(
+                        &mut pf.resolved,
+                        answered.get(&pf.path_str),
+                        &mut stats,
+                    );
                     let overrules = Self::emit_resolved_rows(
                         &mut adjusted,
                         std::mem::take(&mut pf.resolved),
@@ -4345,15 +4948,22 @@ impl FileOrchestrator {
                         model,
                         &pf.candidate_map,
                         &overrules,
+                        summaries.verbs(Path::new(&pf.path_str)),
+                        answered.get(&pf.path_str).unwrap_or(&BTreeSet::new()),
+                        &mut withdrawn,
                         &pf.path_str,
                         pf.route_module_claimed,
                         &mut stats,
                     );
+                    for call in withdrawn {
+                        if let Some(start) = call.call_expression_span_start {
+                            withdrawn_at.insert((PathBuf::from(&pf.path_str), start), call);
+                        }
+                    }
 
                     run_post_join_passes(
                         &mut adjusted,
                         &mut pf,
-                        framework_detection,
                         &env_schema,
                         &mut stats,
                         &mut member_deficits,
@@ -4426,6 +5036,11 @@ impl FileOrchestrator {
                     }
 
                     let mut deterministic = FileAnalysisResult::default();
+                    Self::drop_base_path_rows_stated_at_callers(
+                        &mut pf.resolved,
+                        answered.get(&pf.path_str),
+                        &mut stats,
+                    );
                     Self::emit_resolved_rows(
                         &mut deterministic,
                         std::mem::take(&mut pf.resolved),
@@ -4434,19 +5049,12 @@ impl FileOrchestrator {
                     run_post_join_passes(
                         &mut deterministic,
                         &mut pf,
-                        framework_detection,
                         &env_schema,
                         &mut stats,
                         &mut member_deficits,
                         &mut resolved_member_rows,
                         &mut unread_prefixes,
                         &mut unstated_registrations,
-                    );
-                    Self::count_unemitted_literal_candidates(
-                        &deterministic,
-                        &pf.candidate_map,
-                        &pf.path_str,
-                        &mut stats,
                     );
                     // Only the not-asked arm: a file the analyzer answered for
                     // and a file whose call failed have both been asked, and
@@ -4476,6 +5084,8 @@ impl FileOrchestrator {
                 }
             }
         }
+        Self::carry_request_line_anchors(&mut file_results, &withdrawn_at, &summaries, &mut stats);
+        let held_at_module_calls = Self::held_request_lines(held_open, held_stating, &file_results);
 
         // PHASE 4 (#580 part b): join each route table's paths to the
         // controller classes they bind. Cross-file, so it runs once every
@@ -4512,6 +5122,13 @@ impl FileOrchestrator {
             &mut stats.deterministic_rows_emitted,
         );
         stats.total_endpoints += class_controller_added;
+
+        Self::apply_uri_versioning(
+            &mut file_results,
+            &uri_statements,
+            &versioned_routes,
+            &mut stats,
+        );
 
         debug!("\n=== FILE PROCESSING COMPLETE ===");
         debug!("  - Files processed: {}", stats.files_processed);
@@ -4558,6 +5175,10 @@ impl FileOrchestrator {
             stats.model_methods_supplied
         );
         debug!(
+            "  - Model calls given the verb the requests they reach settle: {}",
+            stats.model_methods_from_reached_requests
+        );
+        debug!(
             "  - Model endpoints discarded in convention-claimed modules: {}",
             stats.model_endpoints_discarded_in_claimed_modules
         );
@@ -4567,8 +5188,16 @@ impl FileOrchestrator {
         );
         debug!("  - Model-only rows: {}", stats.model_only_rows);
         debug!(
-            "  - Literal candidates neither layer stated a row for: {}",
-            stats.unemitted_literal_candidates
+            "  - Model rows withdrawn, their callers state the request: {}",
+            stats.model_rows_stated_at_callers
+        );
+        debug!(
+            "  - Of those, type anchors moved to their callers' rows: {}",
+            stats.request_lines_carried_to_callers
+        );
+        debug!(
+            "  - Base-path rows dropped, their callers state the request: {}",
+            stats.base_path_rows_stated_at_callers
         );
 
         // PHASE 5 (carrick#656): state what the member join could not follow.
@@ -4584,6 +5213,10 @@ impl FileOrchestrator {
         if stamped > 0 {
             debug!("  - Rows stating unfollowed member call sites: {stamped}");
         }
+
+        // PHASE 5a (carrick#1989): mark the calls that request a file the
+        // service serves from a static folder its convention names.
+        Self::stamp_static_assets(&mut file_results, &conventions, service_root, repo_root);
 
         // PHASE 5b: settle the dispatch values summary rows send from their
         // own bodies (carrick#1555), then clear every model value its own file
@@ -4603,13 +5236,12 @@ impl FileOrchestrator {
         // request this site makes. Cross-file for two reasons: the document is
         // usually declared in another module, and when that module is not on
         // disk the callee's other sites are what show it executes documents.
-        // Resolved through the repo's aliases as well: this runs after the
-        // model, so following more specifiers changes nothing it was asked.
-        let alias_workspace = WorkspaceIndex::build_with_aliases(repo_root, None);
+        // The sites are read before the analysis, through the value resolver
+        // over the compiler's rows (carrick#3504 S9).
         stats.graphql_document_site_drops =
             crate::graphql_document_sites::suppress_document_site_http_rows(
                 &mut file_results,
-                Some(&alias_workspace),
+                &self.document_sites,
             );
         if stats.graphql_document_site_drops.total() > 0 {
             debug!(
@@ -4626,7 +5258,7 @@ impl FileOrchestrator {
         // answer for the file (replayed from the cache or not) can hold a row
         // that joined none and has no span, which 5c does not parse a file
         // for.
-        if let Some(facts) = fact_files.as_ref().filter(|_| choosing_files) {
+        if let Some(facts) = fact_files.as_ref() {
             stats.graphql_client_site_drops =
                 Self::withdraw_graphql_client_rows(&mut file_results, facts);
             if stats.graphql_client_site_drops > 0 {
@@ -4690,16 +5322,148 @@ impl FileOrchestrator {
         // engine's rebuild of the graph reads them the same way.
         stats.mount_prefixes_corroborated = corroborated.len();
         stats.mount_prefixes_unread -= corroborated.len();
+        laps.lap("join");
+        laps.within("imports", "of which members", members);
+        laps.log("answers");
 
         Ok(FileCentricAnalysisResult {
             file_results,
             raw_model_results,
             mount_graph,
+            builds_graphql_schema_in_code,
             stats,
             unread_mount_prefixes: unread_prefixes,
+            unread_route_sites,
+            held_at_module_calls,
             bundled_types: None,
             type_resolution: None,
         })
+    }
+
+    /// carrick#1029: set `route_path` on every producer route-row request for
+    /// a row whose file and line serve more than one operation (one
+    /// registration made once per element of a list), so the sidecar can tell
+    /// which operation each request is for. The rows are the mount graph's,
+    /// keyed by the producer aliases [`Self::collect_type_requests`] builds
+    /// for them; a row with a line of its own is left unmarked. Returns how
+    /// many requests it marked.
+    pub fn mark_shared_route_lines(
+        requests: &mut [InferRequestItem],
+        mount_graph: &MountGraph,
+        repo_path: &str,
+    ) -> usize {
+        let mut by_line: HashMap<(String, u32), Vec<(String, String)>> = HashMap::new();
+        for endpoint in mount_graph.get_resolved_endpoints() {
+            let (file_path, line_number) = parse_file_location(&endpoint.file_location);
+            by_line.entry((file_path, line_number)).or_default().push((
+                normalize_manifest_method(&endpoint.method),
+                endpoint.full_path.clone(),
+            ));
+        }
+        let mut shared: HashMap<String, String> = HashMap::new();
+        for ((file_path, line_number), rows) in &by_line {
+            if !rows.iter().any(|(_, path)| *path != rows[0].1) {
+                continue;
+            }
+            for (method, path) in rows {
+                let key = OperationKey::http(method, path.clone());
+                let site_id = build_site_id(file_path, *line_number, &key, repo_path);
+                for kind in [ManifestTypeKind::Response, ManifestTypeKind::Request] {
+                    shared.insert(
+                        build_manifest_type_alias_with_site_id(
+                            &key,
+                            ManifestRole::Producer,
+                            kind,
+                            Some(&site_id),
+                        ),
+                        path.clone(),
+                    );
+                }
+            }
+        }
+        // A route's response is asked as `FunctionReturn` where the model
+        // states that the handler's return value is the payload.
+        let mut marked = 0;
+        for request in requests.iter_mut().filter(|request| {
+            matches!(
+                request.infer_kind,
+                InferKind::ResponseBody | InferKind::FunctionReturn | InferKind::RequestBody
+            )
+        }) {
+            if let Some(path) = request.alias.as_ref().and_then(|alias| shared.get(alias)) {
+                request.route_path = Some(path.clone());
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// Stale-position T2: set `handler_lines` on every producer route-row
+    /// request located by text, where the row's registration hands in a
+    /// function literal, so the sidecar can refuse a node outside that
+    /// handler (a model's hint line that is in another route's handler, or
+    /// a text that recurs near a wrong line). Two rows on one registration
+    /// line with different handlers get none. Returns how many it set.
+    ///
+    /// Reading the registration call is [`crate::handler_span`]'s one reader,
+    /// so a handler passed by name (placed later from the function
+    /// definitions) has no bounds and its locator is unchecked.
+    fn mark_handler_lines(
+        requests: &mut [InferRequestItem],
+        file_results: &HashMap<String, FileAnalysisResult>,
+        repo_root_absolute: &std::path::Path,
+    ) -> usize {
+        let mut rows: Vec<(String, u32, String)> = Vec::new();
+        for (file, result) in file_results {
+            for endpoint in &result.endpoints {
+                rows.push((
+                    file.clone(),
+                    endpoint.line_number.max(1) as u32,
+                    endpoint.method.clone(),
+                ));
+            }
+        }
+        let read = |file: &str| {
+            std::fs::read_to_string(Self::to_absolute_path(file, repo_root_absolute)).ok()
+        };
+        let placed = crate::handler_span::literal_handler_lines(
+            file_results,
+            |f| f.to_string(),
+            &rows,
+            read,
+        );
+        let mut by_line: HashMap<(String, u32), Option<crate::mount_graph::HandlerSpan>> =
+            HashMap::new();
+        for ((file, line, _), span) in rows.iter().zip(placed) {
+            let key = (Self::to_absolute_path(file, repo_root_absolute), *line);
+            by_line
+                .entry(key)
+                .and_modify(|held| {
+                    if *held != span {
+                        *held = None;
+                    }
+                })
+                .or_insert(span);
+        }
+        let mut marked = 0;
+        for request in requests.iter_mut().filter(|request| {
+            matches!(
+                request.infer_kind,
+                InferKind::ResponseBody | InferKind::FunctionReturn | InferKind::RequestBody
+            ) && request.expression_text.is_some()
+                && request.span_start.is_none()
+                && request
+                    .alias
+                    .as_deref()
+                    .is_some_and(|alias| alias.contains("_At"))
+        }) {
+            if let Some(Some(span)) = by_line.get(&(request.file_path.clone(), request.line_number))
+            {
+                request.handler_lines = Some(*span);
+                marked += 1;
+            }
+        }
+        marked
     }
 
     /// Collect type requests from analysis results for sidecar processing.
@@ -4725,6 +5489,31 @@ impl FileOrchestrator {
         Vec<InferRequestItem>,
         Vec<(String, String)>,
     ) {
+        let (explicit, infer, inline, _, _) = self.collect_type_requests_and_body_asks(
+            file_results,
+            repo_path,
+            mount_graph,
+            config,
+            modules,
+        );
+        (explicit, infer, inline)
+    }
+
+    /// [`Self::collect_type_requests`], with the asks a caller row's
+    /// response waits on (carrick#4196): a row at a caller whose response no
+    /// request line reads is asked at its own call. Its answer is the
+    /// wrapper's own value unless the compiler engine names the body member
+    /// it read ([`crate::services::type_sidecar::hand_back_bodies`]); only
+    /// then does the ask join the requests, so it is returned apart from
+    /// them.
+    pub fn collect_type_requests_and_body_asks(
+        &self,
+        file_results: &HashMap<String, FileAnalysisResult>,
+        repo_path: &str,
+        mount_graph: &MountGraph,
+        config: &Config,
+        modules: &WorkspaceIndex,
+    ) -> TypeRequestsAndBodyAsks {
         // Convert repo_path to absolute for path resolution
         let repo_root = std::path::Path::new(repo_path);
         let repo_root_absolute = if repo_root.is_absolute() {
@@ -4744,12 +5533,14 @@ impl FileOrchestrator {
         let mut endpoint_lookup: EndpointLookup = HashMap::new();
         let mut data_call_lookup: DataCallLookup = HashMap::new();
         let mut inline_aliases: Vec<(String, String)> = Vec::new();
-        let should_infer_request_body = |method: &str| {
-            matches!(
-                method,
-                "POST" | "PUT" | "PATCH" | "DELETE" | "ALL" | "UNKNOWN"
-            )
-        };
+        // The asks a caller row's response waits on (carrick#4196): pushed
+        // here, not with the requests, while `body_ask` is set.
+        let mut body_asks: Vec<InferRequestItem> = Vec::new();
+        // The caller rows that wait on the answer and are not asked: their
+        // function holds no transport response (carrick#4270).
+        let mut body_asks_skipped: usize = 0;
+        let body_ask = std::cell::Cell::new(false);
+        let should_infer_request_body = crate::type_manifest::producer_reads_request_body;
         // `consumer_response` marks a symbol named for what a consumer call
         // receives (carrick#1841): the sidecar reads a response table keyed
         // by status code as its 2xx body there.
@@ -4786,6 +5577,9 @@ impl FileOrchestrator {
             Span {
                 span_start: Option<u32>,
                 span_end: Option<u32>,
+                /// The span is a route's registration call, not a payload
+                /// (carrick#4204, [`InferRequestItem::at_registration`]).
+                at_registration: bool,
             },
             Text {
                 expression_text: Option<&'a str>,
@@ -4796,26 +5590,42 @@ impl FileOrchestrator {
             /// handler's declaration line and the sidecar resolves the function
             /// via `findFunctionByLine`.
             Line,
+            /// A route with no located payload, asked at its registration
+            /// line ([`route_response_request`]); the request carries its
+            /// own alias, built from the operation and its site.
+            RouteResponse {
+                key: &'a OperationKey,
+                site_id: &'a str,
+            },
         }
 
         // The verified result of the consumer call whose response requests
         // are being pushed (carrick#2819): set before them, cleared after, and
         // carried by `CallResult` items only.
-        let call_result: std::cell::RefCell<Option<crate::services::type_sidecar::ResultShape>> =
-            std::cell::RefCell::new(None);
+        // With it, whether that call's check died unanswered (carrick#4154).
+        let call_result: std::cell::RefCell<(
+            Option<crate::services::type_sidecar::ResultShape>,
+            bool,
+        )> = std::cell::RefCell::new((None, false));
         let mut push_infer = |file_path: &str,
                               line_number: u32,
                               infer_kind: InferKind,
                               alias: String,
                               locator: InferLocator<'_>| {
-            let result = match infer_kind {
+            let (result, result_unanswered) = match infer_kind {
                 InferKind::CallResult => call_result.borrow().clone(),
-                _ => None,
+                _ => (None, false),
+            };
+            let infer_requests = if body_ask.get() {
+                &mut body_asks
+            } else {
+                &mut infer_requests
             };
             match locator {
                 InferLocator::Span {
                     span_start,
                     span_end,
+                    at_registration,
                 } => {
                     let (Some(start), Some(end)) = (span_start, span_end) else {
                         return false;
@@ -4866,6 +5676,12 @@ impl FileOrchestrator {
                         expression_line: None,
                         alias: Some(alias),
                         param_name: None,
+                        route_path: None,
+                        at_registration,
+                        result_unanswered,
+                        through_call: None,
+                        handler_lines: None,
+                        place: None,
                     });
                     true
                 }
@@ -4892,7 +5708,22 @@ impl FileOrchestrator {
                             .map(|l| if l > 0 { l as u32 } else { line_number }),
                         alias: Some(alias),
                         param_name: None,
+                        route_path: None,
+                        at_registration: false,
+                        result_unanswered,
+                        through_call: None,
+                        handler_lines: None,
+                        place: None,
                     });
+                    true
+                }
+                InferLocator::RouteResponse { key, site_id } => {
+                    infer_requests.push(route_response_request(
+                        file_path,
+                        line_number,
+                        key,
+                        site_id,
+                    ));
                     true
                 }
                 InferLocator::Line => {
@@ -4908,6 +5739,12 @@ impl FileOrchestrator {
                         expression_line: None,
                         alias: Some(alias),
                         param_name: None,
+                        route_path: None,
+                        at_registration: false,
+                        result_unanswered,
+                        through_call: None,
+                        handler_lines: None,
+                        place: None,
                     });
                     true
                 }
@@ -4959,6 +5796,14 @@ impl FileOrchestrator {
             // follow, by span start, read once and only when the file holds
             // a descriptor row (carrick#2094).
             let mut followable_descriptors: Option<HashSet<u32>> = None;
+            // The file's exported handlers that are a helper call's result, by
+            // the export's span start, read once and only when the file holds
+            // a file-route row (carrick#5494).
+            let mut built_handlers: Option<HashMap<u32, crate::swc_scanner::BuilderCallback>> =
+                None;
+            // The body each call's options bag writes, by the call's span, read
+            // once and only when a call row asks (carrick#5495).
+            let mut options_bodies: Option<HashMap<(u32, u32), (u32, u32)>> = None;
 
             // Process endpoints
             for endpoint in &result.endpoints {
@@ -5085,6 +5930,47 @@ impl FileOrchestrator {
                 // annotated binding, a schema), and answers nothing where it
                 // does not (carrick#807).
                 if endpoint.owner_node == FILE_BASED_ROUTE_OWNER {
+                    // A route whose handler was not located has nothing to
+                    // ask about: both sides stay absent, and the unread site
+                    // the derivation saved says why.
+                    if endpoint.handler_name == FILE_ROUTE_HANDLER_NOT_LOCATED {
+                        continue;
+                    }
+                    // An export that is a helper call's result names no
+                    // function at its line (`export { action }`, which the
+                    // type layer abstains on, carrick#1785). The handler is
+                    // the callback the call hands in last (carrick#5494): the
+                    // response and the request are asked at the line the
+                    // call opens on, where the type layer reads the
+                    // registration exactly as it reads one on the export's
+                    // own line: the response is what the callback returns (a
+                    // callback that returns nothing states none), the request
+                    // its declared contract, else the body the callback reads
+                    // off the platform request. For `export const x =
+                    // helper(…)` that line is the export's, so it asks what it
+                    // asked before.
+                    let built_by = endpoint.call_expression_span_start.and_then(|start| {
+                        built_handlers
+                            .get_or_insert_with(|| {
+                                std::fs::read_to_string(&file_path_absolute)
+                                    .map(|content| {
+                                        self.swc_scanner
+                                            .module_exports(
+                                                Path::new(&file_path_absolute),
+                                                &content,
+                                            )
+                                            .handlers
+                                            .into_iter()
+                                            .filter_map(|handler| {
+                                                Some((handler.span_start, handler.built_by?))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .get(&start)
+                            .copied()
+                    });
                     // A no-payload claim is about what the handler SENDS, so
                     // the response entry stays honestly unknown while the
                     // request side, which the claim says nothing about, is
@@ -5106,7 +5992,7 @@ impl FileOrchestrator {
                             // inline-alias fallback is needed here.
                             push_infer(
                                 &file_path_absolute,
-                                line_number,
+                                built_by.map_or(line_number, |built_by| built_by.call_line),
                                 InferKind::FunctionReturn,
                                 response_alias.clone(),
                                 InferLocator::Line,
@@ -5125,7 +6011,7 @@ impl FileOrchestrator {
                             },
                         ) || push_infer(
                             &file_path_absolute,
-                            line_number,
+                            built_by.map_or(line_number, |built_by| built_by.call_line),
                             InferKind::RequestBody,
                             request_alias.clone(),
                             InferLocator::Line,
@@ -5221,6 +6107,7 @@ impl FileOrchestrator {
                                         Path::new(&file_path_absolute),
                                         &content,
                                     )
+                                    .endpoints
                                     .into_iter()
                                     .filter(|descriptor| descriptor.handler_followable)
                                     .map(|descriptor| descriptor.span_start)
@@ -5284,7 +6171,10 @@ impl FileOrchestrator {
                             line_number,
                             InferKind::ResponseBody,
                             response_alias.clone(),
-                            InferLocator::Line,
+                            InferLocator::RouteResponse {
+                                key: &key,
+                                site_id: &site_id,
+                            },
                         );
                     }
                     Some(EmissionStyle::ImperativeSend) | None => {
@@ -5305,6 +6195,7 @@ impl FileOrchestrator {
                             InferLocator::Span {
                                 span_start: endpoint.call_expression_span_start,
                                 span_end: endpoint.call_expression_span_end,
+                                at_registration: false,
                             },
                         );
                         if !response_inferred
@@ -5333,6 +6224,7 @@ impl FileOrchestrator {
                         InferLocator::Span {
                             span_start: endpoint.call_expression_span_start,
                             span_end: endpoint.call_expression_span_end,
+                            at_registration: true,
                         },
                     );
                 }
@@ -5407,71 +6299,133 @@ impl FileOrchestrator {
                 // symbol: the value there is what the function returns, not
                 // the response body. Such a row states no consumer response
                 // type from any of them, so it gets no response verdict and
-                // leaves the check-time retype no locator to rewrite.
-                if !data_call.at_caller {
-                    if let (Some(symbol), Some(import_source)) = (
-                        &data_call.primary_type_symbol,
-                        &data_call.type_import_source,
-                    ) {
+                // leaves the check-time retype no locator to rewrite, unless
+                // the compiler engine reads a body member out of that value
+                // (below).
+                //
+                // A row that states a request whose own line states no row,
+                // its callers' rows stating it (carrick#3961), carries the
+                // anchors the model's row there held: the types are read at
+                // that line, under this row's aliases. A side this row
+                // types from its own call keeps its own anchor. The response
+                // is read there only where the function hands back the
+                // request's own value: anything else it returns is its own
+                // value, not the wire response, and is judged against none.
+                let request_line = data_call.request_line.as_deref().map(|moved| {
+                    (
+                        &moved.call,
+                        moved.file.as_str(),
+                        Self::to_absolute_path(&moved.file, &repo_root_absolute),
+                        u32::try_from(moved.call.line_number.max(1)).unwrap_or(1),
+                    )
+                });
+                //
+                // A row at a caller whose response no request line reads is
+                // asked at its own call (carrick#4196). The wrapper's own
+                // value is no wire response, unless the wrapper hands back the
+                // transport response beside the body it read: the compiler
+                // engine's answer then names that member, and only such an
+                // answer is kept. The model's symbol there names the
+                // wrapper's value, so it anchors nothing.
+                let moved_response = request_line.clone().filter(|_| {
+                    data_call
+                        .request_line
+                        .as_deref()
+                        .is_some_and(|moved| moved.response)
+                });
+                let asked_for_body = data_call.at_caller && moved_response.is_none();
+                let response_from = match moved_response {
+                    Some(moved) if data_call.at_caller => moved,
+                    _ => (
+                        data_call,
+                        file_path.as_str(),
+                        file_path_absolute.clone(),
+                        line_number,
+                    ),
+                };
+                {
+                    let (anchor, anchor_file, anchor_absolute, anchor_line) = response_from;
+                    if asked_for_body {
+                        // Typed from the answer alone.
+                    } else if let (Some(symbol), Some(import_source)) =
+                        (&anchor.primary_type_symbol, &anchor.type_import_source)
+                    {
                         // Explicit type with import source - bundle it
                         push_explicit(
                             symbol.clone(),
-                            Self::resolve_import_path(&file_path_absolute, import_source, modules),
+                            Self::resolve_import_path(&anchor_absolute, import_source, modules),
                             Some(response_alias.clone()),
                             true,
                         );
-                    } else if data_call.primary_type_symbol.is_some()
-                        && data_call.type_import_source.is_none()
+                    } else if anchor.primary_type_symbol.is_some()
+                        && anchor.type_import_source.is_none()
                     {
                         // Type symbol exists but no import - it might be in the same file
-                        if let Some(ref symbol) = data_call.primary_type_symbol {
+                        if let Some(ref symbol) = anchor.primary_type_symbol {
                             push_explicit(
                                 symbol.clone(),
-                                file_path_absolute.clone(),
+                                anchor_absolute.clone(),
                                 Some(response_alias.clone()),
                                 true,
                             );
                         }
-                    } else if data_call.type_import_source.is_some()
-                        && data_call.primary_type_symbol.is_none()
+                    } else if anchor.type_import_source.is_some()
+                        && anchor.primary_type_symbol.is_none()
                     {
                         warn!(
                             "[FileOrchestrator] Data call at {}:{} has import source {:?} but no symbol; relying on inference",
-                            file_path, line_number, data_call.type_import_source
+                            anchor_file, anchor_line, anchor.type_import_source
                         );
                     }
 
-                    *call_result.borrow_mut() = self
-                        .result_index
-                        .at(
-                            crate::utils::repo_relative_source_path(file_path, repo_path),
-                            data_call
-                                .call_expression_span_start
-                                .zip(data_call.call_expression_span_end),
-                            line_number,
-                        )
-                        .cloned();
-                    let call_inferred = push_infer(
-                        &file_path_absolute,
-                        line_number,
-                        InferKind::CallResult,
-                        response_alias.clone(),
-                        InferLocator::Text {
-                            expression_text: data_call.call_expression_text.as_deref(),
-                            expression_line: data_call.call_expression_line,
-                        },
-                    ) || push_infer(
-                        &file_path_absolute,
-                        line_number,
-                        InferKind::CallResult,
-                        response_alias.clone(),
-                        InferLocator::Span {
-                            span_start: data_call.call_expression_span_start,
-                            span_end: data_call.call_expression_span_end,
-                        },
+                    let call_file = crate::utils::repo_relative_source_path(anchor_file, repo_path);
+                    let call_span = anchor
+                        .call_expression_span_start
+                        .zip(anchor.call_expression_span_end);
+                    *call_result.borrow_mut() = (
+                        self.result_index
+                            .at(call_file, call_span, anchor_line)
+                            .cloned(),
+                        self.result_index
+                            .unanswered_at(call_file, call_span, anchor_line),
                     );
-                    *call_result.borrow_mut() = None;
-                    if !call_inferred && let Some(symbol) = data_call.primary_type_symbol.as_ref() {
+                    // Only a caller whose function can hand back the
+                    // transport response held inside its value is worth
+                    // asking (carrick#4270): the engine names a body member
+                    // at no other. A row not asked still waits on the
+                    // answer, so it keeps no response type.
+                    let worth_asking = !asked_for_body || data_call.holds_transport;
+                    if !worth_asking {
+                        body_asks_skipped += 1;
+                    }
+                    body_ask.set(asked_for_body);
+                    let call_inferred = worth_asking
+                        && (push_infer(
+                            &anchor_absolute,
+                            anchor_line,
+                            InferKind::CallResult,
+                            response_alias.clone(),
+                            InferLocator::Text {
+                                expression_text: anchor.call_expression_text.as_deref(),
+                                expression_line: anchor.call_expression_line,
+                            },
+                        ) || push_infer(
+                            &anchor_absolute,
+                            anchor_line,
+                            InferKind::CallResult,
+                            response_alias.clone(),
+                            InferLocator::Span {
+                                span_start: anchor.call_expression_span_start,
+                                span_end: anchor.call_expression_span_end,
+                                at_registration: false,
+                            },
+                        ));
+                    body_ask.set(false);
+                    *call_result.borrow_mut() = (None, false);
+                    if !call_inferred
+                        && !asked_for_body
+                        && let Some(symbol) = anchor.primary_type_symbol.as_ref()
+                    {
                         inline_aliases.push((response_alias.clone(), symbol.clone()));
                     }
                 }
@@ -5485,7 +6439,7 @@ impl FileOrchestrator {
                 // builds its own body leaves the site none, its own request
                 // line states it.
                 if should_infer_request_body(&method) {
-                    match &data_call.call_body {
+                    let own_request = match &data_call.call_body {
                         // A request spec states its URL on the call's one
                         // object argument, and the body rides on that object
                         // too, written there or spread in (carrick#1841). The
@@ -5502,9 +6456,14 @@ impl FileOrchestrator {
                                 InferLocator::Span {
                                     span_start: data_call.call_expression_span_start,
                                     span_end: data_call.call_expression_span_end,
+                                    at_registration: false,
                                 },
-                            );
+                            )
                         }
+                        // The model's located payload first. With none, the
+                        // body the call's options bag writes, asked at that
+                        // value (carrick#5495): the type layer reads a
+                        // serialised body as the value serialised.
                         None => {
                             push_infer(
                                 &file_path_absolute,
@@ -5515,34 +6474,92 @@ impl FileOrchestrator {
                                     expression_text: data_call.payload_expression_text.as_deref(),
                                     expression_line: data_call.payload_expression_line,
                                 },
-                            );
+                            ) || data_call
+                                .call_expression_span_start
+                                .zip(data_call.call_expression_span_end)
+                                .and_then(|call| {
+                                    options_bodies
+                                        .get_or_insert_with(|| {
+                                            std::fs::read_to_string(&file_path_absolute)
+                                            .map(|content| {
+                                                crate::wrapper_request_shape::options_body_spans(
+                                                    Path::new(&file_path_absolute),
+                                                    &content,
+                                                )
+                                            })
+                                            .unwrap_or_default()
+                                        })
+                                        .get(&call)
+                                        .copied()
+                                })
+                                .is_some_and(|(start, end)| {
+                                    push_infer(
+                                        &file_path_absolute,
+                                        line_number,
+                                        InferKind::RequestBody,
+                                        request_alias.clone(),
+                                        InferLocator::Span {
+                                            span_start: Some(start),
+                                            span_end: Some(end),
+                                            at_registration: false,
+                                        },
+                                    )
+                                })
                         }
-                        Some(CallBody::Param(param)) => {
-                            push_infer(
-                                &Self::to_absolute_path(&param.file, &repo_root_absolute),
-                                param.line,
-                                InferKind::RequestBody,
-                                request_alias.clone(),
-                                InferLocator::Span {
-                                    span_start: Some(param.span_start),
-                                    span_end: Some(param.span_end),
-                                },
-                            );
-                        }
-                        Some(CallBody::Built) => {}
+                        Some(CallBody::Param(param)) => push_infer(
+                            &Self::to_absolute_path(&param.file, &repo_root_absolute),
+                            param.line,
+                            InferKind::RequestBody,
+                            request_alias.clone(),
+                            InferLocator::Span {
+                                span_start: Some(param.span_start),
+                                span_end: Some(param.span_end),
+                                at_registration: false,
+                            },
+                        ),
+                        Some(CallBody::Built) => false,
+                    };
+                    // The body the request line sends, where this row's own
+                    // call states none (carrick#3961).
+                    if !own_request
+                        && let Some((_, _, anchor_absolute, _)) = &request_line
+                        && let Some(body) = data_call
+                            .request_line
+                            .as_deref()
+                            .and_then(RequestLineAnchors::request_body)
+                    {
+                        push_infer(
+                            anchor_absolute,
+                            body.line,
+                            InferKind::RequestBody,
+                            request_alias.clone(),
+                            InferLocator::Text {
+                                expression_text: Some(body.text),
+                                expression_line: body.expression_line.map(|at| at as i32),
+                            },
+                        );
                     }
                 }
             }
         }
 
+        let shared = Self::mark_shared_route_lines(&mut infer_requests, mount_graph, repo_path);
+        Self::mark_handler_lines(&mut infer_requests, file_results, &repo_root_absolute);
         debug!(
-            "[FileOrchestrator] Collected {} explicit type requests, {} inference requests, {} inline aliases",
+            "[FileOrchestrator] Collected {} explicit type requests, {} inference requests ({} on a line shared by several routes), {} inline aliases",
             explicit_requests.len(),
             infer_requests.len(),
+            shared,
             inline_aliases.len()
         );
 
-        (explicit_requests, infer_requests, inline_aliases)
+        (
+            explicit_requests,
+            infer_requests,
+            inline_aliases,
+            body_asks,
+            body_asks_skipped,
+        )
     }
 
     /// Build `SymbolRequest`s for Socket.IO payload anchors (#245 Phase 1).
@@ -5552,7 +6569,7 @@ impl FileOrchestrator {
     /// HTTP explicit-symbol case uses. Listeners are producers, emitters are
     /// consumers; each resolves to the Response-kind alias.
     ///
-    /// The alias MUST be `build_manifest_type_alias(&op.key, role, Response)` —
+    /// The alias MUST be [`socket_alias`] —
     /// byte-identical to the alias `append_protocol_manifest_entry` stamped on
     /// the manifest entry — or the resolved `.d.ts` never joins back and the
     /// entry stays `Unknown`. This contract is guarded by a unit test.
@@ -5590,7 +6607,7 @@ impl FileOrchestrator {
                 // No import → same-file declaration: resolve against the file.
                 None => file_abs,
             };
-            let alias = build_manifest_type_alias(&op.key, role, ManifestTypeKind::Response);
+            let alias = socket_alias(op, role, repo_path);
             let dedup_key = format!("{}|{}|{}", source_file, symbol, alias);
             if seen.insert(dedup_key) {
                 requests.push(SymbolRequest {
@@ -5611,6 +6628,118 @@ impl FileOrchestrator {
         }
         debug!(
             "[FileOrchestrator] Collected {} socket payload type requests",
+            requests.len()
+        );
+        requests
+    }
+
+    /// Build `InferRequestItem`s for socket payloads written inline
+    /// (carrick#3094): an emitter with no payload type symbol is asked as an
+    /// `Expression` at its payload argument, and a listener whose first
+    /// parameter states an inline type is asked as a `FunctionParam` at its
+    /// handler. Sibling of `collect_socket_type_requests`, which covers the
+    /// named-symbol ops; the two never ask for one op.
+    ///
+    /// The alias is [`socket_alias`], byte-identical to the one
+    /// `append_protocol_manifest_entries` stamps on a socket entry: an
+    /// emitter's carries its site id, so each emit is asked on its own
+    /// (carrick#4779). One request per alias: an alias a symbol anchors (same
+    /// role) or an earlier op already asked is not asked again. A file that
+    /// cannot be read yields no request.
+    pub fn collect_socket_infer_requests(
+        &self,
+        sockets: &crate::socket_io::SocketExtraction,
+        repo_path: &str,
+    ) -> Vec<InferRequestItem> {
+        let repo_root = std::path::Path::new(repo_path);
+        let repo_root_absolute = if repo_root.is_absolute() {
+            repo_root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(repo_root))
+                .unwrap_or_else(|_| repo_root.to_path_buf())
+                .canonicalize()
+                .unwrap_or_else(|_| repo_root.to_path_buf())
+        };
+
+        let alias_of =
+            |op: &crate::socket_io::SocketOp, role: ManifestRole| socket_alias(op, role, repo_path);
+        // Aliases the symbol path already anchors: the bundle wins anyway.
+        let mut seen: HashSet<String> = HashSet::new();
+        for op in &sockets.listeners {
+            if op.payload_type_symbol.is_some() {
+                seen.insert(alias_of(op, ManifestRole::Producer));
+            }
+        }
+        for op in &sockets.emitters {
+            if op.payload_type_symbol.is_some() {
+                seen.insert(alias_of(op, ManifestRole::Consumer));
+            }
+        }
+
+        let mut candidates: Vec<(&crate::socket_io::SocketOp, ManifestRole)> = sockets
+            .listeners
+            .iter()
+            .filter(|op| op.handler_param.is_some())
+            .map(|op| (op, ManifestRole::Producer))
+            .chain(
+                sockets
+                    .emitters
+                    .iter()
+                    .filter(|op| op.payload_span.is_some())
+                    .map(|op| (op, ManifestRole::Consumer)),
+            )
+            .collect();
+        candidates.sort_by(|(a, _), (b, _)| (&a.file_path, a.line).cmp(&(&b.file_path, b.line)));
+
+        let mut sources: HashMap<String, Option<String>> = HashMap::new();
+        let mut requests: Vec<InferRequestItem> = Vec::new();
+        for (op, role) in candidates {
+            let alias = alias_of(op, role);
+            if seen.contains(&alias) {
+                continue;
+            }
+            let file_abs =
+                Self::to_absolute_path(&op.file_path.to_string_lossy(), &repo_root_absolute);
+            let Some(source) = sources
+                .entry(file_abs.clone())
+                .or_insert_with(|| std::fs::read_to_string(&file_abs).ok())
+                .as_deref()
+            else {
+                continue;
+            };
+            let (span, infer_kind, param_name) = match (&op.handler_param, op.payload_span) {
+                (Some(handler), _) => (
+                    handler.span,
+                    InferKind::FunctionParam,
+                    Some(handler.name.clone()),
+                ),
+                (None, Some(span)) => (span, InferKind::Expression, None),
+                (None, None) => continue,
+            };
+            seen.insert(alias.clone());
+            requests.push(InferRequestItem {
+                file_path: file_abs,
+                line_number: op.line,
+                span_start: Some(crate::utils::sidecar_position(source, span.0)),
+                span_end: Some(crate::utils::sidecar_position(source, span.1)),
+                expression_text: None,
+                expression_line: None,
+                infer_kind,
+                alias: Some(alias),
+                param_name,
+                member: None,
+                result: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
+            });
+        }
+        debug!(
+            "[FileOrchestrator] Collected {} socket inline-payload infer requests",
             requests.len()
         );
         requests
@@ -5652,11 +6781,17 @@ impl FileOrchestrator {
     /// names. The witness alone changes nothing — it only licenses
     /// `demote_witnessed_borrowed_anchors` to prefer the locator's
     /// tsc-resolved root over the explicit symbol when the two disagree.
+    ///
+    /// An op whose alias is in `slotted` (the fact layer places its payload,
+    /// `crate::site_payloads`) is read at that slot, not at the reader's
+    /// locator: no witness is computed from the locator, and a symbol its
+    /// file neither declares nor imports asks nothing (carrick#2472 C3).
     pub fn collect_pubsub_type_requests(
         &self,
         file_results: &HashMap<String, FileAnalysisResult>,
         repo_path: &str,
         modules: &WorkspaceIndex,
+        slotted: &BTreeSet<String>,
     ) -> Vec<SymbolRequest> {
         use crate::operation::{OperationKey, PubsubRole};
 
@@ -5686,6 +6821,9 @@ impl FileOrchestrator {
             // op actually carries both anchors (an explicit symbol AND a
             // payload locator the infer collector will accept).
             let mut annotation_mentions: Option<Option<AnnotationMentionsCollector>> = None;
+            // The file's declared and imported type names, read only for an
+            // op a slot types.
+            let mut symbol_table: Option<SymbolTable> = None;
             for op in &result.pubsub_operations {
                 // Mirror the manifest-side role mapping in
                 // `append_pubsub_manifest_entries`: subscriber = producer,
@@ -5705,48 +6843,6 @@ impl FileOrchestrator {
                     // No import → same-file declaration: resolve against the file.
                     None => file_abs.clone(),
                 };
-                // Borrow witness (#413): computed only against locators the
-                // sibling infer collector will actually resolve — a bare
-                // identifier that does not contain the op's own topic (the
-                // envelope-copy guard) — because arbitration in
-                // `demote_witnessed_borrowed_anchors` needs the second
-                // anchor's inference to exist for the same alias.
-                // FROZEN (old path, 2026-10-21): the topic-literal test in this
-                // expression, a use of the envelope guard below. Deletions and
-                // safety fixes only. Fixes for wrong or missing rows go in the
-                // type-level topic fact on the listed candidates (carrick#2472
-                // C2). Delete when C2 is released, in the deletion release
-                // (carrick#2472, C6).
-                let payload_borrow_witness = op
-                    .payload_expression_text
-                    .as_deref()
-                    .filter(|text| !text.contains(op.topic.as_str()))
-                    .and_then(payload_bare_ident)
-                    .is_some_and(|payload_ident| {
-                        let collector = annotation_mentions.get_or_insert_with(|| {
-                            let cm: Lrc<SourceMap> = Default::default();
-                            let handler = Handler::with_tty_emitter(
-                                ColorConfig::Never,
-                                false,
-                                false,
-                                Some(cm.clone()),
-                            );
-                            parse_file(std::path::Path::new(&file_abs), &cm, &handler).map(
-                                |module| {
-                                    let mut mentions = AnnotationMentionsCollector::default();
-                                    module.visit_with(&mut mentions);
-                                    mentions
-                                },
-                            )
-                        });
-                        collector.as_ref().is_some_and(|mentions| {
-                            pubsub_payload_borrow_witness(
-                                &mentions.mentions_by_binding,
-                                payload_ident,
-                                symbol,
-                            )
-                        })
-                    });
                 let key = OperationKey::pubsub(op.topic.clone());
                 // Mirror the manifest side (`append_pubsub_manifest_entries`):
                 // publishers (consumers) disambiguate by call site so fan-in
@@ -5774,6 +6870,71 @@ impl FileOrchestrator {
                         build_manifest_type_alias(&key, role, ManifestTypeKind::Response)
                     }
                 };
+                let slotted_alias = slotted.contains(&alias);
+                // Typed at a slot (carrick#2472 C3): the reader's symbol names
+                // a type its file neither declares nor imports, the borrow the
+                // envelope guard kept from being demoted to inference. The
+                // slot reads the alias, so the symbol asks nothing.
+                if slotted_alias {
+                    let table = symbol_table.get_or_insert_with(|| {
+                        let cm: Lrc<SourceMap> = Default::default();
+                        let handler = Handler::with_tty_emitter(
+                            ColorConfig::Never,
+                            false,
+                            false,
+                            Some(cm.clone()),
+                        );
+                        Self::extract_symbol_table(std::path::Path::new(&file_abs), &cm, &handler)
+                            .table
+                    });
+                    if matches!(table.scope_of(symbol), SymbolScope::Unnamed) {
+                        continue;
+                    }
+                }
+                // Borrow witness (#413): computed only against locators the
+                // sibling infer collector will actually resolve — a bare
+                // identifier that does not contain the op's own topic (the
+                // envelope-copy guard) — because arbitration in
+                // `demote_witnessed_borrowed_anchors` needs the second
+                // anchor's inference to exist for the same alias. A slot
+                // always gives it one, so a slotted alias skips the topic test
+                // (carrick#2472 C3).
+                // FROZEN (old path, 2026-10-21): the topic-literal test in this
+                // expression, a use of the envelope guard below. Deletions and
+                // safety fixes only. Fixes for wrong or missing rows go in the
+                // type-level topic fact on the listed candidates (carrick#2472
+                // C2). Delete when C2 is released, in the deletion release
+                // (carrick#2472, C6).
+                let payload_borrow_witness = op
+                    .payload_expression_text
+                    .as_deref()
+                    .filter(|text| slotted_alias || !text.contains(op.topic.as_str()))
+                    .and_then(payload_bare_ident)
+                    .is_some_and(|payload_ident| {
+                        let collector = annotation_mentions.get_or_insert_with(|| {
+                            let cm: Lrc<SourceMap> = Default::default();
+                            let handler = Handler::with_tty_emitter(
+                                ColorConfig::Never,
+                                false,
+                                false,
+                                Some(cm.clone()),
+                            );
+                            parse_file(std::path::Path::new(&file_abs), &cm, &handler).map(
+                                |module| {
+                                    let mut mentions = AnnotationMentionsCollector::default();
+                                    module.visit_with(&mut mentions);
+                                    mentions
+                                },
+                            )
+                        });
+                        collector.as_ref().is_some_and(|mentions| {
+                            pubsub_payload_borrow_witness(
+                                &mentions.mentions_by_binding,
+                                payload_ident,
+                                symbol,
+                            )
+                        })
+                    });
                 let dedup_key = format!("{}|{}|{}", source_file, symbol, alias);
                 if seen.insert(dedup_key) {
                     requests.push(SymbolRequest {
@@ -5948,6 +7109,12 @@ impl FileOrchestrator {
                         infer_kind: InferKind::Expression,
                         alias: Some(alias),
                         param_name: None,
+                        route_path: None,
+                        at_registration: false,
+                        result_unanswered: false,
+                        through_call: None,
+                        handler_lines: None,
+                        place: None,
                     },
                     ManifestRole::Producer => InferRequestItem {
                         member: None,
@@ -5968,6 +7135,12 @@ impl FileOrchestrator {
                         infer_kind: InferKind::FunctionParam,
                         alias: Some(alias),
                         param_name: Some(text.clone()),
+                        route_path: None,
+                        at_registration: false,
+                        result_unanswered: false,
+                        through_call: None,
+                        handler_lines: None,
+                        place: None,
                     },
                 };
                 requests.push(request);
@@ -6222,6 +7395,12 @@ impl FileOrchestrator {
                 infer_kind: InferKind::Expression,
                 alias: Some(alias),
                 param_name: None,
+                route_path: None,
+                at_registration: false,
+                result_unanswered: false,
+                through_call: None,
+                handler_lines: None,
+                place: None,
             });
         }
         debug!(
@@ -6270,7 +7449,8 @@ impl FileOrchestrator {
     /// name does not lead to a function literal gets NO request, and so does a
     /// resolver the pass sees but cannot follow at all: the manifest entry
     /// stays `Unknown` rather than carrying a neighbour's type. A line the
-    /// pass cannot read at all keeps the line-only anchor.
+    /// pass cannot read at all keeps the line-only anchor, except a field the
+    /// schema-keyed reader placed (carrick#1295), which sends none.
     pub fn collect_graphql_producer_infer_requests(
         &self,
         graphql: &crate::graphql::GraphqlExtraction,
@@ -6376,6 +7556,19 @@ impl FileOrchestrator {
                     );
                     continue;
                 }
+                // A line-only anchor binds the builder callback a line above
+                // the field. A field the schema-keyed reader placed is read
+                // by its own span or not at all (carrick#1295).
+                ResolverAnchor::Absent if op.schema_keyed_place.is_some() => {
+                    withheld += 1;
+                    debug!(
+                        op = %op.key.canonical(),
+                        file = %file_abs,
+                        line = resolver_line,
+                        "graphql resolver place has no function span; sending no type anchor"
+                    );
+                    continue;
+                }
                 ResolverAnchor::Absent => (None, None),
             };
             let dedup_key = format!("{}|{}|{}", anchor_file, anchor_line, alias);
@@ -6392,6 +7585,12 @@ impl FileOrchestrator {
                     infer_kind: InferKind::FunctionReturn,
                     alias: Some(alias),
                     param_name: None,
+                    route_path: None,
+                    at_registration: false,
+                    result_unanswered: false,
+                    through_call: None,
+                    handler_lines: None,
+                    place: None,
                 });
             }
         }
@@ -6709,7 +7908,7 @@ impl FileOrchestrator {
         candidate_map: &HashMap<String, CandidateTarget>,
         surfaces: &HashMap<String, PackageSurface>,
         receiver_origins: &ReceiverOrigins,
-    ) -> HashMap<u32, ResolvedMember> {
+    ) -> HashMap<u32, (PathBuf, ResolvedMember)> {
         let mut resolved = HashMap::new();
         if surfaces.is_empty() {
             return resolved;
@@ -6731,10 +7930,13 @@ impl FileOrchestrator {
             if let Some(owned) = members.get(name) {
                 resolved.insert(
                     candidate.span_start,
-                    ResolvedMember {
-                        name: name.to_string(),
-                        member: owned.member.clone(),
-                    },
+                    (
+                        owned.module.clone(),
+                        ResolvedMember {
+                            name: name.to_string(),
+                            member: owned.member.clone(),
+                        },
+                    ),
                 );
             }
         }
@@ -6956,90 +8158,6 @@ impl FileOrchestrator {
         }
     }
 
-    /// Suppress a `data_call.primary_type_symbol` that borrows the REQUEST
-    /// body's type (flake pattern 2, #361).
-    ///
-    /// `primary_type_symbol` on a data call names the call's RESULT type. When
-    /// the result is un-annotated but the request payload has a named type
-    /// (`axios.post(url, event)` with `event: AuditEvent`), the lite model
-    /// intermittently emits the request type (`AuditEvent`) into that
-    /// response-only slot. This corrupts the consumer's type contract with a
-    /// symbol the call never produces.
-    ///
-    /// The fix is deterministic and evidence-gated, mirroring
-    /// `normalize_import_extension`: we suppress ONLY when the emitted symbol is
-    /// demonstrably the request payload's declared type AND there is no
-    /// response-side type evidence. A shared request/response type that is
-    /// legitimately annotated — a call generic (`axios.post<AuditEvent>(...)`)
-    /// or an annotated result binding (`const r: AuditEvent = await ...`) — is
-    /// left untouched. When the payload is not a bare identifier (an object
-    /// literal, a member expression, a call) we cannot resolve its type from the
-    /// AST, so we never touch the row. We normalize against evidence, never
-    /// guess; the worst case is a missed suppression, never a nulled real type.
-    fn suppress_borrowed_request_types(result: &mut FileAnalysisResult, file_path: &Path) {
-        // Gate: only parse when a data call has both an emitted symbol and a
-        // bare-identifier payload (the only shape whose type we can resolve).
-        let needs_parse = result.data_calls.iter().any(|dc| {
-            dc.primary_type_symbol.is_some()
-                && dc
-                    .payload_expression_text
-                    .as_deref()
-                    .and_then(payload_bare_ident)
-                    .is_some()
-        });
-        if !needs_parse {
-            return;
-        }
-
-        let cm: Lrc<SourceMap> = Default::default();
-        let handler = Handler::with_tty_emitter(ColorConfig::Never, false, false, Some(cm.clone()));
-        let Some(module) = parse_file(file_path, &cm, &handler) else {
-            return;
-        };
-        let mut collector = BindingTypeCollector::default();
-        module.visit_with(&mut collector);
-
-        for dc in &mut result.data_calls {
-            let Some(symbol) = dc.primary_type_symbol.as_deref() else {
-                continue;
-            };
-            let Some(payload_ident) = dc
-                .payload_expression_text
-                .as_deref()
-                .and_then(payload_bare_ident)
-            else {
-                continue;
-            };
-            // The emitted (response) symbol must BE the request payload's
-            // declared type for this to be a borrow.
-            if collector
-                .binding_types
-                .get(payload_ident)
-                .map(String::as_str)
-                != Some(symbol)
-            {
-                continue;
-            }
-            // Response-side evidence that the type is legitimate, not borrowed:
-            // an explicit call generic, or any call-initialized binding in the
-            // file whose annotation MENTIONS this symbol at any depth
-            // (`const r: Response<AuditEvent> = await ...` counts for
-            // `AuditEvent` — envelope wrappers never hide real evidence).
-            let has_response_evidence = dc
-                .call_expression_text
-                .as_deref()
-                .is_some_and(|text| call_text_has_type_generic(text, symbol))
-                || collector.call_annotated_syms.contains(symbol);
-            if has_response_evidence {
-                continue;
-            }
-            // Borrow with no response evidence: drop it so the type falls to
-            // Unknown / sidecar inference instead of the wrong request type.
-            dc.primary_type_symbol = None;
-            dc.type_import_source = None;
-        }
-    }
-
     /// Repair a graphql-over-HTTP `data_call.target` that the model reported as
     /// the shared transport URL instead of the operation identity (flake
     /// pattern 3, #361).
@@ -7232,28 +8350,18 @@ impl FileOrchestrator {
                 continue;
             };
 
-            let (root, has_member) = symbol
-                .split_once('.')
-                .map(|(root, _)| (root, true))
-                .unwrap_or((symbol.as_str(), false));
-
-            if symbol_table.local_types.contains(root) {
-                if !has_member {
-                    // Locally declared: by definition there is no import
-                    // source. Overwrite whatever the model said.
+            match symbol_table.scope_of(symbol) {
+                // Locally declared: by definition there is no import
+                // source. Overwrite whatever the model said.
+                SymbolScope::Local => {
                     op.type_import_source = None;
                     continue;
                 }
-            } else if let Some(imported) = symbol_table.imported_symbols.get(root) {
-                let namespace_ok = if imported.kind == SymbolKind::Namespace {
-                    has_member
-                } else {
-                    !has_member
-                };
-                if namespace_ok {
-                    op.type_import_source = Some(imported.source.clone());
+                SymbolScope::Imported(source) => {
+                    op.type_import_source = Some(source.to_string());
                     continue;
                 }
+                SymbolScope::Unnamed => {}
             }
 
             // FROZEN (old path, 2026-10-21): the topic-literal test here, a use
@@ -7261,6 +8369,11 @@ impl FileOrchestrator {
             // Fixes for wrong or missing rows go in the type-level topic fact on
             // the listed candidates (carrick#2472 C2). Delete when C2 is
             // released, in the deletion release (carrick#2472, C6).
+            //
+            // The site slots do not exist yet when this runs (the site records
+            // are built from the merged results). A symbol kept here that a
+            // slot then types asks nothing in `collect_pubsub_type_requests`
+            // (carrick#2472 C3), so the guard decides only unslotted ops.
             let demote_survives_envelope_guard = op
                 .payload_expression_text
                 .as_deref()
@@ -7275,43 +8388,6 @@ impl FileOrchestrator {
                 op.primary_type_symbol = None;
                 op.type_import_source = None;
             }
-        }
-    }
-
-    /// Normalize unusable type hints from the LLM so we can force inference instead of padding unknowns.
-    ///
-    /// Checks BOTH `type_import_source` AND `primary_type_symbol` against all detected frameworks.
-    /// This prevents the LLM from using framework namespace types (e.g., `express`, `fastify`)
-    /// as payload types, which would resolve to the framework's root namespace instead of actual data.
-    fn normalize_unusable_types(result: &mut FileAnalysisResult, frameworks: &[String]) {
-        let scrub = |primary: &mut Option<String>, source: &mut Option<String>| {
-            // Check type_import_source against ALL detected frameworks
-            if let Some(src) = source.as_deref()
-                && frameworks.iter().any(|f| f == src)
-            {
-                *primary = None;
-                *source = None;
-                return;
-            }
-            // Check primary_type_symbol: if it matches a framework package name
-            // (the default import), it's a framework namespace, not a payload type
-            if let Some(sym) = primary.as_deref() {
-                let sym_lower = sym.to_lowercase();
-                if frameworks.iter().any(|f| f.to_lowercase() == sym_lower) {
-                    *primary = None;
-                    *source = None;
-                }
-            }
-        };
-
-        for endpoint in &mut result.endpoints {
-            scrub(
-                &mut endpoint.primary_type_symbol,
-                &mut endpoint.type_import_source,
-            );
-        }
-        for call in &mut result.data_calls {
-            scrub(&mut call.primary_type_symbol, &mut call.type_import_source);
         }
     }
 
@@ -7355,7 +8431,9 @@ impl FileOrchestrator {
         // in a file this reader never opened, so its own handler list is a
         // lower bound; claiming it would discard a model row that correctly
         // described the route the re-export serves.
-        let claimed = route.method_source == MethodSource::ExportName && !module.reexports_all;
+        let mut claimed = route.method_source == MethodSource::ExportName && !module.reexports_all;
+        let mut module_call = false;
+        let mut handler_not_located = None;
         let exports = module.handlers;
         // The module renders a view as well as serving the route when it also
         // default-exports: a fact from the export list, not a guess.
@@ -7437,8 +8515,87 @@ impl FileOrchestrator {
             // leave these to a follow-up rather than emit an endpoint with an
             // unknown method (which the mount graph would drop anyway).
             MethodSource::DefaultExport => Vec::new(),
+            // The route exists because the layout says so, whatever the
+            // module hands its call: the platform serves the entry file at
+            // the derived path. So the module is claimed and states exactly
+            // one row either way, and a model guess for it never stands
+            // beside or instead of that row.
+            //
+            // With one top-level call handed one function, that function is
+            // the handler: the row's line is where its declaration opens
+            // (the type layer finds the function by line), its span the
+            // call's. Otherwise (an imported or wrapped handler, several
+            // candidates, no call) the row states no handler and asks for no
+            // type, and the place is saved as an unread site naming what was
+            // handed.
+            MethodSource::ModuleCall { method } => {
+                claimed = true;
+                module_call = true;
+                let calls = scanner.top_level_function_calls(file_path, content);
+                let serving: Vec<_> = calls
+                    .iter()
+                    .filter_map(|call| call.handler.as_ref().map(|handler| (call, handler)))
+                    .collect();
+                let (handler_name, line, span) = match serving.as_slice() {
+                    [(call, handler)] => (
+                        handler.name.clone(),
+                        handler.line as u32,
+                        Some((call.span_start, call.span_end)),
+                    ),
+                    _ => {
+                        let at = calls
+                            .iter()
+                            .find(|call| call.passed.is_some())
+                            .or_else(|| serving.first().map(|(call, _)| *call));
+                        let line = at.map_or(1, |call| call.line_number as u32);
+                        handler_not_located = Some(HandlerNotLocated {
+                            line,
+                            offset: at.map_or(0, |call| call.span_start),
+                            passed: at.and_then(|call| call.passed.clone()),
+                        });
+                        (
+                            FILE_ROUTE_HANDLER_NOT_LOCATED.to_string(),
+                            line,
+                            at.map(|call| (call.span_start, call.span_end)),
+                        )
+                    }
+                };
+                let located = handler_not_located.is_none();
+                vec![EndpointResult {
+                    handler_declaration_line: located.then_some(line),
+                    registration_literal: None,
+                    candidate_id: format!(
+                        "file-route:{}:{}",
+                        method,
+                        span.map_or(0, |(start, _)| start)
+                    ),
+                    line_number: line as i32,
+                    owner_node: FILE_BASED_ROUTE_OWNER.to_string(),
+                    method: method.clone(),
+                    path: route.path.clone(),
+                    handler_name,
+                    pattern_matched: route.convention.clone(),
+                    call_expression_span_start: span.map(|(start, _)| start),
+                    call_expression_span_end: span.map(|(_, end)| end),
+                    payload_expression_text: None,
+                    payload_expression_line: None,
+                    response_expression_text: None,
+                    response_expression_line: None,
+                    emission_style: None,
+                    primary_type_symbol: None,
+                    type_import_source: None,
+                    dispatch: None,
+                    resolution_source: None,
+                    view_module: false,
+                }]
+            }
         };
-        FileRouteDerivation { claimed, endpoints }
+        FileRouteDerivation {
+            claimed,
+            endpoints,
+            handler_not_located,
+            module_call,
+        }
     }
 
     /// Build deterministic endpoints for routes declared as data
@@ -7456,9 +8613,12 @@ impl FileOrchestrator {
         scanner: &SwcScanner,
         file_path: &Path,
         content: &str,
-    ) -> Vec<EndpointResult> {
-        scanner
-            .route_descriptor_endpoints(file_path, content)
+    ) -> (Vec<EndpointResult>, Vec<DescriptorDataArray>) {
+        let RouteDescriptors {
+            endpoints,
+            data_arrays,
+        } = scanner.route_descriptor_endpoints(file_path, content);
+        let rows = endpoints
             .into_iter()
             .filter(|d| is_http_method(&d.method))
             .map(|d: RouteDescriptorEndpoint| {
@@ -7490,7 +8650,8 @@ impl FileOrchestrator {
                     resolution_source: None,
                 }
             })
-            .collect()
+            .collect();
+        (rows, data_arrays)
     }
 
     /// Build deterministic endpoints for the routes a class declares with
@@ -7510,19 +8671,23 @@ impl FileOrchestrator {
     /// itself on, and a no-payload claim where the method's annotation states
     /// it returns no value. Without them the row's only anchor is the method's
     /// span, which resolves the declaring CLASS.
-    fn decorator_route_endpoints(
-        scanner: &SwcScanner,
-        file_path: &Path,
-        content: &str,
-    ) -> Vec<EndpointResult> {
-        scanner
-            .decorator_routes(file_path, content)
+    fn decorator_route_endpoints(routes: Vec<DecoratorRoute>) -> Vec<EndpointResult> {
+        routes
             .into_iter()
             .map(|route: DecoratorRoute| EndpointResult {
                 view_module: false,
                 handler_declaration_line: u32::try_from(route.declaration_line).ok(),
                 registration_literal: None,
-                candidate_id: format!("decorator-route:{}:{}", route.method, route.span_start),
+                // Routes of one method decorator's array of paths share its
+                // span: the array position tells them apart. A single path
+                // keeps the id it always had.
+                candidate_id: match route.array_index {
+                    Some(index) => format!(
+                        "decorator-route:{}:{}:{}",
+                        route.method, route.span_start, index
+                    ),
+                    None => format!("decorator-route:{}:{}", route.method, route.span_start),
+                },
                 line_number: i32::try_from(route.line_number).unwrap_or(0),
                 owner_node: route.class_name,
                 method: route.method,
@@ -7542,6 +8707,68 @@ impl FileOrchestrator {
                 resolution_source: None,
             })
             .collect()
+    }
+
+    /// Put the version segment a service's URI versioning serves its decorator
+    /// routes under into their paths (carrick#3422).
+    ///
+    /// Runs after every file is in: the statement that enables versioning is
+    /// in the bootstrap file and the versions are on the controllers. It
+    /// corrects, on the same span, every decorator-route row whose method and
+    /// path are a route's own, so a row the model twinned onto the route moves
+    /// with it and no row is added or removed. `analyze_files` runs once per
+    /// service, so one app's statement never versions a sibling service.
+    /// See [`crate::uri_versioning`] for what is read and why.
+    fn apply_uri_versioning(
+        file_results: &mut HashMap<String, FileAnalysisResult>,
+        statements: &[crate::uri_versioning::AppVersioning],
+        routes: &[(String, Vec<DecoratorRoute>)],
+        stats: &mut ProcessingStats,
+    ) {
+        if statements.is_empty() {
+            return;
+        }
+        let origins: HashSet<String> = routes
+            .iter()
+            .flat_map(|(_, file_routes)| file_routes.iter().map(|route| route.origin.clone()))
+            .collect();
+        let resolution = crate::uri_versioning::resolve(statements, &origins);
+        stats.uri_versioning_conflicts += resolution.conflicts;
+        stats.uri_version_prefix_unread += resolution.prefix_unread;
+        stats.uri_version_prefix_unread_lead += resolution.prefix_unread_lead;
+        let Some(service) = resolution.versioning else {
+            return;
+        };
+        for (key, file_routes) in routes {
+            let Some(result) = file_results.get_mut(key) else {
+                continue;
+            };
+            for route in file_routes {
+                let (versioned, unread) =
+                    crate::uri_versioning::versioned_path(&service, &route.version, &route.path);
+                if unread {
+                    stats.uri_version_unread += 1;
+                    continue;
+                }
+                if versioned == route.path {
+                    continue;
+                }
+                for row in &mut result.endpoints {
+                    let inside = matches!(
+                        (row.call_expression_span_start, row.call_expression_span_end),
+                        (Some(start), Some(end))
+                            if route.span_start <= start && end <= route.span_end
+                    );
+                    if inside
+                        && row.resolution_source == Some(ResolutionSource::DecoratorRoute)
+                        && row.method == route.method
+                        && row.path == route.path
+                    {
+                        row.path.clone_from(&versioned);
+                    }
+                }
+            }
+        }
     }
 
     /// Build the endpoints a route table declares by binding a path to an
@@ -7839,7 +9066,7 @@ impl FileOrchestrator {
     #[allow(clippy::too_many_arguments)]
     fn resolve_candidates(
         candidate_map: &HashMap<String, CandidateTarget>,
-        resolved_members: &HashMap<u32, ResolvedMember>,
+        resolved_members: &HashMap<u32, (PathBuf, ResolvedMember)>,
         local_wrapper_calls: &[LocalWrapperCall],
         aliases: &EnvAliasMap,
         whole_url_fallbacks: &WholeUrlFallbackMap,
@@ -7873,7 +9100,7 @@ impl FileOrchestrator {
         // every link shares the receiver's start offset, so the links are one
         // outbound request and the innermost of them is the one that makes it.
         let mut by_span: BTreeMap<u32, Resolved> = BTreeMap::new();
-        let mut claim = |resolved: Resolved| {
+        let mut claim = |mut resolved: Resolved| {
             let Some((start, end)) = resolved.span else {
                 return;
             };
@@ -7892,6 +9119,18 @@ impl FileOrchestrator {
                         resolved.url,
                     );
                     return;
+                }
+                // The request summary is the only reader of a call's body
+                // literals. A higher-ranked source takes the site but is the
+                // same one call, so it keeps what the summary read from the
+                // body (carrick#5161): the literal a dispatch case is
+                // settled from.
+                if held.source == ResolutionSource::RequestSummary
+                    && let ResolvedRow::Call(held_call) = &held.row
+                    && let ResolvedRow::Call(call) = &mut resolved.row
+                    && call.body_literals.is_empty()
+                {
+                    call.body_literals = held_call.body_literals.clone();
                 }
             }
             by_span.insert(start, resolved);
@@ -8073,13 +9312,16 @@ impl FileOrchestrator {
             // A request member of an imported same-repo module
             // (carrick#588/#623/#655). Both facts are literals in the member's
             // own source.
-            if let Some(resolved) = resolved_members.get(&candidate.span_start) {
+            if let Some((_, resolved)) = resolved_members.get(&candidate.span_start) {
                 let member = &resolved.member;
                 // The call hands the member its parameters: what the body at
                 // the site is follows from what the member sends
                 // (carrick#1782).
                 let row = DataCallResult {
                     call_body: member.body.clone(),
+                    // A member whose helper is handed its origin states a bare
+                    // path; `stamp_call_bases` leaves a row that has a base.
+                    base: member.base_unread.then(crate::call_base::unread_base),
                     ..Self::deterministic_call(
                         candidate,
                         line,
@@ -8126,39 +9368,10 @@ impl FileOrchestrator {
                 });
             }
 
-            // The path a `new URL(path, base)` states for the target
-            // (carrick#610). The base stays opaque, so the call matches by
-            // route path like every other host-free call. A site whose verb is
-            // not readable off its own options bag states no row — the same
-            // rule the whole-URL source above applies — but it still overrules
-            // the path of the row the model returns.
-            if let Some(path) = candidate.new_url_path.as_deref() {
-                let method = match &candidate.request_shape {
-                    RequestShapeSignal::Known(shape) => Some(shape.method.clone()),
-                    _ => None,
-                };
-                claim(Resolved {
-                    method: method.clone(),
-                    url: path.to_string(),
-                    span,
-                    line,
-                    source: ResolutionSource::NewUrl,
-                    emits: method.is_some(),
-                    row: ResolvedRow::Call(Box::new(Self::deterministic_call(
-                        candidate,
-                        line,
-                        path.to_string(),
-                        method,
-                        ResolutionSource::NewUrl,
-                        None,
-                    ))),
-                });
-            }
-
             // The verb the call is spelled with, on its own (carrick-cloud#1365).
             // Every source above that states a verb also states a target, and
             // needs one it can read: a whole-URL binding, a base binding, a
-            // member, a request spec, a `new URL`, a plain string literal. A
+            // member, a request spec, a plain string literal. A
             // verb-named call on a template literal (`client.post(`/x/${id}`)`)
             // matches none of them, so the model's row was the only statement
             // of the site, and a row whose method the model left out was
@@ -8233,7 +9446,10 @@ impl FileOrchestrator {
                     primary_type_symbol: None,
                     type_import_source: None,
                     loopback_default_url: None,
-                    base: None,
+                    // The row states its base, read off the wrapper's URL
+                    // expression: the match key strips an injected base only
+                    // when the row says it is one (carrick#3387).
+                    base: resolve_call_base(&call.target, aliases, env_fallbacks, env_schema),
                     consumers_not_resolved: None,
                     dispatch: None,
                     resolution_source: Some(ResolutionSource::SameFileWrapper),
@@ -8244,6 +9460,9 @@ impl FileOrchestrator {
                     library_semantics: Vec::new(),
                     at_caller: false,
                     call_body: None,
+                    static_asset: None,
+                    request_line: None,
+                    holds_transport: false,
                 })),
             });
         }
@@ -8253,6 +9472,21 @@ impl FileOrchestrator {
                 .get(&start)
                 .is_none_or(|held| held.source.precedence() == 0);
             if !vacant {
+                // The request's own line, taken by a source that reads the
+                // target: the same call, so the body's literals stay on the
+                // row that holds the site (carrick#5161).
+                if let Some(held) = by_span.get_mut(&start)
+                    && let ResolvedRow::Call(call) = &mut held.row
+                    && call.body_literals.is_empty()
+                    && let Some(literals) = rows.iter().find_map(|row| match &row.row {
+                        ResolvedRow::Call(own) if !own.body_literals.is_empty() => {
+                            Some(own.body_literals.clone())
+                        }
+                        _ => None,
+                    })
+                {
+                    call.body_literals = literals;
+                }
                 continue;
             }
             let mut rows = rows.into_iter();
@@ -8377,8 +9611,137 @@ impl FileOrchestrator {
                 library_semantics: row.library_semantics.clone(),
                 at_caller: row.at_caller,
                 call_body: row.call_body.clone(),
+                static_asset: None,
+                request_line: None,
+                holds_transport: row.holds_transport,
             })),
         }
+    }
+
+    /// Drop the base-path rows ([`ResolutionSource::reads_its_own_line`]) at
+    /// the request lines of this file whose callers' rows state the request
+    /// (`answered`, carrick#3961), before they are emitted (carrick#4531).
+    /// Such a row is the line's own reading of a path its callers fill in,
+    /// the request stated once more. With it gone, the model's row at the
+    /// same span joins no twin and is withdrawn as any is
+    /// ([`Self::join_model_rows`]), its type anchors moving to the callers.
+    fn drop_base_path_rows_stated_at_callers(
+        resolved: &mut Vec<Resolved>,
+        answered: Option<&BTreeSet<u32>>,
+        stats: &mut ProcessingStats,
+    ) {
+        let Some(answered) = answered.filter(|starts| !starts.is_empty()) else {
+            return;
+        };
+        let before = resolved.len();
+        resolved.retain(|row| {
+            !(row.source.reads_its_own_line()
+                && row.span.is_some_and(|(start, _)| answered.contains(&start)))
+        });
+        stats.base_path_rows_stated_at_callers += before - resolved.len();
+    }
+
+    /// Put the type anchors of each model row withdrawn at a request line
+    /// its callers' rows state (carrick#3961) on every one of those rows:
+    /// the model row was the only place its request and response types were
+    /// read, and the callers' rows are now the request's rows
+    /// ([`DataCallResult::request_line`]). `withdrawn` is keyed by the
+    /// request line's file and span start, as
+    /// [`SummaryRow::request_at`](crate::request_summary::SummaryRow) is.
+    ///
+    /// A line is withdrawn only where every stating call's row has its verb
+    /// to itself ([`RequestSummaryIndex::anchors_fit`], carrick#4532); the
+    /// call's own row is the one with its verb.
+    fn carry_request_line_anchors(
+        file_results: &mut HashMap<String, FileAnalysisResult>,
+        withdrawn: &HashMap<(PathBuf, u32), DataCallResult>,
+        summaries: &crate::request_summary::RequestSummaryIndex,
+        stats: &mut ProcessingStats,
+    ) {
+        if withdrawn.is_empty() {
+            return;
+        }
+        let mut carried: HashSet<(PathBuf, u32)> = HashSet::new();
+        for (file, result) in file_results.iter_mut() {
+            let Some(sites) = summaries.rows(Path::new(file)) else {
+                continue;
+            };
+            for call in &mut result.data_calls {
+                let Some(rows) = call
+                    .call_expression_span_start
+                    .and_then(|start| sites.get(&start))
+                else {
+                    continue;
+                };
+                // The call's own row: the one at its span with its verb.
+                let Some(row) = rows
+                    .iter()
+                    .find(|row| call.method.as_deref() == Some(row.method.as_str()))
+                else {
+                    continue;
+                };
+                if row.reaches_request.is_some() || !withdrawn.contains_key(&row.request_at) {
+                    continue;
+                }
+                call.request_line = Some(Box::new(RequestLineAnchors {
+                    file: row.request_at.0.to_string_lossy().into_owned(),
+                    call: withdrawn[&row.request_at].clone(),
+                    response: row.returns_request_value,
+                }));
+                carried.insert(row.request_at.clone());
+            }
+        }
+        for (file, start) in withdrawn.keys() {
+            if !carried.contains(&(file.clone(), *start)) {
+                debug!(
+                    "The model's call at {}:{} was withdrawn and no caller's row took its type anchors",
+                    file.display(),
+                    start
+                );
+            }
+        }
+        stats.request_lines_carried_to_callers += carried.len();
+    }
+
+    /// The request lines held at their module-level calls (carrick#4121),
+    /// each with the row it kept that reads the line itself
+    /// ([`ResolutionSource::reads_its_own_line`]: the model's, or a
+    /// base-path rule's, carrick#4531): a line with no such row at the
+    /// request's span has nothing the fold could withdraw, and is left out.
+    fn held_request_lines(
+        held_open: Vec<(String, u32, crate::request_summary::HeldAtFactCalls)>,
+        mut stating: HeldStating,
+        file_results: &HashMap<String, FileAnalysisResult>,
+    ) -> Vec<HeldRequestLine> {
+        let mut lines = Vec::new();
+        for (file, span_start, held) in held_open {
+            let Some(model) = file_results.get(&file).and_then(|result| {
+                result.data_calls.iter().find(|call| {
+                    call.call_expression_span_start == Some(span_start)
+                        && call
+                            .resolution_source
+                            .is_some_and(ResolutionSource::reads_its_own_line)
+                })
+            }) else {
+                continue;
+            };
+            lines.push(HeldRequestLine {
+                stating: stating
+                    .remove(&(file.clone(), span_start))
+                    .unwrap_or_default(),
+                fact_calls: held
+                    .fact_calls
+                    .iter()
+                    .map(|(at, line, _)| (at.to_string_lossy().into_owned(), *line))
+                    .collect(),
+                model: model.clone(),
+                file,
+                span_start,
+                line: held.line,
+            });
+        }
+        lines.sort_by(|a, b| (&a.file, a.span_start).cmp(&(&b.file, b.span_start)));
+        lines
     }
 
     /// The value a call sends for the field its target dispatches on, where
@@ -8506,7 +9869,7 @@ impl FileOrchestrator {
         let mut settled = 0;
         for result in file_results.values_mut() {
             for call in &mut result.data_calls {
-                if call.resolution_source != Some(ResolutionSource::RequestSummary) {
+                if call.body_literals.is_empty() {
                     continue;
                 }
                 let Some(stated) = Self::dispatch_route(call).and_then(|route| fields.get(&route))
@@ -8611,6 +9974,9 @@ impl FileOrchestrator {
             // Set by the one claim here that reads a call to a declared
             // function, the imported-member join (carrick#1782).
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         }
     }
 
@@ -8622,7 +9988,7 @@ impl FileOrchestrator {
     /// cross-file controller join runs against results that already hold the
     /// model's rows.
     /// Returns the statements that are NOT rows of their own — a config-object
-    /// request spec, a `new URL` path at a site whose verb is unreadable —
+    /// request spec at a site whose verb is unreadable —
     /// which the join applies to whatever the model returns at their span.
     fn emit_resolved_rows(
         result: &mut FileAnalysisResult,
@@ -8712,8 +10078,11 @@ impl FileOrchestrator {
         model: FileAnalysisResult,
         candidate_map: &HashMap<String, CandidateTarget>,
         overrules: &[Resolved],
+        stated_verbs: &[StatedVerb],
+        answered_at_callers: &BTreeSet<u32>,
+        withdrawn: &mut Vec<DataCallResult>,
         file_path: &str,
-        route_module_claimed: bool,
+        route_module_claimed: RouteClaim,
         stats: &mut ProcessingStats,
     ) {
         let FileAnalysisResult {
@@ -8803,9 +10172,22 @@ impl FileOrchestrator {
             // call the handler MAKES, and anchoring a route to one moves the
             // row off its registration (carrick#1395).
             let listed = candidate_map.get(&endpoint.candidate_id);
-            let site = listed.filter(|candidate| {
-                Self::candidate_can_register_a_route(candidate, endpoint.line_number)
-            });
+            let site = listed
+                .filter(|candidate| {
+                    Self::candidate_can_register_a_route(candidate, endpoint.line_number)
+                })
+                // A line holds more than one call (`this.app = make(); ...
+                // this.app.get('/p', ...)`), and the model may name the one
+                // that states no route. That call is not the registration:
+                // the row goes to the call on its line that writes the
+                // row's own path, when exactly one does (carrick#4271).
+                .map(|candidate| {
+                    Self::registration_beside(candidate, &endpoint, candidate_map)
+                        .unwrap_or(candidate)
+                });
+            if let Some(site) = site {
+                endpoint.candidate_id = site.candidate_id.clone();
+            }
             let candidate = match site {
                 Some(candidate) => Some(candidate),
                 None => {
@@ -8934,11 +10316,37 @@ impl FileOrchestrator {
             // Only against the rows THIS loop has pushed: a model row that
             // agrees with a deterministic row must fold onto it and keep its
             // source, which is the twin search below.
-            if Self::restates_a_kept_row(
-                &result.endpoints[deterministic_rows..],
-                &endpoint,
-                file_path,
-            ) {
+            //
+            // The one exception (carrick#3236): when the kept row's call does
+            // not write the path whole (a loop over `/docs/spec${tail}`) and
+            // this row's call does (`app.get('/docs/spec')`), the route is
+            // registered at this call, so its row stands here. The kept row
+            // was a reading of another site and carries nothing over.
+            if let Some(at) =
+                Self::kept_restatement(&result.endpoints[deterministic_rows..], &endpoint)
+            {
+                let kept = &result.endpoints[deterministic_rows + at];
+                if kept.resolution_source == Some(ResolutionSource::Model)
+                    && Self::site_writes_path_whole(&endpoint, candidate_map)
+                    && !Self::site_writes_path_whole(kept, candidate_map)
+                {
+                    debug!(
+                        "The row at line {} gives way to the registration at line {} that \
+                         writes the path whole: {} {} in {}",
+                        kept.line_number,
+                        endpoint.line_number,
+                        endpoint.method,
+                        endpoint.path,
+                        file_path
+                    );
+                    result.endpoints[deterministic_rows + at] = endpoint;
+                    continue;
+                }
+                Self::restates_a_kept_row(
+                    &result.endpoints[deterministic_rows..],
+                    &endpoint,
+                    file_path,
+                );
                 continue;
             }
             // A structural route the deterministic layer already stated. The
@@ -9089,7 +10497,7 @@ impl FileOrchestrator {
                     };
                     stats.model_rows_joined += 1;
                 }
-                None if route_module_claimed => {
+                None if route_module_claimed.is_claimed() => {
                     // A routing convention claimed this file, so the route set
                     // is its exported handlers and nothing else (carrick#703).
                     // A row the model states here matched none of them, which
@@ -9219,11 +10627,27 @@ impl FileOrchestrator {
             // No row of its own at this span, but the source may still state
             // part of what the model reported there.
             let span = call.call_expression_span_start;
+            // A request line that leaves its path to its callers, each of
+            // which states the request in a row of its own (carrick#3961):
+            // a row here is the same request stated once more, whatever
+            // path it reads. Its type anchors go to those rows
+            // ([`Self::carry_request_line_anchors`]).
+            if span.is_some_and(|start| answered_at_callers.contains(&start)) {
+                debug!(
+                    "Withdrawing the model's call at {}:{}: its callers' rows state the request",
+                    file_path, call.line_number
+                );
+                stats.model_rows_stated_at_callers += 1;
+                withdrawn.push(call);
+                continue;
+            }
             if let Some(overrule) = overrules
                 .iter()
                 .find(|entry| entry.span.map(|(start, _)| start) == span)
             {
                 Self::overrule_model_call(&mut call, overrule, file_path, stats);
+            } else if let Some(stated) = Self::stated_verb_at(&call, stated_verbs) {
+                Self::take_stated_verb(&mut call, stated, file_path, stats);
             }
             call.resolution_source = Some(ResolutionSource::Model);
             result.data_calls.push(call);
@@ -9237,53 +10661,6 @@ impl FileOrchestrator {
                 Self::drop_reason(candidate_map.len())
             );
         }
-
-        Self::count_unemitted_literal_candidates(result, candidate_map, file_path, stats);
-    }
-
-    /// What the deterministic layer read a route literal and a verb off, and
-    /// no layer produced a row for (the plan's uniform "a literal segment plus
-    /// a stated method is a row" applied to a bare `x.verb("/lit", arg)`,
-    /// which carries no producer/consumer role). Counted so the gap can be
-    /// sized on real code; never emitted.
-    ///
-    /// Called on every path a file can leave phase 3 by, not just the joined
-    /// one: a file the analyzer never answered for, and a file local mode
-    /// never asked about, have exactly this gap and used to report it as
-    /// zero — which reads as "nothing here to classify" rather than "nobody
-    /// classified it".
-    fn count_unemitted_literal_candidates(
-        result: &FileAnalysisResult,
-        candidate_map: &HashMap<String, CandidateTarget>,
-        file_path: &str,
-        stats: &mut ProcessingStats,
-    ) {
-        let mut counted: Vec<&CandidateTarget> = candidate_map
-            .values()
-            .filter(|candidate| candidate.protocol == Protocol::Http)
-            .filter(|candidate| {
-                Self::route_literal_from_snippet(candidate.path_snippet.as_deref())
-                    .is_some_and(|literal| Self::is_route_shaped(&literal))
-                    && !Self::row_at_span(result, candidate.span_start)
-                    // A mount (`app.use("/api", router)`) the model answered
-                    // has no span; its line is the only thing it shares with
-                    // the candidate.
-                    && !result
-                        .mounts
-                        .iter()
-                        .any(|mount| mount.line_number == candidate.line_number as i32)
-            })
-            .collect();
-        // `candidate_map` is a HashMap, so the sites are ordered here rather
-        // than left to whatever the iteration gave: the first one is what the
-        // printed line names, and it must be the same one on every run.
-        counted.sort_by_key(|candidate| candidate.span_start);
-        stats.unemitted_literal_candidates += counted.len();
-        stats.unemitted_literal_sites.extend(
-            counted
-                .iter()
-                .map(|candidate| format!("{file_path}:{}", candidate.line_number)),
-        );
     }
 
     /// Candidates in a file the model was never asked about that no row
@@ -9299,21 +10676,6 @@ impl FileOrchestrator {
             .values()
             .filter(|candidate| !Self::row_at_span(result, candidate.span_start))
             .count();
-    }
-
-    /// Whether a literal read off a candidate's first argument is a ROUTE
-    /// literal: a path, not a word.
-    ///
-    /// `route_literal_from_snippet` answers "is this an unambiguous string
-    /// literal", which is the right question where a literal OVERRIDES a path
-    /// the model stated — the caller there already knows the argument is a
-    /// path. The count of sites neither layer classified asked it a different
-    /// question and got `Deno.env.get("LEDGER_URL")` counted as an
-    /// unclassified route site, so the printed number named a file that holds
-    /// no such call (carrick#997 item 7). A route is written as a path; an
-    /// absolute URL states a consumer outright and is not this shape either.
-    fn is_route_shaped(literal: &str) -> bool {
-        literal.starts_with('/')
     }
 
     /// Whether this file's rows hold anything at a candidate's call span.
@@ -9418,6 +10780,48 @@ impl FileOrchestrator {
             } else {
                 Self::settle_dispatch(&deterministic.body_literals, model.dispatch)
             };
+    }
+
+    /// The verb the request summaries settle at the model row's call
+    /// ([`StatedVerb`], carrick#2676): the one at its span, or, for a row
+    /// with no span (a file read with no candidate to join on), the one call
+    /// on its line that settles a verb. Two such calls on the line, and the
+    /// row is not placed.
+    fn stated_verb_at<'v>(
+        call: &DataCallResult,
+        stated_verbs: &'v [StatedVerb],
+    ) -> Option<&'v StatedVerb> {
+        if let Some(span) = call.call_expression_span_start {
+            return stated_verbs.iter().find(|stated| stated.span_start == span);
+        }
+        let mut on_line = stated_verbs.iter().filter(|stated| {
+            i32::try_from(stated.line).is_ok_and(|line| {
+                call.line_number == line || call.call_expression_line == Some(line)
+            })
+        });
+        let one = on_line.next()?;
+        on_line.next().is_none().then_some(one)
+    }
+
+    /// Give the model row the verb its call settles for the requests it
+    /// reaches (carrick#2676). The target stays the model's: the request
+    /// summaries could not state it at this call.
+    fn take_stated_verb(
+        call: &mut DataCallResult,
+        stated: &StatedVerb,
+        file_path: &str,
+        stats: &mut ProcessingStats,
+    ) {
+        let model = call.method.as_deref().map(str::trim).unwrap_or_default();
+        if model.eq_ignore_ascii_case(&stated.method) {
+            return;
+        }
+        debug!(
+            "Taking the verb the requests reached settle for the model's call at {file_path}:{}: {:?} (the model stated {model:?})",
+            call.line_number, stated.method
+        );
+        stats.model_methods_from_reached_requests += 1;
+        call.method = Some(stated.method.clone());
     }
 
     /// Apply a statement that is not a row of its own to the model row at its
@@ -9565,6 +10969,44 @@ impl FileOrchestrator {
         RegistrationLiteral::Contradicts(canonical_literal)
     }
 
+    /// The one listed call, other than `named`, whose line range holds the
+    /// model's line and which writes the row's own path as a route literal,
+    /// when `named` writes no route path itself (carrick#4271).
+    ///
+    /// A call that states no route path is placed by containment alone, so on
+    /// a line with several calls any of them passes. The span of a call that
+    /// makes the app, rather than registers a route, would then be the row's
+    /// anchor, and the type layer would read the factory call as the response.
+    /// Two such registrations, or none, leave the named site as it was.
+    fn registration_beside<'a>(
+        named: &CandidateTarget,
+        endpoint: &EndpointResult,
+        candidate_map: &'a HashMap<String, CandidateTarget>,
+    ) -> Option<&'a CandidateTarget> {
+        let states_a_route_path = |candidate: &CandidateTarget| {
+            Self::route_literal_from_snippet(candidate.path_snippet.as_deref())
+                .is_some_and(|literal| is_producer_route_path(&literal))
+        };
+        if endpoint.line_number <= 0 || states_a_route_path(named) {
+            return None;
+        }
+        let line = endpoint.line_number as usize;
+        let path = Self::canonicalize_route_path(&endpoint.path);
+        let mut found = candidate_map.values().filter(|candidate| {
+            candidate.candidate_id != named.candidate_id
+                && candidate.line_number <= line
+                && line <= candidate.end_line
+                && Self::route_literal_from_snippet(candidate.path_snippet.as_deref()).is_some_and(
+                    |literal| {
+                        is_producer_route_path(&literal)
+                            && Self::canonicalize_route_path(&literal) == path
+                    },
+                )
+        });
+        let only = found.next()?;
+        found.next().is_none().then_some(only)
+    }
+
     /// Could this candidate be the site the model's endpoint row is registered
     /// at (carrick#1395)?
     ///
@@ -9621,7 +11063,10 @@ impl FileOrchestrator {
     /// The deterministic row that already states the route this model row
     /// describes, if there is one (carrick#1395).
     ///
-    /// The method always has to agree. The path has to agree as well UNLESS a
+    /// The method always has to agree: in a module a convention claims, the
+    /// way a consumer's method agrees with a route ([`carrick_match::method_matches`]),
+    /// since there a derived `ALL` row is the one route every method the model
+    /// names reaches; elsewhere, equal. The path has to agree as well UNLESS a
     /// routing convention states this module's whole route set: there the
     /// derived rows ARE the routes, so a model row that matched none of their
     /// paths still describes one of them (it named the route after its handler,
@@ -9636,7 +11081,7 @@ impl FileOrchestrator {
     fn route_stated_deterministically(
         deterministic: &[EndpointResult],
         endpoint: &EndpointResult,
-        route_module_claimed: bool,
+        route_module_claimed: RouteClaim,
         offered: impl Fn(usize) -> bool,
     ) -> Option<usize> {
         let canonical = Self::canonicalize_route_path(&endpoint.path);
@@ -9646,8 +11091,12 @@ impl FileOrchestrator {
             .filter(|(index, existing)| {
                 offered(*index)
                     && existing.resolution_source != Some(ResolutionSource::Model)
-                    && existing.method.eq_ignore_ascii_case(&endpoint.method)
-                    && (route_module_claimed
+                    && (if route_module_claimed == RouteClaim::ModuleCall {
+                        carrick_match::method_matches(&existing.method, &endpoint.method)
+                    } else {
+                        existing.method.eq_ignore_ascii_case(&endpoint.method)
+                    })
+                    && (route_module_claimed.is_claimed()
                         || Self::canonicalize_route_path(&existing.path) == canonical)
             });
         let (index, _) = matches.next()?;
@@ -9866,8 +11315,7 @@ impl FileOrchestrator {
         endpoint: &EndpointResult,
         file_path: &str,
     ) -> bool {
-        let key = Self::model_row_key(endpoint);
-        let restates = kept.iter().any(|row| Self::model_row_key(row) == key);
+        let restates = Self::kept_restatement(kept, endpoint).is_some();
         if restates {
             warn!(
                 "[FileOrchestrator] Model endpoint {} {} in {} restates a row already \
@@ -9876,6 +11324,32 @@ impl FileOrchestrator {
             );
         }
         restates
+    }
+
+    /// The index in `kept` of the row `endpoint` restates, by
+    /// [`Self::model_row_key`].
+    fn kept_restatement(kept: &[EndpointResult], endpoint: &EndpointResult) -> Option<usize> {
+        let key = Self::model_row_key(endpoint);
+        kept.iter().position(|row| Self::model_row_key(row) == key)
+    }
+
+    /// Whether the call a row is anchored at writes its route path as one
+    /// plain string literal (the #332 reading), so the row's path is stated
+    /// at that call. A model copy of the mount prefix still counts; a path
+    /// that contradicts the literal does not (carrick#3236).
+    fn site_writes_path_whole(
+        row: &EndpointResult,
+        candidate_map: &HashMap<String, CandidateTarget>,
+    ) -> bool {
+        let Some(candidate) = candidate_map.get(&row.candidate_id) else {
+            return false;
+        };
+        Self::route_literal_from_snippet(candidate.path_snippet.as_deref())
+            .is_some_and(|literal| crate::swc_scanner::is_producer_route_path(&literal))
+            && !matches!(
+                Self::inline_literal_path(&row.path, candidate),
+                RegistrationLiteral::Contradicts(_)
+            )
     }
 
     /// A model row with no dispatch case, for a route the model also states
@@ -10153,7 +11627,7 @@ impl FileOrchestrator {
         rings: Vec<Vec<(PathBuf, RequestMemberIndex)>>,
         import_owners: &HashMap<String, Option<PathBuf>>,
         receiver_imports: &HashMap<PathBuf, BTreeSet<PathBuf>>,
-    ) -> (HashMap<u32, ResolvedMember>, Vec<(u32, String)>) {
+    ) -> (JoinedMembers, Vec<(u32, String)>) {
         let rings: Vec<_> = rings
             .into_iter()
             .map(fold_indexes_with_conflicts)
@@ -10193,10 +11667,13 @@ impl FileOrchestrator {
             }
             resolved.insert(
                 candidate.span_start,
-                ResolvedMember {
-                    name: name.to_string(),
-                    member: owned.member.clone(),
-                },
+                (
+                    owned.module.clone(),
+                    ResolvedMember {
+                        name: name.to_string(),
+                        member: owned.member.clone(),
+                    },
+                ),
             );
         }
         // `candidate_map` iterates in hash order and a count computed from
@@ -10221,7 +11698,7 @@ impl FileOrchestrator {
         candidate_map: &HashMap<String, CandidateTarget>,
         object_receivers: &HashMap<String, (PathBuf, String)>,
         member_cache: &HashMap<PathBuf, RequestMemberIndex>,
-    ) -> HashMap<u32, ResolvedMember> {
+    ) -> HashMap<u32, (PathBuf, ResolvedMember)> {
         let mut resolved = HashMap::new();
         for candidate in candidate_map.values() {
             let (Some(receiver), Some(property)) =
@@ -10238,13 +11715,79 @@ impl FileOrchestrator {
             };
             resolved.insert(
                 candidate.span_start,
-                ResolvedMember {
-                    name,
-                    member: member.clone(),
-                },
+                (
+                    module.clone(),
+                    ResolvedMember {
+                        name,
+                        member: member.clone(),
+                    },
+                ),
             );
         }
         resolved
+    }
+
+    /// Refuse the name join's member at a call the compiler says reaches a
+    /// function that does not send the member's request (carrick#4120).
+    ///
+    /// The name join keys a call by its callee name alone, so a `publish` on
+    /// any receiver joins the one module that declares a `publish` with a
+    /// request. `reached` is the summaries' read of what each call reaches by
+    /// the compiler's rows. The join is refused when all three hold: the rows
+    /// name the call's callee, that callee is declared in another file than
+    /// the member's module, and none of the requests that callee sends is the
+    /// member's. The last keeps a delegate: a same-named method whose body
+    /// calls the member still joins. A call the rows do not answer has no
+    /// entry in `reached`, so the join stands exactly as before. Returns how
+    /// many were refused.
+    fn refuse_members_the_compiler_contradicts(
+        resolved_members: &mut HashMap<u32, (PathBuf, ResolvedMember)>,
+        candidate_map: &HashMap<String, CandidateTarget>,
+        reached: &BTreeMap<(u32, u32), crate::request_summary::ReachedCallee>,
+        file: &str,
+    ) -> usize {
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let span_ends: HashMap<u32, (u32, usize)> = candidate_map
+            .values()
+            .map(|candidate| {
+                (
+                    candidate.span_start,
+                    (candidate.span_end, candidate.line_number),
+                )
+            })
+            .collect();
+        let mut refused: Vec<u32> = Vec::new();
+        for (span, (module, resolved)) in resolved_members.iter() {
+            let Some((end, _)) = span_ends.get(span) else {
+                continue;
+            };
+            let Some(callee) = reached.get(&(*span, *end)) else {
+                continue;
+            };
+            let module = canonical(module);
+            if canonical(&callee.file) == module {
+                continue;
+            }
+            let sends_the_member = callee.requests.iter().any(|(request_file, start)| {
+                *start == resolved.member.request_start && canonical(request_file) == module
+            });
+            if !sends_the_member {
+                refused.push(*span);
+            }
+        }
+        refused.sort_unstable();
+        for span in &refused {
+            if let Some((_, resolved)) = resolved_members.remove(span) {
+                debug!(
+                    "Refusing imported member {} at {file}:{}: the compiler says the call reaches {}, which does not send the member's request",
+                    resolved.name,
+                    span_ends[span].1,
+                    reached[&(*span, span_ends[span].0)].file.display()
+                );
+            }
+        }
+        refused.len()
     }
 
     /// The member name a candidate call site names: its callee property
@@ -10306,8 +11849,8 @@ impl FileOrchestrator {
     /// Drop the members of `module` whose request is a call through a
     /// server-framework export (carrick#2745): `srv.get("/health", handler)`
     /// has a request's shape and is a route registration. The store's role for
-    /// the export decides, so this reads no syntax. With no facts (the switch
-    /// is off) it keeps every member.
+    /// the export decides, so this reads no syntax. With no facts (nothing
+    /// was asked) it keeps every member.
     fn drop_server_framework_members(
         index: &mut RequestMemberIndex,
         module: &Path,
@@ -10317,7 +11860,7 @@ impl FileOrchestrator {
             return;
         };
         index.retain(|name, member| {
-            let registration = facts.server_framework_call(module, member.request_line);
+            let registration = facts.server_framework_call(module, member.request_start);
             if registration {
                 debug!(
                     "fact files: member {name} at {}:{} is a server-framework call, not a request",
@@ -10359,6 +11902,37 @@ impl FileOrchestrator {
         }
         homes.retain(|name, _| declared.get(name) == Some(&1));
         homes
+    }
+
+    /// Mark each read call whose path names a file the service serves from a
+    /// static folder its routing convention states (carrick#1989). Writes
+    /// only `static_asset`, on every scan, and nothing else on the row.
+    fn stamp_static_assets(
+        file_results: &mut HashMap<String, FileAnalysisResult>,
+        conventions: &[RoutingConvention],
+        service_root: &Path,
+        repo_root: &Path,
+    ) {
+        for result in file_results.values_mut() {
+            for call in &mut result.data_calls {
+                // A static file is only ever read; a write to the same path
+                // is a call to a route.
+                let reads = call
+                    .method
+                    .as_deref()
+                    .is_none_or(|m| m.eq_ignore_ascii_case("GET"));
+                call.static_asset = if reads {
+                    crate::file_based_router::static_asset_for(
+                        &call.target,
+                        service_root,
+                        repo_root,
+                        conventions,
+                    )
+                } else {
+                    None
+                };
+            }
+        }
     }
 
     /// Stamp what the member join could not follow onto the rows that member
@@ -10520,12 +12094,60 @@ impl FileOrchestrator {
     /// it out of the index. The target itself is untouched, so the row still
     /// displays the deployed origin and still reads as an env-var call for the
     /// `internalEnvVars` suggestion.
-    fn canonical_call_path(normalizer: &UrlNormalizer, data_call: &DataCallResult) -> String {
+    pub(crate) fn canonical_call_path(
+        normalizer: &UrlNormalizer,
+        data_call: &DataCallResult,
+    ) -> String {
         let url = data_call
             .loopback_default_url
             .as_deref()
             .unwrap_or(&data_call.target);
-        normalizer.consumer_call_path(url)
+        normalizer.consumer_call_path(url, data_call.base.as_ref())
+    }
+
+    /// A no-model file's request-summary rows, emitted once the summaries are
+    /// composed. Each row states its base as the analysed path does
+    /// (carrick#3427): the file's own env alias, whole-URL, env-fallback and
+    /// literal-base maps, then the same base-slot rewrite and base read. Only
+    /// those two passes of the post-join run here.
+    fn emit_late_summary_rows(
+        result: &mut FileAnalysisResult,
+        summary_rows: &BTreeMap<u32, Vec<SummaryRow>>,
+        symbols: &FileSymbols,
+        env_schema: &EnvSchemaIndex,
+        emitted: &mut BTreeMap<ResolutionSource, usize>,
+    ) {
+        let _ = Self::emit_resolved_rows(
+            result,
+            Self::resolve_candidates(
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                &symbols.env_aliases,
+                &symbols.whole_url_fallbacks,
+                &symbols.env_fallbacks,
+                &symbols.literal_bases,
+                &[],
+                &[],
+                &[],
+                summary_rows,
+                env_schema,
+                true,
+            ),
+            emitted,
+        );
+        Self::resolve_target_bases(
+            result,
+            &symbols.env_aliases,
+            &symbols.whole_url_fallbacks,
+            &symbols.literal_bases,
+        );
+        Self::stamp_call_bases(
+            result,
+            &symbols.env_aliases,
+            &symbols.env_fallbacks,
+            env_schema,
+        );
     }
 
     /// Record how each call's base resolves (carrick#649).
@@ -10541,9 +12163,11 @@ impl FileOrchestrator {
     /// end ([`Self::summary_resolved`], carrick#2406), and it is read again
     /// here only where a pass after the summaries rewrote the target's base
     /// slot ([`Self::resolve_target_bases`]): the end describes the piece
-    /// the summary wrote, not the rewrite. Any other row already carrying a
-    /// base is left alone, because the pass that read the call site is the
-    /// better witness than this re-reading of its target.
+    /// the summary wrote, not the rewrite. A same-file wrapper row states the
+    /// base read off its target at emission, so it is read again on the same
+    /// condition. Any other row already carrying a base is left alone,
+    /// because the pass that read the call site is the better witness than
+    /// this re-reading of its target.
     fn stamp_call_bases(
         result: &mut FileAnalysisResult,
         aliases: &EnvAliasMap,
@@ -10551,13 +12175,16 @@ impl FileOrchestrator {
         env_schema: &EnvSchemaIndex,
     ) {
         for data_call in &mut result.data_calls {
-            if data_call.resolution_source == Some(ResolutionSource::RequestSummary) {
+            if matches!(
+                data_call.resolution_source,
+                Some(ResolutionSource::RequestSummary | ResolutionSource::SameFileWrapper)
+            ) {
                 let stated = data_call.base.as_ref().map(|base| base.written.clone());
                 if stated == written_base(&data_call.target) {
                     continue;
                 }
                 debug!(
-                    "A summary row's base slot was rewritten after the summaries: reading {} from its target",
+                    "A row's base slot was rewritten after it was emitted: reading {} from its target",
                     data_call.target
                 );
             } else if data_call.base.is_some() {
@@ -10627,7 +12254,7 @@ impl FileOrchestrator {
     ///   Stage B1). Unlike `extra_explicit`, these go through the infer path so
     ///   the resolver return is expanded, not bundled as the generic SDL anchor.
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_types_with_sidecar(
+    pub(crate) fn resolve_types_with_sidecar(
         &self,
         sidecar: &TypeSidecar,
         file_results: &HashMap<String, FileAnalysisResult>,
@@ -10640,9 +12267,46 @@ impl FileOrchestrator {
         extra_infer: &[InferRequestItem],
         payload_infer: &[InferRequestItem],
         server_claims: Option<&crate::services::type_sidecar::ServerClaims>,
+        reached_only: Option<&crate::engine::type_reach::ReachedOnly>,
+        on_requests: &mut dyn FnMut(BTreeSet<String>),
     ) -> Result<TypeResolutionResult, Box<dyn std::error::Error>> {
-        let (mut explicit, mut infer, inline_aliases) =
-            self.collect_type_requests(file_results, repo_path, mount_graph, config, modules);
+        let (mut explicit, mut infer, mut inline_aliases, mut body_asks, body_asks_skipped) = self
+            .collect_type_requests_and_body_asks(
+                file_results,
+                repo_path,
+                mount_graph,
+                config,
+                modules,
+            );
+        // A pull request run that types only what its change reaches sends
+        // no request for an alias main's types stand in for (carrick#3105).
+        if let Some(only) = reached_only {
+            body_asks.retain(|ask| only.sends(ask.alias.as_deref()));
+            inline_aliases.retain(|(alias, _)| only.sends(Some(alias)));
+        }
+        // A caller row's own call is asked first, and joins the requests
+        // only where the answer names the body member it read (carrick#4196).
+        let body_asks_started = std::time::Instant::now();
+        let body_asks_count = body_asks.len();
+        let body_reads =
+            crate::services::type_sidecar::read_body_asks(sidecar, &body_asks, extraction_config);
+        let hand_back_bodies = &body_reads.kept;
+        let body_asks_ms = body_asks_started.elapsed().as_millis() as u64;
+        debug!(
+            "[FileOrchestrator] {} of {} caller row(s) asked at their own call read a body member; {} not asked: their function hands back no transport response",
+            hand_back_bodies.len(),
+            body_asks.len(),
+            body_asks_skipped
+        );
+        let kept_asks: Vec<InferRequestItem> = body_asks
+            .into_iter()
+            .filter(|ask| {
+                ask.alias
+                    .as_ref()
+                    .is_some_and(|alias| hand_back_bodies.contains(alias))
+            })
+            .collect();
+        infer.extend(kept_asks.iter().cloned());
 
         // Deterministically-collected explicit requests for non-HTTP protocols
         // (today: Socket.IO payload anchors, #245). They use the same
@@ -10658,8 +12322,17 @@ impl FileOrchestrator {
         // The alias each carries matches its manifest entry so the join lands.
         infer.extend_from_slice(extra_infer);
         // A payload the fact layer places is read there, not at the model
-        // reader's locator (`CARRICK_SITE_PAYLOADS=1`; empty otherwise).
+        // reader's locator (empty with no rows).
         crate::site_payloads::take_over(&mut infer, payload_infer);
+        crate::site_payloads::drop_answered_symbols(&mut explicit, payload_infer);
+        if let Some(only) = reached_only {
+            explicit.retain(|request| only.sends(request.alias.as_deref()));
+            infer.retain(|request| only.sends(request.alias.as_deref()));
+        }
+        // A request the fact layer placed names its row's path as the
+        // reader's does (carrick#1029).
+        let shared = Self::mark_shared_route_lines(&mut infer, mount_graph, repo_path);
+        debug!("[FileOrchestrator] {shared} inference requests on a line shared by several routes");
 
         debug!(
             "[FileOrchestrator] Resolving types: {} explicit ({} from non-HTTP protocols), {} inferred ({} from non-HTTP protocols)",
@@ -10669,19 +12342,58 @@ impl FileOrchestrator {
             extra_infer.len()
         );
 
-        // Timed on its own for the same reason the signature pass is: the
-        // phase line's `types` covers this round trip plus the scanner-side
-        // request collection (carrick#767).
-        let round_trip = std::time::Instant::now();
-        let result = sidecar
-            .resolve_all_types(&explicit, &infer, extraction_config, server_claims)
+        // A call whose result label went unanswered is not inferred: read
+        // without the label, its type is the envelope (carrick#4154). A call
+        // that writes no body argument is answered here (carrick#4165).
+        let asked: Vec<InferRequestItem> = infer
+            .iter()
+            .filter(|request| !request.result_unanswered && !request.answered_no_body())
+            .cloned()
+            .collect();
+        // The files the capture will anchor in are known; what it builds
+        // its program from can be read while the answers are resolved
+        // (carrick#5422).
+        on_requests(
+            explicit
+                .iter()
+                .map(|request| request.source_file.clone())
+                .chain(asked.iter().map(|request| request.file_path.clone()))
+                .collect(),
+        );
+        sidecar.reset_type_stage();
+        let mut result = sidecar
+            .resolve_all_types(&explicit, &asked, extraction_config, server_claims)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-        debug!(
-            "[FileOrchestrator] Sidecar type resolution round trip: {:.1}s",
-            round_trip.elapsed().as_secs_f64()
+        result
+            .inferred_types
+            .extend(infer.iter().filter_map(InferRequestItem::no_body_answer));
+        // Every request as sent, for the type-reach record (carrick#3101).
+        result.note_request_files(&explicit, &infer);
+        // Kept only where the answer published is marked too: the type an
+        // entry carries is that answer's, never the first one's.
+        result.hand_back_bodies =
+            crate::services::type_sidecar::hand_back_bodies(&kept_asks, &result.inferred_types);
+        // A body ask the compiler stopped twice on keeps its row where the
+        // asked-again read stopped too: the row ends `compiler_stopped`
+        // (carrick#5782). A read that answered decides the row itself.
+        result.hand_back_bodies.extend(
+            body_reads
+                .stopped
+                .iter()
+                .filter(|alias| result.infer_stopped.contains(*alias))
+                .cloned(),
+        );
+        info!(
+            "{}",
+            crate::services::type_sidecar::types_stage_line(
+                config.service_name.as_deref().unwrap_or("service"),
+                body_asks_ms,
+                body_asks_count,
+                &sidecar.type_stage_stats(),
+            )
         );
 
-        let result = self.append_inline_aliases(result, inline_aliases);
+        let result = Self::append_inline_aliases(result, inline_aliases);
 
         // Log results
         debug!(
@@ -10754,7 +12466,6 @@ impl FileOrchestrator {
     }
 
     fn append_inline_aliases(
-        &self,
         mut result: TypeResolutionResult,
         inline_aliases: Vec<(String, String)>,
     ) -> TypeResolutionResult {
@@ -10762,11 +12473,19 @@ impl FileOrchestrator {
             return result;
         }
 
+        // A symbol the bundler could not resolve (read as a value, or not
+        // found at all) is no type to alias, and `type Alias = orderService`
+        // would name it as one (blueprint row N10c).
+        let values: HashSet<String> = result
+            .symbol_failures
+            .iter()
+            .map(|failure| failure.symbol_name.clone())
+            .collect();
         let mut combined = result.dts_content.take().unwrap_or_default();
         let mut seen = HashSet::new();
 
         for (alias, type_string) in inline_aliases {
-            if !seen.insert(alias.clone()) {
+            if values.contains(&type_string) || !seen.insert(alias.clone()) {
                 continue;
             }
             if crate::type_manifest::dts_defines_alias(&combined, &alias) {
@@ -11209,9 +12928,6 @@ impl FileOrchestrator {
                     handler: Some(endpoint.handler_name.clone()),
                     owner: resolved_owner,
                     file_location: format!("{}:{}", file_path, endpoint.line_number),
-                    middleware_chain: Vec::new(),
-                    repo_name: None,
-                    service_name: None,
                     // Structural classification from the source path: mock
                     // trees keep producing endpoints, tagged as such (#380).
                     provenance: crate::file_finder::endpoint_provenance(
@@ -11234,6 +12950,7 @@ impl FileOrchestrator {
                     // relative (cloud#948): the function index it is read from
                     // is not merged yet here.
                     handler_span: None,
+                    ..Default::default()
                 });
                 registration_literals.push(endpoint.registration_literal.clone());
             }
@@ -11258,7 +12975,16 @@ impl FileOrchestrator {
                 // (SDK ops, bare identifiers, member expressions). Filtering at
                 // the producer keeps the uploaded cross-repo index clean, not
                 // just the local report.
-                if !crate::analyzer::is_valid_route_shape(&data_call.target) {
+                // A request summary's row is judged after the base it states
+                // (ruling R6): that base is the first piece of the URL the
+                // source writes, read where it ends, so a base built by a
+                // call is a base, not part of the route. Any other row's base
+                // is read back off its target text, which states no such
+                // boundary (`${base + path}/p`), and is judged whole.
+                let stated_base = data_call.base.as_ref().filter(|_| {
+                    data_call.resolution_source == Some(ResolutionSource::RequestSummary)
+                });
+                if !crate::analyzer::is_valid_call_target(&data_call.target, stated_base) {
                     debug!(
                         "Skipping data call with non-route target: {} ({})",
                         data_call.target, file_path
@@ -11280,6 +13006,7 @@ impl FileOrchestrator {
                 }
                 collected.push((
                     DataFetchingCall {
+                        procedure: None,
                         method,
                         target_url: data_call.target.clone(),
                         canonical_path,
@@ -11351,6 +13078,10 @@ impl FileOrchestrator {
                         // Decided by the seventh pass below, once every
                         // endpoint path is final (carrick#1926).
                         own_route: false,
+                        // Stamped over the folded rows by
+                        // `stamp_static_assets` (carrick#1989).
+                        static_asset: data_call.static_asset.clone(),
+                        claim: None,
                     },
                     data_call.call_expression_span_start.is_some(),
                 ));
@@ -11460,29 +13191,13 @@ impl FileOrchestrator {
             .data_calls
             .iter()
             .map(|call| {
-                // Two guards on what counts as the service's own route,
-                // composed:
-                // - A zero-agreement routing match (#381), this service's own
-                //   catch-all fallback (`GET /*`) absorbing the call, is no
-                //   evidence: it would mark every one of the service's real
-                //   outgoing calls. Only a route that shares literal path
-                //   signal with the call counts.
-                // - Only route-definition evidence counts (#379): a call whose
-                //   only match is a call-site-evidence endpoint (its own
-                //   double-extracted twin) is a call to an EXTERNAL contract,
-                //   not the service calling its own surface.
-                graph
-                    .find_matching_endpoints(&call.canonical_path, &call.method)
-                    .iter()
-                    .any(|endpoint| {
-                        endpoint.evidence == carrick_match::MatchEvidence::RouteDefinition
-                            && carrick_match::match_agreement(
-                                &endpoint.full_path,
-                                &call.canonical_path,
-                            )
-                            .unwrap_or(0)
-                                > 0
-                    })
+                // The one rule for a row's `own_route`, whichever pass writes
+                // the row (carrick#1926): a route that shares literal path
+                // signal with the call (#381, so this service's own `GET /*`
+                // fallback absorbing a call is no evidence) and is backed by
+                // a route definition (#379, so the call's own double-extracted
+                // twin is not the service calling its own surface).
+                crate::call_through::serves_own_route(&graph, &call.method, &call.canonical_path)
             })
             .collect();
         for (call, own_route) in graph.data_calls.iter_mut().zip(own_route) {
@@ -11678,8 +13393,18 @@ impl FileOrchestrator {
     /// that names no handler. The fold across services reads it too
     /// (carrick#2474 R5d).
     pub(crate) fn is_documentation_row(endpoint: &ResolvedEndpoint) -> bool {
-        endpoint.resolution_source == Some(ResolutionSource::DescriptorRoute)
-            && endpoint.handler.as_deref() == Some(ROUTE_DESCRIPTOR_OWNER)
+        Self::is_documentation_route(endpoint.resolution_source, endpoint.handler.as_deref())
+    }
+
+    /// [`Self::is_documentation_row`], for a caller that holds a row's two
+    /// marks and not the row: the joined operations `check --changed` reads
+    /// (carrick#3192).
+    pub(crate) fn is_documentation_route(
+        resolution_source: Option<ResolutionSource>,
+        handler: Option<&str>,
+    ) -> bool {
+        resolution_source == Some(ResolutionSource::DescriptorRoute)
+            && handler == Some(ROUTE_DESCRIPTOR_OWNER)
     }
 
     /// Apply `folds`, read from `graph` by [`Self::documented_folds`]: how
@@ -12048,7 +13773,11 @@ impl FileOrchestrator {
                 // An unmounted owner states no prefix of its own, so whatever
                 // the model wrote in front of the literal (a class decorator,
                 // a constructor base path) is the only prefix there is.
-                None => resolved.push(endpoint),
+                None => {
+                    let mut endpoint = endpoint;
+                    endpoint.full_path = carrick_match::canonical_path(&endpoint.full_path);
+                    resolved.push(endpoint);
+                }
             }
         }
         graph.endpoints = resolved;
@@ -12122,7 +13851,14 @@ impl FileOrchestrator {
         }
     }
 
+    /// The route a mount prefix and a registration path serve, written in
+    /// the canonical form (`carrick_match::canonical_path`) every stored
+    /// route key owes: no trailing slash, `/` for the root (carrick#3522).
     fn join_paths(prefix: &str, path: &str) -> String {
+        carrick_match::canonical_path(&Self::join_prefix_and_path(prefix, path))
+    }
+
+    fn join_prefix_and_path(prefix: &str, path: &str) -> String {
         let trimmed_prefix = prefix.trim_end_matches('/');
         let trimmed_path = path.trim_start_matches('/');
 
@@ -12164,7 +13900,69 @@ impl FileOrchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_based_router::builtin_conventions;
     use crate::wrapper_request_shape::WrapperRequestShape;
+
+    /// A model symbol the bundler read as a value (`not_a_type`) is never
+    /// written as an alias's type; a type symbol still is (blueprint row N10c).
+    #[test]
+    fn an_inline_alias_to_a_value_is_not_written() {
+        let result = TypeResolutionResult {
+            dts_content: None,
+            explicit_manifest: vec![],
+            inferred_types: vec![],
+            symbol_failures: vec![crate::services::type_sidecar::SymbolFailure {
+                symbol_name: "orderService".to_string(),
+                source_file: "src/services.ts".to_string(),
+                reason: "Symbol 'orderService' in src/services.ts is a value, not a type"
+                    .to_string(),
+                kind: Some(crate::services::type_sidecar::SymbolFailureKind::NotAType),
+            }],
+            errors: vec![],
+            anchor_changes: vec![],
+            request_files: Default::default(),
+            hand_back_bodies: Default::default(),
+            infer_stopped: Default::default(),
+        };
+        let result = FileOrchestrator::append_inline_aliases(
+            result,
+            vec![
+                ("Value_Response".to_string(), "orderService".to_string()),
+                ("Type_Response".to_string(), "Order".to_string()),
+            ],
+        );
+        let dts = result.dts_content.unwrap_or_default();
+        assert!(!dts.contains("Value_Response"), "got:\n{dts}");
+        assert!(dts.contains("Type_Response"), "got:\n{dts}");
+    }
+
+    /// A symbol that failed with no kind (a bare specifier the bundler could
+    /// not find) is no type to alias either.
+    #[test]
+    fn an_inline_alias_to_any_failed_symbol_is_not_written() {
+        let result = TypeResolutionResult {
+            dts_content: None,
+            explicit_manifest: vec![],
+            inferred_types: vec![],
+            symbol_failures: vec![crate::services::type_sidecar::SymbolFailure {
+                symbol_name: "Missing".to_string(),
+                source_file: "src/services.ts".to_string(),
+                reason: "Symbol 'Missing' not found".to_string(),
+                kind: None,
+            }],
+            errors: vec![],
+            anchor_changes: vec![],
+            request_files: Default::default(),
+            hand_back_bodies: Default::default(),
+            infer_stopped: Default::default(),
+        };
+        let result = FileOrchestrator::append_inline_aliases(
+            result,
+            vec![("Gone_Response".to_string(), "Missing".to_string())],
+        );
+        let dts = result.dts_content.unwrap_or_default();
+        assert!(!dts.contains("Gone_Response"), "got:\n{dts}");
+    }
 
     /// The warning for a file that cannot be asked says it in these words.
     #[test]
@@ -12753,6 +14551,22 @@ export * from "./aFetch.js";"#,
             ),
             "subpath import must match its package entry"
         );
+    }
+
+    #[test]
+    fn join_paths_writes_the_canonical_route_key() {
+        // carrick#3522: a trailing slash is not part of the stored key.
+        assert_eq!(
+            FileOrchestrator::join_paths("/api", "/environments/"),
+            "/api/environments"
+        );
+        assert_eq!(
+            FileOrchestrator::join_paths("", "/environments/"),
+            "/environments"
+        );
+        // The root route stays the root.
+        assert_eq!(FileOrchestrator::join_paths("", "/"), "/");
+        assert_eq!(FileOrchestrator::join_paths("/", "/"), "/");
     }
 
     #[test]
@@ -13847,6 +15661,9 @@ export * from "./aFetch.js";"#,
                     library_semantics: Vec::new(),
                     at_caller: false,
                     call_body: None,
+                    static_asset: None,
+                    request_line: None,
+                    holds_transport: false,
                 }],
                 graphql_operations: vec![],
                 pubsub_operations: vec![],
@@ -13907,6 +15724,9 @@ export * from "./aFetch.js";"#,
                     library_semantics: Vec::new(),
                     at_caller: false,
                     call_body: None,
+                    static_asset: None,
+                    request_line: None,
+                    holds_transport: false,
                 }
             };
 
@@ -13995,6 +15815,9 @@ export * from "./aFetch.js";"#,
                     library_semantics: Vec::new(),
                     at_caller: false,
                     call_body: None,
+                    static_asset: None,
+                    request_line: None,
+                    holds_transport: false,
                 }],
                 ..Default::default()
             },
@@ -14167,6 +15990,9 @@ export * from "./aFetch.js";"#,
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         }
     }
 
@@ -14189,8 +16015,11 @@ export * from "./aFetch.js";"#,
             },
             &HashMap::new(),
             &[],
+            &[],
+            &BTreeSet::new(),
+            &mut Vec::new(),
             "src/client.ts",
-            false,
+            RouteClaim::Unclaimed,
             &mut stats,
         );
         (result, stats)
@@ -14210,6 +16039,48 @@ export * from "./aFetch.js";"#,
             primary_type_symbol: Some(symbol.to_string()),
             ..call_with_span(10, target, Some(span))
         }
+    }
+
+    fn stated_verb(line: u32, span_start: u32, method: &str) -> StatedVerb {
+        StatedVerb {
+            span_start,
+            span_end: span_start + 40,
+            line,
+            method: method.to_string(),
+        }
+    }
+
+    /// The verb a call settles for the requests it reaches is placed on the
+    /// model's row by span, or by line for a row with no span, and only where
+    /// one call on that line settles one (carrick#2676).
+    #[test]
+    fn a_stated_verb_is_placed_by_span_or_by_its_one_call_on_the_line() {
+        let spanned = model_call("DELETE", "/api/jobs/:id", 500, "Job");
+        let verbs = [stated_verb(10, 500, "GET"), stated_verb(10, 600, "POST")];
+        assert_eq!(
+            FileOrchestrator::stated_verb_at(&spanned, &verbs).map(|v| v.method.as_str()),
+            Some("GET")
+        );
+
+        let spanless = DataCallResult {
+            method: Some("DELETE".to_string()),
+            ..call_with_span(10, "/api/jobs/:id", None)
+        };
+        assert_eq!(
+            FileOrchestrator::stated_verb_at(&spanless, &verbs[..1]).map(|v| v.method.as_str()),
+            Some("GET")
+        );
+        assert!(FileOrchestrator::stated_verb_at(&spanless, &verbs).is_none());
+        assert!(
+            FileOrchestrator::stated_verb_at(&spanless, &[stated_verb(11, 500, "GET")]).is_none()
+        );
+
+        let mut row = spanless.clone();
+        let mut stats = ProcessingStats::default();
+        FileOrchestrator::take_stated_verb(&mut row, &verbs[0], "src/job.ts", &mut stats);
+        assert_eq!(row.method.as_deref(), Some("GET"));
+        assert_eq!(row.target, "/api/jobs/:id");
+        assert_eq!(stats.model_methods_from_reached_requests, 1);
     }
 
     /// A site the source states as several requests holds several rows. A
@@ -14331,8 +16202,11 @@ export * from "./aFetch.js";"#,
             },
             &candidate_map,
             &[],
+            &[],
+            &BTreeSet::new(),
+            &mut Vec::new(),
             "src/client.ts",
-            false,
+            RouteClaim::Unclaimed,
             &mut stats,
         );
 
@@ -14610,6 +16484,9 @@ export * from "./aFetch.js";"#,
                 library_semantics: Vec::new(),
                 at_caller: false,
                 call_body: None,
+                static_asset: None,
+                request_line: None,
+                holds_transport: false,
             }],
             ..Default::default()
         };
@@ -14708,6 +16585,9 @@ export * from "./aFetch.js";"#,
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         };
 
         let mut file_results = HashMap::new();
@@ -14842,6 +16722,9 @@ export * from "./aFetch.js";"#,
                         library_semantics: Vec::new(),
                         at_caller: false,
                         call_body: None,
+                        static_asset: None,
+                        request_line: None,
+                        holds_transport: false,
                     }],
                     graphql_operations: vec![],
                     pubsub_operations: vec![],
@@ -14929,6 +16812,9 @@ export * from "./aFetch.js";"#,
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         };
 
         let mut file_results = HashMap::new();
@@ -15031,6 +16917,9 @@ export * from "./aFetch.js";"#,
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -15126,6 +17015,9 @@ export * from "./aFetch.js";"#,
                         library_semantics: Vec::new(),
                         at_caller: false,
                         call_body: None,
+                        static_asset: None,
+                        request_line: None,
+                        holds_transport: false,
                     },
                     DataCallResult {
                         call_kind: None,
@@ -15153,6 +17045,9 @@ export * from "./aFetch.js";"#,
                         library_semantics: Vec::new(),
                         at_caller: false,
                         call_body: None,
+                        static_asset: None,
+                        request_line: None,
+                        holds_transport: false,
                     },
                 ],
                 graphql_operations: vec![],
@@ -15217,6 +17112,9 @@ export * from "./aFetch.js";"#,
                     library_semantics: Vec::new(),
                     at_caller: false,
                     call_body: None,
+                    static_asset: None,
+                    request_line: None,
+                    holds_transport: false,
                 }],
                 graphql_operations: vec![],
                 pubsub_operations: vec![],
@@ -15284,6 +17182,9 @@ export * from "./aFetch.js";"#,
                         library_semantics: Vec::new(),
                         at_caller: false,
                         call_body: None,
+                        static_asset: None,
+                        request_line: None,
+                        holds_transport: false,
                     },
                     DataCallResult {
                         call_kind: None,
@@ -15311,6 +17212,9 @@ export * from "./aFetch.js";"#,
                         library_semantics: Vec::new(),
                         at_caller: false,
                         call_body: None,
+                        static_asset: None,
+                        request_line: None,
+                        holds_transport: false,
                     },
                 ],
                 graphql_operations: vec![],
@@ -15550,6 +17454,9 @@ export * from "./aFetch.js";"#,
             library_semantics: Vec::new(),
             at_caller,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -15614,6 +17521,91 @@ export * from "./aFetch.js";"#,
         );
     }
 
+    /// carrick#4270: a caller row is asked at its own call only where its
+    /// function can hand back the request's transport response held inside
+    /// its value. Any other caller's value holds no wire response, so the
+    /// compiler engine would keep no answer there: the row is not asked, and
+    /// it still states no response type from any other source.
+    #[test]
+    fn a_caller_of_a_wrapper_that_hands_back_no_transport_is_not_asked() {
+        let orchestrator = FileOrchestrator::new(AgentService::new());
+        let repo = repo_with_source("src/service.ts", 700);
+        let call = |line: i32, span: u32, holds_transport: bool| DataCallResult {
+            call_kind: None,
+            candidate_id: format!("span:{span}-{}", span + 50),
+            line_number: line,
+            target: "https://api.example.com/orders".to_string(),
+            method: Some("GET".to_string()),
+            pattern_matched: "loadOrder".to_string(),
+            call_expression_span_start: Some(span),
+            call_expression_span_end: Some(span + 50),
+            call_expression_text: Some("loadOrder(id)".to_string()),
+            call_expression_line: Some(line),
+            payload_expression_text: None,
+            payload_expression_line: None,
+            primary_type_symbol: Some("OrderReply".to_string()),
+            type_import_source: None,
+            loopback_default_url: None,
+            base: None,
+            consumers_not_resolved: None,
+            resolution_source: Some(ResolutionSource::RequestSummary),
+            dispatch: None,
+            reaches_request: None,
+            body_literals: Default::default(),
+            library_semantics: Vec::new(),
+            at_caller: true,
+            call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport,
+        };
+        let mut file_results = HashMap::new();
+        file_results.insert(
+            "src/service.ts".to_string(),
+            FileAnalysisResult {
+                graphql_consumer_locates: vec![],
+                mounts: vec![],
+                endpoints: vec![],
+                data_calls: vec![call(10, 470, true), call(20, 530, false)],
+                graphql_operations: vec![],
+                pubsub_operations: vec![],
+                dispatch_tables: Vec::new(),
+            },
+        );
+        let graph = orchestrator.build_mount_graph(
+            &file_results,
+            &UrlNormalizer::default_permissive(),
+            Path::new(""),
+            Path::new(""),
+        );
+        let (explicit, infer, inline, body_asks, skipped) = orchestrator
+            .collect_type_requests_and_body_asks(
+                &file_results,
+                &repo.path().to_string_lossy(),
+                &graph,
+                &Config::default(),
+                &repo_modules(repo.path()),
+            );
+
+        let asked: Vec<u32> = body_asks.iter().map(|ask| ask.line_number).collect();
+        assert_eq!(
+            asked,
+            vec![10],
+            "only the row whose function holds the transport is asked: {body_asks:?}"
+        );
+        assert_eq!(skipped, 1, "the other is counted as not asked");
+        assert!(
+            infer
+                .iter()
+                .all(|item| item.infer_kind != InferKind::CallResult),
+            "no caller row asks for its call's result with the requests: {infer:?}"
+        );
+        assert!(
+            explicit.is_empty() && inline.is_empty(),
+            "no caller row states its symbol: {explicit:?} {inline:?}"
+        );
+    }
+
     /// carrick#1782: a row at a call to a function the service declares asks
     /// for the request body the function's parameters say the call sends.
     ///
@@ -15670,6 +17662,9 @@ export * from "./aFetch.js";"#,
             library_semantics: Vec::new(),
             at_caller: false,
             call_body,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -15757,6 +17752,189 @@ export * from "./aFetch.js";"#,
         assert_eq!(call_id(&body_alias), call_id(&result_at_30));
     }
 
+    /// carrick#3961: a row at a caller that states a request whose own line
+    /// gave up its model row carries that row's anchors. Each side is asked
+    /// for once, under the caller row's own alias: at the request line where
+    /// the caller's own call types nothing (the response, and the body of a
+    /// function that builds it), and from the caller's own fact where it does
+    /// (a function that sends a declared parameter). A caller row carrying no
+    /// anchors asks for neither.
+    #[test]
+    fn a_caller_row_reads_the_sides_its_own_call_does_not_type_at_the_request_line() {
+        let agent_service = AgentService::new();
+        let orchestrator = FileOrchestrator::new(agent_service);
+        let repo = repo_with_source("src/page.ts", 700);
+        let wrapper = "import { http } from '@fixture/http';\nimport type { Order } from '../types';\n\nexport function placeOrder(endpoint: string, order: Order) {\n  return http.post<Order>(`/v1${endpoint}`, { body: 'book' });\n}\n";
+        let wrapper_path = repo.path().join("src/net/orders.ts");
+        std::fs::create_dir_all(wrapper_path.parent().expect("dir")).expect("wrapper dir");
+        std::fs::write(&wrapper_path, wrapper).expect("wrapper source");
+        let name_at = u32::try_from(wrapper.find("order:").expect("param")).expect("offset");
+        let declared = CallBody::Param(crate::forwarded_body::DeclaredParam {
+            file: wrapper_path.to_string_lossy().into_owned(),
+            span_start: name_at + crate::swc_scanner::SWC_SPAN_BASE,
+            span_end: name_at + crate::swc_scanner::SWC_SPAN_BASE + 5,
+            line: 4,
+        });
+        let model_row = DataCallResult {
+            call_kind: None,
+            candidate_id: "@line:5".to_string(),
+            line_number: 5,
+            target: "/v1/${endpoint}".to_string(),
+            method: Some("POST".to_string()),
+            pattern_matched: "http.post(".to_string(),
+            call_expression_span_start: Some(200),
+            call_expression_span_end: Some(260),
+            call_expression_text: Some(
+                "http.post<Order>(`/v1${endpoint}`, { body: 'book' })".to_string(),
+            ),
+            call_expression_line: Some(5),
+            payload_expression_text: Some("{ body: 'book' }".to_string()),
+            payload_expression_line: Some(5),
+            primary_type_symbol: Some("Order".to_string()),
+            type_import_source: Some("../types".to_string()),
+            loopback_default_url: None,
+            base: None,
+            consumers_not_resolved: None,
+            resolution_source: Some(ResolutionSource::Model),
+            dispatch: None,
+            reaches_request: None,
+            body_literals: Default::default(),
+            library_semantics: Vec::new(),
+            at_caller: false,
+            call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
+        };
+        let anchors = RequestLineAnchors {
+            file: wrapper_path.to_string_lossy().into_owned(),
+            call: model_row,
+            response: true,
+        };
+        let caller = |line: i32, call_body: Option<CallBody>, carried: bool| DataCallResult {
+            call_kind: None,
+            candidate_id: format!("span:{}-{}", line * 10, line * 10 + 20),
+            line_number: line,
+            target: "/v1/orders".to_string(),
+            method: Some("POST".to_string()),
+            pattern_matched: "placeOrder".to_string(),
+            call_expression_span_start: Some(u32::try_from(line).expect("line") * 10),
+            call_expression_span_end: Some(u32::try_from(line).expect("line") * 10 + 20),
+            call_expression_text: None,
+            call_expression_line: Some(line),
+            payload_expression_text: None,
+            payload_expression_line: None,
+            primary_type_symbol: None,
+            type_import_source: None,
+            loopback_default_url: None,
+            base: None,
+            consumers_not_resolved: None,
+            resolution_source: Some(ResolutionSource::RequestSummary),
+            dispatch: None,
+            reaches_request: None,
+            body_literals: Default::default(),
+            library_semantics: Vec::new(),
+            at_caller: true,
+            call_body,
+            static_asset: None,
+            request_line: carried.then(|| Box::new(anchors.clone())),
+            holds_transport: false,
+        };
+        let mut file_results = HashMap::new();
+        file_results.insert(
+            "src/page.ts".to_string(),
+            FileAnalysisResult {
+                data_calls: vec![
+                    caller(10, Some(CallBody::Built), true),
+                    caller(20, Some(declared), true),
+                    caller(30, Some(CallBody::Built), false),
+                ],
+                ..FileAnalysisResult::default()
+            },
+        );
+        let graph = orchestrator.build_mount_graph(
+            &file_results,
+            &UrlNormalizer::default_permissive(),
+            Path::new(""),
+            Path::new(""),
+        );
+        let (explicit, infer, _inline) = orchestrator.collect_type_requests(
+            &file_results,
+            &repo.path().to_string_lossy(),
+            &graph,
+            &Config::default(),
+            &repo_modules(repo.path()),
+        );
+
+        // The caller row's alias for a side, by the call id it carries.
+        let call_id = |alias: &str| alias.rsplit("_Call").next().map(str::to_string);
+        let wrapper_file = wrapper_path.to_string_lossy().into_owned();
+        let asked = |kind: InferKind| -> Vec<(String, u32, Option<String>)> {
+            let mut asked: Vec<(String, u32, Option<String>)> = infer
+                .iter()
+                .filter(|item| item.infer_kind == kind)
+                .map(|item| {
+                    (
+                        item.file_path.clone(),
+                        item.line_number,
+                        item.expression_text.clone(),
+                    )
+                })
+                .collect();
+            asked.sort();
+            asked
+        };
+        // The response: read at the request line, once per carrying row.
+        let call_text = Some("http.post<Order>(`/v1${endpoint}`, { body: 'book' })".to_string());
+        assert_eq!(
+            asked(InferKind::CallResult),
+            vec![
+                (wrapper_file.clone(), 5, call_text.clone()),
+                (wrapper_file.clone(), 5, call_text),
+            ],
+            "{infer:#?}"
+        );
+        let result_ids: BTreeSet<Option<String>> = infer
+            .iter()
+            .filter(|item| item.infer_kind == InferKind::CallResult)
+            .map(|item| call_id(item.alias.as_deref().expect("alias")))
+            .collect();
+        assert_eq!(result_ids.len(), 2, "one per caller row: {infer:#?}");
+        let explicit_order: Vec<&SymbolRequest> = explicit
+            .iter()
+            .filter(|request| request.symbol_name == "Order")
+            .collect();
+        assert_eq!(explicit_order.len(), 2, "{explicit:#?}");
+        assert!(
+            explicit_order
+                .iter()
+                .all(|request| request.source_file.ends_with("src/net/../types.ts")),
+            "the symbol resolves where the request line imports it: {explicit_order:#?}"
+        );
+        // The body: the request line's payload for the function that builds
+        // it, the caller's own parameter for the one that sends it.
+        let bodies: Vec<&InferRequestItem> = infer
+            .iter()
+            .filter(|item| item.infer_kind == InferKind::RequestBody)
+            .collect();
+        assert_eq!(bodies.len(), 2, "{bodies:#?}");
+        assert!(bodies.iter().any(|item| {
+            item.file_path == wrapper_file
+                && item.line_number == 5
+                && item.expression_text.as_deref() == Some("{ body: 'book' }")
+        }));
+        assert!(bodies.iter().any(|item| {
+            item.file_path == wrapper_file
+                && item.line_number == 4
+                && item.span_start == Some(name_at)
+        }));
+        let body_ids: BTreeSet<Option<String>> = bodies
+            .iter()
+            .map(|item| call_id(item.alias.as_deref().expect("alias")))
+            .collect();
+        assert_eq!(body_ids, result_ids, "each side under its own row's alias");
+    }
+
     /// carrick#1841, request half: a request spec states its URL on the
     /// call's one object argument (`client.post({ url: "/items", ...options
     /// })`), and the body rides on that object, written there or spread in.
@@ -15808,6 +17986,9 @@ export * from "./aFetch.js";"#,
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -15880,6 +18061,8 @@ export * from "./aFetch.js";"#,
             reaches_request: Some("src/availability.ts:3".to_string()),
             own_site: !at_caller,
             at_caller,
+            returns_request_value: false,
+            holds_transport: false,
             call_body: at_caller.then_some(crate::forwarded_body::CallBody::Built),
             library_semantics: Vec::new(),
             base_fallbacks: None,
@@ -16561,6 +18744,9 @@ export * from "./aFetch.js";"#,
                 library_semantics: Vec::new(),
                 at_caller: false,
                 call_body: None,
+                static_asset: None,
+                request_line: None,
+                holds_transport: false,
             }],
             graphql_operations: vec![],
             pubsub_operations: vec![],
@@ -16671,6 +18857,9 @@ export * from "./aFetch.js";"#,
                 library_semantics: Vec::new(),
                 at_caller: false,
                 call_body: None,
+                static_asset: None,
+                request_line: None,
+                holds_transport: false,
             }],
             graphql_operations: vec![],
             pubsub_operations: vec![
@@ -17040,6 +19229,9 @@ export * from "./aFetch.js";"#,
                 library_semantics: Vec::new(),
                 at_caller: false,
                 call_body: None,
+                static_asset: None,
+                request_line: None,
+                holds_transport: false,
             }],
             graphql_operations: vec![],
             pubsub_operations: vec![],
@@ -17773,12 +19965,11 @@ export default [
         assert_eq!(stats.total_data_calls, 0);
         assert!(stats.deterministic_rows_emitted.is_empty());
         assert_eq!(stats.model_only_rows, 0);
-        assert_eq!(stats.unemitted_literal_candidates, 0);
         assert!(stats.errors.is_empty());
     }
 
     fn next_conventions() -> Vec<RoutingConvention> {
-        builtin_conventions(&["Next.js".to_string()], &[])
+        builtin_conventions(&["next".to_string()])
     }
 
     #[test]
@@ -17848,7 +20039,7 @@ export const prerender = false;
             Path::new("src/pages/api/users.ts"),
             Path::new("src/pages/api/users.ts"),
             content,
-            &builtin_conventions(&["Astro".to_string()], &[]),
+            &builtin_conventions(&["astro".to_string()]),
         )
         .endpoints;
         endpoints.sort_by(|a, b| a.method.cmp(&b.method));
@@ -17873,7 +20064,7 @@ export const prerender = false;
             Path::new("src/pages/posts/[id].ts"),
             Path::new("src/pages/posts/[id].ts"),
             content,
-            &builtin_conventions(&["Astro".to_string()], &[]),
+            &builtin_conventions(&["astro".to_string()]),
         )
         .endpoints;
         assert_eq!(endpoints.len(), 1);
@@ -17917,7 +20108,7 @@ export const prerender = false;
     }
 
     fn flat_conventions() -> Vec<RoutingConvention> {
-        builtin_conventions(&["remix".to_string()], &[])
+        builtin_conventions(&["remix".to_string()])
     }
 
     #[test]
@@ -18184,12 +20375,139 @@ export function serializeWidget(w) { return w; }
             &candidate_map,
             std::slice::from_ref(&derived),
             "app/routes/settings.builds.tsx",
+            RouteClaim::Exports,
         );
 
         assert_eq!(result.endpoints.len(), 1, "{:?}", result.endpoints);
         assert_eq!(result.endpoints[0].path, "/settings/builds");
         assert_eq!(stats.model_endpoints_discarded_in_claimed_modules, 1);
         assert_eq!(stats.model_only_rows, 0);
+    }
+
+    /// A module an export-name convention claims keeps the exact method
+    /// comparison: its `ALL` row (a wildcard export) is not a candidate for a
+    /// model `GET` row beside a `GET` row, so the `GET` row is the one it
+    /// folds onto and keeps its anchors; with an `ALL` row alone a model
+    /// `GET` row folds onto nothing. Only a module a
+    /// [`MethodSource::ModuleCall`] convention claims matches the method the
+    /// way a consumer's method matches a route.
+    #[test]
+    fn an_export_name_module_folds_a_model_row_only_on_an_equal_method() {
+        let mut derived_all = synthetic_endpoint("ALL", "/settings/builds");
+        derived_all.candidate_id = "file-route:ALL:0".to_string();
+        let derived_get = synthetic_endpoint("GET", "/settings/builds");
+        let mut candidate_map = HashMap::new();
+        candidate_map.insert("c1".to_string(), candidate_with_snippet("c1", None));
+        for (rows, kept) in [
+            (vec![derived_all.clone(), derived_get.clone()], true),
+            (vec![derived_all.clone()], false),
+        ] {
+            let mut guess = endpoint_with_candidate("/api/build-settings", "no-listed-site");
+            guess.response_expression_text = Some("{ builds }".to_string());
+            guess.response_expression_line = Some(16);
+            let (result, stats) = emit_and_join_claimed_route_module(
+                FileAnalysisResult {
+                    endpoints: vec![guess],
+                    ..Default::default()
+                },
+                &candidate_map,
+                &rows,
+                "app/routes/settings.builds.tsx",
+                RouteClaim::Exports,
+            );
+            let methods: Vec<_> = result.endpoints.iter().map(|e| e.method.as_str()).collect();
+            assert_eq!(methods.len(), rows.len(), "{methods:?}");
+            let on_get = result.endpoints.iter().find(|e| e.method == "GET");
+            if kept {
+                assert_eq!(
+                    on_get.and_then(|e| e.response_expression_text.as_deref()),
+                    Some("{ builds }")
+                );
+                assert_eq!(stats.model_rows_reconciled, 1);
+                assert_eq!(stats.model_endpoints_discarded_in_claimed_modules, 0);
+            } else {
+                assert_eq!(stats.model_rows_reconciled, 0);
+                assert!(
+                    result
+                        .endpoints
+                        .iter()
+                        .all(|e| e.response_expression_text.is_none()),
+                    "the ALL row took a GET row's anchors"
+                );
+            }
+        }
+    }
+
+    /// A module a folder convention claims states one `ALL` row. The model's
+    /// guess for the same file (`POST /api/quote`: another method and a path
+    /// the source never writes) never stands beside it, whichever id it
+    /// echoed: one naming no listed site and one naming a call the handler
+    /// makes fold their anchors onto the `ALL` row (the method agrees the way
+    /// a call agrees with an any-method route); one naming a site that could
+    /// register a route joins nothing and is discarded. Each ends as the one
+    /// row the convention stated.
+    #[test]
+    fn a_model_guess_in_a_folder_function_folds_onto_its_any_method_row() {
+        let mut registers = candidate_with_snippet("registers", None);
+        registers.line_number = 8;
+        registers.end_line = 8;
+        let mut handler_call = candidate_with_snippet("handler-call", None);
+        handler_call.line_number = 30;
+        handler_call.end_line = 30;
+        let candidate_map = HashMap::from([
+            ("registers".to_string(), registers),
+            ("handler-call".to_string(), handler_call),
+        ]);
+        let mut derived = synthetic_endpoint("ALL", "/functions/v1/price-quote");
+        derived.pattern_matched = "supabase-functions".to_string();
+        for (echoed, folds) in [
+            ("no-listed-site", true),
+            ("handler-call", true),
+            ("registers", false),
+        ] {
+            let mut guess = endpoint_with_candidate("/api/quote", echoed);
+            guess.method = "POST".to_string();
+            guess.line_number = 8;
+            guess.response_expression_text = Some("{ total }".to_string());
+            guess.response_expression_line = Some(16);
+
+            let (result, stats) = emit_and_join_claimed_route_module(
+                FileAnalysisResult {
+                    endpoints: vec![guess],
+                    ..Default::default()
+                },
+                &candidate_map,
+                std::slice::from_ref(&derived),
+                "supabase/functions/price-quote/index.ts",
+                RouteClaim::ModuleCall,
+            );
+
+            let rows: Vec<_> = result
+                .endpoints
+                .iter()
+                .map(|e| (e.method.clone(), e.path.clone(), e.resolution_source))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![(
+                    "ALL".to_string(),
+                    "/functions/v1/price-quote".to_string(),
+                    Some(ResolutionSource::FileBasedRoute)
+                )],
+                "echoed {echoed}"
+            );
+            let carried = result.endpoints[0].response_expression_text.as_deref();
+            if folds {
+                assert_eq!(carried, Some("{ total }"), "echoed {echoed}");
+                assert_eq!(stats.model_rows_reconciled, 1, "echoed {echoed}");
+            } else {
+                assert_eq!(carried, None, "echoed {echoed}");
+                assert_eq!(
+                    stats.model_endpoints_discarded_in_claimed_modules, 1,
+                    "echoed {echoed}"
+                );
+            }
+        }
     }
 
     /// The same row in a file NO convention claimed is kept: there the model is
@@ -18231,6 +20549,7 @@ export function serializeWidget(w) { return w; }
             &candidate_map,
             std::slice::from_ref(&derived),
             "app/routes/admin._index.tsx",
+            RouteClaim::Exports,
         );
 
         assert_eq!(result.endpoints.len(), 1);
@@ -18251,7 +20570,7 @@ export function serializeWidget(w) { return w; }
             Path::new("app/users/route.ts"),
             Path::new("app/users/route.ts"),
             content,
-            &builtin_conventions(&["express".to_string()], &[]),
+            &builtin_conventions(&[]),
         )
         .endpoints;
         assert!(endpoints.is_empty());
@@ -18268,7 +20587,8 @@ export function serializeWidget(w) { return w; }
         );
         let content = std::fs::read_to_string(&fixture).expect("fixture must exist");
 
-        let endpoints = FileOrchestrator::route_descriptor_endpoints(&scanner, &fixture, &content);
+        let (endpoints, _) =
+            FileOrchestrator::route_descriptor_endpoints(&scanner, &fixture, &content);
 
         assert_eq!(
             endpoints.len(),
@@ -18294,11 +20614,11 @@ export function serializeWidget(w) { return w; }
         let scanner = SwcScanner::new();
         let content = r#"
 const routes = [
-  { method: 'POST', path: '/widgets' },
+  { method: 'POST', path: '/widgets', responses: { 201: {} } },
 ];
 export { routes };
 "#;
-        let endpoints =
+        let (endpoints, _) =
             FileOrchestrator::route_descriptor_endpoints(&scanner, Path::new("routes.ts"), content);
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].method, "POST");
@@ -18320,15 +20640,9 @@ export { routes };
             handler: Some(handler.to_string()),
             owner: "app".to_string(),
             file_location: format!("src/routes.ts:{line}"),
-            middleware_chain: Vec::new(),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
             resolution_source: Some(source),
-            view_module: false,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         }
     }
 
@@ -18634,7 +20948,6 @@ export { routes };
             path_snippet: Some(format!("\"{path}\"")),
             code_snippet: format!("{receiver}.get(\"{path}\", arg)"),
             request_spec: None,
-            new_url_path: None,
             request_shape: crate::wrapper_request_shape::RequestShapeSignal::Known(
                 WrapperRequestShape {
                     method: "GET".to_string(),
@@ -18793,7 +21106,7 @@ export { routes };
     #[test]
     fn an_unclassified_receiver_leaves_the_site_exactly_as_it_was() {
         let candidates = bare_literal_map("thing", "/widgets");
-        let (result, stats) = emit_and_join_with(
+        let (result, _) = emit_and_join_with(
             FileAnalysisResult::default(),
             &candidates,
             &HashMap::new(),
@@ -18807,37 +21120,6 @@ export { routes };
 
         assert_eq!(result.endpoints.len(), 0);
         assert_eq!(result.data_calls.len(), 0);
-        assert_eq!(stats.unemitted_literal_candidates, 1);
-        assert_eq!(
-            stats.unemitted_literal_sites,
-            vec!["src/thing.ts:12".to_string()],
-            "and the count says which site it counted"
-        );
-    }
-
-    /// A quoted word is not a route. `Deno.env.get("LEDGER_URL")` raised an
-    /// HTTP candidate with a readable shape and a string first argument, and
-    /// was counted as an unclassified route site — a number on the screen that
-    /// the file it pointed at does not contain (carrick#997 item 7).
-    #[test]
-    fn a_quoted_word_that_is_not_a_path_is_not_an_unclassified_route_site() {
-        let candidates = bare_literal_map("Deno.env", "LEDGER_URL");
-        let (result, stats) = emit_and_join_with(
-            FileAnalysisResult::default(),
-            &candidates,
-            &HashMap::new(),
-            &[],
-            &EnvAliasMap::new(),
-            &WholeUrlFallbackMap::new(),
-            &[],
-            "src/config.ts",
-            false,
-        );
-
-        assert_eq!(result.endpoints.len(), 0);
-        assert_eq!(result.data_calls.len(), 0);
-        assert_eq!(stats.unemitted_literal_candidates, 0);
-        assert!(stats.unemitted_literal_sites.is_empty());
     }
 
     fn candidate_with_snippet(id: &str, snippet: Option<&str>) -> CandidateTarget {
@@ -18854,7 +21136,6 @@ export { routes };
             path_snippet: snippet.map(|s| s.to_string()),
             code_snippet: "router.get(...)".to_string(),
             request_spec: None,
-            new_url_path: None,
             request_shape: crate::wrapper_request_shape::RequestShapeSignal::NotARequest,
             receiver_ident: Some("router".to_string()),
             base_path_target: None,
@@ -18870,7 +21151,7 @@ export { routes };
     fn emit_and_join_with(
         model: FileAnalysisResult,
         candidate_map: &HashMap<String, CandidateTarget>,
-        resolved_members: &HashMap<u32, ResolvedMember>,
+        resolved_members: &HashMap<u32, (PathBuf, ResolvedMember)>,
         local_wrapper_calls: &[LocalWrapperCall],
         aliases: &EnvAliasMap,
         whole_url_fallbacks: &WholeUrlFallbackMap,
@@ -18888,7 +21169,11 @@ export { routes };
             &LiteralBaseMap::new(),
             route_endpoints,
             file_path,
-            route_module_claimed,
+            if route_module_claimed {
+                RouteClaim::Exports
+            } else {
+                RouteClaim::Unclaimed
+            },
         )
     }
 
@@ -18909,7 +21194,7 @@ export { routes };
             literal_bases,
             &[],
             file_path,
-            false,
+            RouteClaim::Unclaimed,
         )
     }
 
@@ -18919,14 +21204,14 @@ export { routes };
     fn emit_and_join_core(
         model: FileAnalysisResult,
         candidate_map: &HashMap<String, CandidateTarget>,
-        resolved_members: &HashMap<u32, ResolvedMember>,
+        resolved_members: &HashMap<u32, (PathBuf, ResolvedMember)>,
         local_wrapper_calls: &[LocalWrapperCall],
         aliases: &EnvAliasMap,
         whole_url_fallbacks: &WholeUrlFallbackMap,
         literal_bases: &LiteralBaseMap,
         route_endpoints: &[EndpointResult],
         file_path: &str,
-        route_module_claimed: bool,
+        route_module_claimed: RouteClaim,
     ) -> (FileAnalysisResult, ProcessingStats) {
         let mut stats = ProcessingStats::default();
         let resolved = FileOrchestrator::resolve_candidates(
@@ -18955,6 +21240,9 @@ export { routes };
             model,
             candidate_map,
             &overrules,
+            &[],
+            &BTreeSet::new(),
+            &mut Vec::new(),
             file_path,
             route_module_claimed,
             &mut stats,
@@ -19031,6 +21319,162 @@ export { routes };
         // route's own payload, so it carries the type anchor.
         assert_eq!(result.endpoints[0].candidate_id, "happy");
         assert_eq!(stats.model_only_rows, 1);
+    }
+
+    /// A line that makes the app and registers a route on it holds two calls
+    /// (`this.app = make(); this.app.get('/p', ...)`). The model names the
+    /// maker's call; the row stands at the registration, never at the maker
+    /// (carrick#4271).
+    #[test]
+    fn a_route_named_at_a_factory_call_stands_at_the_registration_on_its_line() {
+        let site = |id: &str, snippet: Option<&str>, span: u32, callee: &str, member: &str| {
+            let mut candidate = candidate_with_snippet(id, snippet);
+            candidate.span_start = span;
+            candidate.span_end = span + 20;
+            candidate.line_number = 2;
+            candidate.end_line = 2;
+            candidate.callee_object = callee.to_string();
+            candidate.callee_property = Some(member.to_string());
+            candidate
+        };
+        let mut candidates = HashMap::new();
+        candidates.insert("make".to_string(), site("make", None, 52, "make", ""));
+        candidates.insert(
+            "reg".to_string(),
+            site("reg", Some("'/p/s-twice'"), 130, "app", "get"),
+        );
+        let route = |candidate_id: &str| EndpointResult {
+            handler_declaration_line: None,
+            registration_literal: None,
+            view_module: false,
+            candidate_id: candidate_id.to_string(),
+            line_number: 2,
+            owner_node: "app".to_string(),
+            method: "GET".to_string(),
+            path: "/p/s-twice".to_string(),
+            handler_name: "anonymous".to_string(),
+            pattern_matched: ".get(".to_string(),
+            call_expression_span_start: None,
+            call_expression_span_end: None,
+            payload_expression_text: None,
+            payload_expression_line: None,
+            response_expression_text: None,
+            response_expression_line: None,
+            emission_style: None,
+            primary_type_symbol: None,
+            type_import_source: None,
+            resolution_source: None,
+            dispatch: None,
+        };
+        let spans = |model_id: &str, candidates: &HashMap<String, CandidateTarget>| {
+            let (result, _) = emit_and_join(
+                FileAnalysisResult {
+                    endpoints: vec![route(model_id)],
+                    ..Default::default()
+                },
+                candidates,
+                "src/s-twice.ts",
+            );
+            result
+                .endpoints
+                .iter()
+                .map(|row| (row.call_expression_span_start, row.call_expression_span_end))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans("make", &candidates), vec![(Some(130), Some(150))]);
+        assert_eq!(spans("reg", &candidates), vec![(Some(130), Some(150))]);
+
+        // Two registrations of the path on the line: nothing says which one
+        // the model meant, so the site it named stands as it did.
+        candidates.insert(
+            "reg2".to_string(),
+            site("reg2", Some("'/p/s-twice'"), 190, "app", "get"),
+        );
+        assert_eq!(spans("make", &candidates), vec![(Some(52), Some(72))]);
+    }
+
+    /// Two registrations of one route in one file: the model states the loop's
+    /// template (`/docs/spec${tail}`, tail dropped) and the literal
+    /// (`/docs/spec`) with the same method and path. The row stands at the
+    /// registration that writes the path whole, in either order (carrick#3236).
+    fn registration_pair(
+        loop_snippet: &str,
+        literal_snippet: &str,
+    ) -> (HashMap<String, CandidateTarget>, Vec<EndpointResult>) {
+        let site = |id: &str, snippet: &str, span: u32, line: usize| {
+            let mut candidate = candidate_with_snippet(id, Some(snippet));
+            candidate.span_start = span;
+            candidate.span_end = span + 40;
+            candidate.line_number = line;
+            candidate.end_line = line;
+            candidate.callee_object = "app".to_string();
+            candidate.callee_property = Some("get".to_string());
+            candidate
+        };
+        let mut candidates = HashMap::new();
+        candidates.insert("loop".to_string(), site("loop", loop_snippet, 100, 17));
+        candidates.insert(
+            "literal".to_string(),
+            site("literal", literal_snippet, 200, 19),
+        );
+        let route = |candidate_id: &str, line: i32| EndpointResult {
+            handler_declaration_line: None,
+            registration_literal: None,
+            view_module: false,
+            candidate_id: candidate_id.to_string(),
+            line_number: line,
+            owner_node: "app".to_string(),
+            method: "GET".to_string(),
+            path: "/docs/spec".to_string(),
+            handler_name: "spec".to_string(),
+            pattern_matched: "app.get(".to_string(),
+            call_expression_span_start: None,
+            call_expression_span_end: None,
+            payload_expression_text: None,
+            payload_expression_line: None,
+            response_expression_text: None,
+            response_expression_line: None,
+            emission_style: None,
+            primary_type_symbol: None,
+            type_import_source: None,
+            resolution_source: None,
+            dispatch: None,
+        };
+        (candidates, vec![route("loop", 17), route("literal", 19)])
+    }
+
+    #[test]
+    fn a_literal_registration_keeps_its_row_over_a_loop_template_of_the_same_path() {
+        let (candidates, rows) = registration_pair("`/docs/spec${tail}`", "'/docs/spec'");
+        for order in [rows.clone(), rows.into_iter().rev().collect::<Vec<_>>()] {
+            let (result, _) = emit_and_join(
+                FileAnalysisResult {
+                    endpoints: order,
+                    ..Default::default()
+                },
+                &candidates,
+                "src/families.ts",
+            );
+            assert_eq!(result.endpoints.len(), 1, "{:#?}", result.endpoints);
+            assert_eq!(result.endpoints[0].candidate_id, "literal");
+            assert_eq!(result.endpoints[0].line_number, 19);
+        }
+    }
+
+    #[test]
+    fn two_literal_registrations_of_one_route_keep_the_first() {
+        let (candidates, rows) = registration_pair("'/docs/spec'", "'/docs/spec'");
+        let (result, _) = emit_and_join(
+            FileAnalysisResult {
+                endpoints: rows,
+                ..Default::default()
+            },
+            &candidates,
+            "src/families.ts",
+        );
+        assert_eq!(result.endpoints.len(), 1, "{:#?}", result.endpoints);
+        assert_eq!(result.endpoints[0].candidate_id, "loop");
+        assert_eq!(result.endpoints[0].line_number, 17);
     }
 
     /// A GET carries no request body, so a `body` case on one is not a case
@@ -19413,17 +21857,19 @@ export { routes };
         candidate_map: &HashMap<String, CandidateTarget>,
         route_endpoints: &[EndpointResult],
         file_path: &str,
+        claim: RouteClaim,
     ) -> (FileAnalysisResult, ProcessingStats) {
-        emit_and_join_with(
+        emit_and_join_core(
             model,
             candidate_map,
             &HashMap::new(),
             &[],
             &EnvAliasMap::new(),
             &WholeUrlFallbackMap::new(),
+            &LiteralBaseMap::new(),
             route_endpoints,
             file_path,
-            true,
+            claim,
         )
     }
 
@@ -19689,46 +22135,6 @@ export { routes };
         assert_eq!(stats.model_endpoints_dropped_unanchored, 1);
     }
 
-    /// carrick#2382: a candidate that holds a route literal and states no
-    /// readable verb (a redirect, a bare call) is a gap the same as a verb
-    /// call is. A mount the model answered on its line is not a gap.
-    #[test]
-    fn a_route_literal_candidate_without_a_readable_verb_is_counted_unless_a_mount_answers_it() {
-        use crate::wrapper_request_shape::RequestShapeSignal;
-        for shape in [
-            RequestShapeSignal::NotARequest,
-            RequestShapeSignal::Unreadable,
-        ] {
-            let mut candidate = candidate_with_snippet("c1", Some("\"/login\""));
-            candidate.request_shape = shape;
-            let candidates = HashMap::from([("c1".to_string(), candidate)]);
-            let (_, stats) = emit_and_join(FileAnalysisResult::default(), &candidates, "src/a.ts");
-            assert_eq!(stats.unemitted_literal_candidates, 1);
-            assert_eq!(
-                stats.unemitted_literal_sites,
-                vec!["src/a.ts:12".to_string()]
-            );
-        }
-
-        let candidates = HashMap::from([(
-            "c1".to_string(),
-            candidate_with_snippet("c1", Some("\"/api\"")),
-        )]);
-        let mounted = FileAnalysisResult {
-            mounts: vec![crate::agents::file_analyzer_agent::MountResult {
-                line_number: 12,
-                parent_node: "app".to_string(),
-                child_node: "router".to_string(),
-                mount_path: "/api".to_string(),
-                import_source: None,
-                pattern_matched: "app.use".to_string(),
-            }],
-            ..Default::default()
-        };
-        let (_, stats) = emit_and_join(mounted, &candidates, "src/a.ts");
-        assert_eq!(stats.unemitted_literal_candidates, 0);
-    }
-
     fn request_spec_candidate(id: &str, method: &str, url: &str) -> CandidateTarget {
         let mut candidate = candidate_with_snippet(id, Some(&format!("'{url}'")));
         candidate.callee_object = "apiClient".to_string();
@@ -19779,6 +22185,9 @@ export { routes };
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         }
     }
 
@@ -20214,6 +22623,94 @@ export { routes };
         );
     }
 
+    /// A same-file wrapper row states the base read off its target when it is
+    /// emitted (carrick#3387). A pass after the join that rewrites the base
+    /// slot (`${base}` to the env read behind it) leaves that base stale, so
+    /// the stamping pass reads it again from the rewritten target.
+    #[test]
+    fn a_wrapper_row_states_its_base_and_is_read_again_after_a_rewrite() {
+        use crate::call_base::CallBaseKind;
+        let calls = vec![wrapper_call(31, 100, "${base}/api/v1/widgets", None)];
+        let (mut result, _) = emit_and_join_with(
+            FileAnalysisResult::default(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &calls,
+            &EnvAliasMap::new(),
+            &WholeUrlFallbackMap::new(),
+            &[],
+            "src/tools.ts",
+            false,
+        );
+        let stated = result.data_calls[0]
+            .base
+            .as_ref()
+            .expect("a base is stated");
+        assert_eq!(stated.kind, CallBaseKind::Injected);
+        assert_eq!(stated.written, "${base}");
+
+        result.data_calls[0].target = "${process.env.API_URL}/api/v1/widgets".to_string();
+        FileOrchestrator::stamp_call_bases(
+            &mut result,
+            &EnvAliasMap::new(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let reread = result.data_calls[0]
+            .base
+            .as_ref()
+            .expect("a base is stated");
+        assert_eq!(reread.kind, CallBaseKind::Env);
+        assert_eq!(reread.written, "${process.env.API_URL}");
+    }
+
+    /// carrick#3427: a request-summary row emitted late (a file no model
+    /// reads) states its base from the file's own bindings, as the analysed
+    /// path does. A target opening at a binding the file aliases to an env
+    /// read is rewritten to the read and its base is stated.
+    #[test]
+    fn a_late_summary_row_states_its_base_at_emission() {
+        use crate::call_base::CallBaseKind;
+        let row = crate::request_summary::SummaryRow {
+            callee: "relay".to_string(),
+            span_start: 100,
+            span_end: 140,
+            line: 4,
+            method: "POST".to_string(),
+            target: "${apiBase}/api/v1/resync".to_string(),
+            body_literals: Default::default(),
+            reaches_request: None,
+            own_site: true,
+            at_caller: false,
+            returns_request_value: false,
+            holds_transport: false,
+            call_body: None,
+            library_semantics: Vec::new(),
+            base_fallbacks: None,
+            request_at: (std::path::PathBuf::from("src/sync.ts"), 100),
+            base_end: None,
+        };
+        let rows: BTreeMap<u32, Vec<crate::request_summary::SummaryRow>> =
+            BTreeMap::from([(100, vec![row])]);
+        let symbols = FileSymbols {
+            env_aliases: EnvAliasMap::from([("apiBase".to_string(), "API_URL".to_string())]),
+            ..Default::default()
+        };
+        let mut result = FileAnalysisResult::default();
+        FileOrchestrator::emit_late_summary_rows(
+            &mut result,
+            &rows,
+            &symbols,
+            &EnvSchemaIndex::default(),
+            &mut BTreeMap::new(),
+        );
+        let call = &result.data_calls[0];
+        assert_eq!(call.target, "${process.env.API_URL}/api/v1/resync");
+        let base = call.base.as_ref().expect("the late row states its base");
+        assert_eq!(base.kind, CallBaseKind::Env);
+        assert_eq!(base.written, "${process.env.API_URL}");
+    }
+
     /// Two sites on one source line (a `Promise.all` of them) are two calls:
     /// the first backfill must not suppress its siblings.
     #[test]
@@ -20312,13 +22809,20 @@ export { routes };
         );
     }
 
-    fn resolved_member(span: u32, method: &str, target: &str) -> HashMap<u32, ResolvedMember> {
+    fn resolved_member(
+        span: u32,
+        method: &str,
+        target: &str,
+    ) -> HashMap<u32, (PathBuf, ResolvedMember)> {
         HashMap::from([(
             span,
-            ResolvedMember {
-                name: "member".to_string(),
-                member: ring_member(method, target),
-            },
+            (
+                PathBuf::from("client.ts"),
+                ResolvedMember {
+                    name: "member".to_string(),
+                    member: ring_member(method, target),
+                },
+            ),
         )])
     }
 
@@ -20330,7 +22834,9 @@ export { routes };
             method: method.to_string(),
             target: target.to_string(),
             request_line: 0,
+            request_start: 0,
             body: None,
+            base_unread: false,
         }
     }
 
@@ -20395,7 +22901,9 @@ export { routes };
         };
         let orders = [("ordersApi", "orders.api.ts", "ordersApi")];
         assert_eq!(
-            through(Some("ordersApi"), "addNote", &orders).get(&100),
+            through(Some("ordersApi"), "addNote", &orders)
+                .get(&100)
+                .map(|(_, member)| member),
             Some(&ring_outcome(
                 "ordersApi.addNote",
                 "POST",
@@ -20408,7 +22916,8 @@ export { routes };
                 "addNote",
                 &[("ordersApi", "admin.api.ts", "ordersApi")]
             )
-            .get(&100),
+            .get(&100)
+            .map(|(_, member)| member),
             Some(&ring_outcome(
                 "ordersApi.addNote",
                 "POST",
@@ -20422,7 +22931,8 @@ export { routes };
                 "addNote",
                 &[("orders", "orders.api.ts", "ordersApi")]
             )
-            .get(&100),
+            .get(&100)
+            .map(|(_, member)| member),
             Some(&ring_outcome(
                 "ordersApi.addNote",
                 "POST",
@@ -20466,7 +22976,7 @@ export { routes };
             &HashMap::new(),
         );
         assert_eq!(
-            resolved.get(&100),
+            resolved.get(&100).map(|(_, member)| member),
             Some(&ring_outcome(
                 "listThings",
                 "GET",
@@ -20490,7 +23000,7 @@ export { routes };
             &HashMap::new(),
         );
         assert_eq!(
-            resolved.get(&100),
+            resolved.get(&100).map(|(_, member)| member),
             Some(&ring_outcome(
                 "listThings",
                 "GET",
@@ -20606,6 +23116,119 @@ export { routes };
         assert!(declined.is_empty(), "{declined:?}");
     }
 
+    /// Run the refusal on one name-joined site (span 100..140) whose member
+    /// is written at `request_start` in `module`, with what the rows say the
+    /// call reaches: the callee's file and the requests it sends (file, span
+    /// start). Returns how many were refused and whether the member survives.
+    fn refuse_one(
+        module: &Path,
+        request_start: u32,
+        reached: Option<(&Path, Vec<(&Path, u32)>)>,
+    ) -> (usize, bool) {
+        let mut member = ring_member("POST", "/events/:topic");
+        member.request_start = request_start;
+        let mut resolved = HashMap::from([(
+            100,
+            (
+                module.to_path_buf(),
+                ResolvedMember {
+                    name: "publish".to_string(),
+                    member,
+                },
+            ),
+        )]);
+        let reached: BTreeMap<(u32, u32), crate::request_summary::ReachedCallee> = reached
+            .into_iter()
+            .map(|(file, requests)| {
+                (
+                    (100, 140),
+                    crate::request_summary::ReachedCallee {
+                        file: file.to_path_buf(),
+                        requests: requests
+                            .iter()
+                            .map(|(file, start)| (file.to_path_buf(), *start))
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        let refused = FileOrchestrator::refuse_members_the_compiler_contradicts(
+            &mut resolved,
+            &site("this.http", "publish"),
+            &reached,
+            "caller.ts",
+        );
+        (refused, resolved.contains_key(&100))
+    }
+
+    /// carrick#4120: a call the compiler says reaches a function of another
+    /// file that sends nothing of the member's is refused.
+    #[test]
+    fn a_call_the_compiler_sends_to_another_file_loses_the_name_joined_member() {
+        let (refused, kept) = refuse_one(
+            Path::new("events.ts"),
+            50,
+            Some((Path::new("socket.ts"), vec![])),
+        );
+        assert_eq!((refused, kept), (1, false));
+        // Another request of its own is still not the member's.
+        let (refused, kept) = refuse_one(
+            Path::new("events.ts"),
+            50,
+            Some((Path::new("socket.ts"), vec![(Path::new("socket.ts"), 9)])),
+        );
+        assert_eq!((refused, kept), (1, false));
+        // The member's span in a different file is not the member's.
+        let (refused, kept) = refuse_one(
+            Path::new("events.ts"),
+            50,
+            Some((Path::new("socket.ts"), vec![(Path::new("socket.ts"), 50)])),
+        );
+        assert_eq!((refused, kept), (1, false));
+    }
+
+    /// carrick#4120: a same-named delegate whose body reaches the member's
+    /// request keeps the join.
+    #[test]
+    fn a_callee_that_sends_the_members_request_keeps_the_join() {
+        let (refused, kept) = refuse_one(
+            Path::new("events.ts"),
+            50,
+            Some((Path::new("facade.ts"), vec![(Path::new("events.ts"), 50)])),
+        );
+        assert_eq!((refused, kept), (0, true));
+    }
+
+    /// carrick#4120: a call that reaches the member's own file keeps the
+    /// join, and so does a call the rows do not answer.
+    #[test]
+    fn a_call_into_the_members_own_file_or_with_no_answer_keeps_the_join() {
+        let (refused, kept) = refuse_one(
+            Path::new("events.ts"),
+            50,
+            Some((Path::new("events.ts"), vec![])),
+        );
+        assert_eq!((refused, kept), (0, true));
+        let (refused, kept) = refuse_one(Path::new("events.ts"), 50, None);
+        assert_eq!((refused, kept), (0, true));
+    }
+
+    /// carrick#4120: the callee's path reaches the member's own file through
+    /// a symlinked directory: the same file.
+    #[cfg(unix)]
+    #[test]
+    fn a_callee_path_through_a_symlink_to_the_members_file_keeps_the_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("events.ts"), "export {};\n").unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let module = real.join("events.ts");
+        let through_link = dir.path().join("link/events.ts");
+        let (refused, kept) = refuse_one(&module, 50, Some((&through_link, vec![])));
+        assert_eq!((refused, kept), (0, true));
+    }
+
     /// carrick#2745: with the fact layer choosing files, a member whose
     /// request is a call through a server-framework export is a route
     /// registration and leaves the index; every other member stays, and with
@@ -20613,17 +23236,17 @@ export { routes };
     #[test]
     fn a_server_framework_call_is_no_request_member() {
         let mut registration = ring_member("GET", "/health");
-        registration.request_line = 9;
+        registration.request_start = 90;
         let mut sender = ring_member("GET", "/api/v1/status");
-        sender.request_line = 4;
+        sender.request_start = 40;
         let index = RequestMemberIndex::from([
             ("createServer".to_string(), registration),
             ("readStatus".to_string(), sender),
         ]);
         let facts = crate::request_summary::fact_files::FactFiles {
-            server_framework_calls: BTreeMap::from([(
+            server_framework_starts: BTreeMap::from([(
                 "src/app.ts".to_string(),
-                BTreeSet::from([9]),
+                BTreeSet::from([90]),
             )]),
             ..Default::default()
         };
@@ -20683,6 +23306,9 @@ export { routes };
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         };
         let facts = crate::request_summary::fact_files::FactFiles {
             graphql_client_calls: BTreeMap::from([(
@@ -20945,6 +23571,208 @@ export { routes };
         );
     }
 
+    /// carrick#5161: a row that carries the literal its body writes takes the
+    /// case from the field any row in the scan names for the route, whichever
+    /// source stated it; a model row on the same route names the field.
+    #[test]
+    fn settle_reached_dispatch_settles_a_literal_base_row_from_its_own_literal() {
+        let mut named = call_with_span(10, "/api/jobs", Some(100));
+        named.method = Some("POST".to_string());
+        named.resolution_source = Some(ResolutionSource::Model);
+        named.dispatch = action("list");
+        let mut cancel = call_with_span(20, "/api/jobs", Some(300));
+        cancel.method = Some("POST".to_string());
+        cancel.resolution_source = Some(ResolutionSource::LiteralBasePath);
+        cancel.body_literals = BTreeMap::from([("action".to_string(), "cancel".to_string())]);
+        let mut other_field = call_with_span(30, "/api/jobs", Some(500));
+        other_field.method = Some("POST".to_string());
+        other_field.resolution_source = Some(ResolutionSource::LiteralBasePath);
+        other_field.body_literals = BTreeMap::from([("kind".to_string(), "cancel".to_string())]);
+        let mut bare = call_with_span(40, "/api/jobs", Some(700));
+        bare.method = Some("POST".to_string());
+        bare.resolution_source = Some(ResolutionSource::LiteralBasePath);
+        let mut file_results = HashMap::from([(
+            "client.ts".to_string(),
+            FileAnalysisResult {
+                data_calls: vec![named, cancel, other_field, bare],
+                ..Default::default()
+            },
+        )]);
+
+        FileOrchestrator::settle_reached_dispatch(&mut file_results);
+
+        let rows = &file_results["client.ts"].data_calls;
+        let value = |row: &DataCallResult| row.dispatch.as_ref().map(|d| d.value.clone());
+        assert_eq!(value(&rows[1]), Some("cancel".to_string()));
+        assert_eq!(value(&rows[2]), None, "a literal on another field");
+        assert_eq!(value(&rows[3]), None, "no literal, no case");
+    }
+
+    /// carrick#5161: a higher-ranked source takes a request's own line, and
+    /// the request summary's body literals stay on the row that holds the
+    /// site. Both ways a summary row can meet it: claimed at a caller's site,
+    /// or dropped as the request's own line.
+    #[test]
+    fn a_literal_base_row_keeps_the_body_literals_the_summary_read() {
+        for own_site in [true, false] {
+            let summary = crate::request_summary::SummaryRow {
+                callee: "request".to_string(),
+                span_start: 100,
+                span_end: 140,
+                line: 12,
+                method: "POST".to_string(),
+                target: "${API_BASE}/api/jobs".to_string(),
+                body_literals: BTreeMap::from([("action".to_string(), "cancel".to_string())]),
+                reaches_request: None,
+                own_site,
+                at_caller: false,
+                returns_request_value: false,
+                holds_transport: false,
+                call_body: None,
+                library_semantics: Vec::new(),
+                base_fallbacks: None,
+                request_at: (std::path::PathBuf::from("src/client.ts"), 100),
+                base_end: None,
+            };
+            let rows = BTreeMap::from([(100, vec![summary])]);
+            let bases = LiteralBaseMap::from([(
+                "API_BASE".to_string(),
+                "https://jobs.example.test".to_string(),
+            )]);
+            let resolved = FileOrchestrator::resolve_candidates(
+                &literal_base_site("${API_BASE}/api/jobs", "POST"),
+                &HashMap::new(),
+                &[],
+                &EnvAliasMap::new(),
+                &WholeUrlFallbackMap::new(),
+                &EnvFallbackMap::new(),
+                &bases,
+                &[],
+                &[],
+                &[],
+                &rows,
+                &EnvSchemaIndex::default(),
+                true,
+            );
+            let [held] = resolved.as_slice() else {
+                panic!("one row holds the site, own_site {own_site}");
+            };
+            assert_eq!(held.source, ResolutionSource::LiteralBasePath);
+            let ResolvedRow::Call(call) = &held.row else {
+                panic!("a call row");
+            };
+            assert_eq!(
+                call.body_literals,
+                BTreeMap::from([("action".to_string(), "cancel".to_string())]),
+                "own_site {own_site}"
+            );
+        }
+    }
+
+    fn static_call(target: &str, method: Option<&str>) -> DataCallResult {
+        let mut value = serde_json::json!({
+            "candidate_id": "c",
+            "line_number": 1,
+            "target": target,
+            "pattern_matched": "fetch",
+            "payload_expression_text": null,
+            "payload_expression_line": null,
+            "primary_type_symbol": null,
+            "type_import_source": null
+        });
+        value["method"] = serde_json::json!(method);
+        // A value the model wrote must never survive the stamp.
+        value["static_asset"] = serde_json::json!("model/invented.png");
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// carrick#1989 on the fixture app: the existing file is marked, the
+    /// missing file and the route are not, a write to the file's path is not,
+    /// and the model's own value never survives.
+    #[test]
+    fn stamp_static_assets_marks_only_reads_of_files_the_service_serves() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/static-assets-next");
+        let conventions = builtin_conventions(&["next".to_string()]);
+        let mut results = HashMap::new();
+        results.insert(
+            "app/page.tsx".to_string(),
+            FileAnalysisResult {
+                data_calls: vec![
+                    static_call("/images/banner.svg", Some("GET")),
+                    static_call("/images/banner.svg", None),
+                    static_call("/images/missing.svg", Some("GET")),
+                    static_call("/api/items", Some("GET")),
+                    static_call("/images/banner.svg", Some("POST")),
+                ],
+                ..Default::default()
+            },
+        );
+        FileOrchestrator::stamp_static_assets(&mut results, &conventions, &root, &root);
+        let marks: Vec<Option<&str>> = results["app/page.tsx"]
+            .data_calls
+            .iter()
+            .map(|c| c.static_asset.as_deref())
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                Some("public/images/banner.svg"),
+                Some("public/images/banner.svg"),
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    /// carrick#1989 on the wire: the stamped row reaches the serialised
+    /// `mount_graph.data_calls[]` the cloud reads, carrying `static_asset`,
+    /// and a call that is not a request for a served file carries no key.
+    #[test]
+    fn mount_graph_data_calls_serialise_static_asset_only_where_stamped() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/static-assets-next");
+        let conventions = builtin_conventions(&["next".to_string()]);
+        let mut results = HashMap::new();
+        results.insert(
+            "app/page.tsx".to_string(),
+            FileAnalysisResult {
+                data_calls: vec![
+                    static_call("/images/banner.svg", Some("GET")),
+                    static_call("/api/items", Some("GET")),
+                ],
+                ..Default::default()
+            },
+        );
+        FileOrchestrator::stamp_static_assets(&mut results, &conventions, &root, &root);
+
+        let graph = FileOrchestrator::new(AgentService::new()).build_mount_graph(
+            &results,
+            &UrlNormalizer::default_permissive(),
+            Path::new(""),
+            Path::new(""),
+        );
+        let wire = serde_json::to_value(&graph).unwrap();
+        let rows = wire["data_calls"].as_array().unwrap();
+        let row = |path: &str| {
+            rows.iter()
+                .find(|r| r["canonical_path"] == path)
+                .unwrap_or_else(|| panic!("no data_calls row for {path}: {rows:?}"))
+        };
+        assert_eq!(
+            row("/images/banner.svg")["static_asset"],
+            "public/images/banner.svg"
+        );
+        assert!(
+            row("/api/items")
+                .as_object()
+                .unwrap()
+                .get("static_asset")
+                .is_none()
+        );
+    }
+
     /// A member nothing was lost for writes nothing: an absent field says the
     /// scan counted nothing, and a zero would read as a completeness claim the
     /// count cannot make.
@@ -21010,7 +23838,7 @@ export { routes };
             &origins,
         );
         assert_eq!(
-            resolved.get(&100),
+            resolved.get(&100).map(|(_, member)| member),
             Some(&ring_outcome(
                 "retrieveWidget",
                 "GET",
@@ -21184,6 +24012,47 @@ export { routes };
         assert_eq!(result.data_calls[0].call_expression_span_start, Some(100));
         assert_eq!(result.data_calls[0].call_expression_span_end, Some(140));
         assert_eq!(result.data_calls[0].line_number, 12);
+    }
+
+    /// A member whose helper is handed its origin states a bare path, but the
+    /// origin is a run-time value: the row is base `injected`, and the pass
+    /// that stamps bases leaves it so. A bare path next to a `relative` base
+    /// is a route of this workspace, which this is not.
+    #[test]
+    fn an_imported_member_handed_its_origin_is_stamped_injected() {
+        use crate::call_base::CallBaseKind;
+        let mut candidate_map = HashMap::new();
+        candidate_map.insert("c1".to_string(), candidate_with_snippet("c1", None));
+        for (unread, kind) in [
+            (true, CallBaseKind::Injected),
+            (false, CallBaseKind::Relative),
+        ] {
+            let mut resolved = resolved_member(100, "POST", "/api/v2/things");
+            resolved.get_mut(&100).unwrap().1.member.base_unread = unread;
+            let (mut result, _) = emit_and_join_with(
+                FileAnalysisResult::default(),
+                &candidate_map,
+                &resolved,
+                &[],
+                &EnvAliasMap::new(),
+                &WholeUrlFallbackMap::new(),
+                &[],
+                "src/consumer.ts",
+                false,
+            );
+            FileOrchestrator::stamp_call_bases(
+                &mut result,
+                &EnvAliasMap::new(),
+                &Default::default(),
+                &Default::default(),
+            );
+            let base = result.data_calls[0]
+                .base
+                .as_ref()
+                .expect("a base is stated");
+            assert_eq!(base.kind, kind);
+            assert_eq!(base.written, "");
+        }
     }
 
     /// A site extraction DID answer keeps the analyzer's row (which
@@ -21953,8 +24822,18 @@ export { routes };
         };
 
         let modules = modules_without_config();
-        let first = orchestrator.collect_pubsub_type_requests(&file_results, ".", &modules);
-        let second = orchestrator.collect_pubsub_type_requests(&file_results, ".", &modules);
+        let first = orchestrator.collect_pubsub_type_requests(
+            &file_results,
+            ".",
+            &modules,
+            &BTreeSet::new(),
+        );
+        let second = orchestrator.collect_pubsub_type_requests(
+            &file_results,
+            ".",
+            &modules,
+            &BTreeSet::new(),
+        );
 
         assert_eq!(first.len(), 3, "every typed op should anchor a request");
         assert_eq!(
@@ -22011,6 +24890,7 @@ export function publishWrapped(order: OrderPlaced): void {
             &file_results,
             dir.to_str().unwrap(),
             &repo_modules(dir),
+            &BTreeSet::new(),
         )
     }
 
@@ -22076,6 +24956,124 @@ export function publishWrapped(order: OrderPlaced): void {
                 false, // t.nolocator: no locator at all
             ],
             "requests: {requests:?}"
+        );
+    }
+
+    /// The alias a pub/sub subscriber on `topic` carries (the subscriber side
+    /// takes the plain alias).
+    fn subscriber_alias(topic: &str) -> String {
+        build_manifest_type_alias(
+            &crate::operation::OperationKey::pubsub(topic.to_string()),
+            ManifestRole::Producer,
+            ManifestTypeKind::Response,
+        )
+    }
+
+    /// carrick#2472 C3: a slot always gives the witness its second anchor, so
+    /// the envelope guard's topic-literal test no longer decides whether the
+    /// locator's binding is read. A binding whose name merely contains the
+    /// topic is dropped by the guard unslotted, and read slotted.
+    #[test]
+    fn test_pubsub_borrow_witness_skips_the_topic_test_for_a_slotted_alias() {
+        use crate::operation::PubsubRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_witness_fixture(dir.path());
+        // The binding `evt` holds a payload annotated `OrderPlaced`, so the
+        // symbol `AuditRecord` is a witnessed borrow; the topic is `evt`.
+        let ops = || {
+            vec![pubsub_op(
+                "evt",
+                PubsubRole::Subscriber,
+                Some("AuditRecord"),
+                None,
+                Some("evt"),
+            )]
+        };
+        let mut file_results = HashMap::new();
+        file_results.insert("src/pub.ts".to_string(), pubsub_only_result(ops()));
+        let orchestrator = FileOrchestrator::new(AgentService::new());
+        let modules = repo_modules(dir.path());
+        let witness_with = |slotted: &BTreeSet<String>| {
+            orchestrator
+                .collect_pubsub_type_requests(
+                    &file_results,
+                    dir.path().to_str().unwrap(),
+                    &modules,
+                    slotted,
+                )
+                .iter()
+                .map(|request| request.payload_borrow_witness)
+                .collect::<Vec<bool>>()
+        };
+
+        assert_eq!(witness_with(&BTreeSet::new()), vec![false], "unslotted");
+        assert_eq!(
+            witness_with(&BTreeSet::from([subscriber_alias("evt")])),
+            vec![true],
+            "slotted"
+        );
+    }
+
+    /// carrick#2472 C3: where a slot types the alias, a symbol the file
+    /// neither declares nor imports asks nothing; a symbol it names, and any
+    /// symbol on an alias no slot types, is asked as before.
+    #[test]
+    fn test_pubsub_symbol_the_file_does_not_name_asks_nothing_where_a_slot_types_the_alias() {
+        use crate::operation::PubsubRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_witness_fixture(dir.path());
+        let sub = |topic: &str, symbol: &str| {
+            pubsub_op(
+                topic,
+                PubsubRole::Subscriber,
+                Some(symbol),
+                None,
+                Some("{ topic: 'x' }"),
+            )
+        };
+        let mut file_results = HashMap::new();
+        file_results.insert(
+            "src/pub.ts".to_string(),
+            pubsub_only_result(vec![
+                sub("t.slotted.unnamed", "GhostType"),
+                sub("t.slotted.named", "AuditRecord"),
+                sub("t.unslotted.unnamed", "GhostType"),
+            ]),
+        );
+        let orchestrator = FileOrchestrator::new(AgentService::new());
+        let requests = |slotted: &BTreeSet<String>| {
+            orchestrator
+                .collect_pubsub_type_requests(
+                    &file_results,
+                    dir.path().to_str().unwrap(),
+                    &repo_modules(dir.path()),
+                    slotted,
+                )
+                .into_iter()
+                .filter_map(|request| request.alias)
+                .collect::<Vec<String>>()
+        };
+
+        assert_eq!(
+            requests(&BTreeSet::new()),
+            vec![
+                subscriber_alias("t.slotted.unnamed"),
+                subscriber_alias("t.slotted.named"),
+                subscriber_alias("t.unslotted.unnamed"),
+            ],
+            "no slot: every symbol is asked"
+        );
+        assert_eq!(
+            requests(&BTreeSet::from([
+                subscriber_alias("t.slotted.unnamed"),
+                subscriber_alias("t.slotted.named"),
+            ])),
+            vec![
+                subscriber_alias("t.slotted.named"),
+                subscriber_alias("t.unslotted.unnamed"),
+            ]
         );
     }
 
@@ -22161,6 +25159,9 @@ export function publishWrapped(order: OrderPlaced): void {
             library_semantics: Vec::new(),
             at_caller: false,
             call_body: None,
+            static_asset: None,
+            request_line: None,
+            holds_transport: false,
         }
     }
 
@@ -22174,177 +25175,6 @@ export function publishWrapped(order: OrderPlaced): void {
             pubsub_operations: vec![],
             dispatch_tables: Vec::new(),
         }
-    }
-
-    #[test]
-    fn test_suppress_borrowed_request_type_nulls_request_only_symbol() {
-        // `event: AuditEvent` is the REQUEST payload; the call has no response
-        // annotation, so `AuditEvent` in the response slot is a borrow. A second
-        // call carries an explicit `<AuditEvent>` generic — a real response
-        // annotation that must survive.
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("audit.ts");
-        std::fs::write(
-            &file_path,
-            r#"
-import axios from "axios";
-export interface AuditEvent { paymentId: string; }
-export async function recordAuditEvent(event: AuditEvent): Promise<void> {
-  await axios.post("http://localhost:3099/audit/events", event);
-  await axios.post<AuditEvent>("http://localhost:3099/audit/echo", event);
-}
-"#,
-        )
-        .unwrap();
-
-        let mut result = result_with_data_calls(vec![
-            // Borrow: no response evidence -> must be nulled.
-            guard_data_call(
-                5,
-                "/audit/events",
-                Some(r#"axios.post("http://localhost:3099/audit/events", event)"#),
-                Some("event"),
-                Some("AuditEvent"),
-                Some("./types"),
-            ),
-            // Explicit call generic -> a real response annotation -> kept.
-            guard_data_call(
-                6,
-                "/audit/echo",
-                Some(r#"axios.post<AuditEvent>("http://localhost:3099/audit/echo", event)"#),
-                Some("event"),
-                Some("AuditEvent"),
-                Some("./types"),
-            ),
-        ]);
-
-        FileOrchestrator::suppress_borrowed_request_types(&mut result, &file_path);
-
-        // Borrow suppressed (both symbol and its import source).
-        assert_eq!(result.data_calls[0].primary_type_symbol, None);
-        assert_eq!(result.data_calls[0].type_import_source, None);
-        // Explicitly annotated response kept.
-        assert_eq!(
-            result.data_calls[1].primary_type_symbol.as_deref(),
-            Some("AuditEvent")
-        );
-        assert_eq!(
-            result.data_calls[1].type_import_source.as_deref(),
-            Some("./types")
-        );
-    }
-
-    #[test]
-    fn test_suppress_borrowed_request_type_keeps_annotated_result_binding() {
-        // A file where the SAME type is legitimately annotated on a
-        // call-initialized binding (`const echoed: AuditEvent = await ...`):
-        // that is response-side evidence, so the shared type must be kept.
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("echo.ts");
-        std::fs::write(
-            &file_path,
-            r#"
-import axios from "axios";
-export interface AuditEvent { paymentId: string; }
-export async function echoAudit(event: AuditEvent): Promise<AuditEvent> {
-  const echoed: AuditEvent = await axios.post("http://localhost:3099/audit/echo", event);
-  return echoed;
-}
-"#,
-        )
-        .unwrap();
-
-        let mut result = result_with_data_calls(vec![guard_data_call(
-            5,
-            "/audit/echo",
-            Some(r#"axios.post("http://localhost:3099/audit/echo", event)"#),
-            Some("event"),
-            Some("AuditEvent"),
-            Some("./types"),
-        )]);
-
-        FileOrchestrator::suppress_borrowed_request_types(&mut result, &file_path);
-
-        assert_eq!(
-            result.data_calls[0].primary_type_symbol.as_deref(),
-            Some("AuditEvent"),
-            "annotated result binding is response evidence; type must not be nulled"
-        );
-    }
-
-    #[test]
-    fn test_suppress_borrowed_request_type_keeps_wrapped_result_binding() {
-        // The result binding's annotation wraps the shared type in a generic
-        // envelope (`const r: Response<AuditEvent> = await ...`). Evidence is
-        // mention-based (any depth, no wrapper-name allowlist), so the symbol
-        // must be kept exactly like the bare-annotation case.
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("wrapped.ts");
-        std::fs::write(
-            &file_path,
-            r#"
-import axios from "axios";
-export interface AuditEvent { paymentId: string; }
-export interface Response<T> { data: T; status: number; }
-export async function echoAudit(event: AuditEvent): Promise<AuditEvent> {
-  const r: Response<AuditEvent> = await axios.post("http://localhost:3099/audit/echo", event);
-  return r.data;
-}
-"#,
-        )
-        .unwrap();
-
-        let mut result = result_with_data_calls(vec![guard_data_call(
-            6,
-            "/audit/echo",
-            Some(r#"axios.post("http://localhost:3099/audit/echo", event)"#),
-            Some("event"),
-            Some("AuditEvent"),
-            Some("./types"),
-        )]);
-
-        FileOrchestrator::suppress_borrowed_request_types(&mut result, &file_path);
-
-        assert_eq!(
-            result.data_calls[0].primary_type_symbol.as_deref(),
-            Some("AuditEvent"),
-            "a generic-wrapped result annotation is response evidence; type must not be nulled"
-        );
-    }
-
-    #[test]
-    fn test_suppress_borrowed_request_type_ignores_non_identifier_payload() {
-        // An object-literal payload has no resolvable binding type, so the row
-        // is untouched even though the symbol is set (we never guess).
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("obj.ts");
-        std::fs::write(
-            &file_path,
-            r#"
-import axios from "axios";
-export interface AuditEvent { paymentId: string; }
-export async function send(): Promise<void> {
-  await axios.post("http://localhost:3099/audit/events", { paymentId: "1" });
-}
-"#,
-        )
-        .unwrap();
-
-        let mut result = result_with_data_calls(vec![guard_data_call(
-            5,
-            "/audit/events",
-            Some(r#"axios.post("http://localhost:3099/audit/events", { paymentId: "1" })"#),
-            Some(r#"{ paymentId: "1" }"#),
-            Some("AuditEvent"),
-            Some("./types"),
-        )]);
-
-        FileOrchestrator::suppress_borrowed_request_types(&mut result, &file_path);
-
-        assert_eq!(
-            result.data_calls[0].primary_type_symbol.as_deref(),
-            Some("AuditEvent")
-        );
     }
 
     #[test]

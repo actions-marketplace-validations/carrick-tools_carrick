@@ -224,11 +224,6 @@ runs:
         chmod +x "$DIST_DIR/carrick"
         echo "dist-dir=$DIST_DIR" >> "$GITHUB_OUTPUT"
 
-    - name: Install sidecar dependencies
-      if: steps.resolve.outputs.mode == 'tarball'
-      shell: bash
-      run: cd "${{ steps.download.outputs.dist-dir }}/sidecar" && npm ci
-
     # One name for whichever copy of Carrick this run resolved, so a step that
     # asks it a question does not branch on the mode again. The installer asks
     # it which services this repo has, and `npx` is a command rather than a
@@ -309,6 +304,9 @@ runs:
         # automatically when the job grants `permissions: id-token: write`) and
         # sends it as X-Carrick-OIDC. No API key required.
         CI: "true"
+        # The scanner scans only where this is set (src/internal_scan.rs,
+        # carrick#5321): the Action runs in CI, not on a developer's machine.
+        CARRICK_INTERNAL_SCAN: "1"
         # A pipeline that deliberately scans a bare checkout says so here
         # rather than being refused (carrick#1254). `install-dependencies:
         # false` is already that statement, so it carries the same meaning.

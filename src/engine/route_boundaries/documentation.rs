@@ -270,21 +270,15 @@ mod tests {
 
     fn row(location: &str, handler: &str, source: Option<ResolutionSource>) -> ResolvedEndpoint {
         ResolvedEndpoint {
-            view_module: false,
             method: "GET".to_string(),
             path: "/users".to_string(),
             full_path: "/api/users".to_string(),
             handler: Some(handler.to_string()),
             owner: "router".to_string(),
             file_location: location.to_string(),
-            middleware_chain: vec![],
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
             evidence: carrick_match::MatchEvidence::RouteDefinition,
             resolution_source: source,
-            dispatch: None,
-            handler_span: None,
+            ..Default::default()
         }
     }
 
@@ -308,6 +302,7 @@ mod tests {
                 infer_kind: InferKind::FunctionReturn,
                 is_explicit: true,
                 type_state: ManifestTypeState::Explicit,
+                value_spans: Vec::new(),
             },
             resolved_definition: Some("User[]".to_string()),
             expanded_definition: Some("User[]".to_string()),
@@ -318,7 +313,9 @@ mod tests {
             unwidened_out_of_budget: false,
             response_modes: None,
             stated_values: Default::default(),
-            v1_state_before_demotion: None,
+            graphql_root: None,
+            v1_before_demotion: None,
+            anchor_origin: None,
         }
     }
 

@@ -25,7 +25,7 @@
 //!   export(…)` and `new export.member(…)`, with whatever they are handed.
 //!   Constructing the export is what a `new` maker does, so it contests
 //!   nothing here; HTTP keeps its contest.
-//! - **Literals are read by scope** ([`literal_text`]): a string or a template
+//! - **Literals are read by scope** ([`text_pieces`]): a string or a template
 //!   written at the call, or an identifier the resolver says names a constant
 //!   (module or function scope) that holds one. A block's own binding of the
 //!   same name is not; a parameter is a hole a caller fills, and an import or
@@ -60,7 +60,7 @@
 //! - **Value flow** (carrick#1562). What a holder is set to is read in one
 //!   place ([`super::Reader::written_instance`]), a receiver in one
 //!   ([`super::Reader::library_receiver`]) and a name in one
-//!   ([`text_pieces`], under [`literal_text`]). Each reads through the
+//!   ([`text_pieces`]). Each reads through the
 //!   service's own code:
 //!   - an own factory's return ([`super::FnIr::returned`]), followed where
 //!     the call graph resolves the call (`SiteReader::made`), so
@@ -82,6 +82,11 @@
 //!     builder returns for its arguments, read once every module's uses are
 //!     known ([`LinkedNames`]).
 //!
+//!   The library reader reads a name slot through the text reader first
+//!   ([`SiteNames`], carrick#3504 B10-3), and keeps the readings above only
+//!   where the text reader has no compiler rows or holes an own builder's
+//!   call, counted in the `message names:` line.
+//!
 //! Seams left for later tickets:
 //!
 //! - **In-repo packages** (carrick#1666): a call the call graph resolves to a
@@ -101,27 +106,31 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::constructions::FieldOrigin;
+use super::resolve::ValueAt;
 use super::row_links::{RowLink, RowLinks};
 use super::{
     BindingUse, BindingUses, ClassFields, ClientBinding, ClientInstance, ClientRef, FileIr, FnIr,
     LinkedClients, MadeBy, ModuleScope, OwnCallee, Reader, RequestSummaryInputs, Scope, Site,
-    member_prop, prop_name, this_field,
+    as_member, member_prop, prop_name, this_field,
 };
 use crate::binding_scope::{BindingKey, ident_key, pat_key};
 use crate::graphql_document_sites::unwrap_expression;
 
-/// Whether a maker or a call site calls its callee (`m(…)`) or constructs it
-/// (`new m(…)`).
+/// Whether a maker or a call site calls its callee (`m(…)`), constructs it
+/// (`new m(…)`), or decorates a class method with what calling it returns
+/// (`@m(…)`, carrick#3043). A maker is never a decorator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MakerForm {
     Call,
     New,
+    Decorate,
 }
 
 /// One argument, as a library claim's slot reads it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SiteArg {
-    /// The argument's text, when it is a literal ([`literal_text`]). On a
+    /// The argument's text, when it is a literal ([`text_pieces`]). On a
     /// site a caller fills ([`LibrarySite::origin`]), only the text this call
     /// filled in.
     pub text: Option<String>,
@@ -129,6 +138,11 @@ pub struct SiteArg {
     pub object: Option<SiteObject>,
     /// The argument is a function expression written at the call.
     pub function: bool,
+    /// The argument is a value the source states and that is no string: a
+    /// number, a boolean, `null`, an array or a class expression. With
+    /// `function` and an object literal, the arguments a name slot passes
+    /// over as another overload's.
+    pub non_string: bool,
     /// Text with a parameter of the enclosing function in it
     /// ([`text_pieces`]): a hole each caller fills with its own argument
     /// (carrick#1562). `text` is `None` while a hole is open.
@@ -140,8 +154,8 @@ pub struct SiteArg {
 }
 
 /// An object literal's keys, each with its literal text when the value is
-/// one ([`literal_text`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// one ([`text_pieces`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SiteObject {
     /// Key -> its literal text, or `None` when the value is not one (a method
     /// or a getter included). A key written before a spread or a computed key
@@ -162,6 +176,22 @@ pub struct SiteObject {
 }
 
 impl SiteArg {
+    /// Whether the argument's text, or one of its keys', is written through
+    /// a module-scope binding ([`TextPiece::Named`]), as written and before
+    /// the binding is read.
+    pub(super) fn names_a_binding(&self) -> bool {
+        let named = |pieces: &Vec<TextPiece>| {
+            pieces
+                .iter()
+                .any(|piece| matches!(piece, TextPiece::Named(_)))
+        };
+        self.holes.as_ref().is_some_and(named)
+            || self
+                .object
+                .as_ref()
+                .is_some_and(|object| object.holes.values().any(named))
+    }
+
     /// Whether a parameter is in the argument's text, or in one of its
     /// keys' (carrick#1562).
     pub(super) fn has_holes(&self) -> bool {
@@ -229,6 +259,7 @@ impl SiteArg {
                 text,
                 object,
                 function: self.function,
+                non_string: self.non_string,
                 holes,
                 spread: self.spread,
             },
@@ -366,6 +397,7 @@ pub struct SiteMaker {
     /// The maker call's span start (SWC numbering) and line: the definition a
     /// name the maker binds resolves to.
     pub span_start: u32,
+    pub span_end: u32,
     pub line: u32,
     pub holder: Holder,
     /// The own factory call the holder was set by, when the instance came
@@ -457,6 +489,10 @@ pub struct Selector<'a> {
     pub of: Option<&'a str>,
     pub path: &'a [String],
     pub member: Option<&'a str>,
+    /// How the op is written: a call, a construction of its receiver
+    /// (`form: new`, carrick#3439) or a method decorator (`form: decorate`,
+    /// carrick#3043). It selects a site written that way and no other.
+    pub form: MakerForm,
 }
 
 /// What a package's surface says one member use is, as the caller
@@ -512,6 +548,10 @@ pub struct LibrarySite {
     /// The member called (`None`: the receiver itself).
     pub member: Option<String>,
     pub args: Vec<SiteArg>,
+    /// For a site in the decorate form: the name of the class member the
+    /// decorator is applied to, when it is an identifier or a string literal
+    /// (a computed key names nothing). `None` for any other site.
+    pub decorated: Option<String>,
     /// The receiver is used, in a module that reaches it, in a way that may
     /// change it ([`Contest::Used`]).
     pub contested: bool,
@@ -530,9 +570,50 @@ pub struct LibrarySite {
     /// this call filled in, so what the library call states itself is never
     /// stated again here.
     pub origin: Option<SiteCall>,
+    /// An argument's name is written through a module-scope binding (a
+    /// constant, an entry of a constant object, a builder), before it is read
+    /// ([`SiteArg::names_a_binding`]). Read only by the name census
+    /// ([`crate::name_census`]); no row depends on it.
+    pub linked: bool,
+    /// The library call's arguments as the text reader reads them, by
+    /// position ([`LibrarySiteIr::arg_texts`]): on a site a caller fills,
+    /// the library call's own, read in `origin`'s file ([`SiteNames`]).
+    pub(super) arg_texts: Vec<Option<ValueAt>>,
+    /// The slots (argument, key) the library call writes as a call of one
+    /// of the service's own builders (`topicFor("x")`), before any binding
+    /// is read: where the text reader holes such a slot, today's reading
+    /// stands (carrick#3504 B10-3, until F4).
+    pub(super) builder_slots: BTreeSet<(usize, Option<String>)>,
+    /// On a site a caller fills: the slots a caller on the way writes as a
+    /// call of an own builder (`send(topicFor("x"))`), as written. Where the
+    /// text reader holes such a slot's chain, today's reading stands there
+    /// (B10-3, until F4). Empty on a library call.
+    pub(super) caller_builders: BTreeSet<(usize, Option<String>)>,
+    /// On a site a caller fills: the callers' calls from the library call
+    /// out to this one ([`CallerChain`]), so the text reader's value of the
+    /// same chain is told from another chain's at the same call. Empty on a
+    /// library call.
+    pub chain: CallerChain,
 }
 
+/// The calls a name was read through from a library call out to a caller, a
+/// parameter's caller at a time, innermost first: each call's file and its
+/// span in discovery numbering (carrick#3504 B10-3). Today's reading
+/// ([`LibrarySite::chain`]) and the text reader ([`PlacedName::chain`])
+/// walk the same calls, so two chains that end at one call are told apart
+/// by it.
+pub type CallerChain = Vec<(PathBuf, u32, u32)>;
+
 impl LibrarySite {
+    /// Whether the slot `arg` (its entry `key`) is written as a call of an
+    /// own builder on the way to this site: by the library call itself
+    /// ([`Self::builder_slots`]; a caller-filled site holds its library
+    /// call's) or by a caller between ([`Self::caller_builders`]).
+    pub(crate) fn builder_written(&self, arg: usize, key: Option<&str>) -> bool {
+        let slot = (arg, key.map(str::to_string));
+        self.builder_slots.contains(&slot) || self.caller_builders.contains(&slot)
+    }
+
     /// The contract's receiver ids the call may be made through, one check
     /// each (carrick#1689): `export`, or each of the set's makers'
     /// ([`SiteMaker::receiver_id`]), once, in the set's order.
@@ -606,7 +687,9 @@ impl LibrarySite {
     /// through one of its receivers: the export (`through` is `None`), or the
     /// instance of `through`, one of the site's makers (carrick#1689). `of`
     /// names exactly one receiver by its id, and `on` applies otherwise
-    /// (contract amendment 2, B3). An op is a call, never a construction.
+    /// (contract amendment 2, B3). The site is written in the op's form
+    /// (`selector.form`): a call, a construction or a decorator, and nothing
+    /// else.
     pub fn selected_by(&self, through: Option<&SiteMaker>, selector: &Selector<'_>) -> bool {
         let id = match (&self.receiver, through) {
             (SiteReceiver::Export, None) => "export".to_string(),
@@ -624,7 +707,7 @@ impl LibrarySite {
             _ => false,
         };
         receiver
-            && self.form == MakerForm::Call
+            && self.form == selector.form
             && self.path == selector.path
             && self.member.as_deref() == selector.member
     }
@@ -676,6 +759,22 @@ impl LibrarySite {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LibrarySites {
     pub sites: Vec<LibrarySite>,
+    /// The calls made through a computed key on a library receiver
+    /// (`app[k](…)`, carrick#4327), kept apart from `sites`: none names a
+    /// member, and a site in `sites` with no member is the receiver itself
+    /// called. Nothing is asked of a store for them.
+    pub keyed: Vec<KeyedSite>,
+}
+
+/// A call through a computed key on a library receiver (`app[k](…)`,
+/// carrick#4327): the site as [`LibrarySites::sites`] would hold it, with no
+/// member, and the key the member is read through. Discovery saves such a
+/// call with the key's own reason ([`super::discovery`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyedSite {
+    pub site: LibrarySite,
+    /// The key as the text lowering states it.
+    pub(super) key: ValueAt,
 }
 
 impl LibrarySites {
@@ -697,8 +796,29 @@ impl LibrarySites {
 }
 
 /// The package a bare specifier names: `@scope/name` of `@scope/name/sub`,
-/// `name` of `name/sub`. A runtime module (`node:events`) is its own.
+/// `name` of `name/sub`. A Deno `npm:` specifier names its package without
+/// the protocol and the range: `hono` of `npm:hono@4/jsx` (carrick#4070). A
+/// runtime module (`node:events`) and a `jsr:` specifier are their own.
 pub fn package_name(specifier: &str) -> &str {
+    match registry_specifier(specifier, "npm:") {
+        Some(npm) if !npm.name.is_empty() => npm.name,
+        _ => package_spelled(specifier),
+    }
+}
+
+/// The text of `specifier` that spells its package: `hono` of `hono/jsx`,
+/// `npm:hono@4` of `npm:hono@4/jsx`. Always a prefix of `specifier`, so
+/// what follows it is the subpath.
+pub fn package_spelling(specifier: &str) -> &str {
+    match registry_specifier(specifier, "npm:") {
+        Some(npm) if !npm.name.is_empty() => npm.spelling,
+        _ => package_spelled(specifier),
+    }
+}
+
+/// The package part of a bare specifier: up to the slash after the name
+/// (the second one for a scoped name).
+fn package_spelled(specifier: &str) -> &str {
     let mut ends = specifier.match_indices('/').map(|(index, _)| index);
     let end = if specifier.starts_with('@') {
         ends.nth(1)
@@ -706,6 +826,44 @@ pub fn package_name(specifier: &str) -> &str {
         ends.next()
     };
     end.map_or(specifier, |end| &specifier[..end])
+}
+
+/// A Deno registry specifier (`npm:` or `jsr:`), read as Deno reads one:
+/// `<protocol>[/]<name>[@<range>][/<subpath>]`, the name scoped or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrySpecifier<'a> {
+    /// The package name: `@scope/name` or `name`. Empty for a specifier
+    /// that names none (`npm:`).
+    pub name: &'a str,
+    /// The range after the name's `@`, when one is written (it may be
+    /// empty: `npm:hono@`).
+    pub range: Option<&'a str>,
+    /// The prefix of the specifier that spells the package, protocol and
+    /// range included: `npm:hono@4` of `npm:hono@4/jsx`.
+    pub spelling: &'a str,
+}
+
+/// `specifier` read as a Deno registry specifier of `protocol` (`npm:`,
+/// `jsr:`); `None` when it does not start with the protocol. Total: any
+/// text after the protocol reads, and a caller checks the name.
+pub fn registry_specifier<'a>(specifier: &'a str, protocol: &str) -> Option<RegistrySpecifier<'a>> {
+    let rest = specifier.strip_prefix(protocol)?;
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let start = specifier.len() - rest.len();
+    let spelled = package_spelled(rest);
+    let spelling = &specifier[..start + spelled.len()];
+    let at = spelled
+        .char_indices()
+        .filter_map(|(index, ch)| (index > 0 && ch == '@').then_some(index))
+        .next_back();
+    let (name, range) = at.map_or((spelled, None), |at| {
+        (&spelled[..at], Some(&spelled[at + 1..]))
+    });
+    Some(RegistrySpecifier {
+        name,
+        range,
+        spelling,
+    })
 }
 
 /// How many own factory calls an instance is followed through, and how many
@@ -726,6 +884,7 @@ pub fn library_sites(inputs: &RequestSummaryInputs) -> LibrarySites {
     let names = LinkedNames::link(&inputs.files, &inputs.bindings, inputs.links.as_ref());
     let callers = Callers::index(inputs);
     let mut sites = Vec::new();
+    let mut keyed = Vec::new();
     let mut paths: Vec<&PathBuf> = inputs.files.keys().collect();
     paths.sort();
     for path in paths {
@@ -741,9 +900,9 @@ pub fn library_sites(inputs: &RequestSummaryInputs) -> LibrarySites {
             callers: &callers,
         };
         for key in keys {
-            reader.collect(&file.functions[key], Some(key), &mut sites);
+            reader.collect(&file.functions[key], Some(key), &mut sites, &mut keyed);
         }
-        reader.collect(&file.module_level, None, &mut sites);
+        reader.collect(&file.module_level, None, &mut sites, &mut keyed);
     }
     share_lazy_clients(&mut sites, &callers, inputs);
     sites.sort_by(|a, b| {
@@ -755,7 +914,14 @@ pub fn library_sites(inputs: &RequestSummaryInputs) -> LibrarySites {
             &b.origin,
         ))
     });
-    LibrarySites { sites }
+    keyed.sort_by(|a: &KeyedSite, b: &KeyedSite| {
+        (&a.site.file, a.site.span_start, a.site.span_end).cmp(&(
+            &b.site.file,
+            b.site.span_start,
+            b.site.span_end,
+        ))
+    });
+    LibrarySites { sites, keyed }
 }
 
 /// Every holder of a getter's one instance holds one object (carrick#1790),
@@ -1157,7 +1323,13 @@ impl SiteReader<'_> {
     /// Every library site `ir` writes, and those its callers fill. `key` is
     /// the function's definition key when `ir` is a keyed function's own
     /// body: only its parameters are what a call of that key passes.
-    fn collect(&self, ir: &FnIr, key: Option<&str>, out: &mut Vec<LibrarySite>) {
+    fn collect(
+        &self,
+        ir: &FnIr,
+        key: Option<&str>,
+        out: &mut Vec<LibrarySite>,
+        keyed: &mut Vec<KeyedSite>,
+    ) {
         for site in &ir.library {
             // A call the call graph resolves to a function of this service is
             // that function's, whatever its receiver's name.
@@ -1189,6 +1361,8 @@ impl SiteReader<'_> {
             // that returned it.
             let contested = client.contested_message || !client.returned.is_empty();
             let args = self.names.resolved_all(self.file, &site.args);
+            let linked = site.args.iter().any(SiteArg::names_a_binding);
+            let builder_slots = builder_slots(&site.args);
             let library = match &client.instance {
                 None => LibrarySite {
                     file: self.file.to_path_buf(),
@@ -1202,10 +1376,16 @@ impl SiteReader<'_> {
                     path: site.path.clone(),
                     member: site.member.clone(),
                     args,
+                    decorated: site.decorated.clone(),
                     contested,
                     uses: client.member_uses.clone(),
                     export_uses: client.export_uses.clone(),
                     origin: None,
+                    linked,
+                    arg_texts: site.arg_texts.clone(),
+                    builder_slots,
+                    caller_builders: BTreeSet::new(),
+                    chain: Vec::new(),
                 },
                 Some(_) => {
                     // What an own call holds is what the function returns,
@@ -1246,6 +1426,7 @@ impl SiteReader<'_> {
                                 args: made.instance.args,
                                 file: made.file,
                                 span_start: made.instance.site.span_start,
+                                span_end: made.instance.site.span_end,
                                 line: made.instance.site.line,
                                 holder,
                                 factory: made.factory,
@@ -1265,25 +1446,47 @@ impl SiteReader<'_> {
                         path: site.path.clone(),
                         member: site.member.clone(),
                         args,
+                        decorated: site.decorated.clone(),
                         contested: contested || made_contested,
                         uses,
                         export_uses,
                         origin: None,
+                        linked,
+                        arg_texts: site.arg_texts.clone(),
+                        builder_slots,
+                        caller_builders: BTreeSet::new(),
+                        chain: Vec::new(),
                     }
                 }
             };
+            // A call through a computed key names no member: it is kept
+            // apart, and no caller fills it (carrick#4327).
+            if let Some(read) = &site.key {
+                keyed.push(KeyedSite {
+                    site: library,
+                    key: read.clone(),
+                });
+                continue;
+            }
             // A name taken from a parameter is filled where the function is
             // called (carrick#1562).
             if let Some(key) = key
                 && library.args.iter().any(SiteArg::has_holes)
             {
                 let mut chain = Vec::new();
-                self.fill_from_callers(&library, &library.args, (self.file, key), &mut chain, out);
+                self.fill_from_callers(
+                    &library,
+                    &library.args,
+                    (&BTreeSet::new(), &Vec::new()),
+                    (self.file, key),
+                    &mut chain,
+                    out,
+                );
             }
             out.push(library);
         }
         for nested in ir.nested.iter().chain(&ir.detached) {
-            self.collect(nested, None, out);
+            self.collect(nested, None, out, keyed);
         }
     }
 
@@ -1311,7 +1514,7 @@ impl SiteReader<'_> {
         };
         let target = match instance.form {
             MakerForm::Call => self.resolves(file, &instance.site),
-            MakerForm::New => None,
+            MakerForm::New | MakerForm::Decorate => None,
         };
         let Some((target_file, key)) = target else {
             return match instance.made_by {
@@ -1404,11 +1607,15 @@ impl SiteReader<'_> {
     /// them), stated as `origin` again at the call (carrick#1562). A call
     /// that fills a hole with text states it; one that passes its own
     /// parameter on leaves the hole open for its own callers, up to the hop
-    /// cap. A spread argument at a call fills nothing.
+    /// cap. A spread argument at a call fills nothing. `on_the_way` is the
+    /// slots a caller between writes as a call of an own builder
+    /// ([`LibrarySite::caller_builders`]) and the callers' calls so far
+    /// ([`LibrarySite::chain`]).
     fn fill_from_callers(
         &self,
         origin: &LibrarySite,
         args: &[SiteArg],
+        on_the_way: (&BTreeSet<(usize, Option<String>)>, &CallerChain),
         function: (&Path, &str),
         chain: &mut Vec<(PathBuf, String)>,
         out: &mut Vec<LibrarySite>,
@@ -1417,11 +1624,20 @@ impl SiteReader<'_> {
             return;
         }
         chain.push((function.0.to_path_buf(), function.1.to_string()));
+        let (builders, via) = on_the_way;
         for caller in self.callers.of(function.0, function.1) {
-            let Some(passed) = &caller.call.site_args else {
+            let Some(written) = &caller.call.site_args else {
                 continue;
             };
-            let passed = self.names.resolved_all(caller.file, passed);
+            // The slots this caller writes as a builder's call, read before
+            // any binding is (as [`builder_slots`] reads a library call).
+            let as_written: Vec<SiteArg> = args
+                .iter()
+                .map(|arg| arg.filled(written, false).0)
+                .collect();
+            let mut builders = builders.clone();
+            builders.extend(builder_slots(&as_written));
+            let passed = self.names.resolved_all(caller.file, written);
             let mut filled = false;
             let derived: Vec<SiteArg> = args
                 .iter()
@@ -1431,6 +1647,12 @@ impl SiteReader<'_> {
                     arg
                 })
                 .collect();
+            let mut hops = via.clone();
+            hops.push((
+                caller.file.to_path_buf(),
+                caller.call.site.lo,
+                caller.call.site.hi,
+            ));
             if filled {
                 out.push(LibrarySite {
                     file: caller.file.to_path_buf(),
@@ -1443,6 +1665,8 @@ impl SiteReader<'_> {
                         span_start: origin.span_start,
                         line: origin.line,
                     }),
+                    caller_builders: builders.clone(),
+                    chain: hops.clone(),
                     ..origin.clone()
                 });
             }
@@ -1452,7 +1676,14 @@ impl SiteReader<'_> {
                     .iter()
                     .any(|(file, at)| file.as_path() == caller.file && at == key)
             {
-                self.fill_from_callers(origin, &derived, (caller.file, key), chain, out);
+                self.fill_from_callers(
+                    origin,
+                    &derived,
+                    (&builders, &hops),
+                    (caller.file, key),
+                    chain,
+                    out,
+                );
             }
         }
         chain.pop();
@@ -1815,6 +2046,13 @@ impl<'a> LinkedNames<'a> {
         split_text(self.resolve(file, pieces, 0)).0
     }
 
+    /// The module that declares the binding `named` names in `file`, found
+    /// as [`Self::reached`] finds it (address chain S1).
+    pub(super) fn declared_in(&self, file: &Path, named: &NamedRef) -> Option<PathBuf> {
+        self.reached(file, &named.binding)
+            .map(|((declared_in, _), _)| declared_in)
+    }
+
     /// What the module that declares the binding `named` names reads it as,
     /// where its `names` entry states nothing (carrick#2540): `None` for an
     /// entry of an object, a binding the scan cannot follow, or one the
@@ -1892,6 +2130,7 @@ impl<'a> LinkedNames<'a> {
             text,
             object,
             function: arg.function,
+            non_string: arg.non_string,
             holes,
             spread: arg.spread,
         }
@@ -1969,6 +2208,327 @@ impl<'a> Callers<'a> {
     }
 }
 
+/// The slots (argument, key) `args` write as a call of an own builder, as
+/// written ([`LibrarySite::builder_slots`]).
+fn builder_slots(args: &[SiteArg]) -> BTreeSet<(usize, Option<String>)> {
+    let calls_a_builder = |pieces: &Vec<TextPiece>| {
+        pieces
+            .iter()
+            .any(|piece| matches!(piece, TextPiece::Named(named) if named.args.is_some()))
+    };
+    let mut out = BTreeSet::new();
+    for (at, arg) in args.iter().enumerate() {
+        if arg.holes.as_ref().is_some_and(calls_a_builder) {
+            out.insert((at, None));
+        }
+        for (key, pieces) in arg.object.iter().flat_map(|object| &object.holes) {
+            if calls_a_builder(pieces) {
+                out.insert((at, Some(key.clone())));
+            }
+        }
+    }
+    out
+}
+
+/// Where a name the text reader read through callers is stated: the
+/// outermost call of its chain ([`SiteNames`]), in SWC numbering, at the
+/// line of the member it names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NamePlace {
+    pub file: PathBuf,
+    pub span_start: u32,
+    pub span_end: u32,
+    pub line: u32,
+}
+
+/// Why a name slot keeps today's reading ([`SlotName::Today`]): each is
+/// counted in the `message names:` line, and deleted when it counts zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameFallback {
+    /// The text reader has no compiler row for the slot: the first hole
+    /// the position lookup gave (`rows_missing`, `walk_lost`, ...), which
+    /// the lead's word carries.
+    NoRows(super::guards::HoleReason),
+}
+
+/// One value of a name slot at one place: the text, or why none is
+/// stated (a lead).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedName {
+    /// `None`: the library call itself.
+    pub place: Option<NamePlace>,
+    /// The caller chain the value was read through (empty at the library
+    /// call): the chain of today's caller-filled site it answers for.
+    pub chain: CallerChain,
+    pub name: Result<String, super::Stop>,
+}
+
+/// What the text reader reads a library site's name slot as (carrick#3504
+/// B10-3): today's reading, for a counted reason, or one value per caller
+/// chain, each placed at the chain's outermost call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotName {
+    Today(NameFallback),
+    Read(Vec<PlacedName>),
+}
+
+/// The library reader's one entry to the text reader (carrick#3504 B10-3):
+/// a site's name slot read through its callers
+/// ([`super::resolve::Resolver::texts_through_callers`]), with the library
+/// reader's policy applied per caller chain:
+///
+/// - every value of a chain is text, and there is one: the chain states it
+///   at its outermost call (the call itself when the chain is empty);
+/// - several texts on one chain: a `several_operations` lead there;
+/// - a hole on a chain: a lead there, with the hole's word;
+/// - a chain whose outermost call is no call the scan read: an `unplaced`
+///   lead at the call itself.
+///
+/// A slot the text reader has no compiler rows for keeps today's reading
+/// ([`SlotName::Today`]). So does a slot the call writes no term for (a
+/// spread, a key its object omits): `None`. Whether today's reading answers
+/// a hole (an own builder's call, the step cap) is the library reader's one
+/// rule, per chain (`today_answers` in `library_claims`).
+pub struct SiteNames<'a> {
+    inputs: &'a RequestSummaryInputs,
+    resolver: super::resolve::Resolver<'a>,
+    /// Each slot read so far, by its call's file and span start, with the
+    /// term read: calls of one chain share a start.
+    read: std::cell::RefCell<SlotReads>,
+}
+
+type SlotReads = HashMap<(PathBuf, u32, usize, Option<String>), Vec<(ValueAt, Option<SlotName>)>>;
+
+impl<'a> SiteNames<'a> {
+    pub fn of(inputs: &'a RequestSummaryInputs) -> Self {
+        SiteNames {
+            inputs,
+            resolver: super::resolve::Resolver::new(inputs, &[]),
+            read: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The same reader with the resolver's step cap at `cap`.
+    #[cfg(test)]
+    pub fn with_cap(inputs: &'a RequestSummaryInputs, cap: usize) -> Self {
+        SiteNames {
+            resolver: super::resolve::Resolver::new(inputs, &[]).with_cap(cap),
+            ..SiteNames::of(inputs)
+        }
+    }
+
+    /// Rewrites every value read so far that `to` names a new value for, in
+    /// place, at its own place and chain: a test reads a stop or a text the
+    /// fixture's source cannot reach offline (a differing text, the step
+    /// cap) on one chain of a real walk.
+    #[cfg(test)]
+    pub fn rewrite(&self, to: impl Fn(&PlacedName) -> Option<Result<String, super::Stop>>) {
+        for held in self.read.borrow_mut().values_mut() {
+            for (_, read) in held.iter_mut() {
+                if let Some(SlotName::Read(values)) = read {
+                    for value in values.iter_mut() {
+                        if let Some(name) = to(value) {
+                            value.name = name;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::rewrite`], for a value `to` replaces whole: its place and
+    /// chain too (a hole at the library call itself).
+    #[cfg(test)]
+    pub fn rewrite_values(&self, to: impl Fn(&PlacedName) -> Option<PlacedName>) {
+        for held in self.read.borrow_mut().values_mut() {
+            for (_, read) in held.iter_mut() {
+                if let Some(SlotName::Read(values)) = read {
+                    for value in values.iter_mut() {
+                        if let Some(new) = to(value) {
+                            *value = new;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `site`'s slot `arg` (its entry `key`), read as the text reader reads
+    /// it. A site a caller fills ([`LibrarySite::origin`]) is read as its
+    /// library call is.
+    pub fn read(&self, site: &LibrarySite, arg: usize, key: Option<&str>) -> Option<SlotName> {
+        let (file, span_start) = match &site.origin {
+            Some(origin) => (origin.file.clone(), origin.span_start),
+            None => (site.file.clone(), site.span_start),
+        };
+        let term = site.arg_texts.get(arg).cloned().flatten()?;
+        let term = match key {
+            None => term,
+            Some(key) => super::resolve::handed(&term, &[key.to_string()])?,
+        };
+        let at = (file, span_start, arg, key.map(str::to_string));
+        if let Some((_, read)) = self
+            .read
+            .borrow()
+            .get(&at)
+            .and_then(|held| held.iter().find(|(read, _)| *read == term))
+        {
+            return read.clone();
+        }
+        let read = self.read_slot(&at.0, at.1, &term);
+        self.read
+            .borrow_mut()
+            .entry(at)
+            .or_default()
+            .push((term, read.clone()));
+        read
+    }
+
+    /// The slot `term` of the library call at `span_start` of `file`, read
+    /// through callers: one value per caller chain, or, where every text of
+    /// a chain is one element of the loops it was read through, one value
+    /// per element (carrick#4245).
+    fn read_slot(&self, file: &Path, span_start: u32, term: &ValueAt) -> Option<SlotName> {
+        use super::guards::HoleReason;
+        let values = self.resolver.texts_through_callers(file, term);
+        if values.is_empty() {
+            return None;
+        }
+        let hole = |value: &super::resolve::TextValue| match value {
+            super::resolve::TextValue::Text { .. } => None,
+            super::resolve::TextValue::Hole { reason, .. } => Some(*reason),
+            super::resolve::TextValue::Pieced(_) => Some(HoleReason::UnreadExpression),
+        };
+        if let Some(reason) = values
+            .iter()
+            .filter_map(hole)
+            .find(|reason| reason.is_row_lookup())
+        {
+            return Some(SlotName::Today(NameFallback::NoRows(reason)));
+        }
+        // One group per caller chain, in the order read.
+        let mut chains: Vec<(&[_], Vec<&super::resolve::TextValue>)> = Vec::new();
+        for value in &values {
+            match chains
+                .iter_mut()
+                .find(|(chain, _)| *chain == value.callers())
+            {
+                Some((_, held)) => held.push(value),
+                None => chains.push((value.callers(), vec![value])),
+            }
+        }
+        let mut out = Vec::new();
+        for (calls, held) in chains {
+            let chain: CallerChain = calls
+                .iter()
+                .map(|call| (call.file.clone(), call.lo, call.hi))
+                .collect();
+            let place = match calls.last() {
+                None => None,
+                Some(outer) => match self.place(&outer.file, outer.lo, outer.hi) {
+                    Some(place) => Some(place),
+                    // A chain whose outermost call is no call the scan read
+                    // is a lead at the library call: `unplaced`.
+                    None => {
+                        tracing::debug!(
+                            file = %outer.file.display(),
+                            lo = outer.lo,
+                            "library names: a caller chain's outermost call is no call the scan read"
+                        );
+                        out.push(PlacedName {
+                            place: None,
+                            chain,
+                            name: Err(super::Stop::Unplaced),
+                        });
+                        continue;
+                    }
+                },
+            };
+            let name = match held.iter().find_map(|value| hole(value)) {
+                Some(reason) => Err(super::Stop::from(reason)),
+                None => {
+                    let mut texts: Vec<&str> = Vec::new();
+                    for value in &held {
+                        if let super::resolve::TextValue::Text { text, .. } = value
+                            && !texts.contains(&text.as_str())
+                        {
+                            texts.push(text);
+                        }
+                    }
+                    match texts.as_slice() {
+                        [one] => Ok(one.to_string()),
+                        _ => {
+                            // One text per element of a stated list the
+                            // chain was read through: one name per element,
+                            // each stated where the chain settles (the
+                            // library call itself on an empty chain).
+                            let here = match &place {
+                                Some(place) => Some(place.clone()),
+                                None => self.place_at(file, span_start),
+                            };
+                            if let Some(here) = here.filter(|_| super::resolve::per_element(&held))
+                            {
+                                for text in texts {
+                                    out.push(PlacedName {
+                                        place: Some(here.clone()),
+                                        chain: chain.clone(),
+                                        name: Ok(text.to_string()),
+                                    });
+                                }
+                                continue;
+                            }
+                            Err(super::Stop::SeveralOperations)
+                        }
+                    }
+                }
+            };
+            out.push(PlacedName { place, chain, name });
+        }
+        Some(SlotName::Read(out))
+    }
+
+    /// The call at `lo..hi` (discovery numbering) of `file`, as a place.
+    fn place(&self, file: &Path, lo: u32, hi: u32) -> Option<NamePlace> {
+        self.place_of(file, &|site: &super::Site| site.lo == lo && site.hi == hi)
+    }
+
+    /// The call of `file` whose SWC span starts at `span_start` (a library
+    /// call, as [`LibrarySite`] places it), as a place.
+    fn place_at(&self, file: &Path, span_start: u32) -> Option<NamePlace> {
+        self.place_of(file, &|site: &super::Site| site.span_start == span_start)
+    }
+
+    /// The first call of `file` whose site `is` answers, as a place.
+    fn place_of(&self, file: &Path, is: &dyn Fn(&super::Site) -> bool) -> Option<NamePlace> {
+        fn find<'b>(
+            body: &'b FnIr,
+            is: &dyn Fn(&super::Site) -> bool,
+        ) -> Option<&'b super::CallIr> {
+            body.read_calls()
+                .map(|(call, _)| call)
+                .find(|call| is(&call.site))
+                .or_else(|| {
+                    body.nested
+                        .iter()
+                        .chain(&body.detached)
+                        .find_map(|inner| find(inner, is))
+                })
+        }
+        let ir = self.inputs.files.get(file)?;
+        let call = ir
+            .functions
+            .values()
+            .chain(std::iter::once(&ir.module_level))
+            .find_map(|body| find(body, is))?;
+        Some(NamePlace {
+            file: file.to_path_buf(),
+            span_start: call.site.span_start,
+            span_end: call.site.span_end,
+            line: call.name_line,
+        })
+    }
+}
+
 /// A call or construction made through a library client, as one function
 /// body (or the module's own level) writes it.
 #[derive(Debug, Clone)]
@@ -1981,6 +2541,17 @@ pub(super) struct LibrarySiteIr {
     pub(super) path: Vec<String>,
     pub(super) member: Option<String>,
     pub(super) args: Vec<SiteArg>,
+    /// Each argument as the text reader reads it ([`super::resolve::args_text`],
+    /// carrick#3504 B10-3), by position: the terms a name slot is read
+    /// through ([`SiteNames`]).
+    pub(super) arg_texts: Vec<Option<ValueAt>>,
+    /// The decorated member's name, set by the decorator reader
+    /// ([`super::Reader::decorator_sites`]); `None` for any other site.
+    pub(super) decorated: Option<String>,
+    /// For a call through a computed key (`app[k](…)`, carrick#4327): the
+    /// key as the text lowering states it, read by the text reader. Such a
+    /// site names no member ([`KeyedSite`]).
+    pub(super) key: Option<ValueAt>,
 }
 
 /// What a library site's receiver is read through.
@@ -2000,15 +2571,21 @@ pub(super) enum SiteBinding {
 }
 
 /// The receiver a library site names: the binding, the sub-object hops, the
-/// member, and the span of the member's name (or the callee's).
-type LibraryReceiver = (SiteBinding, Vec<String>, Option<String>, Span);
+/// member, the span of the member's name (or the callee's), and the key a
+/// computed member is read through (then the member is `None`).
+type LibraryReceiver = (
+    SiteBinding,
+    Vec<String>,
+    Option<String>,
+    Span,
+    Option<ValueAt>,
+);
 
 impl Reader<'_> {
     /// The library site a call or a `new` writes, when its callee names a
     /// library client. A spread argument moves every position after it, and
-    /// the claims say what a position means: with the receiver trace on, a
-    /// call carries them unread ([`site_args`]); otherwise such a call is no
-    /// site. A `new` with a spread is never a site.
+    /// the claims say what a position means: a call carries them unread
+    /// ([`site_args`]). A `new` with a spread is never a site.
     pub(super) fn library_site(
         &self,
         span: Span,
@@ -2017,12 +2594,14 @@ impl Reader<'_> {
         args: &[ExprOrSpread],
         scope: &Scope<'_>,
     ) -> Option<LibrarySiteIr> {
-        if args.iter().any(|arg| arg.spread.is_some())
-            && (form == MakerForm::New || spread_from(args).is_none())
-        {
+        if form == MakerForm::New && spread_from(args).is_some() {
             return None;
         }
-        let (binding, path, member, named) = self.library_receiver(callee, scope)?;
+        let (binding, path, member, named, key) = self.library_receiver(callee, scope)?;
+        // Only a call is made through a computed key.
+        if key.is_some() && form != MakerForm::Call {
+            return None;
+        }
         Some(LibrarySiteIr {
             site: self.site(span),
             op_line: self.line(named),
@@ -2031,6 +2610,9 @@ impl Reader<'_> {
             path,
             member,
             args: site_args(args, scope),
+            arg_texts: super::resolve::args_text(args, &|lo| lo, scope.class()),
+            decorated: None,
+            key,
         })
     }
 
@@ -2039,7 +2621,10 @@ impl Reader<'_> {
     /// `client.member(…)`, `client.a.b.member(…)`, the same on a class
     /// field ([`field_binding`]), and the same on what a maker call or an
     /// own call returns (`createQueue("emails").add(…)`, carrick#1562).
-    /// Every hop is a plain name; anything computed is no site.
+    /// Every hop is a plain name. The member is a plain name too, or a
+    /// computed key that is no literal (`app[k](…)`, carrick#4327): such a
+    /// receiver carries the key instead of a member. Anything else computed
+    /// is no site.
     ///
     /// The one place a library receiver is identified.
     fn library_receiver(&self, callee: &Expr, scope: &Scope<'_>) -> Option<LibraryReceiver> {
@@ -2047,14 +2632,16 @@ impl Reader<'_> {
         let outer = match callee {
             Expr::Ident(ident) => {
                 return Some((
-                    SiteBinding::Client(Box::new(scope.call_binding(ident)?)),
+                    SiteBinding::Client(Box::new(scope.site_binding(ident)?)),
                     Vec::new(),
                     None,
                     ident.span,
+                    None,
                 ));
             }
-            Expr::Member(outer) => outer,
-            _ => return None,
+            // `sock.on(…)` and `sock?.on(…)` name the same receiver: the
+            // `?.` only guards a missing one (carrick#3389).
+            _ => as_member(callee)?,
         };
         if let Expr::This(_) = &*outer.obj {
             return Some((
@@ -2062,9 +2649,21 @@ impl Reader<'_> {
                 Vec::new(),
                 None,
                 outer.prop.span(),
+                None,
             ));
         }
-        let member = member_prop(outer)?;
+        let (member, key) = match (&outer.prop, member_prop(outer)) {
+            (_, Some(member)) => (Some(member), None),
+            (MemberProp::Computed(computed), None)
+                if super::resolve::static_key(outer).is_none() =>
+            {
+                (
+                    None,
+                    Some(super::resolve::text_of(&computed.expr, &|lo| lo)),
+                )
+            }
+            _ => return None,
+        };
         let named = outer.prop.span();
         let mut path: Vec<String> = Vec::new();
         let mut obj = unwrap_expression(&outer.obj);
@@ -2072,16 +2671,8 @@ impl Reader<'_> {
             match obj {
                 Expr::Ident(ident) => {
                     path.reverse();
-                    let binding = SiteBinding::Client(Box::new(scope.call_binding(ident)?));
-                    return Some((binding, path, Some(member), named));
-                }
-                Expr::Member(inner) if matches!(&*inner.obj, Expr::This(_)) => {
-                    path.reverse();
-                    return Some((field_binding(inner, scope)?, path, Some(member), named));
-                }
-                Expr::Member(inner) => {
-                    path.push(member_prop(inner)?);
-                    obj = unwrap_expression(&inner.obj);
+                    let binding = SiteBinding::Client(Box::new(scope.site_binding(ident)?));
+                    return Some((binding, path, member, named, key));
                 }
                 Expr::Call(_) | Expr::New(_) | Expr::Await(_) => {
                     path.reverse();
@@ -2089,11 +2680,21 @@ impl Reader<'_> {
                     return Some((
                         SiteBinding::Chained(Box::new(client)),
                         path,
-                        Some(member),
+                        member,
                         named,
+                        key,
                     ));
                 }
-                _ => return None,
+                // A hop, plain or optional (`this.a?.b.on(…)`).
+                _ => {
+                    let inner = as_member(obj)?;
+                    if matches!(&*inner.obj, Expr::This(_)) {
+                        path.reverse();
+                        return Some((field_binding(inner, scope)?, path, member, named, key));
+                    }
+                    path.push(member_prop(inner)?);
+                    obj = unwrap_expression(&inner.obj);
+                }
             }
         }
     }
@@ -2284,7 +2885,7 @@ impl Reader<'_> {
                 if !made.iter().all(|client| same_maker(client, first)) {
                     continue;
                 }
-                let mut client = module_scope.with_uses(first.clone(), name);
+                let mut client = module_scope.with_uses(first.clone(), name, None);
                 client.shared = Some(name.to_string());
                 out.insert(key, client);
             }
@@ -2410,6 +3011,43 @@ impl Reader<'_> {
             }
         }
         writes
+    }
+}
+
+impl Reader<'_> {
+    /// What each instance property's initialiser may hold, by the property's
+    /// start (carrick#3504 S4c): read in the module's scope with the class's
+    /// field table in it, so `g = send; f = this.g` reads `f` through `g`. A
+    /// function or an arrow is a member, read as one.
+    pub(super) fn initialiser_values(
+        &self,
+        class: &Class,
+        fields: &ClassFields,
+        module: &ModuleScope,
+    ) -> BTreeMap<String, BTreeMap<u32, Vec<ValueAt>>> {
+        let mut out: BTreeMap<String, BTreeMap<u32, Vec<ValueAt>>> = BTreeMap::new();
+        let mut scope = Scope::module(module);
+        scope.fields = Some(fields);
+        for member in &class.body {
+            let (field, init, at) = match member {
+                ClassMember::ClassProp(prop) if !prop.is_static => {
+                    (prop_name(&prop.key), prop.value.as_deref(), prop.span.lo.0)
+                }
+                ClassMember::PrivateProp(prop) if !prop.is_static => (
+                    Some(format!("#{}", prop.key.name)),
+                    prop.value.as_deref(),
+                    prop.span.lo.0,
+                ),
+                _ => continue,
+            };
+            if let (Some(field), Some(init)) = (field, init)
+                && !matches!(unwrap_expression(init), Expr::Arrow(_) | Expr::Fn(_))
+            {
+                let values = self.value_of(init, &scope, &super::guards::Bound::default());
+                out.entry(field).or_default().insert(at, values);
+            }
+        }
+        out
     }
 }
 
@@ -2686,6 +3324,100 @@ pub(super) fn take_field_writes(ir: &mut FnIr, out: &mut Vec<FieldWriteIr>) {
     }
 }
 
+/// Move every `this.<field> = value` write out of a function body and those
+/// written inside it (carrick#3504 S4c). Only the constructor's own
+/// parameters mean something to a field's reader: in any other member a
+/// parameter is filled by that member's callers, so its values are unread
+/// (`in_constructor` false).
+pub(super) fn take_field_values(
+    ir: &mut FnIr,
+    in_constructor: bool,
+    out: &mut BTreeMap<String, BTreeMap<u32, Vec<ValueAt>>>,
+) {
+    for write in ir.field_values.drain(..) {
+        let values = if in_constructor {
+            write.values
+        } else {
+            write.values.iter().map(ValueAt::unparameterised).collect()
+        };
+        out.entry(write.field)
+            .or_default()
+            .entry(write.at)
+            .or_default()
+            .extend(values);
+    }
+    for nested in ir.nested.iter_mut().chain(ir.detached.iter_mut()) {
+        take_field_values(nested, in_constructor, out);
+    }
+}
+
+/// What each field of the class bound to `class` holds (carrick#3504 S4c,
+/// rule 2.3.4): `origins` already holds the fields the constructor sets
+/// once; `placed` holds every write the members and the property
+/// initialisers make, by where it starts.
+///
+/// A field `ClassThis` can place every write of holds them all: its
+/// initialiser and each write in any member, the constructor's included. A
+/// field it cannot (`this` leaves the class, a decorator or an accessor
+/// sets it, a related class writes or declares it, a write the reader does
+/// not lower: a compound assignment, a destructuring target, a write in a
+/// function with its own `this`) holds a value nothing reads, whatever the
+/// constructor set it from.
+pub(super) fn place_field_values(
+    class: &BindingKey,
+    classes: &HashMap<BindingKey, ClassThis>,
+    placed: BTreeMap<String, BTreeMap<u32, Vec<ValueAt>>>,
+    origins: &mut HashMap<String, FieldOrigin>,
+) {
+    let Some(own) = classes.get(class) else {
+        return;
+    };
+    let related = relatives(class, classes);
+    let leaks = own.escapes || related.iter().any(|class| class.escapes);
+    let unplaced = |field: &str| {
+        leaks
+            || (own.opaque.contains(field) && !own.param_props.contains(field))
+            || related.iter().any(|class| class.sets(field))
+    };
+    // The `this`-escape rule applies to the origins S4c adds only: a field
+    // the constructor sets keeps its reading when `this` leaves the class,
+    // and is counted so main's check reports how often that happens.
+    let escaped = origins.len()
+        + placed
+            .keys()
+            .filter(|field| !origins.contains_key(*field))
+            .count();
+    if leaks && escaped > 0 {
+        tracing::debug!(fields_this_escaped = escaped, "class hands `this` out");
+    }
+    let unplaced_but_ctor = |field: &str| {
+        (own.opaque.contains(field) && !own.param_props.contains(field))
+            || related.iter().any(|class| class.sets(field))
+    };
+    for (field, origin) in origins.iter_mut() {
+        if unplaced_but_ctor(field) {
+            origin.values = vec![ValueAt::Unread];
+        }
+    }
+    for (field, writes) in placed {
+        if origins.contains_key(&field)
+            || unplaced(&field)
+            || own.param_props.contains(&field)
+            || own.writes.get(&field) != Some(&writes.keys().copied().collect())
+        {
+            continue;
+        }
+        origins.insert(
+            field,
+            FieldOrigin {
+                values: writes.into_values().flatten().collect(),
+                text: None,
+                parameter: None,
+            },
+        );
+    }
+}
+
 /// The fields of the class bound to `class` that hold one maker's instance
 /// (carrick#1665), given the maker writes its members make (`writes`).
 ///
@@ -2736,6 +3468,28 @@ pub(super) fn field_receivers(
         out.insert(field, first.clone().used_as(&used));
     }
     out
+}
+
+/// Whether nothing but the class's own constructor may set `field`
+/// (carrick#1670 T3): `this` does not leave the class or a related one, no
+/// related class writes or declares the field, and no accessor or decorator
+/// sets it. The constructor's own writes and the class's methods' are the
+/// caller's to count ([`super::Reader::class_fields`] drops a field written
+/// twice).
+pub(super) fn constructor_only(
+    class: &BindingKey,
+    classes: &HashMap<BindingKey, ClassThis>,
+    field: &str,
+) -> bool {
+    let Some(own) = classes.get(class) else {
+        return false;
+    };
+    let related = relatives(class, classes);
+    !(own.escapes
+        || related
+            .iter()
+            .any(|class| class.escapes || class.sets(field))
+        || (own.opaque.contains(field) && !own.param_props.contains(field)))
 }
 
 /// Whether two instances are one maker's, handed the same arguments: the
@@ -2814,6 +3568,10 @@ pub(super) struct ClassThis {
     /// decorated property, a constructor's parameter property, an accessor
     /// of that name.
     opaque: HashSet<String>,
+    /// The fields a constructor's parameter property declares: in
+    /// [`Self::opaque`] too, since the parameter may set them, but not set
+    /// by an accessor or a decorator ([`constructor_only`]).
+    param_props: HashSet<String>,
     /// `this` is handed to a call or a construction, aliased, destructured,
     /// spread, or read or written by a computed key, or a member is named by
     /// one: any field may hold anything, and a use of one may be unseen.
@@ -2853,6 +3611,7 @@ impl ClassThis {
                             match name {
                                 Some(ident) => {
                                     facts.opaque.insert(ident.sym.to_string());
+                                    facts.param_props.insert(ident.sym.to_string());
                                 }
                                 None => facts.escapes = true,
                             }
@@ -3147,19 +3906,21 @@ pub(super) fn site_arg(expr: &Expr, scope: &Scope<'_>) -> SiteArg {
             _ => None,
         },
         function: matches!(expr, Expr::Arrow(_) | Expr::Fn(_)),
+        non_string: matches!(
+            expr,
+            Expr::Lit(Lit::Num(_) | Lit::Bool(_) | Lit::Null(_) | Lit::BigInt(_))
+                | Expr::Array(_)
+                | Expr::Class(_)
+        ),
         holes,
         spread: false,
     }
 }
 
-/// The position of the first spread argument, when the receiver trace is on
-/// (carrick#2662): the arguments before it read as written, and it and
-/// every argument after it hold a value the source does not state. With the
-/// trace off a spread moves every position, and no call with one is read.
+/// The position of the first spread argument (carrick#2662): the arguments
+/// before it read as written, and it and every argument after it hold a
+/// value the source does not state.
 pub(super) fn spread_from(args: &[ExprOrSpread]) -> Option<usize> {
-    if !super::discovery::receiver_trace_enabled() {
-        return None;
-    }
     args.iter().position(|arg| arg.spread.is_some())
 }
 
@@ -3311,22 +4072,7 @@ fn site_object(object: &ObjectLit, scope: &Scope<'_>) -> SiteObject {
     out
 }
 
-/// The text `expr` is, when the source states it here: [`text_pieces`] with
-/// no hole in it. A parameter, and anything read through a module-scope
-/// binding (an entry of a constant object, an imported constant, a
-/// builder's return), is a hole until a caller or the link step fills it; a
-/// binding a nested block declares, any other call and any operator but `+`
-/// are never text.
-///
-/// The one place a name is read, with [`text_pieces`].
-pub(super) fn literal_text(expr: &Expr, scope: &Scope<'_>) -> Option<String> {
-    match split_text(text_pieces(expr, scope)) {
-        (Some(text), _) => Some(text),
-        (None, _) => None,
-    }
-}
-
-/// The text `expr` is as [`literal_text`] reads it, with two kinds of hole
+/// The text `expr` is, when the source states it here, with two kinds of hole
 /// (carrick#1562):
 ///
 /// - a parameter of the function it is written in: the parameter itself, or
@@ -3510,7 +4256,11 @@ pub(super) fn builder(builder: &super::Builder, module: &ModuleScope) -> Option<
     Some(NameValue::Builder(text_pieces(returned, &scope)?))
 }
 
-fn arg_literal<'a>(args: &'a [SiteArg], arg: usize, key: Option<&str>) -> Option<&'a str> {
+pub(super) fn arg_literal<'a>(
+    args: &'a [SiteArg],
+    arg: usize,
+    key: Option<&str>,
+) -> Option<&'a str> {
     let arg = args.get(arg)?;
     if arg.spread {
         return None;
@@ -3521,7 +4271,7 @@ fn arg_literal<'a>(args: &'a [SiteArg], arg: usize, key: Option<&str>) -> Option
     }
 }
 
-fn arg_supplied(args: &[SiteArg], arg: usize, key: Option<&str>) -> bool {
+pub(super) fn arg_supplied(args: &[SiteArg], arg: usize, key: Option<&str>) -> bool {
     let Some(arg) = args.get(arg) else {
         return false;
     };
@@ -3542,7 +4292,7 @@ mod tests {
 
     /// A manifest declaring every package the tests import, so no specifier
     /// reads as one the scan cannot follow unless a test means it to.
-    const MANIFEST: &str = "{ \"name\": \"service\", \"dependencies\": { \"@fixture/jobs\": \"^1.0.0\", \"@fixture/queue\": \"^2.0.0\", \"@fixture/bus\": \"^1.0.0\", \"fixture-bus\": \"^1.0.0\", \"@fixture/socket\": \"^1.0.0\" } }\n";
+    const MANIFEST: &str = "{ \"name\": \"service\", \"dependencies\": { \"@fixture/jobs\": \"^1.0.0\", \"@fixture/queue\": \"^2.0.0\", \"@fixture/bus\": \"^1.0.0\", \"fixture-bus\": \"^1.0.0\", \"@fixture/socket\": \"^1.0.0\", \"@fixture/http\": \"^1.0.0\" } }\n";
 
     /// The library sites discovery reads in a service of `files`.
     fn sites_of(files: &[(&str, &str)]) -> Vec<LibrarySite> {
@@ -3696,6 +4446,7 @@ mod tests {
         assert!(trigger.selected_by(
             None,
             &Selector {
+                form: MakerForm::Call,
                 on: Some(On::Export),
                 of: None,
                 path: &path,
@@ -3705,6 +4456,7 @@ mod tests {
         assert!(!trigger.selected_by(
             None,
             &Selector {
+                form: MakerForm::Call,
                 on: Some(On::Export),
                 of: None,
                 path: &[],
@@ -3730,12 +4482,14 @@ mod tests {
              }\n",
         )]);
         let on = |on: On, member: &'static str| Selector {
+            form: MakerForm::Call,
             on: Some(on),
             of: None,
             path: &[],
             member: Some(member),
         };
         let of = |of: &'static str, member: &'static str| Selector {
+            form: MakerForm::Call,
             on: None,
             of: Some(of),
             path: &[],
@@ -3758,6 +4512,7 @@ mod tests {
             !on_task.selected_by(
                 task,
                 &Selector {
+                    form: MakerForm::Call,
                     on: Some(On::Instance),
                     of: Some("instance:task"),
                     path: &[],
@@ -3770,6 +4525,7 @@ mod tests {
             !on_task.selected_by(
                 task,
                 &Selector {
+                    form: MakerForm::Call,
                     on: None,
                     of: None,
                     path: &[],
@@ -3832,6 +4588,7 @@ mod tests {
                  \x20 bus.emit(\"b\", {});\n\
                  }\n",
             )]),
+            keyed: Vec::new(),
         };
 
         let trigger = site(&sites.sites, "src/send.ts", 4, Some("trigger"));
@@ -3857,6 +4614,36 @@ mod tests {
         assert_eq!(package_name("fixture-bus"), "fixture-bus");
         assert_eq!(package_name("node:events"), "node:events");
         assert_eq!(package_name("@fixture/jobs/v3/ai"), "@fixture/jobs");
+    }
+
+    /// carrick#4070: a Deno `npm:` specifier names its package without the
+    /// protocol and the range, and spells it with both; a `jsr:` specifier
+    /// and one that names no package are their own.
+    #[test]
+    fn a_deno_npm_specifier_names_its_package() {
+        for (specifier, name, spelling) in [
+            ("npm:hono@4/jsx", "hono", "npm:hono@4"),
+            ("npm:@s/x@1/y", "@s/x", "npm:@s/x@1"),
+            ("npm:/hono@4", "hono", "npm:/hono@4"),
+            ("npm:hono", "hono", "npm:hono"),
+            ("npm:@s/x", "@s/x", "npm:@s/x"),
+            ("hono/jsx", "hono", "hono"),
+            ("jsr:@std/path", "jsr:@std", "jsr:@std"),
+            ("npm:", "npm:", "npm:"),
+        ] {
+            assert_eq!(package_name(specifier), name, "{specifier}");
+            assert_eq!(package_spelling(specifier), spelling, "{specifier}");
+            assert!(specifier.starts_with(package_spelling(specifier)));
+        }
+        assert_eq!(
+            registry_specifier("npm:@s/x@^1.2/y", "npm:"),
+            Some(RegistrySpecifier {
+                name: "@s/x",
+                range: Some("^1.2"),
+                spelling: "npm:@s/x@^1.2",
+            })
+        );
+        assert_eq!(registry_specifier("hono", "npm:"), None);
     }
 
     /// A name is the binding the identifier resolves to: a module constant
@@ -4162,8 +4949,7 @@ mod tests {
         site(&sites, "src/queue.ts", 3, Some("add"));
     }
 
-    /// A key a later spread may overwrite holds nothing the source states,
-    /// and a spread argument moves every position, so it is no site.
+    /// A key a later spread may overwrite holds nothing the source states.
     #[test]
     fn a_key_a_later_spread_may_overwrite_is_not_read() {
         let sites = sites_of(&[(
@@ -4182,10 +4968,6 @@ mod tests {
         assert_eq!(
             site(&sites, "src/tasks.ts", 5, None).literal(0, Some("id")),
             Some("after")
-        );
-        assert!(
-            sites.iter().all(|site| site.line != 6),
-            "a spread argument is no site: {sites:#?}"
         );
     }
 
@@ -4248,6 +5030,280 @@ mod tests {
         assert_eq!(maker(field).line, 7);
         assert_eq!(maker(field).args[0].text.as_deref(), Some("emails"));
         assert_eq!(field.contest(on_wire), None);
+    }
+
+    /// carrick#3547 S2: a function's own instance is read through its own
+    /// binding's uses only. A parameter of the same name in another
+    /// function, handed on there, is another binding and contests nothing
+    /// here, in a function body or a constructor's.
+    #[test]
+    fn a_local_receiver_is_not_contested_by_another_binding_of_its_name() {
+        let sites = sites_of(&[(
+            "src/ship.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             export async function ship() {\n\
+             \x20 const parcels = new Queue(\"parcels\");\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             }\n\
+             export function label(parcels: string) {\n\
+             \x20 return { url: parcels };\n\
+             }\n\
+             export class Shipper {\n\
+             \x20 constructor() {\n\
+             \x20   const parcels = new Queue(\"crates\");\n\
+             \x20   parcels.add(\"job\", {});\n\
+             \x20 }\n\
+             }\n",
+        )]);
+        let local = site(&sites, "src/ship.ts", 4, Some("add"));
+        assert_eq!(maker(local).holder, Holder::Local);
+        assert_eq!(maker(local).args[0].text.as_deref(), Some("parcels"));
+        assert_eq!(local.contest(on_wire), None, "{local:#?}");
+        let constructed = site(&sites, "src/ship.ts", 12, Some("add"));
+        assert_eq!(maker(constructed).args[0].text.as_deref(), Some("crates"));
+        assert_eq!(constructed.contest(on_wire), None, "{constructed:#?}");
+    }
+
+    /// carrick#3547 S2 control: a parameter of the same name that is never
+    /// read contests nothing, before and after the uses were kept by
+    /// binding. Were this red, the local would be lost to a declaration
+    /// clash, not to its uses.
+    #[test]
+    fn a_local_receiver_beside_an_unread_parameter_of_its_name_is_read() {
+        let sites = sites_of(&[(
+            "src/ship.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             export async function ship() {\n\
+             \x20 const parcels = new Queue(\"parcels\");\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             }\n\
+             export function label(parcels: string) {\n\
+             \x20 return { url: \"/labels\" };\n\
+             }\n",
+        )]);
+        let local = site(&sites, "src/ship.ts", 4, Some("add"));
+        assert_eq!(local.contest(on_wire), None, "{local:#?}");
+    }
+
+    /// carrick#3547 S2: a closure that captures the local and hands it on
+    /// uses the local's own binding, so it still contests.
+    #[test]
+    fn a_local_receiver_a_closure_hands_on_is_contested() {
+        let sites = sites_of(&[(
+            "src/ship.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             export async function ship() {\n\
+             \x20 const parcels = new Queue(\"parcels\");\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             \x20 later(() => keep(parcels));\n\
+             }\n\
+             export function label(parcels: string) {\n\
+             \x20 return { url: \"/labels\" };\n\
+             }\n\
+             declare function later(run: () => void): void;\n\
+             declare function keep(value: unknown): void;\n",
+        )]);
+        let local = site(&sites, "src/ship.ts", 4, Some("add"));
+        assert_eq!(local.contest(on_wire), Some(Contest::Used), "{local:#?}");
+    }
+
+    /// carrick#3547 S2: a member another binding of the same name calls is
+    /// none of the local's uses.
+    #[test]
+    fn another_binding_of_its_name_lends_the_local_no_member_use() {
+        let sites = sites_of(&[(
+            "src/ship.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             export async function ship() {\n\
+             \x20 const parcels = new Queue(\"parcels\");\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             }\n\
+             export async function clear(parcels: Queue) {\n\
+             \x20 await parcels.obliterate();\n\
+             }\n",
+        )]);
+        let local = site(&sites, "src/ship.ts", 4, Some("add"));
+        assert!(
+            !local
+                .uses
+                .iter()
+                .any(|used| used.member.as_deref() == Some("obliterate")),
+            "{local:#?}"
+        );
+    }
+
+    /// carrick#3547 S2 fails closed: a use recorded with no binding of its
+    /// own reaches every binding of its name. A field of `this` handed on
+    /// is never a local's binding; the root of an exported `import x =
+    /// root.y` alias is recorded by name, and contests the local.
+    #[test]
+    fn a_use_with_no_binding_of_its_own_contests_by_name() {
+        let field = sites_of(&[(
+            "src/ship.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             export async function ship() {\n\
+             \x20 const parcels = new Queue(\"parcels\");\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             }\n\
+             export class Holder {\n\
+             \x20 parcels = 1;\n\
+             \x20 hand() { return keep(this.parcels); }\n\
+             }\n\
+             declare function keep(value: unknown): void;\n",
+        )]);
+        assert_eq!(
+            site(&field, "src/ship.ts", 4, Some("add")).contest(on_wire),
+            None
+        );
+        let aliased = sites_of(&[(
+            "src/ship.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             export async function ship() {\n\
+             \x20 const parcels = new Queue(\"parcels\");\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             }\n\
+             export import inner = parcels.inner;\n",
+        )]);
+        assert_eq!(
+            site(&aliased, "src/ship.ts", 4, Some("add")).contest(on_wire),
+            Some(Contest::Used)
+        );
+    }
+
+    /// carrick#3043: a method decorator call on an import is a site of the
+    /// export, written in the decorate form, placed at the method's name (the
+    /// decorated method is the handler), with its arguments read as a call's.
+    /// Using the export as a decorator contests nothing. A class decorator
+    /// and a parameter decorator are not read here.
+    #[test]
+    fn a_method_decorator_call_is_a_decorate_site_of_its_export() {
+        let source = "import { OnMessage, Gateway, Peer } from \"@fixture/socket\";\n\
+             @Gateway()\n\
+             export class Chat {\n\
+             \x20 @OnMessage(\"room.join\")\n\
+             \x20 join(@Peer() peer: unknown, body: unknown) { return body; }\n\
+             \x20 @OnMessage(\"room.leave\")\n\
+             \x20 #leave(body: unknown) { return body; }\n\
+             }\n";
+        let sites = sites_of(&[("src/chat.ts", source)]);
+        type StatedSite<'a> = (
+            u32,
+            MakerForm,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            bool,
+        );
+        let stated: Vec<StatedSite> = sites
+            .iter()
+            .map(|site| {
+                (
+                    site.line,
+                    site.form,
+                    site.export.as_str(),
+                    site.member.as_deref(),
+                    site.literal(0, None),
+                    site.contested,
+                )
+            })
+            .collect();
+        assert_eq!(
+            stated,
+            vec![
+                (
+                    5,
+                    MakerForm::Decorate,
+                    "OnMessage",
+                    None,
+                    Some("room.join"),
+                    false
+                ),
+                (
+                    7,
+                    MakerForm::Decorate,
+                    "OnMessage",
+                    None,
+                    Some("room.leave"),
+                    false
+                ),
+            ],
+            "{sites:#?}"
+        );
+        assert!(
+            sites
+                .iter()
+                .all(|site| site.receiver == SiteReceiver::Export)
+        );
+        assert!(
+            sites
+                .iter()
+                .all(|site| site.contest(|_, _| MemberWire::OnWire).is_none()),
+            "{sites:#?}"
+        );
+    }
+
+    /// carrick#3389: `x?.member(…)` is the library site `x.member(…)` is, on
+    /// every protocol: a socket listener named by a literal or an enum
+    /// member, a queue client, an HTTP client, on a class field and on a
+    /// local. A field used only through `?.` is still a receiver.
+    #[test]
+    fn an_optional_call_is_the_site_its_plain_twin_is() {
+        let source = "import { io } from \"@fixture/socket\";\n\
+             import { Queue } from \"@fixture/queue\";\n\
+             import { createClient } from \"@fixture/http\";\n\
+             enum Ev { Ready = \"ready\" }\n\
+             export class Live {\n\
+             \x20 #sock = io(\"wss://x\");\n\
+             \x20 private queue = new Queue(\"jobs\");\n\
+             \x20 plain(h: () => void) {\n\
+             \x20   this.#sock.on(\"literal\", h);\n\
+             \x20   this.#sock.on(Ev.Ready, h);\n\
+             \x20   this.queue.add(\"a\", {});\n\
+             \x20 }\n\
+             \x20 optional(h: () => void) {\n\
+             \x20   this.#sock?.on(\"literal\", h);\n\
+             \x20   this.#sock?.on(Ev.Ready, h);\n\
+             \x20   this.queue?.add(\"a\", {});\n\
+             \x20 }\n\
+             }\n\
+             export class OnlyOptional {\n\
+             \x20 #sock = io(\"wss://x\");\n\
+             \x20 listen(h: () => void) { this.#sock?.on(Ev.Ready, h); }\n\
+             }\n\
+             export function local() {\n\
+             \x20 const http = createClient(\"https://api.example\");\n\
+             \x20 http.get(\"/items\");\n\
+             \x20 http?.get(\"/items\");\n\
+             }\n";
+        let sites = sites_of(&[("src/live.ts", source)]);
+        let at = |line: u32| {
+            let found: Vec<&LibrarySite> = sites
+                .iter()
+                .filter(|site| site.file.ends_with("src/live.ts") && site.line == line)
+                .collect();
+            match found.as_slice() {
+                [one] => *one,
+                _ => panic!("expected one site at line {line}, got {sites:#?}"),
+            }
+        };
+        for (plain, optional) in [(9, 14), (10, 15), (11, 16), (25, 26)] {
+            let (plain, optional) = (at(plain), at(optional));
+            assert_eq!(optional.member, plain.member, "{optional:#?}");
+            assert_eq!(optional.receiver_ids(), plain.receiver_ids());
+            assert_eq!(optional.path, plain.path);
+            assert_eq!(optional.args, plain.args);
+            assert_eq!(optional.specifier, plain.specifier);
+            assert_eq!(optional.export, plain.export);
+            assert!(!optional.contested && !plain.contested, "{optional:#?}");
+        }
+        // The enum member and the literal stay the arguments they are.
+        assert_eq!(at(14).args[0].text.as_deref(), Some("literal"));
+        assert_eq!(at(15).member.as_deref(), Some("on"));
+        // A field every use of which is optional is a receiver all the same.
+        let only = at(21);
+        assert_eq!(only.member.as_deref(), Some("on"));
+        assert_eq!(maker(only).holder, Holder::Field);
+        assert!(!only.contested, "{only:#?}");
     }
 
     /// The service the class-field tests read: `body` is a class (or
@@ -5935,6 +6991,7 @@ mod tests {
     fn a_set_of_makers_states_a_fact_only_when_every_maker_reads_the_same() {
         // `of` names one receiver; without it the op is on every instance.
         let on = |of: Option<&'static str>, member: &'static str| Selector {
+            form: MakerForm::Call,
             on: of.is_none().then_some(On::Instance),
             of,
             path: &[],
@@ -5997,6 +7054,7 @@ mod tests {
             makers: &[],
             ops: vec![(
                 Selector {
+                    form: MakerForm::Call,
                     on: Some(On::Export),
                     of: None,
                     path: &[],
@@ -6471,5 +7529,145 @@ mod tests {
             ));
             assert_eq!(arg.object, None, "{operand}");
         }
+    }
+
+    /// Every site in `file` at `line` whose member is `member`.
+    fn sites_at<'s>(
+        sites: &'s [LibrarySite],
+        file: &str,
+        line: u32,
+        member: &str,
+    ) -> Vec<&'s LibrarySite> {
+        sites
+            .iter()
+            .filter(|site| {
+                site.file.ends_with(file)
+                    && site.line == line
+                    && site.member.as_deref() == Some(member)
+            })
+            .collect()
+    }
+
+    /// carrick#3559: a module `const` whose name a function below declares
+    /// again (a parameter) is the module's at a use that names no such
+    /// declaration. Before, the name was dropped from the file wholesale and
+    /// the call wrote no site.
+    #[test]
+    fn a_module_receiver_is_read_beside_a_parameter_of_its_name() {
+        let sites = sites_of(&[(
+            "src/ship.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             const parcels = new Queue(\"parcels\");\n\
+             export async function ship() {\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             }\n\
+             export function label(parcels: string) {\n\
+             \x20 return { url: parcels };\n\
+             }\n",
+        )]);
+        let add = site(&sites, "src/ship.ts", 4, Some("add"));
+        let made = maker(add);
+        assert_eq!(made.holder, Holder::Module);
+        assert_eq!(made.args[0].text.as_deref(), Some("parcels"));
+        assert_eq!(add.contest(on_wire), None);
+    }
+
+    /// carrick#3559: the same for an import. The parameter that re-declares
+    /// the name is left unread on purpose, so this does not depend on the
+    /// importer's uses of a handed-on parameter.
+    #[test]
+    fn an_imported_receiver_is_read_beside_a_parameter_of_its_name() {
+        let sites = sites_of(&[
+            (
+                "src/q.ts",
+                "import { Queue } from \"@fixture/queue\";\n\
+                 export const outbox = new Queue(\"outbox\");\n",
+            ),
+            (
+                "src/send.ts",
+                "import { outbox } from \"./q\";\n\
+                 export async function send() {\n\
+                 \x20 await outbox.add(\"job\", {});\n\
+                 }\n\
+                 export function relay(outbox: string) {\n\
+                 \x20 return \"/relay\";\n\
+                 }\n",
+            ),
+        ]);
+        let add = site(&sites, "src/send.ts", 3, Some("add"));
+        let made = maker(add);
+        assert_eq!(made.holder, Holder::Module);
+        assert_eq!(made.args[0].text.as_deref(), Some("outbox"));
+    }
+
+    /// carrick#3559: a use that names a binding a scope below declares (a
+    /// block `const`, an arrow's parameter) is that binding's, not the
+    /// module's; the use in the function body proper is the module's.
+    #[test]
+    fn a_name_a_block_declares_again_is_not_the_modules() {
+        let sites = sites_of(&[(
+            "src/block.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             const parcels = new Queue(\"parcels\");\n\
+             export async function ship(flag: boolean) {\n\
+             \x20 if (flag) {\n\
+             \x20   const parcels = other();\n\
+             \x20   await parcels.add(\"job\", {});\n\
+             \x20 }\n\
+             \x20 [1].forEach((parcels: any) => parcels.add(\"job\", {}));\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             }\n\
+             declare function other(): any;\n",
+        )]);
+        assert!(sites_at(&sites, "src/block.ts", 6, "add").is_empty());
+        assert!(sites_at(&sites, "src/block.ts", 8, "add").is_empty());
+        let module = site(&sites, "src/block.ts", 9, Some("add"));
+        assert_eq!(maker(module).holder, Holder::Module);
+    }
+
+    /// carrick#3559 (R3): a module `const` the module publishes stays
+    /// dropped when a scope below declares its name again: another module
+    /// may hand it on, and its importers' uses do not reach a dropped
+    /// client. A gap, pinned.
+    #[test]
+    fn a_published_module_receiver_beside_a_parameter_of_its_name_stays_unread() {
+        let sites = sites_of(&[(
+            "src/ship.ts",
+            "import { Queue } from \"@fixture/queue\";\n\
+             export const parcels = new Queue(\"parcels\");\n\
+             export async function ship() {\n\
+             \x20 await parcels.add(\"job\", {});\n\
+             }\n\
+             export function label(parcels: string) {\n\
+             \x20 return { url: parcels };\n\
+             }\n",
+        )]);
+        assert!(sites_at(&sites, "src/ship.ts", 4, "add").is_empty());
+    }
+
+    /// carrick#3559: the fact-path twin of the old-path pin
+    /// `an_imported_name_declared_again_reads_nothing_in_that_file`: the
+    /// import's use that names the import is a site; the parameter's is not.
+    #[test]
+    fn an_imported_client_is_read_beside_a_parameter_of_its_name() {
+        let sites = sites_of(&[
+            (
+                "src/lib/api.ts",
+                "import http from \"@fixture/http\";\n\
+                 \n\
+                 export const api = http.create({ baseURL: \"/api/v1\" });\n",
+            ),
+            (
+                "src/shadowed.ts",
+                "import { api } from \"./lib/api\";\n\
+                 \n\
+                 interface Getter { get(path: string): unknown }\n\
+                 export function viaParam(api: Getter) { return api.get(\"/shadowed\"); }\n\
+                 export function viaImport() { return api.get(\"/import\"); }\n",
+            ),
+        ]);
+        assert!(sites_at(&sites, "src/shadowed.ts", 4, "get").is_empty());
+        let get = site(&sites, "src/shadowed.ts", 5, Some("get"));
+        assert_eq!(maker(get).holder, Holder::Module);
     }
 }

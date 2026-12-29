@@ -93,6 +93,11 @@ pub struct ServiceBoundary {
     /// Files whose hosted model answers were withheld because their working-tree bytes changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates_withheld_changed_files: Option<usize>,
+    /// Rows a kept house claim stated where a row of the same operation
+    /// already stood, and that were dropped ([`crate::house_claims`]).
+    /// Absent when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_rows_shadowed: Option<usize>,
     /// Rows of edited files that a no-model scan carried onto the lines the
     /// edit left alone (carrick#2894). Set only when such a file had rows to
     /// carry; absent otherwise.
@@ -103,6 +108,11 @@ pub struct ServiceBoundary {
     /// checked. Absent when every row was carried and typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_rows_not_carried: Option<Counted>,
+    /// The same rows by reason: `reason code -> how many` (carrick#4749).
+    /// `model_rows_not_carried` keeps only the first [`MAX_REASONS`] sites;
+    /// this keeps every row's reason. Present exactly when that one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_rows_not_carried_by_reason: Option<std::collections::BTreeMap<String, usize>>,
     /// A no-model scan could not replay the previous generation's model
     /// answers, because the commit that generation was written at is not in
     /// this clone and could not be fetched (carrick#3000). Every row that only
@@ -111,6 +121,14 @@ pub struct ServiceBoundary {
     /// previous generation held none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_answers_unavailable: Option<ModelAnswersUnavailable>,
+    /// The scan asked Carrick's library store and got no answer (carrick#3249):
+    /// nothing was sent because this machine is not signed in, or the store
+    /// could not be reached. Every row a library package states is then
+    /// missing from this blob, which is not the store's answer that a package
+    /// labels nothing. Set on every scan whose ask failed, whatever its mode
+    /// (carrick#3792); absent when the ask was answered or not made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_ask_failed: Option<crate::library_store::AskFailure>,
     /// The commit this service's rows were read at. Already on the blob;
     /// repeated here so the whole boundary is one struct: a count means
     /// nothing without the tree it was counted on.
@@ -129,19 +147,34 @@ pub struct ServiceBoundary {
     /// parts). `None` on a blob from a scanner that did not count them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_losses: Option<Counted>,
-    /// Offered HTTP candidates carrying a route-shaped literal (a readable
-    /// verb is not required) that no layer produced a row for and no mount
-    /// answers. A bare `x.verb("/lit", arg)` states no producer/consumer role,
-    /// so the scanner counts the gap rather than guessing at it (the
-    /// 2026-09-05 ruling; widened beyond verb calls in carrick#2382, so the
-    /// number rises at that release without any row being lost).
+    /// Files the parser refused. The scan never read them and
+    /// never asked the analyzer about them, so they state no rows. Kept out of
+    /// `files_lost` and `final_losses`: those mean "asked and never answered",
+    /// and the owed and answered-file sums subtract them. Reasons are
+    /// `path: does_not_parse`, the code a PR scan's `files_not_read` uses.
+    /// `None` on a blob from a scanner that did not count them; readers treat
+    /// absent as 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_not_parsed: Option<Counted>,
+    /// Single-file components (`.vue`, `.svelte`, `.astro`) the walk found and
+    /// did not open (carrick#5824). Every call, import and function in one is
+    /// missing from this blob, so a caller count is a minimum and "no caller"
+    /// is not proof. Reasons are `path: component_file_unread`. `Some` with
+    /// `total` 0 is a service that holds none; `None` is a blob from a scanner
+    /// that did not count them, which readers treat as not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_files_unread: Option<Counted>,
+    /// Retired (carrick#3762): always 0, and nothing reads it. Still written
+    /// on every blob because releases up to 0.3.153 require it, and a sibling
+    /// on such a release fails to read the whole blob without it. Delete it
+    /// only once `tests/fixtures/blob-reader-floor/FLOOR` names a release
+    /// that no longer requires it; `previous_release_reads_blob_test` fails
+    /// until then.
+    #[serde(default)]
     pub unemitted_literal_candidates: usize,
-    /// Where those sites are, `file:line`, up to [`MAX_REASONS`] of them. The
-    /// count above stays a count and keeps its type — the cloud's MCP server
-    /// reads it as a number — and this says which sites it counted, so the
-    /// line reconciles against the file instead of hanging in the air
-    /// (carrick#997 item 7).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Retired with the count above: always empty, never read, written for
+    /// the same readers.
+    #[serde(default)]
     pub unemitted_literal_sites: Vec<String>,
     /// Candidates in files no model was asked about, with no deterministic row
     /// at their span: what a paid scan would classify and this one did not.
@@ -262,6 +295,34 @@ pub struct ServiceBoundary {
     /// printed by [`Self::lines`].
     #[serde(default, skip_serializing_if = "unprepared_not_stated")]
     pub unprepared: Option<Vec<crate::preflight::UnpreparedRow>>,
+    /// Call sites the fact layer considered and did not state as a row
+    /// (`unread_sites` on the blob, carrick#3688 U4). `total` is the exact
+    /// count, `reasons` the first [`MAX_REASONS`] sites, each as the line a
+    /// reader prints: `file:line: <phrase>`, the phrase from
+    /// `npm/carrick/src/unread-reasons.json` (the CLI resolves it, so the npm
+    /// port reads text and holds no table). `None` on a blob from a scanner
+    /// that did not write the field: absent is not the same as counting none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_sites: Option<Counted>,
+    /// Whether this service's compiler walk wrote its per-position rows
+    /// (carrick#4247). `Some` with `total` 0 when the service has rows;
+    /// `total` 1 with one reason from a fixed set (the walk died of memory,
+    /// or failed) when it was asked and wrote none; `None` when no walk was
+    /// asked, and on a blob from a scanner that did not write the field. With
+    /// no rows, every site that needs them reads `walk_lost`; the model
+    /// and route rows stand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_rows_lost: Option<Counted>,
+    /// Declaration texts of this service the end-of-run sweep could not parse
+    /// (carrick#4226): one reason each, `bundle: line L, column C: <parser
+    /// message>` or `stub: ...`, never the text's own bytes. `Some` with
+    /// `total` 0 on every service the sweep ran on; `None` when it did not
+    /// (a carried service, a held-back one, a scanner that did not write the
+    /// field). A reader may conclude: every row and type of the service
+    /// stands, a type quoted from that text may not be valid TypeScript, and
+    /// the declarations no operation uses were not removed from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declarations_unparsed: Option<Counted>,
 }
 
 fn unprepared_not_stated(rows: &Option<Vec<crate::preflight::UnpreparedRow>>) -> bool {
@@ -271,6 +332,43 @@ fn unprepared_not_stated(rows: &Option<Vec<crate::preflight::UnpreparedRow>>) ->
 /// This service's final losses (carrick#2488), as `path: code` with the path
 /// relative to the scan root: the run's record of them is kept in the form
 /// the walk named the file, absolute or `./`-led.
+/// The files the scan's one unread-source list holds as `does_not_parse` for
+/// this service (`scan_health::record_unread_source`, the list the PR delta
+/// reads too), as `path: does_not_parse`.
+fn files_not_parsed(data: &CloudRepoData, prefix: &str) -> Counted {
+    Counted::from_reasons(
+        crate::scan_health::unread_sources_for(data.service_name.as_deref())
+            .into_iter()
+            .filter(|(_, reason)| *reason == crate::findings::FileNotReadReason::DoesNotParse)
+            .map(|(path, reason)| {
+                format!(
+                    "{}: {}",
+                    path.replace(prefix, "").trim_start_matches("./"),
+                    reason.code()
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The code [`ServiceBoundary::component_files_unread`] names each file with.
+const COMPONENT_FILE_UNREAD: &str = "component_file_unread";
+
+/// The component files a walk did not open, as the boundary states them: the
+/// path relative to the scan root, then [`COMPONENT_FILE_UNREAD`]. The one
+/// writer, for an analysed service and for a carried one read at HEAD.
+pub fn component_files_unread(files: impl IntoIterator<Item = String>, repo_path: &str) -> Counted {
+    Counted::from_reasons(
+        files
+            .into_iter()
+            .map(|path| {
+                let path = crate::utils::repo_relative_source_path(&path, repo_path);
+                format!("{path}: {COMPONENT_FILE_UNREAD}")
+            })
+            .collect(),
+    )
+}
+
 fn final_losses(data: &CloudRepoData, repo_path: &str) -> Counted {
     Counted::from_reasons(
         crate::scan_health::final_losses_for(data.service_name.as_deref())
@@ -311,12 +409,6 @@ impl ServiceBoundary {
             .iter()
             .map(|reason| reason.replace(&prefix, ""))
             .collect();
-        let mut sites: Vec<String> = stats
-            .unemitted_literal_sites
-            .iter()
-            .map(|site| site.replace(&prefix, ""))
-            .collect();
-        sites.truncate(MAX_REASONS);
         let dropped_unanchored = stats
             .model_endpoints_dropped_unanchored_sites
             .iter()
@@ -325,15 +417,25 @@ impl ServiceBoundary {
         let library_counts = crate::scan_health::library_packages_for(data.service_name.as_deref());
         Self {
             candidates_withheld_changed_files: None,
+            claim_rows_shadowed: None,
             model_rows_carried: None,
             model_rows_not_carried: None,
+            model_rows_not_carried_by_reason: None,
             model_answers_unavailable: None,
+            library_ask_failed: crate::scan_health::library_ask_failed_for(
+                data.service_name.as_deref(),
+            ),
             commit_hash: data.commit_hash.clone(),
             files_attempted: stats.files_model_dispatched,
             files_lost: Counted::new(stats.files_analysis_failed, lost),
             final_losses: Some(final_losses(data, repo_path)),
-            unemitted_literal_candidates: stats.unemitted_literal_candidates,
-            unemitted_literal_sites: sites,
+            files_not_parsed: Some(files_not_parsed(data, &prefix)),
+            component_files_unread: crate::scan_health::component_files_unread_for(
+                data.service_name.as_deref(),
+            )
+            .map(|files| component_files_unread(files, repo_path)),
+            unemitted_literal_candidates: 0,
+            unemitted_literal_sites: Vec::new(),
             candidates_awaiting_model: Some(stats.candidates_awaiting_model),
             type_extraction_status: data.type_extraction_status.clone(),
             consumers_not_resolved: unfollowed_members(data),
@@ -364,6 +466,11 @@ impl ServiceBoundary {
             library_packages_pending: library_counts.map(|(pending, _)| pending),
             library_packages_failed: library_counts.map(|(_, failed)| failed),
             unprepared: crate::preflight::recorded_for(data.service_name.as_deref()),
+            unread_sites: unread_sites(data),
+            // Written by the service's job, which holds its walk.
+            walk_rows_lost: None,
+            // Written by the end-of-run sweep, which runs after `collect`.
+            declarations_unparsed: None,
         }
     }
 
@@ -444,19 +551,30 @@ impl ServiceBoundary {
             &self.calls_without_expected_type,
             "call(s) with no resolved expected type",
         );
-        if self.unemitted_literal_candidates > 0 {
+        if let Some(unread) = &self.unread_sites {
+            push(
+                unread,
+                "call site(s) Carrick could not resolve to a target; a row may be a call inside the service",
+            );
+        }
+        if let Some(lost) = &self.walk_rows_lost
+            && let Some(reason) = lost.reasons.first()
+        {
             out.push(format!(
-                "  {} route-literal call site(s) left unclassified{}",
-                self.unemitted_literal_candidates,
-                first_site(
-                    &self.unemitted_literal_sites,
-                    self.unemitted_literal_candidates
-                )
+                "  No compiler rows for this service because {reason}. Calls that needed them are listed as unread (walk_lost)."
+            ));
+        }
+        if let Some(unparsed) = &self.declarations_unparsed
+            && let Some(reason) = unparsed.reasons.first()
+        {
+            out.push(format!(
+                "  {} type declaration text(s) did not parse ({reason}). Routes, calls and types still stand, but a type quoted from those texts may not be valid TypeScript.",
+                unparsed.total
             ));
         }
         if self.model_only_rows > 0 {
             out.push(format!(
-                "  {} row(s) the model alone states ({} joined a deterministic row)",
+                "  {} row(s) only the model states ({} joined a deterministic row)",
                 self.model_only_rows, self.model_rows_joined
             ));
         }
@@ -502,6 +620,45 @@ impl ServiceBoundary {
     }
 }
 
+/// Rows of edited files a no-model carry did not carry, summed over the
+/// services this run read (carrick#4768): `reason code -> rows`, the scanner's
+/// own tally verbatim (`carried_untyped` included).
+///
+/// Each item is `(carried, boundary)`: `carried` is true for a service
+/// `--changed-only` took from main's stored blob, whose boundary is main's and
+/// is skipped. `None` unless a read service's carry looked at a row, so an
+/// ordinary model-asking run states nothing; `Some({})` when it looked and
+/// dropped nothing. Read by the PR result's `checked.rows_not_carried`.
+pub fn rows_not_carried<'a>(
+    services: impl IntoIterator<Item = (bool, &'a ServiceBoundary)>,
+) -> Option<std::collections::BTreeMap<String, usize>> {
+    let mut ran = false;
+    let mut sum = std::collections::BTreeMap::new();
+    for (_, boundary) in services.into_iter().filter(|(carried, _)| !carried) {
+        if boundary.model_rows_carried.is_none() {
+            continue;
+        }
+        ran = true;
+        for (reason, rows) in boundary.model_rows_not_carried_by_reason.iter().flatten() {
+            *sum.entry(reason.clone()).or_insert(0) += rows;
+        }
+    }
+    ran.then_some(sum)
+}
+
+/// How many component files this repository's services hold that no scan opens
+/// (carrick#5824), summed. `None` when no service's boundary states the count.
+/// Read by the PR result's `checked.component_files_unread`.
+pub fn component_files_in<'a>(
+    services: impl IntoIterator<Item = &'a ServiceBoundary>,
+) -> Option<usize> {
+    services
+        .into_iter()
+        .filter_map(|boundary| boundary.component_files_unread.as_ref())
+        .map(|count| count.total)
+        .reduce(|sum, total| sum + total)
+}
+
 impl ServiceBoundary {
     /// What a scan left for a model to classify, as a table cell — empty when
     /// there is nothing waiting, or when this blob predates the count.
@@ -510,25 +667,15 @@ impl ServiceBoundary {
     /// service holds no API at all and when every candidate in it is waiting
     /// for the paid scan. This is the number that tells those two apart
     /// (carrick#997 item 8), and the summary tables print it beside the route
-    /// and call counts. It names the command that resolves them, which since
-    /// carrick#1008 is `carrick index` itself rather than a flag on it.
+    /// and call counts. It names what resolves them: Carrick's own scan in
+    /// the cloud, never a command to run here (carrick#3361).
     pub fn awaiting_model(&self) -> Option<String> {
         match self.candidates_awaiting_model {
-            Some(count) if count > 0 => {
-                Some(format!("{count} candidate(s) waiting for `carrick index`"))
-            }
+            Some(count) if count > 0 => Some(format!(
+                "{count} candidate(s) waiting for Carrick's cloud scan"
+            )),
             _ => None,
         }
-    }
-}
-
-/// ` (e.g. src/a.ts:4)` — one of the sites a count counted, so the number can
-/// be reconciled against the file. Empty when the scan recorded none.
-fn first_site(sites: &[String], total: usize) -> String {
-    match sites.first() {
-        None => String::new(),
-        Some(first) if total > 1 => format!(" (e.g. {first})"),
-        Some(first) => format!(" ({first})"),
     }
 }
 
@@ -549,6 +696,29 @@ fn short_hash(commit: &str) -> &str {
     } else {
         &commit[..end]
     }
+}
+
+/// The unread sites the blob carries, as a count: the exact total the scan
+/// kept and the first [`MAX_REASONS`] rows as `file:line: <phrase>`. `None`
+/// when the blob has no `unread_sites` key.
+fn unread_sites(data: &CloudRepoData) -> Option<Counted> {
+    let rows = data.unread_sites.as_ref()?;
+    let total = data
+        .unread_sites_total
+        .map_or(rows.len(), |total| total as usize);
+    let reasons = rows
+        .iter()
+        .take(MAX_REASONS)
+        .map(|site| {
+            format!(
+                "{}:{}: {}",
+                site.file,
+                site.line,
+                crate::unread_sites::phrase_of(site)
+            )
+        })
+        .collect();
+    Some(Counted::new(total, reasons))
 }
 
 /// Client members the join could not follow, one entry per member name. The
@@ -579,6 +749,8 @@ fn unknown_call_paths(data: &CloudRepoData) -> Counted {
     let reasons = data
         .calls
         .iter()
+        // A procedure call states its key, not a path (carrick#3809).
+        .filter(|call| call.procedure.is_none())
         .filter_map(|call| Some((call, call.key.as_http()?)))
         .filter(|(_, (_, path))| carrick_match::is_unknown_call_path(path))
         .map(|(call, (method, path))| format!("{method} {path} ({})", call.file_path.display()))
@@ -701,6 +873,11 @@ fn untyped_operations(
             .collect(),
     };
     operations.iter().filter_map(move |operation| {
+        // A procedure call's types come from its router, not from an expected
+        // type at the call site (carrick#3809).
+        if role == ManifestRole::Consumer && operation.procedure.is_some() {
+            return None;
+        }
         let location = operation.file_path.to_string_lossy();
         let (file, line) = match location.rsplit_once(':') {
             Some((file, line)) => (file, line.parse::<u32>().ok()),
@@ -753,6 +930,57 @@ fn no_body_sites(
 mod tests {
     use super::*;
     use crate::cloud_storage::SdkUnresolved;
+
+    fn carry_boundary(carried_rows: Option<usize>, by_reason: &[(&str, usize)]) -> ServiceBoundary {
+        ServiceBoundary {
+            model_rows_carried: carried_rows,
+            model_rows_not_carried_by_reason: (!by_reason.is_empty()).then(|| {
+                by_reason
+                    .iter()
+                    .map(|(reason, rows)| (reason.to_string(), *rows))
+                    .collect()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rows_not_carried_sums_the_tallies_of_the_services_read() {
+        let one = carry_boundary(
+            Some(3),
+            &[("registration_line_changed", 2), ("carried_untyped", 1)],
+        );
+        let two = carry_boundary(Some(1), &[("no_matching_call", 1)]);
+        let sum = rows_not_carried([(false, &one), (false, &two)]).expect("a carry ran");
+        let want: std::collections::BTreeMap<String, usize> = [
+            ("registration_line_changed", 2),
+            ("carried_untyped", 1),
+            ("no_matching_call", 1),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        assert_eq!(sum, want);
+
+        let clean = carry_boundary(Some(3), &[]);
+        assert_eq!(
+            rows_not_carried([(false, &clean)]),
+            Some(Default::default())
+        );
+        let none = carry_boundary(None, &[]);
+        assert_eq!(rows_not_carried([(false, &none)]), None);
+        assert_eq!(rows_not_carried(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn rows_not_carried_skips_a_service_carried_from_main() {
+        let stored = carry_boundary(Some(5), &[("no_matching_call", 4)]);
+        let read = carry_boundary(Some(1), &[("registration_line_changed", 1)]);
+        let sum = rows_not_carried([(true, &stored), (false, &read)]).unwrap();
+        assert_eq!(sum.get("no_matching_call"), None);
+        assert_eq!(sum.get("registration_line_changed"), Some(&1));
+        assert_eq!(rows_not_carried([(true, &stored)]), None);
+    }
 
     #[test]
     fn a_count_keeps_the_exact_total_when_the_reasons_are_capped() {
@@ -1125,6 +1353,139 @@ mod tests {
         );
     }
 
+    /// A file the parser refused is counted in `files_not_parsed`,
+    /// by its repo-relative path and `does_not_parse`, and is in neither
+    /// `files_lost` nor `final_losses`. A blob without the field reads as None.
+    #[test]
+    fn a_file_that_does_not_parse_is_counted_apart_on_the_blob() {
+        let blob: crate::cloud_storage::CloudRepoData = serde_json::from_value(serde_json::json!({
+            "repo_name": "acme/app", "service_name": "parse-count-boundary",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "last_updated": "2026-01-01T00:00:00Z", "commit_hash": "abc1234"
+        }))
+        .unwrap();
+        crate::scan_health::forget_service_losses(Some("parse-count-boundary"));
+        crate::current_service::sync_scope(Some("parse-count-boundary".to_string()), || {
+            crate::scan_health::record_unread_source(
+                "/work/app/types/broken.d.ts",
+                crate::findings::FileNotReadReason::DoesNotParse,
+            );
+            crate::scan_health::record_unread_source(
+                "/work/app/data.ts",
+                crate::findings::FileNotReadReason::NotUtf8Text,
+            );
+        });
+        let stats = ProcessingStats::default();
+        let boundary = ServiceBoundary::collect(&blob, &stats, &HashMap::new(), "/work/app");
+        crate::scan_health::forget_service_losses(Some("parse-count-boundary"));
+        let written = serde_json::to_value(&boundary).unwrap();
+        assert_eq!(
+            written["files_not_parsed"],
+            serde_json::json!({"total": 1, "reasons": ["types/broken.d.ts: does_not_parse"]})
+        );
+        assert_eq!(written["files_lost"]["total"], 0);
+        assert!(
+            written["files_lost"].get("reasons").is_none(),
+            "{written:#}"
+        );
+        assert_eq!(written["final_losses"]["total"], 0);
+        let mut older = written.clone();
+        older.as_object_mut().unwrap().remove("files_not_parsed");
+        let older: ServiceBoundary = serde_json::from_value(older).unwrap();
+        assert_eq!(older.files_not_parsed, None);
+    }
+
+    /// carrick#4226: a declaration text that did not parse is on the blob as
+    /// one counted reason, texts that parsed as a known zero, and a blob
+    /// without the key reads as `None`. Only a failure prints.
+    #[test]
+    fn a_declaration_text_that_did_not_parse_is_counted_on_the_blob() {
+        let mut boundary = ServiceBoundary::default();
+        assert_eq!(boundary.declarations_unparsed, None);
+        assert!(
+            serde_json::to_value(&boundary)
+                .unwrap()
+                .get("declarations_unparsed")
+                .is_none()
+        );
+        boundary.declarations_unparsed = Some(Counted::default());
+        assert!(
+            boundary
+                .lines("app")
+                .iter()
+                .all(|line| !line.contains("did not parse")),
+            "{:?}",
+            boundary.lines("app")
+        );
+        boundary.declarations_unparsed = Some(Counted::from_reasons(vec![
+            "bundle: line 2, column 13: Expected '{', got 'ident'".to_string(),
+        ]));
+        let written = serde_json::to_value(&boundary).unwrap();
+        assert_eq!(
+            written["declarations_unparsed"],
+            serde_json::json!({"total": 1, "reasons": ["bundle: line 2, column 13: Expected '{', got 'ident'"]})
+        );
+        assert!(
+            boundary
+                .lines("app")
+                .iter()
+                .any(|line| line.contains("did not parse (bundle: line 2")),
+            "{:?}",
+            boundary.lines("app")
+        );
+        let mut older = written;
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("declarations_unparsed");
+        let older: ServiceBoundary = serde_json::from_value(older).unwrap();
+        assert_eq!(older.declarations_unparsed, None);
+    }
+
+    /// carrick#4247: a walk that wrote no rows is on the blob as one counted
+    /// reason, a walk that wrote them as a known zero, and a blob without the
+    /// key reads as `None`. Only a loss prints.
+    #[test]
+    fn a_walk_that_wrote_no_rows_is_counted_on_the_blob() {
+        let mut boundary = ServiceBoundary::default();
+        assert_eq!(boundary.walk_rows_lost, None);
+        assert!(
+            serde_json::to_value(&boundary)
+                .unwrap()
+                .get("walk_rows_lost")
+                .is_none()
+        );
+        boundary.walk_rows_lost = Some(Counted::default());
+        assert!(
+            boundary
+                .lines("app")
+                .iter()
+                .all(|line| !line.contains("No compiler rows")),
+            "{:?}",
+            boundary.lines("app")
+        );
+        boundary.walk_rows_lost = Some(Counted::new(
+            1,
+            vec!["the compiler walk failed".to_string()],
+        ));
+        let written = serde_json::to_value(&boundary).unwrap();
+        assert_eq!(
+            written["walk_rows_lost"],
+            serde_json::json!({"total": 1, "reasons": ["the compiler walk failed"]})
+        );
+        assert!(
+            boundary.lines("app").iter().any(|line| line
+                .contains("No compiler rows for this service because the compiler walk failed.")),
+            "{:?}",
+            boundary.lines("app")
+        );
+        let mut older = written;
+        older.as_object_mut().unwrap().remove("walk_rows_lost");
+        let older: ServiceBoundary = serde_json::from_value(older).unwrap();
+        assert_eq!(older.walk_rows_lost, None);
+    }
+
     /// carrick#2488: a file lost for good is named apart on the blob, by its
     /// repo-relative path and the code it ended on, spelled as the shared
     /// contract (`tests/fixtures/final-losses/contract.json`) spells it. An
@@ -1192,6 +1553,67 @@ mod tests {
         assert_eq!(older.final_losses, None, "an older blob did not count them");
     }
 
+    /// carrick#5824. A service that holds component files states how many and
+    /// names them; one that holds none states 0; a service whose walk was not
+    /// recorded, and a blob from before the field, state nothing.
+    #[test]
+    fn component_files_are_counted_on_the_blob_and_absent_is_not_zero() {
+        const REPO: &str = "/work/app";
+        let blob = |service: &str| -> crate::cloud_storage::CloudRepoData {
+            serde_json::from_value(serde_json::json!({
+                "repo_name": "acme/app", "service_name": service,
+                "endpoints": [], "calls": [], "mounts": [], "apps": {},
+                "imported_handlers": [], "function_definitions": {},
+                "last_updated": "2026-01-01T00:00:00Z", "commit_hash": "abc1234"
+            }))
+            .unwrap()
+        };
+        let record = |service: &str, files: &[&str]| {
+            let files: Vec<std::path::PathBuf> = files.iter().map(Into::into).collect();
+            crate::current_service::sync_scope(Some(service.to_string()), || {
+                crate::scan_health::record_component_files_unread(&files);
+            });
+        };
+        record(
+            "components-some",
+            &["/work/app/src/Cart.vue", "/work/app/src/Menu.vue"],
+        );
+        record("components-none", &[]);
+        let collect = |service: &str| {
+            ServiceBoundary::collect(
+                &blob(service),
+                &ProcessingStats::default(),
+                &HashMap::new(),
+                REPO,
+            )
+        };
+        let (some, none, unknown) = (
+            collect("components-some"),
+            collect("components-none"),
+            collect("components-unrecorded"),
+        );
+        assert_eq!(
+            serde_json::to_value(&some).unwrap()["component_files_unread"],
+            serde_json::json!({
+                "total": 2,
+                "reasons": [
+                    "src/Cart.vue: component_file_unread",
+                    "src/Menu.vue: component_file_unread"
+                ]
+            })
+        );
+        assert_eq!(none.component_files_unread, Some(Counted::default()));
+        assert_eq!(unknown.component_files_unread, None);
+        let older = serde_json::to_value(&unknown).unwrap();
+        assert!(older.get("component_files_unread").is_none(), "{older:#}");
+        let older: ServiceBoundary = serde_json::from_value(older).unwrap();
+        assert_eq!(older.component_files_unread, None);
+
+        assert_eq!(component_files_in([&some, &none, &older]), Some(2));
+        assert_eq!(component_files_in([&none]), Some(0));
+        assert_eq!(component_files_in([&older]), None);
+    }
+
     /// A route the analysis states sends no body (a redirect, a 204) has no
     /// response contract to resolve. It is counted in `routes_without_body`,
     /// not as a missing response type (carrick#1159). The file_results key is
@@ -1204,26 +1626,9 @@ mod tests {
 
         let repo_path = "/work/acme";
         let endpoint = |method: &str, path: &str, site: &str| ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http(method, path.to_string()),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: std::path::PathBuf::from(site),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         };
         let data = CloudRepoData {
             endpoints: vec![
@@ -1286,29 +1691,13 @@ mod tests {
         use crate::operation::OperationKey;
 
         let call = |method: &str, path: &str, site: &str| ApiEndpointDetails {
-            view_module: false,
-            owner: None,
             key: OperationKey::http(method, path.to_string()),
-            params: vec![],
-            request_body: None,
-            response_body: None,
-            handler_name: None,
-            request_type: None,
-            response_type: None,
             file_path: std::path::PathBuf::from(site),
-            repo_name: None,
-            service_name: None,
-            provenance: Default::default(),
-            resolution_source: None,
-            dispatch: None,
-            schema_binding: None,
-            handler_span: None,
-            name_scope: None,
-            library_semantics: Vec::new(),
-            inference: None,
+            ..Default::default()
         };
         let mut graph = MountGraph::new();
         graph.data_calls.push(DataFetchingCall {
+            procedure: None,
             method: "GET".to_string(),
             target_url: "/api/items".to_string(),
             canonical_path: "/api/items".to_string(),
@@ -1327,6 +1716,8 @@ mod tests {
             reaches_request: None,
             library_semantics: Vec::new(),
             own_route: true,
+            static_asset: None,
+            claim: None,
         });
         let data = CloudRepoData {
             calls: vec![
@@ -1367,6 +1758,47 @@ mod tests {
         );
     }
 
+    /// carrick#3809: a tRPC procedure call states its key, not a path, and its
+    /// types come from the router, so it is neither an unread call path nor a
+    /// call with no expected type. Only the plain HTTP call is counted.
+    #[test]
+    fn a_procedure_call_is_not_an_unknown_path_or_an_untyped_call() {
+        use crate::analyzer::ApiEndpointDetails;
+        use crate::operation::OperationKey;
+
+        let call = |path: &str, site: &str, procedure| ApiEndpointDetails {
+            procedure,
+            key: OperationKey::http("GET", path.to_string()),
+            file_path: std::path::PathBuf::from(site),
+            ..Default::default()
+        };
+        let procedure = carrick_match::ProcedureKey {
+            path: "orders.list".to_string(),
+            router: carrick_match::RouterId::default(),
+        };
+        let data = CloudRepoData {
+            calls: vec![
+                call("/:base/:rest", "src/http.ts:3", None),
+                call("/:base/:rest", "src/trpc.ts:8", Some(procedure)),
+            ],
+            ..serde_json::from_value(serde_json::json!({
+                "repo_name": "acme/app", "endpoints": [], "calls": [], "mounts": [],
+                "apps": {}, "imported_handlers": [], "function_definitions": {},
+                "last_updated": "2026-01-01T00:00:00Z", "commit_hash": "abc1234"
+            }))
+            .expect("the blob reads")
+        };
+
+        let boundary =
+            ServiceBoundary::collect(&data, &ProcessingStats::default(), &HashMap::new(), "/repo");
+
+        assert_eq!(boundary.unknown_call_paths.total, 1, "{boundary:?}");
+        assert_eq!(
+            boundary.calls_without_expected_type.total, 1,
+            "{boundary:?}"
+        );
+    }
+
     #[test]
     fn the_printed_block_states_the_commit_and_only_the_non_zero_counts() {
         let mut boundary = ServiceBoundary {
@@ -1394,24 +1826,24 @@ mod tests {
         assert!(stated.iter().any(|line| line.contains("bare checkout")));
     }
 
-    /// A count of something nobody can point at is a number to argue with. The
-    /// line names one of the sites it counted (carrick#997 item 7).
+    /// `unread_sites` is the one answer for HTTP sites the fact layer did not
+    /// read; the route-literal count was a second reader of that question and
+    /// is gone from the printed lines. Its two fields stay on the blob as 0 and
+    /// `[]` (carrick#3762 broke 0.3.153 readers, which require the count), and
+    /// nothing reads them: a blob that carries a count reads and prints nothing.
     #[test]
-    fn the_unclassified_line_names_a_site() {
-        let boundary = ServiceBoundary {
-            commit_hash: "0123456".to_string(),
-            unemitted_literal_candidates: 2,
-            unemitted_literal_sites: vec![
-                "apps/gateway/main.ts:11".to_string(),
-                "apps/gateway/main.ts:40".to_string(),
-            ],
-            ..Default::default()
-        };
-        let lines = boundary.lines("gateway");
+    fn a_boundary_writes_the_retired_literal_fields_as_zero_and_reads_none() {
+        let value = serde_json::to_value(ServiceBoundary::default()).unwrap();
+        assert_eq!(value["unemitted_literal_candidates"], serde_json::json!(0));
+        assert_eq!(value["unemitted_literal_sites"], serde_json::json!([]));
+
+        let mut old = value.clone();
+        old["unemitted_literal_candidates"] = serde_json::json!(4);
+        old["unemitted_literal_sites"] = serde_json::json!(["src/a.ts:4"]);
+        let read: ServiceBoundary = serde_json::from_value(old).unwrap();
+        let lines = read.lines("gateway");
         assert!(
-            lines.iter().any(|line| line
-                .contains("2 route-literal call site(s) left unclassified")
-                && line.contains("e.g. apps/gateway/main.ts:11")),
+            !lines.iter().any(|line| line.contains("route-literal")),
             "{lines:?}"
         );
     }
@@ -1516,7 +1948,7 @@ mod tests {
         boundary.candidates_awaiting_model = Some(8);
         assert_eq!(
             boundary.awaiting_model().as_deref(),
-            Some("8 candidate(s) waiting for `carrick index`")
+            Some("8 candidate(s) waiting for Carrick's cloud scan")
         );
     }
 
@@ -1732,6 +2164,91 @@ mod tests {
             serde_json::json!([{"kind":"dependencies","install_root":".","lockfile":"package-lock.json"}])
         );
         assert_eq!(stated.lines("svc"), read.lines("svc"));
+    }
+
+    /// The boundary of a blob that carries unread sites, read through
+    /// `collect` as a scan does, and the lines both ports print for it. The
+    /// JSON this writes is `boundary.expected.json`: the npm port renders the
+    /// same boundary and must say the same lines
+    /// (`npm/carrick/test/render.test.ts`). Set `CARRICK_WRITE_FIXTURES=1` to
+    /// rewrite it; otherwise the committed file must equal what this reads.
+    #[test]
+    fn an_unread_site_count_is_a_boundary_line() {
+        let row = |file: &str, line: u32, reason: &str| {
+            serde_json::json!({
+                "file": file, "line": line, "span_start": line * 10,
+                "span_end": line * 10 + 5, "reason": reason,
+                "slot": "callee", "depth": 0
+            })
+        };
+        let blob = serde_json::json!({
+            "repo_name": "acme/app", "endpoints": [], "calls": [], "mounts": [],
+            "apps": {}, "imported_handlers": [], "function_definitions": {},
+            "config_json": null, "package_json": null, "packages": null,
+            "last_updated": "2026-01-01T00:00:00Z", "commit_hash": "abc1234def",
+            "unread_sites": [
+                row("src/value-callee.ts", 4, "value_callee"),
+                row("src/recursion.ts", 9, "recursion"),
+            ],
+            "unread_sites_total": 5,
+        });
+        let data: CloudRepoData = serde_json::from_value(blob).expect("the blob reads");
+        let stats = ProcessingStats {
+            files_model_dispatched: 3,
+            ..ProcessingStats::default()
+        };
+        let mut boundary = ServiceBoundary::collect(&data, &stats, &HashMap::new(), "/repo");
+        // The other counts both ports print, so one fixture holds every line
+        // they share.
+        boundary.files_lost = Counted::new(1, vec!["src/a.ts: parse error".to_string()]);
+        boundary.sdk_unresolved = Counted::new(2, vec!["@acme/sdk ×2: no surface".to_string()]);
+        boundary.routes_without_body = Some(Counted::new(1, vec!["GET /health".to_string()]));
+
+        let lines = boundary.lines("svc");
+        assert_eq!(
+            boundary.unread_sites.as_ref().map(|count| count.total),
+            Some(5),
+            "the exact total, not the rows listed"
+        );
+        let unread = lines
+            .iter()
+            .find(|line| line.contains("could not resolve to a target"))
+            .expect("an unread line");
+        assert_eq!(
+            unread,
+            "  5 call site(s) Carrick could not resolve to a target; a row may be a call inside the service (e.g. src/value-callee.ts:4: the function called is a value in this code, and Carrick found no function behind it)"
+        );
+
+        let expected = serde_json::json!({
+            "service": "svc",
+            "boundary": boundary,
+            "lines": lines,
+        });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/unread-sites/boundary.expected.json");
+        let text = format!("{}\n", serde_json::to_string_pretty(&expected).unwrap());
+        if std::env::var_os("CARRICK_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_default(),
+            text,
+            "{} is stale: rerun with CARRICK_WRITE_FIXTURES=1",
+            path.display()
+        );
+
+        // A blob with no key states nothing, and says nothing.
+        let mut old = data.clone();
+        old.unread_sites = None;
+        old.unread_sites_total = None;
+        let none = ServiceBoundary::collect(&old, &stats, &HashMap::new(), "/repo");
+        assert!(none.unread_sites.is_none());
+        assert!(
+            !none
+                .lines("svc")
+                .iter()
+                .any(|l| l.contains("could not resolve to a target"))
+        );
     }
 
     /// The wire shape the cloud reader expects, byte for byte.

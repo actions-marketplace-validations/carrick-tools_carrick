@@ -1,10 +1,11 @@
-// Re-checking, on demand, what the first run decided once.
+// Re-checking, on demand, what `carrick init` set up on this machine.
 //
-// Everything the index's accuracy depends on is settled at setup time by an
-// agent following prose: which directories are services, which env vars name a
-// URL, which files the scan reads. The index itself does not decay — CI
-// re-scans the default branch on every push — but the configuration does, and
-// nothing re-reads it (carrick#1035). `carrick doctor` is that second read.
+// The config the index is built under is Carrick's, held for each project and
+// derived in the cloud, and Carrick re-scans every push itself (carrick#3361).
+// What can still go wrong here is local: hooks that name a carrick that is
+// gone, skills an older version wrote, an MCP entry pointing elsewhere, an
+// index this machine has not read in, and the paths a committed carrick.json
+// still declares (carrick#1035). `carrick doctor` is that read.
 //
 // Three rules hold the whole command together:
 //
@@ -14,14 +15,13 @@
 //     thing they are inspecting.
 //  2. **A finding is something that is wrong**, not something that is unusual.
 //     Exit is non-zero on any finding, so a check that fires on a healthy repo
-//     costs the whole command its meaning: the drift check reports lines the
-//     template has and yours does not, never lines you added; a local index
-//     behind the working tree is a note, because that is what an index looks
-//     like while someone is working.
+//     costs the whole command its meaning: a workspace with no committed
+//     config is the ordinary one, and a
+//     local index behind the working tree is a note, because that is what an
+//     index looks like while someone is working.
 //  3. **Each check lives with what it checks.** The hook and MCP readers are
 //     in the same files as the writers whose work they audit, so the audit and
-//     the install cannot drift; the workflow is compared against the template
-//     this package renders, not against a copy.
+//     the install cannot drift.
 //
 // What is NOT here, and where it is: the scaffold's hook-pack scripts
 // (`.claude/*.sh`) are the cloud's bytes and are compared by its own
@@ -33,9 +33,21 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 import { status as runStatus } from "../cli.ts";
+import { compilerLinesEnabled, factsEnabled } from "../facts/enabled.ts";
+import { factsProject } from "../hosted-snapshot.ts";
+import { factsScopeSentence } from "../render.ts";
+import { compilerCoverage } from "../held/coverage.ts";
+import { servicesWithRows } from "../held/runtime.ts";
 import { nativeEnv, resolveNativeBinary } from "../native.ts";
-import { DEFAULTS, renderTemplate, TEMPLATE_PATHS } from "../templates.ts";
-import { inspectMcpClients, mcpLine, type McpInspection } from "./mcp.ts";
+import {
+  BOTH_HARNESSES,
+  CODEX_ADD_LINE,
+  harnessesHere,
+  inspectMcpClients,
+  mcpLine,
+  type Harnesses,
+  type McpInspection,
+} from "./mcp.ts";
 import { readInstallId } from "./install-id.ts";
 import { createOutput, DOCS_INIT_FILES, type InitOutput } from "./output.ts";
 import {
@@ -48,22 +60,21 @@ import {
   suppressed,
   writeUpdateState,
 } from "../update.ts";
+import { LAUNCHER_FILE, installNode, launcherDiffers, launcherWhere } from "./launcher.ts";
 import { findCarrick, globalCommand, installedVersion, type GlobalCarrick } from "../global-install.ts";
 import { recordedCliVersion } from "./outdated.ts";
-import { repoIdentity, repoRoots } from "./repos.ts";
-import { readCredential } from "../auth/credentials.ts";
-import { resolveRepos } from "../auth/read.ts";
+import { repoRoots } from "./repos.ts";
+import { trackedPaths } from "./repo-copies.ts";
 import { excludedRepos } from "./workspace-file.ts";
 import {
   expectedCarrickHooks,
-  hookTarget,
   installedCarrickHooks,
-  ownEntryPoint,
+  launcherCallFor,
   SETTINGS_FILES,
   type InstalledHook,
 } from "./settings.ts";
-import { CODEX_HOOKS_FILE, codexInUse, expectedCodexHooks, readHooksFile } from "./codex.ts";
-import { inspectTaskSkills, TASK_SKILLS, type InstalledSkill } from "./task-skills.ts";
+import { CODEX_DIR, CODEX_HOOKS_FILE, codexInUse, expectedCodexHooks, readHooksFile } from "./codex.ts";
+import { inspectTaskSkills, SKILL_ROOTS, skillRootsFor, TASK_SKILLS, type InstalledSkill } from "./task-skills.ts";
 import type { StatusResult } from "../contract.ts";
 
 export type DoctorOptions = { workspace: string };
@@ -96,10 +107,10 @@ function help(): string {
   return [
     "carrick doctor [DIRECTORY]",
     "",
-    "Re-check the setup a first run decided once: the paths every carrick.json",
-    "declares, the CI workflow against the current template, the agent hooks and",
-    "the MCP connection on this machine, and how far the index is behind. It",
-    "writes nothing, runs no scan, and exits non-zero when it finds something.",
+    "Re-check what carrick init set up here: the agent hooks, the task skills and",
+    "the MCP connection on this machine, and how far the index is behind. It also",
+    "checks the paths a committed carrick.json declares. It writes nothing, runs no",
+    "scan, and exits non-zero when it finds something.",
     "",
     "    -w, --workspace DIR  The folder init was run in (default: this one)",
     "",
@@ -244,10 +255,8 @@ export function checkDeclaredPaths(repos: ConfiguredRepo[]): Line[] {
       lines.push(refuse(`${repo.label}: ${repo.problem}`));
       continue;
     }
-    if (repo.config === null) {
-      lines.push(say(`${repo.label} has no carrick.json, so nothing in it is indexed.`));
-      continue;
-    }
+    // The ordinary repo: its config is the one Carrick holds (carrick#3361).
+    if (repo.config === null) continue;
     files += 1;
     configs += 1;
     for (const service of declaredServices(repo.config)) {
@@ -299,18 +308,52 @@ export function checkDeclaredPaths(repos: ConfiguredRepo[]): Line[] {
       }
     }
   }
+  // Carrick holds each project's config and derives it in the cloud, so a
+  // workspace with no committed one is the ordinary state, and the line says
+  // where the config is rather than sending anyone to write one
+  // (carrick#3361).
   if (files === 0) {
-    lines.push(
-      refuse(
-        "No carrick.json anywhere in this workspace, so no service is declared. `carrick init` derives one for your agent to write.",
-      ),
-    );
+    lines.push(done("Service config: Carrick holds it for this project, so no repo here needs a carrick.json."));
     return lines;
   }
   if (findingCount(lines) === 0) {
     lines.push(done(`Declared paths exist: ${checked} in ${configs} carrick.json file(s).`));
   }
   return lines;
+}
+
+/**
+ * Which project's fact lines this folder gets (carrick#5171). A tie is a
+ * finding, because config fixes it; a project picked beside another's repos is
+ * only said, since a folder may hold them on purpose. Nothing with fact lines
+ * off by the switch, or on and whole.
+ */
+export function checkFacts(workspace: string, env: NodeJS.ProcessEnv = process.env): Line[] {
+  if (!factsEnabled(env)) return [];
+  const choice = factsProject(workspace);
+  const sentence = factsScopeSentence(choice, workspace);
+  if (sentence === null) return [];
+  return [choice.project === null ? warn(sentence) : say(sentence)];
+}
+
+/**
+ * What the compiler check does not check, per service (T7, #4654). Never a
+ * finding: the check is quiet by design, and the doctor says what it covers.
+ */
+export function checkCompilerCoverage(
+  workspace: string,
+  repos: ConfiguredRepo[],
+  home?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  typed: ReadonlySet<string> | null = null,
+): Line[] {
+  // The daemon files its records under the checkout root it was started with, the workspace.
+  const declared = repos.map((repo) => ({
+    name: path.basename(repo.root),
+    label: repo.label,
+    services: repo.config === null ? [] : declaredServices(repo.config).map((service) => service.name),
+  }));
+  return compilerCoverage({ root: workspace, label: path.basename(workspace), repos: declared }, compilerLinesEnabled(env), home, typed).map(say);
 }
 
 function isDirectory(target: string): boolean {
@@ -340,279 +383,21 @@ function matchesAFile(root: string, pattern: string): boolean {
   }
 }
 
-/** The lines of a file that state behaviour: no comments, no blank lines. */
-export function functionalLines(body: string): string[] {
-  return body
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim() !== "" && !line.trim().startsWith("#"));
-}
-
-export type Drift = {
-  /** Template lines this file does not have. The finding. */
-  missing: string[];
-  /** Lines this file has that the template does not. Context, never a finding. */
-  added: string[];
-  /** Both, interleaved in file order, as `-`/`+` lines. */
-  diff: string[];
-};
-
-/**
- * What one file differs from a rendered template by, comment-insensitively.
- *
- * Comments and blank lines are dropped from both sides first. The template is
- * two fifths comment, so comparing them would report a finding for every line
- * a reader trimmed and for every rewording of an explanation — neither of
- * which changes what CI runs.
- *
- * Only `missing` is a finding. A workflow with steps of its own is the case
- * the template itself invites ("If you add deploy steps to this file..."), so
- * added lines are printed as context and fail nothing.
- */
-export function templateDrift(actual: string, expected: string): Drift {
-  const have = functionalLines(actual);
-  const want = functionalLines(expected);
-  // Longest common subsequence over lines: small inputs, and the alignment is
-  // what makes the printed diff readable rather than "these two files differ".
-  const table: number[][] = Array.from({ length: want.length + 1 }, () =>
-    new Array<number>(have.length + 1).fill(0),
-  );
-  for (let w = want.length - 1; w >= 0; w -= 1) {
-    for (let h = have.length - 1; h >= 0; h -= 1) {
-      table[w]![h] = want[w] === have[h]
-        ? table[w + 1]![h + 1]! + 1
-        : Math.max(table[w + 1]![h]!, table[w]![h + 1]!);
-    }
-  }
-  const missing: string[] = [];
-  const added: string[] = [];
-  const diff: string[] = [];
-  let w = 0;
-  let h = 0;
-  while (w < want.length && h < have.length) {
-    if (want[w] === have[h]) {
-      w += 1;
-      h += 1;
-    } else if (table[w + 1]![h]! >= table[w]![h + 1]!) {
-      missing.push(want[w]!);
-      diff.push(`- ${want[w]}`);
-      w += 1;
-    } else {
-      added.push(have[h]!);
-      diff.push(`+ ${have[h]}`);
-      h += 1;
-    }
-  }
-  for (; w < want.length; w += 1) {
-    missing.push(want[w]!);
-    diff.push(`- ${want[w]}`);
-  }
-  for (; h < have.length; h += 1) {
-    added.push(have[h]!);
-    diff.push(`+ ${have[h]}`);
-  }
-  return { missing, added, diff };
-}
-
-const WORKFLOW_PATH = TEMPLATE_PATHS.workflow;
-
-/**
- * The variables a workflow on disk states, so the comparison is about drift
- * rather than about the two values the template exists to parameterise.
- *
- * A repo pinned to an older action ref, or building on a branch that is not
- * `main`, is not drift: it is the template with its variables filled in. Both
- * are read back out of the file, and where one cannot be read the default is
- * used and the caller says so.
- */
-export function workflowVariables(body: string): { variables: Record<string, string>; unread: string[] } {
-  const variables: Record<string, string> = {};
-  const unread: string[] = [];
-  const uses = /^\s*-?\s*uses:\s*(\S*carrick-tools\/carrick@\S+)\s*$/m.exec(body);
-  if (uses) variables["ACTION_REF"] = uses[1]!;
-  else unread.push("ACTION_REF");
-  const branches = new Set<string>();
-  for (const match of body.matchAll(/^\s*branches:\s*\[([^\]]*)\]\s*$/gm)) {
-    for (const name of match[1]!.split(",")) {
-      const trimmed = name.trim().replace(/^["']|["']$/g, "");
-      if (trimmed !== "") branches.add(trimmed);
-    }
-  }
-  if (branches.size === 1) variables["DEFAULT_BRANCH"] = [...branches][0]!;
-  else unread.push("DEFAULT_BRANCH");
-  return { variables, unread };
-}
-
-/**
- * The only action ref that keeps a repository on the current scanner.
- *
- * `action.yml` reads the version out of the Cargo.toml sitting beside it in the
- * action checkout, and `v1` is force-moved onto every release commit, so a
- * workflow that says `@v1` picks up each release without anybody touching it.
- * Any other ref — a tag, a branch, a commit SHA — freezes the scanner at
- * whatever shipped with that ref, for as long as the workflow stands.
- *
- * `docs/reference/update-check.md` has the whole picture, including the npm
- * half of it.
- */
-const FLOATING_ACTION_REF = "carrick-tools/carrick@v1";
-
-/**
- * A ref that will never move, said plainly.
- *
- * A finding rather than a note, by the rule at the top of this file: a
- * repository whose CI is frozen on an old scanner keeps re-indexing itself with
- * defects that are already fixed, and the whole point of the index is that it
- * is current. The way out is one token in one line.
- */
-export function pinnedActionRef(ref: string | undefined): string | null {
-  if (!ref || ref === FLOATING_ACTION_REF) return null;
-  return (
-    `${WORKFLOW_PATH} pins \`${ref}\`, so every run here uses the scanner that shipped with that ref ` +
-    `and never a newer one. Use \`${FLOATING_ACTION_REF}\`, which moves to each release.`
-  );
-}
-
-/** Who builds this workspace's index. Only a read that says "cloud" is cloud. */
-export type IndexLane = "cloud" | "laptop";
-
-/** What the lane read needs; every part is replaceable so a test reaches no network. */
-export type LaneDeps = {
-  credential: () => { token: string } | null;
-  resolve: typeof resolveRepos;
-  repoName: (root: string) => string | null;
-};
-
-const realLaneDeps: LaneDeps = {
-  credential: () => readCredential(),
-  resolve: resolveRepos,
-  repoName: (root) => repoIdentity(root).name,
-};
-
-/**
- * The lane of the signed-in workspace, from one `resolve-repos` read.
- *
- * No credential, no repo with a GitHub remote, a failed read, a missing field
- * or any other value is the laptop lane: doctor then prints what it always
- * has. The read never fails doctor. Only the names of the repos Carrick
- * indexes here are sent (carrick#1338).
- */
-export async function readLane(repos: ConfiguredRepo[], deps: LaneDeps = realLaneDeps): Promise<IndexLane> {
-  try {
-    const saved = deps.credential();
-    if (saved === null) return "laptop";
-    const names = repos.filter((repo) => repo.config !== null).map((repo) => deps.repoName(repo.root));
-    const here = names.filter((name): name is string => name !== null);
-    if (here.length === 0) return "laptop";
-    const identity = await deps.resolve(saved.token, here);
-    return identity.workspace.index_builder === "cloud" ? "cloud" : "laptop";
-  } catch {
-    return "laptop";
-  }
-}
-
-/**
- * The CI workflow of every configured repo, against the template this package
- * renders.
- *
- * Only repos with a `carrick.json` are asked for one: a sibling clone that
- * Carrick does not index owes CI nothing.
- */
-export function checkWorkflow(repos: ConfiguredRepo[], lane: IndexLane = "laptop"): Line[] {
-  const lines: Line[] = [];
-  let matched = 0;
-  for (const repo of repos) {
-    if (repo.config === null) continue;
-    const file = path.join(repo.root, WORKFLOW_PATH);
-    let body: string;
-    try {
-      body = fs.readFileSync(file, "utf8");
-    } catch {
-      // Where Carrick rescans every push itself, a missing workflow is the
-      // expected state (carrick#2219).
-      if (lane === "cloud") continue;
-      lines.push(
-        warn(
-          `${repo.label}: no ${WORKFLOW_PATH}, so pushes to the default branch do not re-index it. Write one with \`carrick templates workflow\`.`,
-        ),
-      );
-      continue;
-    }
-    if (lane === "cloud") {
-      lines.push(
-        say(
-          `${repo.label}: Carrick now scans this repo in its own cloud runners on every push, so ${WORKFLOW_PATH} is no longer needed and only uses CI minutes. You can delete it.`,
-        ),
-      );
-      continue;
-    }
-    const { variables, unread } = workflowVariables(body);
-    const pin = pinnedActionRef(variables["ACTION_REF"]);
-    if (pin) lines.push(warn(`${repo.label}: ${pin}`));
-    const drift = templateDrift(body, renderTemplate("workflow", variables));
-    if (drift.missing.length === 0) {
-      matched += 1;
-      if (drift.added.length > 0) {
-        lines.push(
-          say(
-            `${repo.label}: ${WORKFLOW_PATH} has the current template in it, plus ${drift.added.length} line(s) of your own.`,
-          ),
-        );
-      }
-      continue;
-    }
-    const caveat = unread.includes("ACTION_REF")
-      ? " No step in it runs the Carrick action."
-      : unread.includes("DEFAULT_BRANCH")
-        ? ` Its branch list could not be read, so it was compared against ${DEFAULTS["DEFAULT_BRANCH"]}.`
-        : "";
-    lines.push(
-      warn(
-        `${repo.label}: ${WORKFLOW_PATH} is missing ${drift.missing.length} line(s) of the current template.${caveat} Comments are not compared; \`-\` is the template's, \`+\` is yours:\n${drift.diff.map((line) => `    ${line}`).join("\n")}`,
-      ),
-    );
-  }
-  if (matched > 0 && findingCount(lines) === 0) {
-    lines.push(done(`CI workflow matches the current template in ${matched} repo(s).`));
-  }
-  return lines;
-}
-
 /** What the hook check needs to know about this machine. */
 export type HookMachine = {
-  /** The absolute path `command` resolves to on PATH, through symlinks. */
-  resolveOnPath: (command: string) => string | null;
-  /** The real path of a file, or null when it is not on this machine. */
-  realpath: (target: string) => string | null;
-  /** This package's own entry point, the one a settings file would name. */
-  entryPoint: string;
+  /** The `carrick` this shell finds on PATH, or null. */
+  onPath: () => string | null;
+  /** The carrick the launcher would run from this shell, or null (`launcherWhere`). */
+  where: () => string | null;
+  /** The Node this shell runs. */
+  node: string;
 };
 
 export function realMachine(): HookMachine {
   return {
-    resolveOnPath: (command) => {
-      const probe = spawnSync(process.platform === "win32" ? "where" : "which", [command], {
-        encoding: "utf8",
-        timeout: 5000,
-      });
-      if (probe.status !== 0 || typeof probe.stdout !== "string") return null;
-      const first = probe.stdout.split("\n")[0]?.trim();
-      if (!first) return null;
-      try {
-        return fs.realpathSync(first);
-      } catch {
-        return first;
-      }
-    },
-    realpath: (target) => {
-      try {
-        return fs.realpathSync(target);
-      } catch {
-        return null;
-      }
-    },
-    entryPoint: ownEntryPoint(),
+    onPath: () => findCarrick()?.binary ?? null,
+    where: () => launcherWhere(),
+    node: process.versions.node,
   };
 }
 
@@ -621,17 +406,20 @@ export function realMachine(): HookMachine {
  *
  * Three separate questions, and a hook fails silently on all three, because
  * the hook is built never to fail an edit (carrick#837): are the entries
- * there, are they the ones this version writes, and does the command they name
- * still run on this machine?
+ * there, are they the ones this version writes, and does the launcher they
+ * call still find Carrick on this machine (carrick#4759)? The last is asked of
+ * the launcher itself, so the answer is the one a hook gets; an install under
+ * another Node than this shell's is named as that, not as a failure.
  *
- * The last one is where an install rots. An entry written as a bare `carrick`
- * needs `carrick` on PATH at every edit; an entry written under `npx` resolves
- * for the length of that one command and never again; an entry naming an
- * absolute path is stale the moment that install is replaced.
+ * Asked where Claude Code is used on this machine, or where a settings file
+ * here holds our entries; otherwise there is nothing of Claude Code's to check.
  */
-export function checkHooks(workspace: string, machine: HookMachine): Line[] {
+export function checkHooks(workspace: string, machine: HookMachine, claudeCode = true): Line[] {
   const lines: Line[] = [];
   const installed: InstalledHook[] = [];
+  // What each file holds, with the call that file is expected to hold (carrick#5035).
+  const perFile: { installed: InstalledHook[]; call: string }[] = [];
+  const tracked = trackedPaths(workspace, SETTINGS_FILES) ?? new Set<string>();
   let files = 0;
   for (const relative of SETTINGS_FILES) {
     const file = path.join(workspace, relative);
@@ -643,12 +431,15 @@ export function checkHooks(workspace: string, machine: HookMachine): Line[] {
     }
     files += 1;
     try {
-      installed.push(...installedCarrickHooks(body));
+      const here = installedCarrickHooks(body);
+      installed.push(...here);
+      if (here.length > 0) perFile.push({ installed: here, call: launcherCallFor(workspace, relative, tracked.has(relative)) });
     } catch (error) {
       lines.push(refuse(`${relative} is not valid JSON (${(error as Error).message}), so no hook in it runs.`));
     }
   }
   if (installed.length === 0) {
+    if (!claudeCode) return [];
     if (findingCount(lines) > 0) return lines;
     lines.push(
       warn(
@@ -660,22 +451,17 @@ export function checkHooks(workspace: string, machine: HookMachine): Line[] {
     return lines;
   }
 
-  // Every entry names the same command, so the first one states which install
-  // the settings file points at and the rest are compared against it. The
-  // prefix is taken as written, quotes and all, because that is what the
-  // writer put there and what the expected entries are rendered from.
-  const prefix = installed[0]!.command.split(/\s+hook\s+/)[0]!;
-  const target = hookTarget(installed[0]!.command);
-  const expected = expectedCarrickHooks(prefix);
-  const missing = expected.filter(
-    (want) =>
-      !installed.some(
-        (have) =>
-          have.event === want.event &&
-          have.command === want.command &&
-          have.matcher === want.matcher &&
-          have.timeout === want.timeout,
-      ),
+  const missing = perFile.flatMap((file) =>
+    expectedCarrickHooks(file.call).filter(
+      (want) =>
+        !file.installed.some(
+          (have) =>
+            have.event === want.event &&
+            have.command === want.command &&
+            have.matcher === want.matcher &&
+            have.timeout === want.timeout,
+        ),
+    ),
   );
   if (missing.length > 0) {
     lines.push(
@@ -685,97 +471,67 @@ export function checkHooks(workspace: string, machine: HookMachine): Line[] {
           .join(", ")} ${missing.length === 1 ? "is" : "are"} not in ${SETTINGS_FILES.join(" or ")}. Re-run \`carrick init\`.`,
       ),
     );
-  }
-
-  if (target === null) {
-    lines.push(refuse(`A hook entry here runs \`${installed[0]!.command}\`, which names no command.`));
     return lines;
   }
-  const resolved = path.isAbsolute(target) ? machine.realpath(target) : machine.resolveOnPath(target);
-  if (resolved === null) {
+  if (launcherDiffers(path.join(workspace, ".claude"))) {
+    lines.push(
+      warn(`.claude/${LAUNCHER_FILE} is missing or not this version's, and the hook entries here call it. Re-run \`carrick init\`.`),
+    );
+    return lines;
+  }
+
+  const found = machine.where();
+  if (found === null) {
     lines.push(
       refuse(
-        path.isAbsolute(target)
-          ? `The hooks here run ${target}, which is not a file on this machine, so every edit fails silently. Re-run \`carrick init\`.`
-          : `The hooks here run \`${target}\`, which does not resolve on PATH, so every edit fails silently. Install it globally (\`npm install -g carrick\`) or re-run \`carrick init\`, which writes an absolute path when it has to.`,
+        `Carrick is not installed for this shell or under any Node version manager here, so agent hooks do nothing. Run \`npm install -g carrick\`.`,
       ),
     );
     return lines;
   }
-  if (isTransient(resolved)) {
-    lines.push(
-      warn(
-        `The hooks here run \`${target}\`, which resolves to a temporary npx install (${resolved}). It will not resolve on the next edit. Install carrick globally and re-run \`carrick init\`.`,
-      ),
-    );
+  if (machine.onPath() !== null) {
+    lines.push(done(`Agent hooks are installed here and run \`carrick\` on PATH (${found}).`));
     return lines;
   }
-
-  // Which install answers, and whether that question can be answered at all.
-  //
-  // Comparing the resolved path to this package's entry point only means
-  // something when what resolved IS an entry point. A pnpm global install and
-  // every Windows install put a shim on PATH — a shell script, a `.cmd` — and
-  // a shim does not realpath to `bin/carrick.mjs`, so a comparison would
-  // report two installs on a machine that has one. And when `carrick doctor`
-  // is itself run through `npx`, the transient copy is the one asking: the
-  // hooks are pointing at the real install and the sentence would blame them
-  // for it. In both cases the check that matters has already passed — the
-  // command resolves, so the hook will not fail silently — and identity is
-  // reported as what it is: unproven.
-  const own = machine.realpath(machine.entryPoint) ?? machine.entryPoint;
-  const entryPointName = path.basename(machine.entryPoint);
-  if (path.basename(resolved) !== entryPointName) {
-    if (findingCount(lines) === 0) {
-      lines.push(done(`Agent hooks are installed here and run \`${target}\`, which resolves to ${resolved}.`));
-    }
-    return lines;
-  }
-  if (isTransient(own)) {
-    if (findingCount(lines) === 0) {
-      lines.push(
-        done(
-          `Agent hooks are installed here and run ${resolved}. This check is running from a temporary npx install, so it cannot say whether that is the same one.`,
-        ),
-      );
-    }
-    return lines;
-  }
-  if (resolved !== own) {
-    lines.push(
-      warn(
-        `The hooks here run ${resolved}; this is ${own}. Two installs answer for one machine, and the hooks use the other one.`,
-      ),
-    );
-    return lines;
-  }
-  if (findingCount(lines) === 0) {
-    lines.push(done(`Agent hooks are installed here and run this package (${own}).`));
-  }
+  const under = installNode(found);
+  lines.push(
+    warn(
+      `Carrick is installed under ${under === null ? "another Node" : `Node ${under}`} (${found}), but this shell runs Node ${machine.node}. Agent hooks still work. Run \`npm install -g carrick\` under this Node to fix the shell.`,
+    ),
+  );
   return lines;
-}
-
-/** A path inside npm's `_npx` cache: it exists for one command and no longer. */
-function isTransient(target: string): boolean {
-  return target.includes(`${path.sep}_npx${path.sep}`);
 }
 
 /**
  * The hook entries in this workspace's Codex config (carrick#1335).
  *
- * Asked only where Codex is set up for this workspace, and the test for that is
- * its project config folder: `.codex/` is the layer Codex reads project hooks
- * from, and it is the folder `carrick init` writes the entries into. A
- * workspace without one runs Codex nowhere near this repository, and a warning
- * there would fire on every Claude Code user for a host they do not have.
+ * Asked where Codex is used on this machine, or where `.codex/hooks.json` here
+ * holds our entries. A `.codex/` without our entries on a machine with no Codex
+ * is a team's Codex folder, not this developer's, and says nothing. Where Codex
+ * was found (not guessed) and this workspace has no `.codex/`, Carrick's hooks
+ * do not run under it, which is the one line said about a missing folder.
  *
  * What it does NOT re-ask is whether the command still resolves. That is one
  * machine-wide question about one install, `checkHooks` above asks it of the
  * same command string, and asking twice would print the same finding twice.
  */
-export function checkCodexHooks(workspace: string): Line[] {
-  if (!codexInUse(workspace)) return [];
+export function checkCodexHooks(workspace: string, harnesses: Harnesses): Line[] {
   const body = readHooksFile(workspace);
+  let ours = false;
+  try {
+    ours = body !== null && installedCarrickHooks(body).length > 0;
+  } catch {
+    // Not JSON: not a file of ours to check unless Codex is used here.
+  }
+  if (!harnesses.codex && !ours) return [];
+  if (!codexInUse(workspace)) {
+    if (harnesses.guessed) return [];
+    return [
+      warn(
+        `Codex is installed on this machine, but ${CODEX_HOOKS_FILE} is missing, so Carrick's hooks do not run under Codex here. \`carrick init\` adds them.`,
+      ),
+    ];
+  }
   if (body === null) {
     return [
       warn(
@@ -798,11 +554,7 @@ export function checkCodexHooks(workspace: string): Line[] {
       ),
     ];
   }
-  // The prefix the file itself names, so an install that had to write an
-  // absolute path is compared against its own entries and not against a bare
-  // `carrick` it never wrote.
-  const prefix = installed[0]!.command.split(/\s+hook\s+/)[0]!;
-  const missing = expectedCodexHooks(prefix).filter(
+  const missing = expectedCodexHooks().filter(
     (want) =>
       !installed.some(
         (have) =>
@@ -812,6 +564,11 @@ export function checkCodexHooks(workspace: string): Line[] {
           have.timeout === want.timeout,
       ),
   );
+  if (missing.length === 0 && launcherDiffers(path.join(workspace, CODEX_DIR))) {
+    return [
+      warn(`${CODEX_DIR}/${LAUNCHER_FILE} is missing or not this version's, and the Codex hook entries call it. Re-run \`carrick init\`.`),
+    ];
+  }
   if (missing.length === 0) {
     return [done(`Codex hook entries are installed here, in ${CODEX_HOOKS_FILE}.`)];
   }
@@ -843,10 +600,23 @@ export function checkCodexHooks(workspace: string): Line[] {
  *
  * A file nobody here wrote — a skill of the same name from somewhere else — is
  * not reported at all. It is not ours, and doctor has nothing to say about it.
+ *
+ * A root's missing skills count only where its agent is used on this machine or
+ * the root holds a skill of ours, and the total counts only those roots: a
+ * Claude Code-only install is not told about `.agents/skills`.
  */
-export function checkTaskSkills(installed: InstalledSkill[]): Line[] {
+export function checkTaskSkills(
+  installed: InstalledSkill[],
+  agents: { claudeCode: boolean; codex: boolean } = BOTH_HARNESSES,
+): Line[] {
   const lines: Line[] = [];
-  const missing = installed.filter((skill) => skill.state === "absent");
+  const used = skillRootsFor(agents);
+  const rootOf = (skill: InstalledSkill): string | undefined => SKILL_ROOTS.find((root) => skill.path.startsWith(`${root}${path.sep}`));
+  const counted = installed.filter((skill) => {
+    const root = rootOf(skill);
+    return root === undefined || used.includes(root) || installed.some((other) => rootOf(other) === root && other.state === "ours");
+  });
+  const missing = counted.filter((skill) => skill.state === "absent");
   const stale = installed.filter((skill) => skill.state === "ours" && !skill.current);
   const edited = installed.filter((skill) => skill.state === "edited");
   const linked = installed.filter((skill) => skill.state === "linked");
@@ -856,7 +626,7 @@ export function checkTaskSkills(installed: InstalledSkill[]): Line[] {
   if (missing.length > 0) {
     lines.push(
       warn(
-        `${missing.length} of the ${installed.length} task skill file(s) are missing here (${named(missing)}), so your agent has no Carrick task to follow. \`carrick init\` writes them.`,
+        `${missing.length} of the ${counted.length} task skill file(s) are missing here (${named(missing)}), so your agent has no Carrick task to follow. \`carrick init\` writes them.`,
       ),
     );
   }
@@ -906,7 +676,7 @@ export function checkMcp(inspections: McpInspection[]): Line[] {
     if (client.state === "absent") {
       lines.push(
         warn(
-          `${client.client} is on this machine and is not connected to Carrick (${client.detail}), so it answers nothing across your repos. \`carrick init\` connects it; by hand it is \`${byHand}\`.`,
+          `${client.client} is on this machine and is not connected to Carrick (${client.detail}), so it answers nothing across your repos. \`carrick init\` connects it; by hand it is \`${client.client === "Codex" ? CODEX_ADD_LINE : byHand}\`.`,
         ),
       );
       continue;
@@ -1138,10 +908,19 @@ function print(out: InitOutput, lines: Line[]): void {
   }
 }
 
+/** The services with a response row in the fact file; null when it cannot be read. Opens no engine. */
+async function typedServices(workspace: string): Promise<Set<string> | null> {
+  try {
+    return await servicesWithRows(workspace);
+  } catch {
+    return null;
+  }
+}
+
 export async function doctor(
   argv: string[],
   out: InitOutput = createOutput(),
-  laneDeps: LaneDeps = realLaneDeps,
+  harnesses: Harnesses = harnessesHere(),
 ): Promise<number> {
   const parsed = parseArgs(argv);
   if (typeof parsed === "string") {
@@ -1155,15 +934,15 @@ export async function doctor(
   }
 
   const repos = configuredRepos(workspace);
-  const lane = await readLane(repos, laneDeps);
   const lines: Line[] = [
     ...(await checkVersion()),
     ...checkPathVersion(workspace, pathCarrick()),
     ...checkDeclaredPaths(repos),
-    ...checkWorkflow(repos, lane),
-    ...checkHooks(workspace, realMachine()),
-    ...checkCodexHooks(workspace),
-    ...checkTaskSkills(inspectTaskSkills(workspace)),
+    ...checkCompilerCoverage(workspace, repos, undefined, process.env, await typedServices(workspace)),
+    ...checkFacts(workspace),
+    ...checkHooks(workspace, realMachine(), harnesses.claudeCode),
+    ...checkCodexHooks(workspace, harnesses),
+    ...checkTaskSkills(inspectTaskSkills(workspace), harnesses),
     ...checkMcp(inspectMcpClients()),
     ...(await readIndex(workspace)),
   ];

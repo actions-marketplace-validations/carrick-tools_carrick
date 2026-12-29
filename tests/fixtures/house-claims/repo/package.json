@@ -1,0 +1,9 @@
+{
+  "name": "house-claims-app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@fixture/live-wire": "^3.1.0",
+    "@fixture/queue": "^2.4.0"
+  }
+}

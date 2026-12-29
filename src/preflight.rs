@@ -72,10 +72,12 @@ pub const ALLOW_ENV: &str = "CARRICK_ALLOW_UNPREPARED";
 /// Lockfiles, and the command that installs what each of them locks. The list
 /// is the check's whole knowledge of package managers: a name here is a file
 /// on disk that states an install, not a framework or a library.
-const LOCKFILES: [(&str, &str); 3] = [
+const LOCKFILES: [(&str, &str); 5] = [
     ("pnpm-lock.yaml", "pnpm install"),
     ("yarn.lock", "yarn install"),
     ("package-lock.json", "npm install"),
+    ("bun.lock", "bun install"),
+    ("bun.lockb", "bun install"),
 ];
 
 /// The Deno lockfile and its install command, kept apart from [`LOCKFILES`]
@@ -435,15 +437,12 @@ fn missing_mappings(
     name: &str,
 ) -> Vec<Unprepared> {
     let configs = governing_configs(repo_root, directory);
-    let service_tsconfig = service
-        .tsconfig
-        .as_deref()
-        .map(|tsconfig| (directory, Path::new(tsconfig)));
+    let scope = service.alias_scope(repo_root);
     let aliases = crate::module_aliases::ModuleAliases::build(
         repo_root,
         &configs,
         &BTreeMap::new(),
-        service_tsconfig,
+        scope.as_ref(),
     );
     let missing: Vec<crate::module_aliases::ClaimedDirectory> = aliases
         .claimed_directories()

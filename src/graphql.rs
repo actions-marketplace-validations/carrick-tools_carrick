@@ -13,8 +13,10 @@
 //! manifests (no document in source). A code-first schema (root fields built
 //! by calls, e.g. Pothos/TypeGraphQL/Nexus) states no SDL in source; its
 //! printed schema is read when the service names it in `graphqlSchemas`
-//! (carrick#1099, [`resolve_declared_schemas`]), and the scan report hints at
-//! that setting when a GraphQL-using server indexes no schema fields
+//! (carrick#1099, [`resolve_declared_schemas`]) or when the scan finds a
+//! committed schema file whose root fields the service's code defines
+//! ([`printed_schema_server`], carrick#5307), and the scan report
+//! hints at that setting when a GraphQL-using server indexes no schema fields
 //! ([`service_notices`]).
 //!
 //! A document is a call only when the schema it is written against is served
@@ -49,6 +51,13 @@ pub struct GraphqlOp {
     /// document, the unit a document is attributed to a schema by
     /// ([`SchemaCatalogue::attribute`], carrick#1134).
     pub document_line: u32,
+    /// PRODUCER-only: the byte, in `file_path`, where the field's name token
+    /// begins. Two fields on one line differ here, so a site saved for each
+    /// stays two sites (carrick#3989). `0` on a consumer. In a tagged template
+    /// it counts from the template's first byte in the host file; a template
+    /// holding `${}` placeholders is read with the placeholders cut out, so
+    /// there it is a stable key, not an exact byte.
+    pub name_offset: u32,
     /// Deterministic type anchor (`primary_type_symbol`), mirroring the
     /// HTTP/socket anchors (#248). For SDL producers this is the root field's
     /// SDL type expression rendered to its canonical form (`Order`, `Order!`,
@@ -80,6 +89,13 @@ pub struct GraphqlOp {
     /// paired with `resolver_file`. Anchors the `FunctionReturn` infer request.
     /// `None` whenever `resolver_file` is `None`.
     pub resolver_line: Option<u32>,
+    /// PRODUCER-only: where the schema-keyed field reader placed this root
+    /// field (carrick#1295). It is the one answer to where the resolver is:
+    /// it serves the row and, as `resolver_file`/`resolver_line`, anchors the
+    /// producer's type. The model's resolver and backing-type claims are
+    /// ignored for a field the reader placed. `None` when the reader did not
+    /// claim the field.
+    pub schema_keyed_place: Option<SchemaKeyedPlace>,
     /// PRODUCER-only fallback (#248): the co-located TS type that declares this
     /// field's response shape when NO resolver function exists (e.g. an SDL
     /// `orders: [Order!]!` field backed by `interface Order`, with no
@@ -140,10 +156,45 @@ pub struct GraphqlOp {
     /// (`calls[].schema_binding`). `None` for producers and before
     /// attribution runs.
     pub schema_binding: Option<SchemaBinding>,
+    /// CONSUMER-only: the fields this row's operation selects under its field
+    /// that the schema it is sent to does not declare, set by
+    /// [`SchemaCatalogue::read_undeclared_selections`] on a row bound to a
+    /// served schema and carried onto the call row
+    /// (`calls[].undeclared_selection`). `None` when every selected field is
+    /// declared, and for producers.
+    pub undeclared_selection: Option<crate::graphql_selection::UndeclaredSelection>,
     /// PRODUCER-only: the root field's argument list as the SDL declares it
     /// (carrick#1158), the request half of the operation's contract. `None`
     /// for a field with no arguments and for every consumer.
     pub arguments: Option<SdlArguments>,
+    /// PRODUCER-only: the name of the root type that declares this field
+    /// (`Query`, or the name a `schema { query: RootQuery }` gives it), the
+    /// key of [`GraphqlTypes`] the response is read from (carrick#4403).
+    /// `None` for every consumer.
+    pub sdl_root_type: Option<String>,
+    /// CONSUMER-only, scan-local (never written to the blob): the row sits at
+    /// a call whose generated document module is not on the scanned tree
+    /// (carrick#4642), so its result type is unread for that reason and no
+    /// other. Holds the canonical path of the `.graphql` document file the
+    /// operation was read from. The capture states `unresolved_import` where
+    /// it would state `not_located`, or the schema-read text below.
+    pub absent_module_document: Option<PathBuf>,
+    /// CONSUMER-only, scan-local: the result type printed from the served
+    /// schema and this row's selection, for a row whose generated module is
+    /// absent ([`SchemaCatalogue::read_schema_result_types`]). `None` when
+    /// nothing was stated.
+    pub schema_result_type: Option<SchemaReadType>,
+}
+
+/// A result type read from a served schema and an operation's selection
+/// (carrick#5500).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaReadType {
+    /// The printed TypeScript type of the root field's payload.
+    pub text: String,
+    /// The repo-relative schema files that serve the root field, sorted: the
+    /// files the text was read from, which a change to any of them changes.
+    pub schemas: Vec<PathBuf>,
 }
 
 /// A schema root field's arguments, printed from the SDL (carrick#1158).
@@ -169,6 +220,17 @@ pub struct SdlInputDeclaration {
     pub references: Vec<String>,
 }
 
+/// Where the schema-keyed field reader placed a root field (carrick#1295).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaKeyedPlace {
+    /// One place: the file as the scan walked it and the line of the field's
+    /// property.
+    At { file: PathBuf, line: u32 },
+    /// Two or more places: the row stays on its schema line, and the model's
+    /// location does not break the tie.
+    Ambiguous,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GraphqlExtraction {
     /// Schema root fields this service provides.
@@ -180,6 +242,9 @@ pub struct GraphqlExtraction {
     /// can be printed with the input types another file declares. First
     /// declaration wins.
     pub input_declarations: BTreeMap<String, SdlInputDeclaration>,
+    /// The field names every type in those schemas declares, and which of
+    /// them are root operation types (carrick#1295).
+    pub schema_types: SdlTypeFields,
 }
 
 impl GraphqlExtraction {
@@ -193,7 +258,215 @@ impl GraphqlExtraction {
         for (name, declaration) in other.input_declarations {
             self.input_declarations.entry(name).or_insert(declaration);
         }
+        self.schema_types.merge(other.schema_types);
     }
+}
+
+/// The field names of every object, interface and input type a service's
+/// schemas declare, extensions included and unioned by type name, with the
+/// root operation types among them (carrick#1295). It answers one question
+/// for the schema-keyed field reader: which single type, if any, holds every
+/// key of an object literal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SdlTypeFields {
+    /// Type name -> the names of its fields.
+    pub fields: BTreeMap<String, BTreeSet<String>>,
+    /// Root operation type name -> the operation kind it serves.
+    pub roots: BTreeMap<String, GraphqlOperationKind>,
+    /// Output types (object, interface, union, enum, scalar) by name, as
+    /// declared, from which [`graphql_types`] builds the service's type table
+    /// (carrick#4403). A field's named types are classified only there, once
+    /// every schema file of the service is merged in.
+    pub outputs: BTreeMap<String, SdlOutputType>,
+}
+
+/// What an output type declares, before the service's other files are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SdlOutputType {
+    /// An object or interface: each field's type with its wrappers, every
+    /// named type held as [`Leaf::Type`] until [`graphql_types`] classifies it.
+    Fields(BTreeMap<String, Leaf>),
+    /// A union: its member type names.
+    Union(Vec<String>),
+    /// An enum.
+    Enum,
+    /// A custom scalar.
+    Scalar,
+}
+
+/// One field's type as the SDL declares it (carrick#4403). Wire shape,
+/// externally tagged: `{"scalar":"String"}`, `{"enum":"Status"}`,
+/// `{"list":<Leaf>}`, `{"non_null":<Leaf>}`, `{"type":"Invoice"}`. The
+/// cloud's reader is built against it; changing it is a seam change.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Leaf {
+    /// A built-in scalar, or a scalar a schema of the service declares.
+    Scalar(String),
+    /// An enum a schema of the service declares.
+    Enum(String),
+    /// A list of the inner type.
+    List(Box<Leaf>),
+    /// The inner type, never null.
+    NonNull(Box<Leaf>),
+    /// Another type: a key of [`GraphqlTypes`] when a schema of the service
+    /// declares it as an object, interface or union. A name no schema of the
+    /// service declares stays a `type` with no key, so a reader finds no
+    /// fields for it rather than a scalar the schema never stated.
+    Type(String),
+}
+
+/// One entry of a service's type table (carrick#4403): an object's or an
+/// interface's fields, or a union's member types. Wire shape:
+/// `{"fields":{"<field>":<Leaf>}}` or `{"members":["<TypeName>"]}`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphqlType {
+    Fields(BTreeMap<String, Leaf>),
+    Members(Vec<String>),
+}
+
+/// A service's GraphQL type table: every object, interface and union its
+/// schemas declare, by name. Built once per scan from every schema file of
+/// the service; a type reaches another only by [`Leaf::Type`], so a cycle is
+/// two references and the table grows with the schema, not with its paths.
+pub type GraphqlTypes = BTreeMap<String, GraphqlType>;
+
+/// The root field a GraphQL producer response is read from (carrick#4403):
+/// `{"type":"Query","field":"invoice"}`, `type` a key of [`GraphqlTypes`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GraphqlRoot {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub field: String,
+}
+
+impl SdlTypeFields {
+    fn merge(&mut self, other: SdlTypeFields) {
+        for (name, output) in other.outputs {
+            self.record_output(name, output);
+        }
+        for (name, fields) in other.fields {
+            self.fields.entry(name).or_default().extend(fields);
+        }
+        for (name, kind) in other.roots {
+            self.roots.entry(name).or_insert(kind);
+        }
+    }
+
+    /// First declaration wins; an extension (or a second file) adds the
+    /// fields or members the first did not declare.
+    fn record_output(&mut self, name: String, output: SdlOutputType) {
+        match (self.outputs.get_mut(&name), output) {
+            (Some(SdlOutputType::Fields(have)), SdlOutputType::Fields(more)) => {
+                for (field, leaf) in more {
+                    have.entry(field).or_insert(leaf);
+                }
+            }
+            (Some(SdlOutputType::Union(have)), SdlOutputType::Union(more)) => {
+                for member in more {
+                    if !have.contains(&member) {
+                        have.push(member);
+                    }
+                }
+            }
+            (Some(_), _) => {}
+            (None, output) => {
+                self.outputs.insert(name, output);
+            }
+        }
+    }
+
+    fn add(&mut self, type_name: &str, field_names: impl IntoIterator<Item = String>) {
+        self.fields
+            .entry(type_name.to_string())
+            .or_default()
+            .extend(field_names);
+    }
+
+    /// The root operation kind whose type is the ONLY type declaring every
+    /// one of `keys`. `None` when no type does, when two or more do (the keys
+    /// are ambiguous between them), or when the one that does is not a root.
+    pub fn sole_root_holding<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k str> + Clone,
+    ) -> Option<GraphqlOperationKind> {
+        let mut holders = self
+            .fields
+            .iter()
+            .filter(|(_, fields)| keys.clone().into_iter().all(|key| fields.contains(key)));
+        let (name, _) = holders.next()?;
+        if holders.next().is_some() {
+            return None;
+        }
+        self.roots.get(name).copied()
+    }
+
+    /// Whether any type declares a field named `key`.
+    pub fn declares(&self, key: &str) -> bool {
+        self.fields.values().any(|fields| fields.contains(key))
+    }
+
+    /// Whether the root type of `kind` declares a field named `key`.
+    pub fn root_declares(&self, kind: GraphqlOperationKind, key: &str) -> bool {
+        self.roots
+            .iter()
+            .filter(|(_, root)| **root == kind)
+            .any(|(name, _)| self.fields.get(name).is_some_and(|f| f.contains(key)))
+    }
+}
+
+/// The share of a printed schema's root fields a service's code must define
+/// for the service to serve that file (carrick#5307): a print one or two
+/// fields behind the code is still the service's, and a vendor copy the code
+/// only touches is not.
+pub const PRINTED_SCHEMA_SHARE_PERCENT: usize = 90;
+
+/// The fewest root fields a service's code must define for it to serve a
+/// printed schema it does not declare (carrick#5307). One or two field names
+/// (`health`, `version`) say too little: a vendor copy that small shares
+/// them with any server by chance. A smaller schema is served only by
+/// declaring it in `graphqlSchemas`.
+pub const PRINTED_SCHEMA_MIN_FIELDS: usize = 3;
+
+/// Which service serves a committed printed schema, from how many of its
+/// `total` root fields each service's code defines (`placed`, one entry per
+/// service) and which services may serve a schema they do not declare
+/// (`eligible`, one entry per service: those that declare none). The one
+/// eligible service that defines at least [`PRINTED_SCHEMA_SHARE_PERCENT`]
+/// of them, and at least [`PRINTED_SCHEMA_MIN_FIELDS`], while no other
+/// service, eligible or not, defines any. The one rule for carrick#5307;
+/// only the fields that service defines are served.
+pub fn printed_schema_server(placed: &[usize], eligible: &[bool], total: usize) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let mut definers = placed.iter().enumerate().filter(|(_, count)| **count > 0);
+    let (index, &count) = definers.next()?;
+    if definers.next().is_some() || !eligible.get(index).copied().unwrap_or(false) {
+        return None;
+    }
+    (count >= PRINTED_SCHEMA_MIN_FIELDS && count * 100 >= PRINTED_SCHEMA_SHARE_PERCENT * total)
+        .then_some(index)
+}
+
+/// What one scan read of the committed printed schemas for one service
+/// (carrick#5307): `files`, the repository-relative printed schemas it
+/// serves; `served`, the canonical operation keys of the root fields its
+/// code defines in them, the ones it serves; `asked`, the canonical keys of
+/// every root field of every printed schema its code was asked about, less
+/// the fields of the schemas it already serves by its own walk or
+/// declaration. A stored index whose GraphQL rows among `asked` are not
+/// exactly `served` was written under another reading, so it cannot be
+/// carried (`change_scope`). `served_elsewhere`, the printed schemas its own
+/// walk reads that another service was found to serve (a frontend's codegen
+/// copy of its server's schema): it states none of their fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrintedSchemas {
+    pub files: Vec<String>,
+    pub served_elsewhere: Vec<String>,
+    pub served: BTreeSet<String>,
+    pub asked: BTreeSet<String>,
 }
 
 /// Repo-global GraphQL producer context for the file-analyzer (Stage B2).
@@ -230,17 +503,18 @@ impl GraphqlProducerHints {
     /// co-location check in the don't-skip routing. `declared_schemas` are
     /// the files the service's `graphqlSchemas` resolved to.
     pub fn collect(
-        scan_roots: Vec<PathBuf>,
+        walk_roots: &[WalkRoot],
         declared_schemas: &[PathBuf],
         service_files: &[PathBuf],
     ) -> Self {
+        let scan_roots: Vec<PathBuf> = walk_roots.iter().map(|root| root.dir.clone()).collect();
         // Declared schemas (`graphqlSchemas`) are deliberately NOT in the hint
         // list: the hints are part of every analysed file's prompt, so adding
         // them would re-ask the model for the whole service the first time the
         // setting appears, and the setting is meant to take effect on a free
         // rescan. Their producer rows come from `scan_repo` in the engine, and
         // their lines reach only the files that build the schema in code.
-        let extraction = scan_repo(&scan_roots, &[], service_files);
+        let extraction = scan_walk_roots(walk_roots, &[], service_files);
         let lines: Vec<String> = extraction
             .producers
             .iter()
@@ -340,8 +614,8 @@ impl GraphqlConsumerHints {
     /// the deterministic pass already anchored (`TaggedTplVisitor::capture_request_call`
     /// matched an explicit generic) needs no hint — there is nothing left to
     /// locate.
-    pub fn collect(scan_roots: Vec<PathBuf>, service_files: &[PathBuf], repo_root: &str) -> Self {
-        let extraction = scan_repo(&scan_roots, &[], service_files);
+    pub fn collect(walk_roots: &[WalkRoot], service_files: &[PathBuf], repo_root: &str) -> Self {
+        let extraction = scan_walk_roots(walk_roots, &[], service_files);
         let mut lines = Vec::new();
         let mut files = std::collections::HashSet::new();
         for op in &extraction.consumers {
@@ -417,19 +691,76 @@ fn is_graphql_file(path: &Path) -> bool {
 /// [`SchemaCatalogue::build`] reads the repository's other schema files
 /// through the same test-folder filter: a schema this walk leaves out must not
 /// come back as another API's.
-fn graphql_files_under(roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn graphql_files_under(roots: &[WalkRoot]) -> Vec<PathBuf> {
     graphql_files_under_within(roots, crate::file_finder::untrusted_bound)
+}
+
+/// The `.graphql`/`.gql` files a service's own walk reads, for the pass that
+/// reads document calls before the extraction runs
+/// ([`crate::graphql_document_sites::read_document_sites`]).
+pub(crate) fn service_document_files(roots: &[WalkRoot]) -> Vec<PathBuf> {
+    graphql_files_under(roots)
+}
+
+/// One root of a service's GraphQL walk, with the directories it leaves out.
+///
+/// A service's own directory leaves out its nested services' directories, as
+/// its source walk does (carrick#553): a `.graphql`/`.gql` file there is the
+/// nested service's, so the parent neither serves it, votes on it
+/// ([`SchemaCatalogue::settle_walked_schemas`]), nor executes it. An
+/// `include` root is walked whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WalkRoot {
+    /// The directory walked.
+    pub dir: PathBuf,
+    /// Directories under `dir` the walk does not enter.
+    pub left_out: Vec<PathBuf>,
+}
+
+impl From<PathBuf> for WalkRoot {
+    /// A root walked whole.
+    fn from(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            left_out: Vec::new(),
+        }
+    }
+}
+
+/// The directories a service's GraphQL walk reads: its own directory (the
+/// repo root for a flat config), leaving out its nested services'
+/// directories ([`crate::file_finder::nested_left_out`]), plus its `include`
+/// roots, walked whole. The same scoping as the source walk, so a monorepo
+/// package's schema is attributed only to the package that holds it (#242).
+pub fn service_walk_roots(repo_root: &Path, service: &crate::config::Config) -> Vec<WalkRoot> {
+    let own = crate::file_finder::service_root(repo_root, service);
+    let left_out = crate::file_finder::nested_left_out(service)
+        .into_iter()
+        .map(|nested| own.join(nested))
+        .collect();
+    let mut roots = vec![WalkRoot { dir: own, left_out }];
+    roots.extend(
+        service
+            .include
+            .iter()
+            .map(|inc| WalkRoot::from(repo_root.join(inc))),
+    );
+    roots
 }
 
 /// [`graphql_files_under`] with `bound_of` naming where a root's walk stops.
 /// Untrusted, a schema file linked from outside the checkout is not listed
 /// (carrick#2260).
 fn graphql_files_under_within(
-    roots: &[PathBuf],
+    roots: &[WalkRoot],
     bound_of: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for root in roots {
+    for WalkRoot {
+        dir: root,
+        left_out,
+    } in roots
+    {
         let bound = bound_of(root);
         for entry in WalkDir::new(root)
             .sort_by_file_name()
@@ -446,6 +777,7 @@ fn graphql_files_under_within(
                     && !bound
                         .as_deref()
                         .is_some_and(|bound| crate::file_finder::links_outside(e, bound))
+                    && !left_out.iter().any(|nested| e.path() == nested)
             })
             .filter_map(Result::ok)
         {
@@ -467,6 +799,8 @@ fn graphql_files_under_within(
 /// `include` roots), NOT the whole monorepo. Walking the repo root here would
 /// attribute a sibling package's schema to every service in the monorepo (#242):
 /// `orders-pkg` would be credited with `gateway`'s `query order` producer.
+/// Nor does the service's directory root enter a nested service's directory
+/// ([`service_walk_roots`], carrick#553).
 ///
 /// `declared_schemas` are the files the service names in `graphqlSchemas`
 /// (resolved by [`resolve_declared_schemas`]). They are read wherever they
@@ -475,8 +809,40 @@ fn graphql_files_under_within(
 /// service serves, so an executable document in one is not a call this service
 /// makes. They go first, so a declared file that also sits under a scan root
 /// is read once, as a declaration.
+///
+/// Each of `scan_roots` is walked whole; [`scan_walk_roots`] is the same
+/// scan over roots that leave directories out.
 pub fn scan_repo(
     scan_roots: &[PathBuf],
+    declared_schemas: &[PathBuf],
+    service_files: &[PathBuf],
+) -> GraphqlExtraction {
+    let roots: Vec<WalkRoot> = scan_roots.iter().cloned().map(WalkRoot::from).collect();
+    scan_walk_roots(&roots, declared_schemas, service_files)
+}
+
+/// A whole `.graphql` file's extraction. Text that is neither a schema nor a
+/// document is recorded on the scan's one unread-source list as
+/// `does_not_parse`, so the count, the PR delta and MCP name the file
+/// (carrick#3758). An empty file is no failure. A tagged template in a source
+/// file is a site, not a file, and stays with the unread-sites series (#3688).
+fn parse_graphql_file(content: &str, path: &Path) -> Option<GraphqlExtraction> {
+    if content.trim().is_empty() {
+        return Some(GraphqlExtraction::default());
+    }
+    let parsed = parse_document_text(content, path, 1, 0);
+    if parsed.is_none() {
+        crate::scan_health::record_unread_source(
+            &path.to_string_lossy(),
+            crate::findings::FileNotReadReason::DoesNotParse,
+        );
+    }
+    parsed
+}
+
+/// [`scan_repo`] over a service's walk roots ([`service_walk_roots`]).
+pub fn scan_walk_roots(
+    scan_roots: &[WalkRoot],
     declared_schemas: &[PathBuf],
     service_files: &[PathBuf],
 ) -> GraphqlExtraction {
@@ -492,7 +858,9 @@ pub fn scan_repo(
         let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
-        let declared = extract_from_document_text(&content, path, 1);
+        let Some(declared) = parse_graphql_file(&content, path) else {
+            continue;
+        };
         extraction.producers.extend(declared.producers);
         for (name, declaration) in declared.input_declarations {
             extraction
@@ -500,6 +868,7 @@ pub fn scan_repo(
                 .entry(name)
                 .or_insert(declaration);
         }
+        extraction.schema_types.merge(declared.schema_types);
     }
     for path in graphql_files_under(scan_roots) {
         if !seen_sdl.insert(path.clone()) {
@@ -508,7 +877,9 @@ pub fn scan_repo(
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
-        extraction.merge(extract_from_document_text(&content, &path, 1));
+        if let Some(parsed) = parse_graphql_file(&content, &path) {
+            extraction.merge(parsed);
+        }
     }
 
     for file in service_files {
@@ -713,8 +1084,10 @@ pub struct KnownSchema {
 /// Where one service reads schemas from, for [`SchemaCatalogue::build`].
 #[derive(Debug, Clone, Default)]
 pub struct ServedSchemaSources {
-    /// The service's SDL walk roots (its `directory` and `include` roots).
-    pub roots: Vec<PathBuf>,
+    /// The service's SDL walk roots (its `directory` and `include` roots),
+    /// with what each leaves out: the same roots its extraction walks
+    /// ([`service_walk_roots`]), so the catalogue's walked set agrees with it.
+    pub roots: Vec<WalkRoot>,
     /// The files its `graphqlSchemas` entries resolved to.
     pub declared: Vec<PathBuf>,
 }
@@ -744,9 +1117,13 @@ pub struct ServedSchemaSources {
 /// when that service shows it serves a schema (carrick#1189). A client app
 /// often commits a copy of a third-party API's schema in its own tree for
 /// codegen, and location alone would make it that API's server. The evidence
-/// is known only once the service's rows are built, so each walked file is
-/// served until [`Self::settle_walked_schemas`] has heard from a service that
-/// walks it.
+/// is known only once the service's rows are built, and a file is served when
+/// ANY service that walks it shows the evidence. So a document is decided
+/// against a walked file only once every service that walks it has been heard
+/// ([`Self::settle_walked_schemas`]); until then its rows are kept, bound
+/// `Served` provisionally, and decided with every service settled
+/// ([`Self::settle_held`]). The order the services are scanned in does not
+/// change a verdict (carrick#3663).
 #[derive(Debug, Default)]
 pub struct SchemaCatalogue {
     schemas: Vec<KnownSchema>,
@@ -757,12 +1134,34 @@ pub struct SchemaCatalogue {
     canonical_root: PathBuf,
     /// Repository-relative files some service names in `graphqlSchemas`.
     declared: BTreeSet<PathBuf>,
-    /// Walked, undeclared file -> whether a service that walks it serves a
-    /// schema. Absent until such a service is settled.
-    walked_verdicts: std::sync::Mutex<BTreeMap<PathBuf, bool>>,
+    /// Walked file -> how many services' walks read it, from their walk roots
+    /// at build.
+    walkers: BTreeMap<PathBuf, usize>,
+    /// Walked, undeclared file -> the votes of the services that walk it and
+    /// have been settled. Absent until such a service is settled.
+    walked_verdicts: std::sync::Mutex<BTreeMap<PathBuf, WalkedVotes>>,
+    /// Service -> the consumer rows whose document waits on a walked file's
+    /// vote, decided by [`Self::settle_held`].
+    held: std::sync::Mutex<BTreeMap<String, Vec<HeldRow>>>,
     /// Service -> what its walk read that it does not serve, for the report.
     unserved: std::sync::Mutex<BTreeMap<String, BTreeMap<PathBuf, usize>>>,
     tally: std::sync::Mutex<BTreeMap<String, AttributionSummary>>,
+    /// Every served file that states a schema (repository-relative), with
+    /// its types, for reading what a document selects against it
+    /// ([`Self::read_undeclared_selections`]). Walked files count as served
+    /// here even when a service later shows it does not serve them: more
+    /// schemas only make a reading a doubt, never a break.
+    served_schemas: Vec<(PathBuf, crate::graphql_selection::SchemaFile)>,
+    /// Repository-relative walk roots of every service that builds its
+    /// schema in code ([`Self::record_builds_schema_in_code`]).
+    code_first_roots: std::sync::Mutex<Vec<PathBuf>>,
+    /// Type name -> whether a tracked source file of the repository states
+    /// schema text that defines or extends it. Read on demand, only for the
+    /// types a document selects an undeclared field on.
+    source_schema_types: std::sync::Mutex<HashMap<String, bool>>,
+    /// The repository's tracked source files, listed on first demand. `None`
+    /// when they could not be listed.
+    source_files: std::sync::OnceLock<Option<Vec<PathBuf>>>,
 }
 
 /// What a document's file says about where it is sent: its environment reads
@@ -818,6 +1217,104 @@ impl Visit for EnvReads {
     }
 }
 
+/// The object and interface type names that schema text written in
+/// `file_path`'s source defines or extends: every template literal, tagged or
+/// not, and every string literal whose text parses as a schema (the parse
+/// decides, not a tag or a function name). Empty for a file that does not
+/// parse or is not a script.
+///
+/// Read only by [`SchemaCatalogue::read_undeclared_selections`], for the few
+/// files whose text names a type a document selects an undeclared field on.
+pub fn file_schema_text_types(file_path: &Path) -> BTreeSet<String> {
+    let is_script = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(crate::file_finder::is_source_extension);
+    if !is_script {
+        return BTreeSet::new();
+    }
+    let cm: Lrc<SourceMap> = Default::default();
+    let handler = Handler::with_tty_emitter(ColorConfig::Never, false, false, Some(cm.clone()));
+    let globals = Globals::new();
+    GLOBALS.set(&globals, || {
+        let Some(module) = parse_file(file_path, &cm, &handler) else {
+            return BTreeSet::new();
+        };
+        let mut texts = SchemaTexts::default();
+        module.visit_with(&mut texts);
+        texts.names
+    })
+}
+
+/// Collects the names [`file_schema_text_types`] returns.
+#[derive(Default)]
+struct SchemaTexts {
+    names: BTreeSet<String>,
+}
+
+impl Visit for SchemaTexts {
+    fn visit_tpl(&mut self, node: &swc_ecma_ast::Tpl) {
+        // Interpolations are dropped: an interpolated fragment of schema text
+        // leaves the rest parseable.
+        let text = node
+            .quasis
+            .iter()
+            .map(|quasi| {
+                quasi
+                    .cooked
+                    .as_ref()
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| quasi.raw.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.names
+            .extend(crate::graphql_selection::schema_text_types(&text));
+        node.visit_children_with(self);
+    }
+
+    fn visit_str(&mut self, node: &swc_ecma_ast::Str) {
+        self.names
+            .extend(crate::graphql_selection::schema_text_types(
+                &node.value.to_string_lossy(),
+            ));
+    }
+}
+
+/// The repository's tracked script sources outside dependency and test
+/// folders, repository-relative, for [`SchemaCatalogue::read_undeclared_selections`].
+/// When git cannot answer (the tree is not a repository) every such file on
+/// disk counts instead; `None` when neither can be listed.
+fn tracked_source_files(repo_root: &Path) -> Option<Vec<PathBuf>> {
+    let patterns: Vec<String> = crate::file_finder::SOURCE_EXTENSIONS
+        .iter()
+        .map(|extension| format!("*.{extension}"))
+        .collect();
+    let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    let listed: Vec<PathBuf> = match crate::git_state::tracked_paths(repo_root, &patterns) {
+        Ok(paths) => paths.into_iter().map(PathBuf::from).collect(),
+        Err(_) => {
+            if !repo_root.is_dir() {
+                return None;
+            }
+            files_on_disk(repo_root, crate::file_finder::has_source_extension)
+                .iter()
+                .map(|path| repo_relative(repo_root, path))
+                .collect()
+        }
+    };
+    Some(
+        listed
+            .into_iter()
+            .filter(|file| {
+                !file.components().any(|c| c.as_os_str() == "node_modules")
+                    && !file.to_string_lossy().ends_with(".d.ts")
+                    && crate::file_finder::is_scanned_source(file, Path::new(""))
+            })
+            .collect(),
+    )
+}
+
 /// The schema identity one document was attributed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentIdentity {
@@ -840,6 +1337,40 @@ pub enum DocumentIdentity {
 #[derive(Debug, Clone, Default)]
 pub struct ConsumerAttribution {
     documents: HashMap<(PathBuf, u32), DocumentIdentity>,
+    /// Documents whose identity waits on a walked file's vote: held `Served`
+    /// in `documents` and decided by [`SchemaCatalogue::settle_held`].
+    held: HashMap<(PathBuf, u32), HeldDocument>,
+}
+
+/// The settled services' votes on one walked file.
+#[derive(Debug, Clone, Default)]
+struct WalkedVotes {
+    /// Whether any of them serves a schema.
+    serves: bool,
+    /// The services heard.
+    heard: BTreeSet<String>,
+}
+
+/// What a held document's identity is decided from once every service is
+/// settled: the same inputs [`SchemaCatalogue::attribute`] decides from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldDocument {
+    /// Whether the service's own producers hold the document's basis.
+    own_covers: bool,
+    /// The schema files that hold the whole basis.
+    covering: Vec<PathBuf>,
+    /// The document file's transport, read when the document was attributed.
+    transport: TransportOrigin,
+}
+
+/// One consumer row of a held document, as the scan's call rows locate it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldRow {
+    document: HeldDocument,
+    key: OperationKey,
+    /// The row's file, as the service's scan named it.
+    file: PathBuf,
+    line: u32,
 }
 
 /// What [`ConsumerAttribution::apply`] removed from a service's consumers.
@@ -866,12 +1397,17 @@ fn repo_relative(repo_root: &Path, path: &Path) -> PathBuf {
         .collect()
 }
 
-/// Every GraphQL file on disk under `repo_root`, skipping `.git`, dependency
-/// folders and checkouts of their own
+/// Every GraphQL file on disk under `repo_root` ([`files_on_disk`]).
+fn graphql_files_on_disk(repo_root: &Path) -> Vec<PathBuf> {
+    files_on_disk(repo_root, is_graphql_file)
+}
+
+/// Every file on disk under `repo_root` that `keep` accepts, skipping `.git`,
+/// dependency folders and checkouts of their own
 /// ([`crate::file_finder::git_boundary`]): the fallback when git cannot say
 /// what is tracked. Build folders are walked, because a committed printed
 /// schema usually sits in one.
-fn graphql_files_on_disk(repo_root: &Path) -> Vec<PathBuf> {
+fn files_on_disk(repo_root: &Path, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
     WalkDir::new(repo_root)
         .sort_by_file_name()
         .into_iter()
@@ -884,62 +1420,115 @@ fn graphql_files_on_disk(repo_root: &Path) -> Vec<PathBuf> {
                     && crate::file_finder::git_boundary(e).is_none()
         })
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file() && is_graphql_file(entry.path()))
+        .filter(|entry| entry.file_type().is_file() && keep(entry.path()))
         .map(|entry| entry.path().to_path_buf())
         .collect()
 }
 
+/// Every schema file the repository holds, repository-relative: the files
+/// git tracks, or every schema file on disk when git cannot answer.
+///
+/// A schema under a test folder is no schema at all, as it is to every
+/// service's own walk (carrick#1626): a fixture copy of a served schema read
+/// as another API's would make every document against it unresolved.
+pub fn tracked_schema_files(repo_root: &Path) -> BTreeSet<PathBuf> {
+    let tracked: BTreeSet<PathBuf> = match crate::git_state::tracked_paths(
+        repo_root,
+        &["*.graphql", "*.gql"],
+    ) {
+        Ok(paths) => paths
+            .iter()
+            .map(|path| repo_relative(repo_root, Path::new(path)))
+            .collect(),
+        Err(reason) => {
+            debug!(
+                "GraphQL schema catalogue: git cannot list tracked files ({reason}); reading every schema file on disk"
+            );
+            graphql_files_on_disk(repo_root)
+                .iter()
+                .map(|path| repo_relative(repo_root, path))
+                .collect()
+        }
+    };
+    tracked
+        .into_iter()
+        .filter(|file| !crate::file_finder::is_under_test_dir(file, Path::new("")))
+        .collect()
+}
+
+/// What the schema catalogue ([`SchemaCatalogue::build`]) reads from one
+/// schema file's text, and all it reads: its root operation fields, the
+/// identities a document in any service is attributed against, and the
+/// types it states, which a consumer's selection is read against when the
+/// file is served. The change scope reads a changed schema file through it
+/// (`change_scope::catalogue_gives`), so both answer "what does a schema file
+/// give every service" with one reader.
+pub struct CatalogueReading {
+    /// Canonical keys (`graphql|query|order`) of its root operation fields.
+    pub root_keys: BTreeSet<String>,
+    /// The types it states; `None` when it states no type system definition
+    /// (an executable document, an empty file, text that is not GraphQL).
+    pub types: Option<crate::graphql_selection::SchemaFile>,
+}
+
+impl CatalogueReading {
+    pub fn of(content: &str, file: &Path) -> Self {
+        Self {
+            root_keys: extract_from_document_text(content, file, 1)
+                .producers
+                .iter()
+                .map(|op| op.key.canonical())
+                .collect(),
+            types: crate::graphql_selection::SchemaFile::parse(content),
+        }
+    }
+
+    /// Whether the catalogue reads nothing from it: the file gives no
+    /// service's documents or selections anything.
+    pub fn gives_nothing(&self) -> bool {
+        self.root_keys.is_empty() && self.types.is_none()
+    }
+}
+
 impl SchemaCatalogue {
     /// Read every schema file the repository holds and mark each one served
-    /// or external. `services` are this scan's services.
+    /// or external. `services` are this scan's services. One the repo
+    /// declares is served whatever folder it is in.
     pub fn build(repo_root: &Path, services: &[ServedSchemaSources]) -> Self {
         let mut served: BTreeSet<PathBuf> = BTreeSet::new();
         let mut declared: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut walkers: BTreeMap<PathBuf, usize> = BTreeMap::new();
         for service in services {
-            for path in graphql_files_under(&service.roots) {
-                served.insert(repo_relative(repo_root, &path));
+            let walked: BTreeSet<PathBuf> = graphql_files_under(&service.roots)
+                .iter()
+                .map(|path| repo_relative(repo_root, path))
+                .collect();
+            for file in walked {
+                *walkers.entry(file.clone()).or_default() += 1;
+                served.insert(file);
             }
             for path in &service.declared {
                 declared.insert(repo_relative(repo_root, path));
             }
         }
         served.extend(declared.iter().cloned());
-        // A schema under a test folder is no schema at all, as it is to every
-        // service's own walk (carrick#1626): a fixture copy of a served schema
-        // read here as another API's would make every document against it
-        // unresolved. One the repo declares is served whatever folder it is in.
-        let tracked: BTreeSet<PathBuf> = match crate::git_state::tracked_paths(
-            repo_root,
-            &["*.graphql", "*.gql"],
-        ) {
-            Ok(paths) => paths
-                .iter()
-                .map(|path| repo_relative(repo_root, Path::new(path)))
-                .collect(),
-            Err(reason) => {
-                debug!(
-                    "GraphQL schema catalogue: git cannot list tracked files ({reason}); reading every schema file on disk"
-                );
-                graphql_files_on_disk(repo_root)
-                    .iter()
-                    .map(|path| repo_relative(repo_root, path))
-                    .collect()
-            }
-        };
-        let tracked: BTreeSet<PathBuf> = tracked
-            .into_iter()
-            .filter(|file| !crate::file_finder::is_under_test_dir(file, Path::new("")))
-            .collect();
+        let tracked = tracked_schema_files(repo_root);
+        let mut served_schemas = Vec::new();
         let schemas: Vec<KnownSchema> = served
             .iter()
             .chain(tracked.difference(&served))
             .filter_map(|file| {
                 let content = std::fs::read_to_string(repo_root.join(file)).ok()?;
-                let root_keys: HashSet<String> = extract_from_document_text(&content, file, 1)
-                    .producers
-                    .iter()
-                    .map(|op| op.key.canonical())
-                    .collect();
+                let CatalogueReading {
+                    root_keys,
+                    types: schema,
+                } = CatalogueReading::of(&content, file);
+                if served.contains(file)
+                    && let Some(schema) = schema
+                {
+                    served_schemas.push((file.clone(), schema));
+                }
+                let root_keys: HashSet<String> = root_keys.into_iter().collect();
                 if root_keys.is_empty() {
                     return None;
                 }
@@ -973,10 +1562,436 @@ impl SchemaCatalogue {
                 .canonicalize()
                 .unwrap_or_else(|_| repo_root.to_path_buf()),
             declared,
+            walkers,
             walked_verdicts: Default::default(),
+            held: Default::default(),
             unserved: Default::default(),
             tally: Default::default(),
+            served_schemas,
+            code_first_roots: Default::default(),
+            source_schema_types: Default::default(),
+            source_files: Default::default(),
         }
+    }
+
+    /// For each consumer row bound to a served schema, read the fields its
+    /// operation selects under its field that the schema does not declare,
+    /// and why that schema may not be the whole one served
+    /// ([`crate::graphql_selection`]). Returns how many rows it marked.
+    ///
+    /// The reading is a break only when the scan holds the whole schema the
+    /// operation is sent to: the repository serves exactly one schema file,
+    /// no service names it in `graphqlSchemas` (the setting for a schema
+    /// printed from a code-first server, which can be stale against the code
+    /// that builds it), the file defines every type it names or extends and every directive it
+    /// applies, the reading service states no schema of its own elsewhere, and
+    /// no tracked source file states schema text for a type the reading
+    /// involves, as a server that adds to the file when it builds its schema
+    /// at runtime does. Anything else is a doubt carried beside the fields.
+    pub fn read_undeclared_selections(&self, extraction: &mut GraphqlExtraction) -> usize {
+        use crate::graphql_selection::{PartialSchema, UndeclaredSelection};
+        if self.served_schemas.is_empty() {
+            return 0;
+        }
+        let relative = |path: &Path| {
+            let stripped = path
+                .strip_prefix(&self.canonical_root)
+                .unwrap_or(path)
+                .to_path_buf();
+            repo_relative(&self.repo_root, &stripped)
+        };
+        let own_sources: BTreeSet<PathBuf> = extraction
+            .producers
+            .iter()
+            .map(|op| relative(&op.file_path))
+            .collect();
+        let mut marked = 0;
+        for op in &mut extraction.consumers {
+            op.undeclared_selection = None;
+            if op.schema_binding != Some(SchemaBinding::Served) {
+                continue;
+            }
+            let (OperationKey::Graphql { kind, field }, Some(operation)) =
+                (&op.key, op.operation.as_ref())
+            else {
+                continue;
+            };
+            let serving: Vec<&(PathBuf, crate::graphql_selection::SchemaFile)> = self
+                .served_schemas
+                .iter()
+                .filter(|(_, schema)| schema.root_field_type(*kind, field).is_some())
+                .collect();
+            // A field undeclared in one serving schema and declared in another
+            // is not read as undeclared.
+            let mut undeclared: Option<BTreeSet<crate::graphql_selection::UndeclaredField>> = None;
+            for (_, schema) in &serving {
+                let mut fields = BTreeSet::new();
+                for selection in operation.selections_of(field) {
+                    fields.extend(schema.undeclared(*kind, field, selection));
+                }
+                undeclared = Some(match undeclared {
+                    None => fields,
+                    Some(previous) => previous.intersection(&fields).cloned().collect(),
+                });
+            }
+            let Some(fields) = undeclared.filter(|fields| !fields.is_empty()) else {
+                continue;
+            };
+            let (schema_file, schema) = serving[0];
+            let partial = if self.served_schemas.len() > 1
+                || own_sources.iter().any(|source| source != schema_file)
+            {
+                Some(PartialSchema::SeveralSchemas)
+            } else if self.declared.contains(schema_file) {
+                Some(PartialSchema::PrintedFromCode)
+            } else if let Some(doubt) = schema.own_doubt() {
+                Some(doubt)
+            } else {
+                let mut names: BTreeSet<String> =
+                    fields.iter().map(|f| f.on_type.clone()).collect();
+                names.extend(schema.root_type(*kind).map(str::to_string));
+                self.source_schema_text_for(&names)
+            };
+            op.undeclared_selection = Some(UndeclaredSelection {
+                fields: fields.into_iter().collect(),
+                schema: schema_file.to_string_lossy().into_owned(),
+                partial,
+                types: Default::default(),
+                base_declared: false,
+            });
+            marked += 1;
+        }
+        marked
+    }
+
+    /// For each consumer row bound to a served schema, the leaf fields its
+    /// operation selects and the named type the served schema declares for
+    /// each, kept on the row's selection for
+    /// [`Self::lift_changes_made_by_pr`]. Read on a PR run only; nothing
+    /// here reaches the index. Returns how many rows it read.
+    pub fn read_selected_types(&self, extraction: &mut GraphqlExtraction) -> usize {
+        use crate::graphql_selection::UndeclaredSelection;
+        let relative = |path: &Path| {
+            let stripped = path
+                .strip_prefix(&self.canonical_root)
+                .unwrap_or(path)
+                .to_path_buf();
+            repo_relative(&self.repo_root, &stripped)
+        };
+        let own_sources: BTreeSet<PathBuf> = extraction
+            .producers
+            .iter()
+            .map(|op| relative(&op.file_path))
+            .collect();
+        let mut read = 0;
+        for op in &mut extraction.consumers {
+            if op.schema_binding != Some(SchemaBinding::Served) {
+                continue;
+            }
+            let (OperationKey::Graphql { kind, field }, Some(operation)) =
+                (&op.key, op.operation.as_ref())
+            else {
+                continue;
+            };
+            let Some((schema_file, schema)) = self
+                .served_schemas
+                .iter()
+                .find(|(_, schema)| schema.root_field_type(*kind, field).is_some())
+            else {
+                continue;
+            };
+            let leaves: BTreeSet<_> = operation
+                .selections_of(field)
+                .flat_map(|selection| schema.selected_leaves(*kind, field, selection))
+                .collect();
+            if leaves.is_empty() {
+                continue;
+            }
+            let types = crate::graphql_selection::SelectedTypes {
+                leaves: leaves.into_iter().collect(),
+                several_schemas: self.served_schemas.len() > 1
+                    || own_sources.iter().any(|source| source != schema_file),
+                retyped: Vec::new(),
+            };
+            match op.undeclared_selection.as_mut() {
+                Some(selection) => selection.types = types,
+                None => {
+                    op.undeclared_selection = Some(UndeclaredSelection {
+                        fields: Vec::new(),
+                        schema: schema_file.to_string_lossy().into_owned(),
+                        partial: None,
+                        types,
+                        base_declared: false,
+                    })
+                }
+            }
+            read += 1;
+        }
+        read
+    }
+
+    /// For each consumer row at a call whose generated document module is not
+    /// on the tree and whose document is bound to a served schema, the result
+    /// type of its root field printed from every served schema file that
+    /// declares the field and the row's selection (carrick#5500,
+    /// [`crate::graphql_selection::SchemaFile::print_result_type`]). Returns
+    /// how many rows it stated a type for.
+    ///
+    /// Fail closed: a row keeps no text when a serving file abstains, when the
+    /// serving files print different texts, or when the operation selects the
+    /// root field more than once with different selections. A doubt about
+    /// the schema itself does not block: the client's own code generation
+    /// reads the same committed file, so a stale copy is stale for a tree
+    /// that has the module too.
+    pub fn read_schema_result_types(&self, extraction: &mut GraphqlExtraction) -> usize {
+        let mut read = 0;
+        for op in &mut extraction.consumers {
+            op.schema_result_type = None;
+            if op.absent_module_document.is_none()
+                || op.schema_binding != Some(SchemaBinding::Served)
+            {
+                continue;
+            }
+            let (OperationKey::Graphql { kind, field }, Some(operation)) =
+                (&op.key, op.operation.as_ref())
+            else {
+                continue;
+            };
+            let mut selections = operation.selections_of(field);
+            let Some(selection) = selections.next() else {
+                continue;
+            };
+            if selections.any(|other| other != selection) {
+                debug!("GraphQL {field}: selected twice with different selections; no type read");
+                continue;
+            }
+            let serving: Vec<&(PathBuf, crate::graphql_selection::SchemaFile)> = self
+                .served_schemas
+                .iter()
+                .filter(|(_, schema)| schema.root_field_type(*kind, field).is_some())
+                .collect();
+            let mut text: Option<String> = None;
+            let mut agreed = !serving.is_empty();
+            for (file, schema) in &serving {
+                match schema.print_result_type(*kind, field, selection) {
+                    Ok(printed) if text.as_ref().is_none_or(|previous| *previous == printed) => {
+                        text = Some(printed)
+                    }
+                    Ok(_) => {
+                        debug!(
+                            "GraphQL {field}: the served schemas print different types; none read"
+                        );
+                        agreed = false;
+                        break;
+                    }
+                    Err(abstain) => {
+                        debug!(
+                            "GraphQL {field}: no type read from {}: {abstain:?}",
+                            file.display()
+                        );
+                        agreed = false;
+                        break;
+                    }
+                }
+            }
+            let Some(text) = text.filter(|_| agreed) else {
+                continue;
+            };
+            let mut schemas: Vec<PathBuf> = serving.iter().map(|(file, _)| file.clone()).collect();
+            schemas.sort();
+            op.schema_result_type = Some(SchemaReadType { text, schemas });
+            read += 1;
+        }
+        read
+    }
+
+    /// Whether `schema` is a copy printed from a code-first server's schema:
+    /// a service names it in `graphqlSchemas`, or it sits under the walk of a
+    /// service that builds its schema in code.
+    fn is_printed_copy(&self, schema: &str) -> bool {
+        let schema = Path::new(schema);
+        self.declared.contains(schema)
+            || self
+                .code_first_roots
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|root| schema.starts_with(root))
+    }
+
+    /// What a PR's own diff of a printed schema file settles, which the
+    /// file alone cannot (it may be stale against the code that prints it).
+    /// `base_copy` gives the file as the PR's fork point held it (`None` off a
+    /// PR run, or where git cannot read it). One read of that copy serves
+    /// both:
+    ///
+    /// - A reading whose doubt is the printed-copy one, and whose every
+    ///   undeclared field the base copy declared, loses its doubt and is a
+    ///   break. A printed file the PR leaves alone, and a field the base copy
+    ///   also lacked, keep their doubt (carrick#3201). A several-schemas
+    ///   doubt stays: another schema may still serve the field.
+    /// - A leaf field the operation selects whose named type the base copy
+    ///   declared differently is retyped by the PR, and a break. Only a
+    ///   named type that differs between two leaf types counts: adding or
+    ///   removing `!` or a list is left alone, since whether the client's
+    ///   type needs it is not read here. Only a printed copy read as the one
+    ///   schema serving the operation counts, as for removals.
+    ///
+    /// Every reading whose base copy is read records whether that copy
+    /// declared each undeclared field (`base_declared`), a hand-written
+    /// schema's reading with no doubt included: a break the base copy did not
+    /// have is one the PR introduced, which main's side then needs no type
+    /// judgement for (carrick#4670, `UndeclaredSelection::decided_by_pr_diff`).
+    ///
+    /// Returns how many readings it lifted and how many it found retyped.
+    pub fn lift_changes_made_by_pr(
+        &self,
+        calls: &mut [crate::analyzer::ApiEndpointDetails],
+        base_copy: impl Fn(&str) -> Option<String>,
+    ) -> (usize, usize) {
+        use crate::graphql_selection::{PartialSchema, RetypedField, SchemaFile};
+        let mut bases: HashMap<String, Option<SchemaFile>> = HashMap::new();
+        let (mut lifted, mut retyped) = (0, 0);
+        for call in calls {
+            let Some(selection) = call.undeclared_selection.as_mut() else {
+                continue;
+            };
+            let removal = matches!(
+                selection.partial,
+                None | Some(PartialSchema::PrintedFromCode)
+            ) && !selection.fields.is_empty();
+            let retype = !selection.types.leaves.is_empty()
+                && !selection.types.several_schemas
+                && self.is_printed_copy(&selection.schema);
+            if !removal && !retype {
+                continue;
+            }
+            let base = bases
+                .entry(selection.schema.clone())
+                .or_insert_with(|| SchemaFile::parse(&base_copy(&selection.schema)?));
+            let Some(base) = base.as_ref() else {
+                continue;
+            };
+            selection.base_declared = selection
+                .fields
+                .iter()
+                .all(|f| base.declares(&f.on_type, &f.field));
+            if removal
+                && selection.partial == Some(PartialSchema::PrintedFromCode)
+                && selection.base_declared
+            {
+                selection.partial = None;
+                lifted += 1;
+            }
+            if retype && base.own_doubt().is_none() {
+                selection.types.retyped = selection
+                    .types
+                    .leaves
+                    .iter()
+                    .filter_map(|leaf| {
+                        let was = base.field_type(&leaf.on_type, &leaf.field)?;
+                        (was != leaf.named && base.is_leaf_type(was)).then(|| RetypedField {
+                            on_type: leaf.on_type.clone(),
+                            field: leaf.field.clone(),
+                            was: was.to_string(),
+                            now: leaf.named.clone(),
+                        })
+                    })
+                    .collect();
+                if !selection.types.retyped.is_empty() {
+                    retyped += 1;
+                }
+            }
+        }
+        (lifted, retyped)
+    }
+
+    /// A service builds its GraphQL schema in code: every schema file under
+    /// its walk `roots` may be a copy printed from that code, named in
+    /// `graphqlSchemas` or not (carrick#3200).
+    pub fn record_builds_schema_in_code(&self, roots: &[PathBuf]) {
+        let mut recorded = self.code_first_roots.lock().unwrap();
+        for root in roots {
+            let root = repo_relative(&self.repo_root, root);
+            if !recorded.contains(&root) {
+                recorded.push(root);
+            }
+        }
+    }
+
+    /// Once every service is settled, so the order they were scanned in does
+    /// not matter: a reading of a schema file under the walk of a service that
+    /// builds its schema in code, with no doubt yet, gets
+    /// `PartialSchema::PrintedFromCode`. Returns how many rows it marked.
+    pub fn mark_printed_from_code(
+        &self,
+        calls: &mut [crate::analyzer::ApiEndpointDetails],
+    ) -> usize {
+        use crate::graphql_selection::PartialSchema;
+        let roots = self.code_first_roots.lock().unwrap();
+        if roots.is_empty() {
+            return 0;
+        }
+        let mut marked = 0;
+        for call in calls {
+            let Some(selection) = call.undeclared_selection.as_mut() else {
+                continue;
+            };
+            if selection.partial.is_none()
+                && !selection.fields.is_empty()
+                && roots
+                    .iter()
+                    .any(|root| Path::new(&selection.schema).starts_with(root))
+            {
+                selection.partial = Some(PartialSchema::PrintedFromCode);
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// Whether a tracked source file of the repository states schema text
+    /// that defines or extends any of `names`: `SchemaTextInSource` when one
+    /// does, `SourcesUnread` when the sources could not be listed, `None`
+    /// otherwise. Each file is read only if its text names one of the types
+    /// not read before, and the answer is kept per type.
+    fn source_schema_text_for(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> Option<crate::graphql_selection::PartialSchema> {
+        use crate::graphql_selection::PartialSchema;
+        let Some(files) = self
+            .source_files
+            .get_or_init(|| tracked_source_files(&self.repo_root))
+        else {
+            return Some(PartialSchema::SourcesUnread);
+        };
+        let mut known = self
+            .source_schema_types
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let unread: Vec<&String> = names.iter().filter(|n| !known.contains_key(*n)).collect();
+        if !unread.is_empty() {
+            let mut found: HashSet<&String> = HashSet::new();
+            for file in files {
+                let path = self.repo_root.join(file);
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                if !unread.iter().any(|name| text.contains(name.as_str())) {
+                    continue;
+                }
+                let stated = file_schema_text_types(&path);
+                found.extend(unread.iter().filter(|name| stated.contains(name.as_str())));
+            }
+            for name in unread {
+                known.insert(name.clone(), found.contains(name));
+            }
+        }
+        names
+            .iter()
+            .any(|name| known.get(name).copied().unwrap_or(false))
+            .then_some(PartialSchema::SchemaTextInSource)
     }
 
     /// Decide whether the schema files `service`'s own walk read are schemas it
@@ -985,10 +2000,11 @@ impl SchemaCatalogue {
     /// `serves_schema` is the service's evidence: it names a schema in
     /// `graphqlSchemas`, serves HTTP routes, or has a resolver or backing type
     /// joined to one of its fields. Without it, every producer the walk read is
-    /// removed, and each file it came from counts as external for every
-    /// service settled after this one, unless another service that walks the
-    /// same file serves a schema. A file some service declares keeps its
-    /// origin. Returns how many producers were removed.
+    /// removed. Each file the walk read records the service's vote: the file
+    /// is external once every service that walks it has voted and none serves
+    /// a schema ([`Self::attribute`] holds a document against it until then).
+    /// A file some service declares keeps its origin. Returns how many
+    /// producers were removed.
     pub fn settle_walked_schemas(
         &self,
         service: &str,
@@ -1007,8 +2023,9 @@ impl SchemaCatalogue {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for file in &files {
-                let verdict = verdicts.entry(file.clone()).or_insert(serves_schema);
-                *verdict |= serves_schema;
+                let votes = verdicts.entry(file.clone()).or_default();
+                votes.serves |= serves_schema;
+                votes.heard.insert(service.to_string());
             }
         }
         let mut removed: BTreeMap<PathBuf, usize> = BTreeMap::new();
@@ -1032,6 +2049,34 @@ impl SchemaCatalogue {
         count
     }
 
+    /// Record the vote of a service `--changed-only` carries, which is never
+    /// settled by [`Self::settle_walked_schemas`]: it serves every undeclared
+    /// file its walk (`roots`, as the catalogue was built from) reads and it
+    /// does not exclude (`excluded`), as a live service votes only on the
+    /// files whose producers it keeps. Called only with evidence from its
+    /// stored generation; with none, it is left unheard, and what waits on it
+    /// stays `Served` ([`Self::settle_held`]).
+    pub fn settle_carried(
+        &self,
+        service: &str,
+        roots: &[WalkRoot],
+        excluded: impl Fn(&Path) -> bool,
+    ) {
+        let mut verdicts = self
+            .walked_verdicts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for path in graphql_files_under(roots) {
+            let file = repo_relative(&self.repo_root, &path);
+            if self.declared.contains(&file) || excluded(&path) {
+                continue;
+            }
+            let votes = verdicts.entry(file).or_default();
+            votes.serves = true;
+            votes.heard.insert(service.to_string());
+        }
+    }
+
     /// Repository-relative form of a path from a service's scan, which runs
     /// under the canonical root rather than the root the catalogue was given.
     fn scanned_relative(&self, path: &Path) -> PathBuf {
@@ -1051,7 +2096,56 @@ impl SchemaCatalogue {
             .walked_verdicts
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        verdicts.get(&schema.file).copied().unwrap_or(true)
+        verdicts.get(&schema.file).is_none_or(|votes| votes.serves)
+    }
+
+    /// Whether `schema` is a walked, undeclared file some service that walks
+    /// it has not voted on yet, so whether it is served is not known. A file
+    /// whose walkers were miscounted errs toward waiting: the wait ends with
+    /// every service settled ([`Self::settle_held`]).
+    fn awaits_walker(&self, schema: &KnownSchema) -> bool {
+        if schema.origin != SchemaOrigin::Served || self.declared.contains(&schema.file) {
+            return false;
+        }
+        let walkers = self.walkers.get(&schema.file).copied().unwrap_or(0);
+        let verdicts = self
+            .walked_verdicts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let heard = verdicts
+            .get(&schema.file)
+            .map_or(0, |votes| votes.heard.len());
+        heard < walkers
+    }
+
+    /// A document's identity from what holds its basis: the service's own
+    /// producers (`own_covers`) and the schema files that hold all of it, read
+    /// with the votes heard so far. `transport` is asked only when a served
+    /// and an external schema both hold it.
+    fn identity_from(
+        &self,
+        own_covers: bool,
+        covering: &[&KnownSchema],
+        transport: impl FnOnce() -> TransportOrigin,
+    ) -> DocumentIdentity {
+        let served = own_covers || covering.iter().any(|s| self.is_served(s));
+        let external: Vec<PathBuf> = covering
+            .iter()
+            .filter(|s| !self.is_served(s))
+            .map(|s| s.file.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        match (served, external.is_empty()) {
+            (true, true) => DocumentIdentity::Served,
+            (false, false) => DocumentIdentity::External(external),
+            (false, true) => DocumentIdentity::Unresolved,
+            (true, false) => match transport() {
+                TransportOrigin::Internal => DocumentIdentity::Served,
+                TransportOrigin::External => DocumentIdentity::External(external),
+                TransportOrigin::Unknown => DocumentIdentity::Unresolved,
+            },
+        }
     }
 
     /// Attribute each of `extraction`'s documents to a schema identity.
@@ -1092,6 +2186,7 @@ impl SchemaCatalogue {
                 .insert(op.key.canonical());
         }
         let mut documents = HashMap::new();
+        let mut held = HashMap::new();
         for (document, fields) in fields_by_document {
             let basis: Vec<&String> = fields
                 .iter()
@@ -1103,33 +2198,157 @@ impl SchemaCatalogue {
                 DocumentIdentity::NoLocalSchema
             } else {
                 let covers = |keys: &HashSet<String>| basis.iter().all(|key| keys.contains(*key));
-                let served = covers(&own)
-                    || self
-                        .schemas
-                        .iter()
-                        .any(|s| self.is_served(s) && covers(&s.root_keys));
-                let external: Vec<PathBuf> = self
+                let own_covers = covers(&own);
+                let covering: Vec<&KnownSchema> = self
                     .schemas
                     .iter()
-                    .filter(|s| !self.is_served(s) && covers(&s.root_keys))
-                    .map(|s| s.file.clone())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
+                    .filter(|s| covers(&s.root_keys))
                     .collect();
-                match (served, external.is_empty()) {
-                    (true, true) => DocumentIdentity::Served,
-                    (false, false) => DocumentIdentity::External(external),
-                    (false, true) => DocumentIdentity::Unresolved,
-                    (true, false) => match transport(&document.0) {
-                        TransportOrigin::Internal => DocumentIdentity::Served,
-                        TransportOrigin::External => DocumentIdentity::External(external),
-                        TransportOrigin::Unknown => DocumentIdentity::Unresolved,
-                    },
+                if covering.iter().any(|s| self.awaits_walker(s)) {
+                    held.insert(
+                        document.clone(),
+                        HeldDocument {
+                            own_covers,
+                            covering: covering.iter().map(|s| s.file.clone()).collect(),
+                            transport: transport(&document.0),
+                        },
+                    );
+                    DocumentIdentity::Served
+                } else {
+                    self.identity_from(own_covers, &covering, || transport(&document.0))
                 }
             };
             documents.insert(document, identity);
         }
-        ConsumerAttribution { documents }
+        ConsumerAttribution { documents, held }
+    }
+
+    /// Decide the documents `service`'s attribution held, now that every
+    /// service is settled ([`Self::attribute`]): each identity is read from
+    /// the votes heard, as it would have been had every service that walks
+    /// its files voted first. A document against a file some service that
+    /// walks it has still not voted on (it was carried with no endpoints,
+    /// failed, read no source, or excludes the file) stays `Served`: a pass
+    /// that removes rows fails closed (carrick#3888). A held document that is
+    /// not served has its rows removed from `calls` (the service's call rows),
+    /// each with the one consumer entry `manifest` holds for it, so no type is
+    /// compared for a call the index does not hold. Each row removed is
+    /// counted in the service's record, so the report reads the same whatever
+    /// order the services were scanned in. Returns how many rows were removed.
+    pub fn settle_held(
+        &self,
+        service: &str,
+        calls: &mut Vec<crate::analyzer::ApiEndpointDetails>,
+        manifest: &mut Option<Vec<crate::cloud_storage::TypeManifestEntry>>,
+    ) -> usize {
+        let rows = self
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(service)
+            .unwrap_or_default();
+        let mut decided = AttributionSummary::default();
+        for row in rows {
+            let covering: Vec<&KnownSchema> = self
+                .schemas
+                .iter()
+                .filter(|s| row.document.covering.contains(&s.file))
+                .collect();
+            if covering.iter().any(|s| self.awaits_walker(s)) {
+                continue;
+            }
+            let identity = self.identity_from(row.document.own_covers, &covering, || {
+                row.document.transport
+            });
+            if matches!(
+                identity,
+                DocumentIdentity::Served | DocumentIdentity::NoLocalSchema
+            ) {
+                continue;
+            }
+            let Some(at) = calls.iter().position(|call| self.is_row_of(call, &row)) else {
+                continue;
+            };
+            let call = calls.remove(at);
+            let (file, line) =
+                crate::type_manifest::parse_file_location(&call.file_path.to_string_lossy());
+            if let Some(entries) = manifest.as_mut()
+                && let Some(entry) = entries.iter().position(|entry| {
+                    entry.role == crate::cloud_storage::ManifestRole::Consumer
+                        && entry.key == call.key
+                        && entry.file_path == file
+                        && entry.line_number == line
+                })
+            {
+                entries.remove(entry);
+            }
+            match identity {
+                DocumentIdentity::External(files) => {
+                    *decided.external.entry(files).or_default() += 1;
+                }
+                _ => decided.unresolved += 1,
+            }
+        }
+        let count = decided.external.values().sum::<usize>() + decided.unresolved;
+        if count > 0 {
+            let mut tally = self.tally.lock().unwrap_or_else(|e| e.into_inner());
+            let summary = tally.entry(service.to_string()).or_default();
+            for (files, n) in decided.external {
+                *summary.external.entry(files).or_default() += n;
+            }
+            summary.unresolved += decided.unresolved;
+        }
+        count
+    }
+
+    /// Whether `call` is the consumer row `row` names: a document row at the
+    /// same file, line and key, still bound `Served` as it was held.
+    fn is_row_of(&self, call: &crate::analyzer::ApiEndpointDetails, row: &HeldRow) -> bool {
+        if call.key != row.key
+            || call.schema_binding != Some(SchemaBinding::Served)
+            || call.resolution_source
+                != Some(crate::agents::file_analyzer_agent::ResolutionSource::GraphqlDocument)
+        {
+            return false;
+        }
+        let location = call.file_path.to_string_lossy();
+        let Some((file, line)) = location.rsplit_once(':') else {
+            return false;
+        };
+        line.parse::<u32>() == Ok(row.line)
+            && self.scanned_relative(Path::new(file)) == self.scanned_relative(&row.file)
+    }
+
+    /// Keep the rows of the documents `attribution` held among `service`'s
+    /// consumers (`extraction`, once applied), for [`Self::settle_held`],
+    /// replacing what an earlier attribution of the same service held.
+    pub fn hold(
+        &self,
+        service: &str,
+        attribution: &ConsumerAttribution,
+        extraction: &GraphqlExtraction,
+    ) {
+        let rows: Vec<HeldRow> = extraction
+            .consumers
+            .iter()
+            .filter_map(|op| {
+                let document = attribution
+                    .held
+                    .get(&(op.file_path.clone(), op.document_line))?;
+                Some(HeldRow {
+                    document: document.clone(),
+                    key: op.key.clone(),
+                    file: op.file_path.clone(),
+                    line: op.line,
+                })
+            })
+            .collect();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if rows.is_empty() {
+            held.remove(service);
+        } else {
+            held.insert(service.to_string(), rows);
+        }
     }
 
     /// Record what `service`'s attribution removed, replacing an earlier
@@ -1296,10 +2515,98 @@ pub fn extract_from_document_text(
     file_path: &Path,
     base_line: u32,
 ) -> GraphqlExtraction {
+    extract_from_embedded_text(text, file_path, base_line, 0)
+}
+
+/// [`extract_from_document_text`] for text that starts `base_offset` bytes into
+/// its host file, so each producer's `name_offset` is a byte of that file.
+pub fn extract_from_embedded_text(
+    text: &str,
+    file_path: &Path,
+    base_line: u32,
+    base_offset: u32,
+) -> GraphqlExtraction {
+    parse_document_text(text, file_path, base_line, base_offset).unwrap_or_default()
+}
+
+/// The 1-based line and the byte of a field's name token in `text`. graphql-parser places a
+/// described field's position at its description, so with one the description
+/// string (a `"""` block or a `"` string) is skipped, then whitespace, commas
+/// and `#` comments, and the name's line is the answer. A field with no
+/// description keeps `line`. A position that points outside `text` answers
+/// `(line, 0)`.
+fn field_name_place(text: &str, line: usize, column: usize, described: bool) -> (usize, usize) {
+    let mut start = 0;
+    for _ in 1..line {
+        match text[start..].find('\n') {
+            Some(i) => start += i + 1,
+            None => return (line, 0),
+        }
+    }
+    let Some((offset, _)) = text[start..].char_indices().nth(column.saturating_sub(1)) else {
+        return (line, start);
+    };
+    if !described {
+        return (line, start + offset);
+    }
+    let bytes = text.as_bytes();
+    let mut at = start + offset;
+    // Bytes only from here: a description may hold multi-byte characters, and
+    // `at` must never be sliced as a str.
+    let closer: &[u8] = if bytes[at..].starts_with(b"\"\"\"") {
+        b"\"\"\""
+    } else if bytes[at..].starts_with(b"\"") {
+        b"\""
+    } else {
+        return (line, at);
+    };
+    at += closer.len();
+    while at < bytes.len() {
+        if bytes[at] == b'\\' {
+            at += 2;
+        } else if bytes[at..].starts_with(closer) {
+            at += closer.len();
+            break;
+        } else {
+            at += 1;
+        }
+    }
+    let mut at = at.min(bytes.len());
+    while at < bytes.len() {
+        match bytes[at] {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' => at += 1,
+            b'#' => {
+                while at < bytes.len() && bytes[at] != b'\n' {
+                    at += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    (
+        line + bytes[start..at]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count(),
+        at,
+    )
+}
+
+/// [`extract_from_document_text`], with `None` when the text parses as neither
+/// a schema nor an executable document, so a caller that reads a whole file
+/// can record it as unread (carrick#3758).
+fn parse_document_text(
+    text: &str,
+    file_path: &Path,
+    base_line: u32,
+    base_offset: u32,
+) -> Option<GraphqlExtraction> {
     let mut extraction = GraphqlExtraction::default();
+    let mut parsed = false;
     let to_line = |pos_line: usize| base_line.saturating_add(pos_line.saturating_sub(1) as u32);
 
     if let Ok(schema) = graphql_parser::parse_schema::<String>(text) {
+        parsed = true;
         use graphql_parser::schema::{Definition, TypeDefinition, TypeExtension};
 
         // Root operation type names default to Query/Mutation/Subscription
@@ -1331,6 +2638,12 @@ pub fn extract_from_document_text(
         }
 
         for definition in &schema.definitions {
+            if let Some((name, output)) = sdl_output_type(definition) {
+                extraction.schema_types.record_output(name, output);
+            }
+        }
+
+        for definition in &schema.definitions {
             let (name, fields) = match definition {
                 Definition::TypeDefinition(TypeDefinition::Object(obj)) => {
                     has_type_system_definitions = true;
@@ -1340,8 +2653,30 @@ pub fn extract_from_document_text(
                     has_type_system_definitions = true;
                     (&ext.name, &ext.fields)
                 }
+                Definition::TypeDefinition(TypeDefinition::Interface(interface)) => {
+                    has_type_system_definitions = true;
+                    let names = interface.fields.iter().map(|field| field.name.clone());
+                    extraction.schema_types.add(&interface.name, names);
+                    continue;
+                }
+                Definition::TypeExtension(TypeExtension::Interface(interface)) => {
+                    has_type_system_definitions = true;
+                    let names = interface.fields.iter().map(|field| field.name.clone());
+                    extraction.schema_types.add(&interface.name, names);
+                    continue;
+                }
+                Definition::TypeExtension(TypeExtension::InputObject(input)) => {
+                    has_type_system_definitions = true;
+                    let names = input.fields.iter().map(|field| field.name.clone());
+                    extraction.schema_types.add(&input.name, names);
+                    continue;
+                }
                 Definition::TypeDefinition(other) => {
                     has_type_system_definitions = true;
+                    if let TypeDefinition::InputObject(input) = other {
+                        let names = input.fields.iter().map(|field| field.name.clone());
+                        extraction.schema_types.add(&input.name, names);
+                    }
                     if let Some((name, declaration)) = input_declaration(other) {
                         extraction
                             .input_declarations
@@ -1356,15 +2691,26 @@ pub fn extract_from_document_text(
                 }
                 Definition::SchemaDefinition(_) => continue,
             };
+            extraction
+                .schema_types
+                .add(name, fields.iter().map(|field| field.name.clone()));
             let Some((_, kind)) = roots.iter().find(|(root, _)| root == name) else {
                 continue;
             };
+            extraction.schema_types.roots.insert(name.clone(), *kind);
             for field in fields {
+                let (name_line, name_byte) = field_name_place(
+                    text,
+                    field.position.line,
+                    field.position.column,
+                    field.description.is_some(),
+                );
                 extraction.producers.push(GraphqlOp {
                     key: OperationKey::graphql(*kind, field.name.clone()),
                     file_path: file_path.to_path_buf(),
-                    line: to_line(field.position.line),
+                    line: to_line(name_line),
                     document_line: base_line,
+                    name_offset: base_offset.saturating_add(name_byte as u32),
                     // Deterministic anchor: the root field's SDL type
                     // expression (e.g. `Order`, `Order!`, `[Order!]!`).
                     primary_type_symbol: Some(render_sdl_type(&field.field_type)),
@@ -1375,6 +2721,8 @@ pub fn extract_from_document_text(
                     // graphql_operations fill these in the engine merge (Stage B1).
                     resolver_file: None,
                     resolver_line: None,
+                    // Set in the engine merge from the schema-keyed reader.
+                    schema_keyed_place: None,
                     // Populated in the engine merge only when the LLM located a
                     // co-located backing type for a resolver-less field (#248).
                     response_type_symbol: None,
@@ -1387,7 +2735,11 @@ pub fn extract_from_document_text(
                     operation: None,
                     located_field_type: None,
                     schema_binding: None,
+                    undeclared_selection: None,
                     arguments: sdl_arguments(field),
+                    sdl_root_type: Some(name.clone()),
+                    absent_module_document: None,
+                    schema_result_type: None,
                 });
             }
         }
@@ -1396,13 +2748,15 @@ pub fn extract_from_document_text(
         // schema, not an executable document — done, even if no root fields
         // were found (e.g. a file defining only `type User`).
         if has_type_system_definitions {
-            return extraction;
+            return Some(extraction);
         }
     }
 
     if let Ok(document) = graphql_parser::parse_query::<String>(text) {
+        parsed = true;
         use graphql_parser::query::Definition;
 
+        let fragments = crate::graphql_selection::fragments_of(&document);
         for definition in &document.definitions {
             let Definition::Operation(operation) = definition else {
                 continue; // standalone fragments carry no operation identity
@@ -1411,7 +2765,8 @@ pub fn extract_from_document_text(
             // spreads can't be resolved without the fragment source (often
             // interpolated) and introspection fields are no operation, so
             // neither is a root field here — skip, never guess.
-            let (operation, roots) = crate::graphql_document_sites::parsed_operation(operation);
+            let (operation, roots) =
+                crate::graphql_document_sites::parsed_operation(operation, &fragments);
             for field in roots {
                 extraction.consumers.push(GraphqlOp {
                     // alias-aware: match on the real field name, not the alias
@@ -1419,6 +2774,7 @@ pub fn extract_from_document_text(
                     file_path: file_path.to_path_buf(),
                     line: to_line(field.position.line),
                     document_line: base_line,
+                    name_offset: 0,
                     // Executable documents carry no SDL type — the SDL-derived
                     // anchor stays unset. The consumer's real TS result type is
                     // captured separately at the `client.request<T>(DOC)` call
@@ -1431,6 +2787,7 @@ pub fn extract_from_document_text(
                     // Consumers never carry a resolver location.
                     resolver_file: None,
                     resolver_line: None,
+                    schema_keyed_place: None,
                     // Producer-only fallback; never set on consumers.
                     response_type_symbol: None,
                     response_type_source: None,
@@ -1447,13 +2804,129 @@ pub fn extract_from_document_text(
                     // Read once a locate has joined (carrick#1760).
                     located_field_type: None,
                     schema_binding: None,
+                    // Read once attribution binds the row to a served schema.
+                    undeclared_selection: None,
                     arguments: None,
+                    sdl_root_type: None,
+                    absent_module_document: None,
+                    schema_result_type: None,
                 });
             }
         }
     }
 
-    extraction
+    parsed.then_some(extraction)
+}
+
+/// The output type a definition declares, for the service's type table.
+fn sdl_output_type(
+    definition: &graphql_parser::schema::Definition<'_, String>,
+) -> Option<(String, SdlOutputType)> {
+    use graphql_parser::schema::{Definition, TypeDefinition, TypeExtension};
+    let fields = |fields: &[graphql_parser::schema::Field<'_, String>]| {
+        SdlOutputType::Fields(
+            fields
+                .iter()
+                .map(|f| (f.name.clone(), sdl_leaf(&f.field_type)))
+                .collect(),
+        )
+    };
+    match definition {
+        Definition::TypeDefinition(TypeDefinition::Object(o)) => {
+            Some((o.name.clone(), fields(&o.fields)))
+        }
+        Definition::TypeDefinition(TypeDefinition::Interface(i)) => {
+            Some((i.name.clone(), fields(&i.fields)))
+        }
+        Definition::TypeExtension(TypeExtension::Object(o)) => {
+            Some((o.name.clone(), fields(&o.fields)))
+        }
+        Definition::TypeExtension(TypeExtension::Interface(i)) => {
+            Some((i.name.clone(), fields(&i.fields)))
+        }
+        Definition::TypeDefinition(TypeDefinition::Union(u)) => {
+            Some((u.name.clone(), SdlOutputType::Union(u.types.clone())))
+        }
+        Definition::TypeExtension(TypeExtension::Union(u)) => {
+            Some((u.name.clone(), SdlOutputType::Union(u.types.clone())))
+        }
+        Definition::TypeDefinition(TypeDefinition::Enum(e)) => {
+            Some((e.name.clone(), SdlOutputType::Enum))
+        }
+        Definition::TypeDefinition(TypeDefinition::Scalar(s)) => {
+            Some((s.name.clone(), SdlOutputType::Scalar))
+        }
+        _ => None,
+    }
+}
+
+/// A field's SDL type with its wrappers, every named type a [`Leaf::Type`]
+/// until [`graphql_types`] classifies it.
+pub(crate) fn sdl_leaf(ty: &graphql_parser::schema::Type<'_, String>) -> Leaf {
+    use graphql_parser::schema::Type;
+    match ty {
+        Type::NamedType(name) => Leaf::Type(name.clone()),
+        Type::ListType(inner) => Leaf::List(Box::new(sdl_leaf(inner))),
+        Type::NonNullType(inner) => Leaf::NonNull(Box::new(sdl_leaf(inner))),
+    }
+}
+
+/// The service's type table (carrick#4403): every object, interface and
+/// union its schemas declare, each field's named type classified against
+/// every schema file of the service. `None` when they declare none.
+pub fn graphql_types(declared: &SdlTypeFields) -> Option<GraphqlTypes> {
+    let table: GraphqlTypes = declared
+        .outputs
+        .iter()
+        .filter_map(|(name, output)| {
+            let entry = match output {
+                SdlOutputType::Fields(fields) => GraphqlType::Fields(
+                    fields
+                        .iter()
+                        .map(|(field, leaf)| (field.clone(), classify_leaf(leaf, declared)))
+                        .collect(),
+                ),
+                SdlOutputType::Union(members) => GraphqlType::Members(members.clone()),
+                SdlOutputType::Enum | SdlOutputType::Scalar => return None,
+            };
+            Some((name.clone(), entry))
+        })
+        .collect();
+    (!table.is_empty()).then_some(table)
+}
+
+/// `leaf` with each named type classified against the service's
+/// declarations: a built-in or declared scalar, a declared enum, or a
+/// reference (declared object, interface or union, or a name no schema of
+/// the service declares).
+fn classify_leaf(leaf: &Leaf, declared: &SdlTypeFields) -> Leaf {
+    match leaf {
+        Leaf::List(inner) => Leaf::List(Box::new(classify_leaf(inner, declared))),
+        Leaf::NonNull(inner) => Leaf::NonNull(Box::new(classify_leaf(inner, declared))),
+        Leaf::Type(name) | Leaf::Scalar(name) | Leaf::Enum(name) => {
+            match declared.outputs.get(name) {
+                Some(SdlOutputType::Enum) => Leaf::Enum(name.clone()),
+                Some(SdlOutputType::Scalar) => Leaf::Scalar(name.clone()),
+                None if crate::graphql_selection::BUILT_IN_SCALARS.contains(&name.as_str()) => {
+                    Leaf::Scalar(name.clone())
+                }
+                Some(SdlOutputType::Fields(_) | SdlOutputType::Union(_)) | None => {
+                    Leaf::Type(name.clone())
+                }
+            }
+        }
+    }
+}
+
+impl GraphqlOp {
+    /// The root field this producer's response is read from (carrick#4403).
+    /// `None` for a consumer.
+    pub fn graphql_root(&self) -> Option<GraphqlRoot> {
+        Some(GraphqlRoot {
+            type_name: self.sdl_root_type.clone()?,
+            field: self.key.graphql_field()?.to_string(),
+        })
+    }
 }
 
 /// A root field's argument list, or `None` when it declares no argument.
@@ -1799,6 +3272,25 @@ impl TaggedTplVisitor<'_> {
     }
 }
 
+/// Whether a template's tag is named for GraphQL (`gql`, `graphql`). The one
+/// reader of a tag's name: any other tag is read by its text
+/// ([`is_graphql_document_text`]). The `{ ... }` shorthand parses as a
+/// document from plenty of text that is not GraphQL, so the name still decides
+/// it; the shorthand can read the store's labels instead once this module can
+/// (N17).
+fn is_graphql_tag_name(tag: &Expr) -> bool {
+    matches!(tag, Expr::Ident(ident) if matches!(ident.sym.as_ref(), "gql" | "graphql"))
+}
+
+/// Whether the text of a template under any tag is a GraphQL document: an
+/// executable one with a named operation or a fragment, or SDL with at least
+/// one definition.
+fn is_graphql_document_text(text: &str) -> bool {
+    crate::graphql_document_sites::is_executable_document(text)
+        || graphql_parser::parse_schema::<String>(text)
+            .is_ok_and(|schema| !schema.definitions.is_empty())
+}
+
 impl Visit for TaggedTplVisitor<'_> {
     fn visit_import_decl(&mut self, node: &ImportDecl) {
         // Record every named import's local name → module specifier (copy of the
@@ -1818,9 +3310,7 @@ impl Visit for TaggedTplVisitor<'_> {
         // from that one parse, rather than parsing the text a second time here.
         let mut stashed = false;
         if let (swc_ecma_ast::Pat::Ident(binding), Some(init)) = (&node.name, node.init.as_deref())
-            && let Expr::TaggedTpl(tpl) = init
-            && let Expr::Ident(tag) = &*tpl.tag
-            && matches!(tag.sym.as_ref(), "gql" | "graphql")
+            && matches!(init, Expr::TaggedTpl(_))
         {
             self.pending_gql_binding = Some(binding.id.sym.to_string());
             stashed = true;
@@ -1834,16 +3324,25 @@ impl Visit for TaggedTplVisitor<'_> {
     }
 
     fn visit_tagged_tpl(&mut self, node: &TaggedTpl) {
-        if let Expr::Ident(tag) = &*node.tag
-            && matches!(tag.sym.as_ref(), "gql" | "graphql")
-        {
-            let text = tagged_tpl_text(node);
+        // The binding stashed for this template (the declarator's init is the
+        // first tagged template under it); taken now so a rejected template
+        // cannot leave it for one nested inside.
+        let binding = self.pending_gql_binding.take();
+        let text = tagged_tpl_text(node);
+        if is_graphql_tag_name(&node.tag) || is_graphql_document_text(&text) {
             let base_line = self.cm.lookup_char_pos(node.span().lo).line as u32;
-            let parsed = extract_from_document_text(&text, self.file_path, base_line);
+            // The template's first byte in the file, past its backtick.
+            let base_offset = self
+                .cm
+                .lookup_byte_offset(node.tpl.span.lo)
+                .pos
+                .0
+                .saturating_add(1);
+            let parsed = extract_from_embedded_text(&text, self.file_path, base_line, base_offset);
             // Reuse this single parse to record the const→key association for the
-            // enclosing `const NAME = gql\`...\`` declarator (set in
+            // enclosing `const NAME = <tag>\`...\`` declarator (set in
             // `visit_var_declarator`), so the document is parsed only once.
-            if let Some(binding) = self.pending_gql_binding.take()
+            if let Some(binding) = binding
                 && let Some(key) = single_operation_key(&parsed)
             {
                 self.gql_const_key.insert(binding, key.canonical());
@@ -1963,6 +3462,128 @@ fn is_builtin_type(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+
+    /// carrick#5307: the share edge, a second definer, a declaring definer,
+    /// and the floor for a small schema.
+    #[test]
+    fn a_printed_schema_is_served_from_ninety_percent_by_one_service() {
+        let all = [true; 3];
+        assert_eq!(printed_schema_server(&[0, 90, 0], &all, 100), Some(1));
+        assert_eq!(printed_schema_server(&[0, 89, 0], &all, 100), None);
+        assert_eq!(
+            printed_schema_server(&[5, 5], &all, 5),
+            None,
+            "two definers"
+        );
+        assert_eq!(
+            printed_schema_server(&[100, 1], &all, 100),
+            None,
+            "another holds one"
+        );
+        assert_eq!(
+            printed_schema_server(&[100, 1], &[true, false], 100),
+            None,
+            "a declaring service that defines one blocks too"
+        );
+        assert_eq!(
+            printed_schema_server(&[0, 100], &[true, false], 100),
+            None,
+            "a declaring service never serves a schema it does not declare"
+        );
+        assert_eq!(printed_schema_server(&[0, 0], &all, 4), None);
+        assert_eq!(printed_schema_server(&[], &[], 0), None);
+        assert_eq!(printed_schema_server(&[3], &all, 3), Some(0), "the floor");
+        assert_eq!(
+            printed_schema_server(&[2], &all, 2),
+            None,
+            "under the floor"
+        );
+        assert_eq!(printed_schema_server(&[1], &all, 1), None, "one field");
+    }
+
+    fn producer_lines(sdl: &str, base_line: u32) -> Vec<u32> {
+        extract_from_document_text(sdl, Path::new("schema.graphql"), base_line)
+            .producers
+            .iter()
+            .map(|op| op.line)
+            .collect()
+    }
+
+    /// A producer sits on its field's name line, not on the description above
+    /// it (carrick#1295): one-line and multi-line block strings, a `"` string,
+    /// no description, a description that reads like a field, an escaped
+    /// triple quote, a comment between description and name, and an embedded
+    /// document with a base line.
+    #[test]
+    fn a_described_field_is_on_its_name_line() {
+        let sdl = r#"type Query {
+  """Doc"""
+  one: Int
+  """
+  Many
+  lines
+  """
+  two: Int
+  "plain"
+  three: Int
+  plain: Int
+  """approve(id: ID!): Bill \""" x"""
+  # note
+  four: Int
+}
+"#;
+        assert_eq!(producer_lines(sdl, 1), vec![3, 8, 10, 11, 14]);
+        assert_eq!(producer_lines(sdl, 10), vec![12, 17, 19, 20, 23]);
+    }
+
+    /// The byte of a producer's name token (carrick#3989): distinct for
+    /// neighbours that share a prefix, past a description, and on one line, and
+    /// shifted by a template's own first byte.
+    #[test]
+    fn a_field_name_offset_points_at_its_name() {
+        let offsets = |text: &str, base: u32| -> Vec<(String, u32)> {
+            extract_from_embedded_text(text, Path::new("schema.graphql"), 1, base)
+                .producers
+                .iter()
+                .map(|op| (op.key.canonical(), op.name_offset))
+                .collect()
+        };
+        let check = |text: &str, base: u32| {
+            for (key, offset) in offsets(text, base) {
+                let name = key.rsplit('|').next().unwrap();
+                assert!(
+                    text[(offset - base) as usize..].starts_with(name),
+                    "{key} at {offset}"
+                );
+            }
+            let mut all: Vec<u32> = offsets(text, base).into_iter().map(|o| o.1).collect();
+            let seen = all.len();
+            all.sort();
+            all.dedup();
+            assert_eq!(all.len(), seen, "offsets are distinct in {text:?}");
+        };
+        check("type Query {\n  crate: Int\n  crates: Int\n}\n", 0);
+        check(
+            "type Query {\n  \"\"\"Described.\n  crate: here\"\"\"\n  crate: Int\n  crates: Int\n}\n",
+            0,
+        );
+        check("type Query { a: Int b: Int }", 0);
+        check("type Query { a: Int b: Int }", 40);
+        assert_eq!(offsets("type Query { a: Int b: Int }", 40)[0].1, 53);
+    }
+
+    /// Multi-byte characters in a description must not panic the scan, and an
+    /// unterminated description must not either.
+    #[test]
+    fn a_description_with_multibyte_text_is_skipped_safely() {
+        let sdl = "type Query {\n  \"\"\"Café \u{1F600}\n  日本語\"\"\"\n  one: Int\n  \"say \\\"é\\\" \u{1F600}\"\n  two: Int\n  \"\"\"é\\\"\u{1F600}\"\"\"\n  three: Int\n}\n";
+        assert_eq!(producer_lines(sdl, 1), vec![4, 6, 8]);
+        // Unterminated at end of file: the parser rejects it, no panic.
+        let open = "type Query {\n  \"\"\"é\u{1F600} never closed\n  one: Int\n}\n";
+        let _ = producer_lines(open, 1);
+        assert_eq!(field_name_place(open, 2, 3, true).0, 5);
+    }
 
     /// A repo with a `.graphql` file inside and a link to one outside it.
     /// Returns the temp dir and the repo root (canonical).
@@ -1992,6 +3613,11 @@ mod tests {
         (dir, root)
     }
 
+    /// Each of `roots`, walked whole.
+    fn whole(roots: Vec<PathBuf>) -> Vec<WalkRoot> {
+        roots.into_iter().map(WalkRoot::from).collect()
+    }
+
     fn names(root: &Path, files: Vec<PathBuf>) -> Vec<String> {
         files
             .iter()
@@ -2005,7 +3631,7 @@ mod tests {
     #[test]
     fn untrusted_service_schema_walk_skips_a_link_out_of_the_checkout() {
         let (_dir, root) = repo_with_linked_schemas();
-        let roots = vec![root.clone()];
+        let roots = vec![WalkRoot::from(root.clone())];
         let open = names(&root, graphql_files_under_within(&roots, |_| None));
         assert!(
             open.contains(&"schema/linked.graphql".to_string()),
@@ -2033,6 +3659,38 @@ mod tests {
         let mut keys: Vec<String> = ops.iter().map(|op| op.key.canonical()).collect();
         keys.sort();
         keys
+    }
+
+    #[test]
+    fn a_graphql_file_that_does_not_parse_is_on_the_unread_list() {
+        let repo = tempfile::tempdir().unwrap();
+        let src = repo.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("good.graphql"), "type Query { item: String }").unwrap();
+        std::fs::write(src.join("broken_schema.graphql"), "type Query { item: ").unwrap();
+        std::fs::write(src.join("broken_document.graphql"), "query Q { item ").unwrap();
+        std::fs::write(src.join("empty.graphql"), "  \n").unwrap();
+        let service = "graphql-unread-3758".to_string();
+        crate::scan_health::forget_service_losses(Some(&service));
+        let extraction = crate::current_service::sync_scope(Some(service.clone()), || {
+            scan_repo(std::slice::from_ref(&src), &[], &[])
+        });
+        let unread = crate::scan_health::unread_sources_for(Some(&service));
+        crate::scan_health::forget_service_losses(Some(&service));
+        let mut named: Vec<String> = unread
+            .iter()
+            .map(|(path, reason)| {
+                assert_eq!(*reason, crate::findings::FileNotReadReason::DoesNotParse);
+                Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into()
+            })
+            .collect();
+        named.sort();
+        assert_eq!(named, ["broken_document.graphql", "broken_schema.graphql"]);
+        assert_eq!(keys(&extraction.producers), ["graphql|query|item"]);
     }
 
     #[test]
@@ -2099,6 +3757,262 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn table_of(sdl: &str) -> GraphqlTypes {
+        let result = extract_from_document_text(sdl, Path::new("schema.graphql"), 1);
+        graphql_types(&result.schema_types).expect("table")
+    }
+
+    fn json_of<T: serde::Serialize>(value: &T) -> serde_json::Value {
+        serde_json::to_value(value).expect("serialises")
+    }
+
+    /// carrick#4403: the wire shape the cloud's reader is built against, one
+    /// example of each `Leaf` variant, each table entry and the root.
+    #[test]
+    fn graphql_types_wire_shape_is_pinned() {
+        let ty = |name: &str| Box::new(Leaf::Type(name.to_string()));
+        assert_eq!(
+            json_of(&Leaf::Scalar("String".into())),
+            serde_json::json!({ "scalar": "String" })
+        );
+        assert_eq!(
+            json_of(&Leaf::Enum("Status".into())),
+            serde_json::json!({ "enum": "Status" })
+        );
+        assert_eq!(
+            json_of(&Leaf::List(ty("Line"))),
+            serde_json::json!({ "list": { "type": "Line" } })
+        );
+        assert_eq!(
+            json_of(&Leaf::NonNull(ty("Line"))),
+            serde_json::json!({ "non_null": { "type": "Line" } })
+        );
+        assert_eq!(
+            json_of(&Leaf::Type("Invoice".into())),
+            serde_json::json!({ "type": "Invoice" })
+        );
+        assert_eq!(
+            json_of(&GraphqlType::Fields(BTreeMap::from([(
+                "id".to_string(),
+                Leaf::Scalar("ID".into())
+            )]))),
+            serde_json::json!({ "fields": { "id": { "scalar": "ID" } } })
+        );
+        assert_eq!(
+            json_of(&GraphqlType::Members(vec!["Card".into(), "Bank".into()])),
+            serde_json::json!({ "members": ["Card", "Bank"] })
+        );
+        assert_eq!(
+            json_of(&GraphqlRoot {
+                type_name: "Query".into(),
+                field: "invoice".into()
+            }),
+            serde_json::json!({ "type": "Query", "field": "invoice" })
+        );
+    }
+
+    /// Each field keeps its list and non-null wrappers; a named type is a
+    /// built-in or declared scalar, a declared enum, or a reference.
+    #[test]
+    fn graphql_types_state_each_field_with_its_wrappers() {
+        let table = table_of(
+            r#"
+            scalar DateTime
+            enum Status { A B }
+            type Line { unitPriceMinor: String! }
+            type Invoice {
+                id: ID!
+                totalMinor: String
+                issuedOn: DateTime!
+                lines: [Line!]!
+                status: Status
+            }
+            type Query { invoice(id: ID!): Invoice }
+        "#,
+        );
+        assert_eq!(
+            json_of(&table),
+            serde_json::json!({
+                "Invoice": { "fields": {
+                    "id": { "non_null": { "scalar": "ID" } },
+                    "totalMinor": { "scalar": "String" },
+                    "issuedOn": { "non_null": { "scalar": "DateTime" } },
+                    "lines": { "non_null": { "list": { "non_null": { "type": "Line" } } } },
+                    "status": { "enum": "Status" },
+                } },
+                "Line": { "fields": {
+                    "unitPriceMinor": { "non_null": { "scalar": "String" } },
+                } },
+                "Query": { "fields": { "invoice": { "type": "Invoice" } } },
+            })
+        );
+    }
+
+    /// A type that reaches itself is two references, not a walk.
+    #[test]
+    fn graphql_types_hold_a_cycle_as_references() {
+        let table = table_of(
+            r#"
+            type Node { id: ID!, parent: Node, kids: [Node!]! }
+            type Query { node: Node }
+        "#,
+        );
+        assert_eq!(
+            json_of(&table["Node"]),
+            serde_json::json!({ "fields": {
+                "id": { "non_null": { "scalar": "ID" } },
+                "parent": { "type": "Node" },
+                "kids": { "non_null": { "list": { "non_null": { "type": "Node" } } } },
+            } })
+        );
+    }
+
+    /// A union records its members; an interface records its fields.
+    #[test]
+    fn graphql_types_record_union_members_and_interface_fields() {
+        let table = table_of(
+            r#"
+            interface Named { name: String }
+            type Card implements Named { name: String, last4: String }
+            type Bank implements Named { name: String, iban: String }
+            union Method = Card | Bank
+            type Query { method: Method, named: [Named!]! }
+        "#,
+        );
+        assert_eq!(
+            table["Method"],
+            GraphqlType::Members(vec!["Card".to_string(), "Bank".to_string()])
+        );
+        assert_eq!(
+            json_of(&table["Named"]),
+            serde_json::json!({ "fields": { "name": { "scalar": "String" } } })
+        );
+    }
+
+    /// A root field returning a scalar or an enum still names its root;
+    /// its type has no entry of its own to walk.
+    #[test]
+    fn a_scalar_root_names_its_root_and_has_no_fields_to_walk() {
+        let sdl = "enum S { A }\ntype Query { count: Int, s: S }";
+        let result = extract_from_document_text(sdl, Path::new("schema.graphql"), 1);
+        let roots: Vec<_> = result
+            .producers
+            .iter()
+            .map(|op| json_of(&op.graphql_root()))
+            .collect();
+        assert_eq!(
+            roots,
+            vec![
+                serde_json::json!({ "type": "Query", "field": "count" }),
+                serde_json::json!({ "type": "Query", "field": "s" }),
+            ]
+        );
+        let table = graphql_types(&result.schema_types).expect("table");
+        assert_eq!(
+            json_of(&table),
+            serde_json::json!({ "Query": { "fields": {
+                "count": { "scalar": "Int" },
+                "s": { "enum": "S" },
+            } } })
+        );
+    }
+
+    /// The root is the type the schema names for the operation, not its kind.
+    #[test]
+    fn graphql_root_is_the_renamed_root_type() {
+        let sdl = "schema { query: RootQuery }\ntype RootQuery { me: ID }";
+        let result = extract_from_document_text(sdl, Path::new("schema.graphql"), 1);
+        assert_eq!(
+            result.producers[0].graphql_root(),
+            Some(GraphqlRoot {
+                type_name: "RootQuery".to_string(),
+                field: "me".to_string()
+            })
+        );
+        assert!(
+            graphql_types(&result.schema_types).expect("table")["RootQuery"].eq(
+                &GraphqlType::Fields(BTreeMap::from([(
+                    "me".to_string(),
+                    Leaf::Scalar("ID".to_string())
+                )]))
+            )
+        );
+    }
+
+    /// Types, extensions, enums and scalars another file of the service
+    /// declares are read before a field is classified; a name no file
+    /// declares stays a reference with no entry.
+    #[test]
+    fn graphql_types_read_every_file_of_the_service() {
+        let mut a = extract_from_document_text(
+            "type Query { invoice: Invoice, pay: Method }\nunion Method = Card",
+            Path::new("a.graphql"),
+            1,
+        );
+        let b = extract_from_document_text(
+            "type Invoice { id: ID!, at: DateTime, state: State }\n\
+             extend type Invoice { owner: Account }\n\
+             extend union Method = Bank\n\
+             type Card { id: ID! }\ntype Bank { id: ID! }\n\
+             enum State { OPEN }\nscalar DateTime",
+            Path::new("b.graphql"),
+            1,
+        );
+        a.merge(b);
+        let table = graphql_types(&a.schema_types).expect("table");
+        assert_eq!(
+            json_of(&table["Invoice"]),
+            serde_json::json!({ "fields": {
+                "id": { "non_null": { "scalar": "ID" } },
+                "at": { "scalar": "DateTime" },
+                "state": { "enum": "State" },
+                "owner": { "type": "Account" },
+            } })
+        );
+        assert_eq!(
+            table["Method"],
+            GraphqlType::Members(vec!["Card".to_string(), "Bank".to_string()])
+        );
+        assert!(!table.contains_key("Account"));
+    }
+
+    /// A schema whose every type links to six others (the shape whose
+    /// per-root leaf trees grew as links^depth, 7.9 MB for one root field)
+    /// yields a table linear in the schema: bounded bytes per type, the same
+    /// bound at 60 types and at 600.
+    #[test]
+    fn graphql_types_of_a_dense_schema_grow_linearly() {
+        fn dense(types: usize) -> String {
+            let mut sdl = String::new();
+            for n in 0..types {
+                sdl.push_str(&format!("type T{n} {{ id: ID!, name: String"));
+                for link in 0..6 {
+                    sdl.push_str(&format!(", r{link}: T{}", (n * 7 + link * 13 + 1) % types));
+                }
+                sdl.push_str(" }\n");
+            }
+            sdl.push_str("type Query {");
+            for root in 0..12 {
+                sdl.push_str(&format!(" q{root}: [T{root}!]!"));
+            }
+            sdl.push_str(" }\n");
+            sdl
+        }
+        const MAX_BYTES_PER_TYPE: usize = 256;
+        let mut sizes = Vec::new();
+        for types in [60, 600] {
+            let table = table_of(&dense(types));
+            assert_eq!(table.len(), types + 1);
+            let bytes = serde_json::to_string(&table).expect("serialises").len();
+            assert!(
+                bytes <= MAX_BYTES_PER_TYPE * (types + 1),
+                "{bytes} bytes for {types} types"
+            );
+            sizes.push(bytes);
+        }
+        assert!(sizes[1] < sizes[0] * 11, "{sizes:?}");
     }
 
     /// Stage B2: a producer op formats as `"{kind} {field}: {sdl_type}"`, the
@@ -2261,7 +4175,7 @@ mod tests {
         )
         .unwrap();
 
-        let hints = GraphqlProducerHints::collect(vec![dir.clone()], &[], &[]);
+        let hints = GraphqlProducerHints::collect(&whole(vec![dir.clone()]), &[], &[]);
         assert_eq!(hints.lines, vec!["query order: Order".to_string()]);
         assert!(!hints.is_empty());
         assert!(hints.file_within_scan_roots(&dir.join("resolvers.ts")));
@@ -2269,7 +4183,7 @@ mod tests {
         // A scan root with no SDL produces no hints (the no-op path).
         let empty_root = dir.join("nested-empty");
         std::fs::create_dir_all(&empty_root).unwrap();
-        let empty = GraphqlProducerHints::collect(vec![empty_root], &[], &[]);
+        let empty = GraphqlProducerHints::collect(&whole(vec![empty_root]), &[], &[]);
         assert!(empty.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
@@ -2295,7 +4209,7 @@ mod tests {
         )
         .unwrap();
 
-        let hints = GraphqlProducerHints::collect(vec![root], &[printed], &[]);
+        let hints = GraphqlProducerHints::collect(&whole(vec![root]), &[printed], &[]);
 
         assert_eq!(hints.lines, vec!["query order: Order".to_string()]);
         assert_eq!(
@@ -2309,7 +4223,7 @@ mod tests {
         assert!(hints.has_schema_fields());
 
         let declared_only = GraphqlProducerHints::collect(
-            vec![tmp.path().join("missing")],
+            &whole(vec![tmp.path().join("missing")]),
             &[tmp.path().join("printed.graphql")],
             &[],
         );
@@ -2375,11 +4289,8 @@ function subscribe(cb) {
         )
         .unwrap();
 
-        let hints = GraphqlConsumerHints::collect(
-            vec![],
-            std::slice::from_ref(&file),
-            &dir.to_string_lossy(),
-        );
+        let hints =
+            GraphqlConsumerHints::collect(&[], std::slice::from_ref(&file), &dir.to_string_lossy());
         std::fs::remove_dir_all(&dir).ok();
 
         // Only the unanchored subscription produces a hint line.
@@ -2393,7 +4304,7 @@ function subscribe(cb) {
         assert!(hints.file_has_hint(&file));
 
         // A file with no unanchored consumers yields no hints at all.
-        let empty = GraphqlConsumerHints::collect(vec![], &[], &dir.to_string_lossy());
+        let empty = GraphqlConsumerHints::collect(&[], &[], &dir.to_string_lossy());
         assert!(empty.is_empty());
         assert!(!empty.file_has_hint(&file));
     }
@@ -3134,15 +5045,15 @@ export const typeDefs = gql`
             root,
             &[
                 ServedSchemaSources {
-                    roots: roots("api"),
+                    roots: whole(roots("api")),
                     declared: vec![],
                 },
                 ServedSchemaSources {
-                    roots: roots("web"),
+                    roots: whole(roots("web")),
                     declared: vec![],
                 },
                 ServedSchemaSources {
-                    roots: roots("ops"),
+                    roots: whole(roots("ops")),
                     declared: vec![],
                 },
             ],
@@ -3268,7 +5179,10 @@ export const typeDefs = gql`
                 .collect()
         };
         let read = ["api/schema.graphql", "contracts/partner.graphql"];
-        assert_eq!(relative(graphql_files_under(&[root.to_path_buf()])), read);
+        assert_eq!(
+            relative(graphql_files_under(&[root.to_path_buf().into()])),
+            read
+        );
         assert_eq!(relative(graphql_files_on_disk(root)), read);
     }
 
@@ -3298,11 +5212,11 @@ export const typeDefs = gql`
             root,
             &[
                 ServedSchemaSources {
-                    roots: roots("api"),
+                    roots: whole(roots("api")),
                     declared: vec![],
                 },
                 ServedSchemaSources {
-                    roots: roots("web"),
+                    roots: whole(roots("web")),
                     declared: vec![],
                 },
             ],
@@ -3324,6 +5238,97 @@ export const typeDefs = gql`
         assert_eq!(files, vec![Path::new("api/src/schema.graphql")]);
     }
 
+    /// A service with its nested services' directories, as
+    /// `Config::load_services` computes them.
+    fn service_over(directory: Option<&str>, nested: &[&str], include: &[&str]) -> Config {
+        Config {
+            directory: directory.map(str::to_owned),
+            nested_directories: nested.iter().map(|dir| dir.to_string()).collect(),
+            include: include.iter().map(|dir| dir.to_string()).collect(),
+            ..Config::default()
+        }
+    }
+
+    /// carrick#553 for GraphQL files: a parent service's walk leaves its
+    /// nested services' directories out, as its source walk does; an
+    /// `include` root is walked whole.
+    #[test]
+    fn a_parent_services_walk_leaves_a_nested_services_graphql_files_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for rel in ["apps/api/schema.graphql", "docs/ops.graphql"] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "type Query { orders: [String] }").unwrap();
+        }
+        let listed = |service: &Config| -> Vec<String> {
+            let mut files = names(
+                root,
+                graphql_files_under(&service_walk_roots(root, service)),
+            );
+            files.sort();
+            files.dedup();
+            files
+        };
+
+        let parent = service_over(Some("."), &["apps/api"], &[]);
+        assert_eq!(listed(&parent), vec!["docs/ops.graphql".to_string()]);
+        let flat = service_over(None, &["apps/api"], &[]);
+        assert_eq!(listed(&flat), vec!["docs/ops.graphql".to_string()]);
+
+        let including = service_over(Some("."), &["apps/api"], &["apps/api"]);
+        assert_eq!(
+            listed(&including),
+            vec![
+                "apps/api/schema.graphql".to_string(),
+                "docs/ops.graphql".to_string()
+            ]
+        );
+    }
+
+    /// The order that lost a monorepo's documents: the root service, which
+    /// serves nothing, settled first and voted the nested server's schema
+    /// "not served" before the server had voted, so a client's document
+    /// against it read `External`. The root does not walk that file, so it
+    /// casts no vote on it.
+    #[test]
+    fn a_parent_service_does_not_vote_on_a_nested_services_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        write(
+            "apps/api/src/schema.graphql",
+            "type Query { orders: [String] }",
+        );
+        let document = write("apps/web/src/orders.gql", "query Orders { orders }");
+        let parent = service_over(Some("."), &["apps/api", "apps/web"], &[]);
+        let api = service_over(Some("apps/api"), &[], &[]);
+        let web = service_over(Some("apps/web"), &[], &[]);
+        let sources = |service: &Config| ServedSchemaSources {
+            roots: service_walk_roots(root, service),
+            declared: vec![],
+        };
+        let catalogue =
+            SchemaCatalogue::build(root, &[sources(&parent), sources(&api), sources(&web)]);
+
+        let mut parent_extraction = scan_walk_roots(&service_walk_roots(root, &parent), &[], &[]);
+        catalogue.settle_walked_schemas("(root)", &mut parent_extraction, false);
+        let web_extraction = scan_walk_roots(&service_walk_roots(root, &web), &[], &[]);
+        let attribution = catalogue.attribute(&web_extraction, |_| TransportOrigin::Unknown);
+        assert_eq!(
+            identity_of(&attribution, &web_extraction, &document.to_string_lossy()),
+            &DocumentIdentity::Served
+        );
+        let mut api_extraction = scan_walk_roots(&service_walk_roots(root, &api), &[], &[]);
+        catalogue.settle_walked_schemas("api", &mut api_extraction, true);
+        assert_eq!(api_extraction.producers.len(), 1);
+    }
+
     /// A second service that walks the same file and serves a schema keeps it
     /// served, whichever of the two is settled first.
     #[test]
@@ -3337,7 +5342,7 @@ export const typeDefs = gql`
         )
         .unwrap();
         let sources = ServedSchemaSources {
-            roots: vec![root.join("shared")],
+            roots: vec![root.join("shared").into()],
             declared: vec![],
         };
         let catalogue = SchemaCatalogue::build(root, &[sources.clone(), sources]);
@@ -3351,6 +5356,362 @@ export const typeDefs = gql`
         assert_eq!(second.producers.len(), 1);
         let schema = &catalogue.schemas[0];
         assert!(catalogue.is_served(schema));
+    }
+
+    /// The call rows the engine writes for `extraction`'s consumers: one per
+    /// operation at its file and line, read from its document, bound as the
+    /// attribution bound it.
+    fn document_call_rows(
+        extraction: &GraphqlExtraction,
+    ) -> Vec<crate::analyzer::ApiEndpointDetails> {
+        extraction
+            .consumers
+            .iter()
+            .map(|op| {
+                serde_json::from_value(serde_json::json!({
+                    "owner": null,
+                    "key": op.key,
+                    "params": [],
+                    "request_body": null,
+                    "response_body": null,
+                    "handler_name": null,
+                    "request_type": null,
+                    "response_type": null,
+                    "file_path": format!("{}:{}", op.file_path.display(), op.line),
+                    "resolution_source":
+                        crate::agents::file_analyzer_agent::ResolutionSource::GraphqlDocument,
+                    "schema_binding": op.schema_binding,
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// carrick#3888: a held document's row is removed with its own consumer
+    /// entry only. Two rows at one site and key (one call that runs either of
+    /// two documents) keep the other row's entry; a held row no call row
+    /// matches is not counted in the report.
+    #[test]
+    fn a_decided_row_takes_only_its_own_manifest_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        };
+        write("shared/schema.graphql", "type Query { accounts: [String] }");
+        write("b/src/index.ts", "export const b = 1;\n");
+        write("c/src/accounts.gql", "query Accounts { accounts }");
+        let catalogue = SchemaCatalogue::build(
+            root,
+            &[
+                ServedSchemaSources {
+                    roots: whole(vec![root.join("b"), root.join("shared")]),
+                    declared: vec![],
+                },
+                ServedSchemaSources {
+                    roots: whole(vec![root.join("c")]),
+                    declared: vec![],
+                },
+            ],
+        );
+        // `c` attributes before the lone walker `b` votes: held.
+        let mut extraction = scan_repo(&[root.join("c")], &[], &[]);
+        let attribution = catalogue.attribute(&extraction, |_| TransportOrigin::Unknown);
+        let summary = attribution.apply(&mut extraction);
+        catalogue.hold("c", &attribution, &extraction);
+        catalogue.record("c", summary);
+        let mut walker = scan_repo(&[root.join("b"), root.join("shared")], &[], &[]);
+        catalogue.settle_walked_schemas("b", &mut walker, false);
+
+        let row = document_call_rows(&extraction).remove(0);
+        let (file, line) =
+            crate::type_manifest::parse_file_location(&row.file_path.to_string_lossy());
+        use crate::cloud_storage::{
+            ManifestRole, ManifestTypeKind, ManifestTypeState, TypeEvidence, TypeManifestEntry,
+        };
+        let entry = TypeManifestEntry {
+            key: row.key.clone(),
+            role: ManifestRole::Consumer,
+            type_kind: ManifestTypeKind::Response,
+            type_alias: "Accounts".to_string(),
+            file_path: file.clone(),
+            line_number: line,
+            is_explicit: false,
+            type_state: ManifestTypeState::Unknown,
+            evidence: TypeEvidence {
+                file_path: file,
+                span_start: None,
+                span_end: None,
+                expression_text: None,
+                expression_line: None,
+                line_number: line,
+                infer_kind: crate::services::type_sidecar::InferKind::CallResult,
+                is_explicit: false,
+                type_state: ManifestTypeState::Unknown,
+                value_spans: Vec::new(),
+            },
+            resolved_definition: None,
+            expanded_definition: None,
+            primary_type_symbol: None,
+            defined_in: None,
+            any_provenance: Vec::new(),
+            unwidened_definition: None,
+            unwidened_out_of_budget: false,
+            response_modes: None,
+            stated_values: Default::default(),
+            graphql_root: None,
+            v1_before_demotion: None,
+            anchor_origin: None,
+        };
+        let mut calls = vec![row.clone(), row];
+        let mut manifest = Some(vec![entry.clone(), entry]);
+        assert_eq!(catalogue.settle_held("c", &mut calls, &mut manifest), 1);
+        assert_eq!(calls.len(), 1, "one held row, one removed");
+        assert_eq!(
+            manifest.as_ref().map(Vec::len),
+            Some(1),
+            "the other row keeps its entry"
+        );
+
+        // Held again, with no call row left at its site: nothing removed and
+        // nothing counted.
+        catalogue.hold("c", &attribution, &extraction);
+        assert_eq!(catalogue.settle_held("c", &mut Vec::new(), &mut None), 0);
+        assert_eq!(
+            catalogue.notices(),
+            vec![
+                "Service 'b': 1 GraphQL schema field(s) in 'shared/schema.graphql' are not \
+                 indexed as operations it serves. The file sits in its directory, but the \
+                 service serves no HTTP route and no resolver was found for its fields, so it \
+                 is read as another API's schema. If this service serves it, name the file in \
+                 its `graphqlSchemas`."
+                    .to_string(),
+                "Service 'c': 1 GraphQL document operation(s) are written against \
+                 'shared/schema.graphql', which no service in this repository serves, so they \
+                 are read as calls to an external API and not indexed. If a service here serves \
+                 that schema, name the file in its `graphqlSchemas`."
+                    .to_string(),
+            ],
+            "the report counts the one row removed"
+        );
+    }
+
+    /// carrick#3888: a document against a file some walker never votes on (a
+    /// service that excludes the file, fails, or reads no source) stays
+    /// served, whoever else voted.
+    #[test]
+    fn a_walker_never_heard_keeps_the_document_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        };
+        write("shared/schema.graphql", "type Query { accounts: [String] }");
+        write("c/src/accounts.gql", "query Accounts { accounts }");
+        let walker = || ServedSchemaSources {
+            roots: whole(vec![root.join("shared")]),
+            declared: vec![],
+        };
+        let catalogue = SchemaCatalogue::build(
+            root,
+            &[
+                walker(),
+                walker(),
+                ServedSchemaSources {
+                    roots: whole(vec![root.join("c")]),
+                    declared: vec![],
+                },
+            ],
+        );
+        let mut extraction = scan_repo(&[root.join("c")], &[], &[]);
+        let attribution = catalogue.attribute(&extraction, |_| TransportOrigin::Unknown);
+        let summary = attribution.apply(&mut extraction);
+        catalogue.hold("c", &attribution, &extraction);
+        catalogue.record("c", summary);
+        // One walker votes that it serves nothing; the other is never heard.
+        let mut walked = scan_repo(&[root.join("shared")], &[], &[]);
+        catalogue.settle_walked_schemas("b", &mut walked, false);
+        let mut calls = document_call_rows(&extraction);
+        assert_eq!(catalogue.settle_held("c", &mut calls, &mut None), 0);
+        assert_eq!(calls.len(), 1, "the row stays served");
+    }
+
+    /// carrick#3888: a carried walker votes only on the files it does not
+    /// exclude, as a live one does. Here its vote would serve `shared` and
+    /// send the document, which a vendor copy also holds, to an unknown
+    /// transport; excluded, it is never heard and the document stays served.
+    #[test]
+    fn a_carried_walker_does_not_vote_on_a_file_it_excludes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        };
+        write("shared/schema.graphql", "type Query { accounts: [String] }");
+        write("v/vendor.graphql", "type Query { accounts: [String] }");
+        write("c/src/accounts.gql", "query Accounts { accounts }");
+        let catalogue = SchemaCatalogue::build(
+            root,
+            &[
+                ServedSchemaSources {
+                    roots: whole(vec![root.join("shared")]),
+                    declared: vec![],
+                },
+                ServedSchemaSources {
+                    roots: whole(vec![root.join("shared"), root.join("v")]),
+                    declared: vec![],
+                },
+                ServedSchemaSources {
+                    roots: whole(vec![root.join("c")]),
+                    declared: vec![],
+                },
+            ],
+        );
+        let mut walked = scan_repo(&[root.join("shared"), root.join("v")], &[], &[]);
+        catalogue.settle_walked_schemas("b", &mut walked, false);
+        let shared = root.join("shared");
+        catalogue.settle_carried("a", &whole(vec![shared.clone()]), |path| {
+            path.starts_with(&shared)
+        });
+        let mut extraction = scan_repo(&[root.join("c")], &[], &[]);
+        let attribution = catalogue.attribute(&extraction, |_| TransportOrigin::Unknown);
+        let summary = attribution.apply(&mut extraction);
+        catalogue.hold("c", &attribution, &extraction);
+        catalogue.record("c", summary);
+        let mut calls = document_call_rows(&extraction);
+        assert_eq!(calls.len(), 1, "held, not decided");
+        assert_eq!(catalogue.settle_held("c", &mut calls, &mut None), 0);
+        assert_eq!(calls.len(), 1, "the row stays served");
+    }
+
+    /// carrick#3663: a document's identity is what it would be had every
+    /// service that walks a schema file covering it voted first. Each service
+    /// is settled, then attributes its own documents, in every order; the
+    /// verdict and the report read the same in all of them.
+    #[test]
+    fn a_documents_identity_waits_for_every_walker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        };
+        write("shared/schema.graphql", "type Query { accounts: [String] }");
+        write("a/src/index.ts", "export const a = 1;\n");
+        write("b/src/index.ts", "export const b = 1;\n");
+        write("c/src/accounts.gql", "query Accounts { accounts }");
+        // (name, walk roots, serves a schema)
+        type Service = (&'static str, Vec<PathBuf>, bool);
+        let roots = |dirs: &[&str]| dirs.iter().map(|d| root.join(d)).collect::<Vec<_>>();
+        // Every order of `services`, each settling then attributing; the
+        // report once every service is settled.
+        let outcomes = |services: Vec<Service>| -> BTreeSet<Vec<String>> {
+            let mut orders: Vec<Vec<usize>> = vec![vec![]];
+            for _ in 0..services.len() {
+                orders = orders
+                    .into_iter()
+                    .flat_map(|order| {
+                        (0..services.len())
+                            .filter(|i| !order.contains(i))
+                            .map(|i| {
+                                let mut next = order.clone();
+                                next.push(i);
+                                next
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+            }
+            orders
+                .iter()
+                .map(|order| {
+                    let catalogue = SchemaCatalogue::build(
+                        root,
+                        &services
+                            .iter()
+                            .map(|(_, dirs, _)| ServedSchemaSources {
+                                roots: whole(dirs.clone()),
+                                declared: vec![],
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    let mut calls = BTreeMap::new();
+                    for &i in order {
+                        let (name, dirs, serves) = &services[i];
+                        let mut extraction = scan_repo(dirs, &[], &[]);
+                        catalogue.settle_walked_schemas(name, &mut extraction, *serves);
+                        let attribution =
+                            catalogue.attribute(&extraction, |_| TransportOrigin::Unknown);
+                        let summary = attribution.apply(&mut extraction);
+                        catalogue.hold(name, &attribution, &extraction);
+                        catalogue.record(name, summary);
+                        calls.insert(*name, document_call_rows(&extraction));
+                    }
+                    for (name, rows) in &mut calls {
+                        catalogue.settle_held(name, rows, &mut None);
+                    }
+                    catalogue.notices()
+                })
+                .collect()
+        };
+        let external_line = "Service 'c': 1 GraphQL document operation(s) are written against \
+                             'shared/schema.graphql', which no service in this repository \
+                             serves, so they are read as calls to an external API and not \
+                             indexed. If a service here serves that schema, name the file in \
+                             its `graphqlSchemas`.";
+        let unserved_line = |service: &str| {
+            format!(
+                "Service '{service}': 1 GraphQL schema field(s) in 'shared/schema.graphql' are \
+                 not indexed as operations it serves. The file sits in its directory, but the \
+                 service serves no HTTP route and no resolver was found for its fields, so it \
+                 is read as another API's schema. If this service serves it, name the file in \
+                 its `graphqlSchemas`."
+            )
+        };
+
+        // Two services include the schema, one serving and one not; a third
+        // service's document is served whichever votes first.
+        let both = outcomes(vec![
+            ("a", roots(&["a", "shared"]), true),
+            ("b", roots(&["b", "shared"]), false),
+            ("c", roots(&["c"]), false),
+        ]);
+        assert_eq!(
+            both,
+            BTreeSet::from([vec![unserved_line("b")]]),
+            "every order reads the document as served"
+        );
+
+        // A lone walker that serves nothing: the document is another API's
+        // whether it attributes before or after the walker votes.
+        let lone = outcomes(vec![
+            ("b", roots(&["b", "shared"]), false),
+            ("c", roots(&["c"]), false),
+        ]);
+        assert_eq!(
+            lone,
+            BTreeSet::from([vec![unserved_line("b"), external_line.to_string()]]),
+            "every order reads the document as external"
+        );
+
+        // The document's own service walks the schema and serves nothing; a
+        // second walker serves it.
+        let own = outcomes(vec![
+            ("a", roots(&["a", "shared"]), true),
+            ("c", roots(&["c", "shared"]), false),
+        ]);
+        assert_eq!(
+            own,
+            BTreeSet::from([vec![unserved_line("c")]]),
+            "every order reads the document as served"
+        );
     }
 
     /// The engine builds the catalogue from the repository path as given, and
@@ -3373,7 +5734,7 @@ export const typeDefs = gql`
         let catalogue = SchemaCatalogue::build(
             &link,
             &[ServedSchemaSources {
-                roots: vec![link.join("web")],
+                roots: vec![link.join("web").into()],
                 declared: vec![],
             }],
         );
@@ -3680,11 +6041,11 @@ export const typeDefs = gql`
             repo.path(),
             &[
                 ServedSchemaSources {
-                    roots: vec![repo.path().join("apps/api")],
+                    roots: vec![repo.path().join("apps/api").into()],
                     declared: vec![repo.path().join("tools/dist/printed.graphql")],
                 },
                 ServedSchemaSources {
-                    roots: vec![repo.path().join("apps/web")],
+                    roots: vec![repo.path().join("apps/web").into()],
                     declared: vec![],
                 },
             ],
@@ -3735,5 +6096,198 @@ export const typeDefs = gql`
             vec!["CATALOG_URL", "LEDGER_TOKEN", "LEDGER_URL", "VITE_API_URL"]
         );
         assert!(file_env_reads(&dir.path().join("schema.graphql")).is_empty());
+    }
+
+    /// carrick#4670: the PR's base copy of a schema decides which selection
+    /// breaks the PR introduced. A printed copy's doubt is lifted only when
+    /// the base declared every undeclared field; a hand-written schema's
+    /// reading is read against its base too, and keeps its own `partial`.
+    #[test]
+    fn the_pr_base_copy_decides_which_selection_breaks_are_the_prs() {
+        use crate::analyzer::ApiEndpointDetails;
+        use crate::graphql_selection::{
+            PartialSchema, SelectedLeaf, SelectedTypes, UndeclaredField, UndeclaredSelection,
+        };
+        const BASE: &str = "type Parcel { id: ID!, etaDays: Int }\n\
+                            type Query { parcel(id: ID!): Parcel }\n";
+        let field = |name: &str| UndeclaredField {
+            on_type: "Parcel".to_string(),
+            field: name.to_string(),
+        };
+        let row = |schema: &str,
+                   partial: Option<PartialSchema>,
+                   fields: Vec<UndeclaredField>,
+                   retyped_to: Option<&str>| ApiEndpointDetails {
+            undeclared_selection: Some(UndeclaredSelection {
+                fields,
+                schema: schema.to_string(),
+                partial,
+                types: SelectedTypes {
+                    leaves: retyped_to
+                        .map(|named| SelectedLeaf {
+                            on_type: "Parcel".to_string(),
+                            field: "etaDays".to_string(),
+                            named: named.to_string(),
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                base_declared: false,
+            }),
+            ..Default::default()
+        };
+        let printed = "api/schema.graphql";
+        let catalogue = SchemaCatalogue {
+            declared: [PathBuf::from(printed)].into(),
+            ..Default::default()
+        };
+        let mut calls = vec![
+            // (a) printed, the base declared the field
+            row(
+                printed,
+                Some(PartialSchema::PrintedFromCode),
+                vec![field("etaDays")],
+                None,
+            ),
+            // (b) hand-written, the base declared the field
+            row("web/schema.graphql", None, vec![field("etaDays")], None),
+            // (c) printed, the base lacked the field too
+            row(
+                printed,
+                Some(PartialSchema::PrintedFromCode),
+                vec![field("note")],
+                None,
+            ),
+            // (d) several schemas: never read
+            row(
+                printed,
+                Some(PartialSchema::SeveralSchemas),
+                vec![field("etaDays")],
+                None,
+            ),
+            // (e) a retype alone
+            row(printed, None, Vec::new(), Some("String")),
+            // (f) a retype beside a field the base lacked
+            row(
+                printed,
+                Some(PartialSchema::PrintedFromCode),
+                vec![field("note")],
+                Some("String"),
+            ),
+            // (g) git cannot read the base copy
+            row("gone/schema.graphql", None, vec![field("etaDays")], None),
+        ];
+        let (lifted, retyped) = catalogue.lift_changes_made_by_pr(&mut calls, |schema| {
+            (schema != "gone/schema.graphql").then(|| BASE.to_string())
+        });
+        let selection = |i: usize| calls[i].undeclared_selection.as_ref().unwrap();
+        let decided: Vec<bool> = (0..calls.len())
+            .map(|i| selection(i).decided_by_pr_diff())
+            .collect();
+        assert_eq!(
+            decided,
+            [true, true, false, false, true, false, false],
+            "{calls:#?}"
+        );
+        assert_eq!(selection(0).partial, None);
+        assert_eq!(selection(1).partial, None);
+        assert_eq!(selection(2).partial, Some(PartialSchema::PrintedFromCode));
+        assert_eq!(selection(3).partial, Some(PartialSchema::SeveralSchemas));
+        assert_eq!(selection(5).partial, Some(PartialSchema::PrintedFromCode));
+        assert!(!selection(3).base_declared, "several schemas are not read");
+        assert!(!selection(6).base_declared, "no base copy, no mark");
+        assert_eq!((lifted, retyped), (1, 2), "the counts keep their meaning");
+    }
+
+    /// carrick#5500: a row at a call whose generated module is absent is
+    /// typed from every served schema that declares its root field and the
+    /// document's selection. The files must agree on the text, and an
+    /// abstaining or disagreeing file leaves the row untyped.
+    #[test]
+    fn a_module_absent_row_is_typed_from_the_served_schemas_when_they_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let schema = "type Depot { code: String! city: String } type Query { depot: Depot }";
+        let first = write("api/a.graphql", schema);
+        let second = write("api/b.graphql", schema);
+        let document = write("web/depot.graphql", "query Depot { depot { code } }");
+        let catalogue = |files: Vec<PathBuf>| {
+            SchemaCatalogue::build(
+                root,
+                &[ServedSchemaSources {
+                    roots: whole(vec![root.join("api")]),
+                    declared: files,
+                }],
+            )
+        };
+        let rows = || {
+            let mut extraction = scan_repo(&[root.join("web")], &[], &[]);
+            let text = std::fs::read_to_string(&document).unwrap();
+            let parsed = graphql_parser::parse_query::<String>(&text).unwrap();
+            let fragments = crate::graphql_selection::fragments_of(&parsed);
+            let graphql_parser::query::Definition::Operation(definition) = &parsed.definitions[0]
+            else {
+                panic!("an operation");
+            };
+            let (operation, _) =
+                crate::graphql_document_sites::parsed_operation(definition, &fragments);
+            for op in &mut extraction.consumers {
+                op.operation = Some(operation.clone());
+                op.schema_binding = Some(SchemaBinding::Served);
+                op.absent_module_document = Some(document.clone());
+            }
+            extraction
+        };
+
+        let mut both = rows();
+        assert_eq!(
+            catalogue(vec![first.clone(), second.clone()]).read_schema_result_types(&mut both),
+            1
+        );
+        let read = both.consumers[0].schema_result_type.clone().expect("typed");
+        assert_eq!(read.text, "{ __typename?: \"Depot\"; code: string } | null");
+        assert_eq!(
+            read.schemas,
+            vec![
+                PathBuf::from("api/a.graphql"),
+                PathBuf::from("api/b.graphql")
+            ]
+        );
+
+        // A module-present row is not touched.
+        let mut present = rows();
+        present.consumers[0].absent_module_document = None;
+        assert_eq!(
+            catalogue(vec![first.clone(), second.clone()]).read_schema_result_types(&mut present),
+            0
+        );
+        assert!(present.consumers[0].schema_result_type.is_none());
+
+        // A second served file that types the field differently: nothing.
+        write(
+            "api/b.graphql",
+            "type Depot { code: Int! city: String } type Query { depot: Depot }",
+        );
+        let mut differ = rows();
+        assert_eq!(
+            catalogue(vec![first.clone(), second.clone()]).read_schema_result_types(&mut differ),
+            0
+        );
+        assert!(differ.consumers[0].schema_result_type.is_none());
+
+        // A row not bound to a served schema: nothing.
+        let mut unbound = rows();
+        unbound.consumers[0].schema_binding = Some(SchemaBinding::NoLocalSchema);
+        assert_eq!(
+            catalogue(vec![first]).read_schema_result_types(&mut unbound),
+            0
+        );
     }
 }

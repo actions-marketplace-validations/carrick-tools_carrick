@@ -4,6 +4,7 @@
  * pattern matching for the post-emit rewrite pass.
  */
 
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 export function isRelative(spec: string): boolean {
@@ -13,6 +14,20 @@ export function isRelative(spec: string): boolean {
 /** A declaration file of any module format: `.d.ts`, `.d.mts`, `.d.cts`. */
 export function isDeclarationFileName(name: string): boolean {
   return /\.d\.[cm]?ts$/.test(name);
+}
+
+/** Every declaration file under a directory, at any depth, in readdir order. */
+export function declarationFilesUnder(dir: string): string[] {
+  const found: string[] = [];
+  const walk = (current: string): void => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const p = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(p);
+      else if (isDeclarationFileName(entry.name)) found.push(p);
+    }
+  };
+  walk(dir);
+  return found;
 }
 
 /**
@@ -52,6 +67,27 @@ export function collectSpecifiers(text: string): Set<string> {
     specs.add(m[1]);
   }
   return specs;
+}
+
+/**
+ * Everything a stub file's text names that another stub file can satisfy: the
+ * specifiers `collectSpecifiers` reads, the `require("...")` of an
+ * `import x = require("...")`, and the `<reference path="...">` directives.
+ * The surface hash's walk and the closure emit both read a stub's edges
+ * through this one function, so the emit never leaves out a file the hash
+ * reads.
+ */
+export function stubFileReferences(text: string): {
+  specifiers: string[];
+  requires: string[];
+  referencePaths: string[];
+} {
+  const capture = (re: RegExp): string[] => [...text.matchAll(re)].map((m) => m[1]);
+  return {
+    specifiers: [...collectSpecifiers(text)],
+    requires: capture(/require\s*\(\s*["']([^"']+)["']/g),
+    referencePaths: capture(/<reference\s+path\s*=\s*["']([^"']+)["']/g),
+  };
 }
 
 /**

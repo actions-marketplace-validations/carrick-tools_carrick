@@ -25,6 +25,7 @@ import {
   versionMismatch,
   versionNoticeFile,
 } from "../src/init/outdated.ts";
+import { writeLauncher } from "../src/init/launcher.ts";
 import { carrickHooks, mergeCarrickHooks, SETTINGS_FILES } from "../src/init/settings.ts";
 import { skillFile, SKILL_ROOTS, stamped, writeTaskSkills } from "../src/init/task-skills.ts";
 
@@ -34,6 +35,8 @@ const posix = { skip: process.platform === "win32" ? "the fake scanner needs a P
 function workspace(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "carrick-outdated-"));
   fs.mkdirSync(path.join(dir, ".carrick"), { recursive: true });
+  // A workspace root holds an index; a `.carrick/` without one is not a root.
+  fs.writeFileSync(path.join(dir, ".carrick", "index.json"), "{}");
   return dir;
 }
 
@@ -41,14 +44,15 @@ function workspace(): string {
 function currentHooks(dir: string): void {
   const file = path.join(dir, SETTINGS_FILES[0]!);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, mergeCarrickHooks(null, "carrick").body);
+  fs.writeFileSync(file, mergeCarrickHooks(null).body);
+  writeLauncher(path.dirname(file));
 }
 
 /** The same file as an older version left it: one entry with a former timeout. */
 function olderHooks(dir: string): void {
   const file = path.join(dir, SETTINGS_FILES[0]!);
-  const document = JSON.parse(mergeCarrickHooks(null, "carrick").body);
-  const [event] = Object.keys(carrickHooks("carrick"));
+  const document = JSON.parse(mergeCarrickHooks(null).body);
+  const [event] = Object.keys(carrickHooks());
   document.hooks[event!][0].hooks[0].timeout = 99;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(document, null, 2)}\n`);
@@ -84,6 +88,22 @@ test("a body an older version rendered is found, and an edited one is not called
     const found = outdatedInstall(dir);
     assert.deepEqual(found.skills, [skillFile(SKILL_ROOTS[0]!, "carrick-impact")]);
     assert.deepEqual(found.hooks, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a current install without the allow entry is not out of date", () => {
+  const dir = workspace();
+  try {
+    writeTaskSkills(dir, { slug: "acme-index" });
+    const file = path.join(dir, SETTINGS_FILES[0]!);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const document = JSON.parse(mergeCarrickHooks(null).body);
+    delete document.permissions;
+    fs.writeFileSync(file, `${JSON.stringify(document, null, 2)}\n`);
+    writeLauncher(path.dirname(file));
+    assert.deepEqual(outdatedInstall(dir), { skills: [], hooks: [] });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -225,6 +245,25 @@ test("an older carrick reading newer files is told to upgrade, and a newer one t
   }
 });
 
+test("the throttled hook line is silent when this carrick is newer than the files", () => {
+  const dir = workspace();
+  try {
+    recordCliVersion(dir, "0.3.150");
+    const monday = new Date("2026-09-21T08:00:00Z");
+    // Newer running: the next session start refreshes the files, and says so
+    // itself if it cannot. The hooks do not send anyone to `carrick init`.
+    assert.equal(throttledVersionMismatch(dir, "0.3.151", monday), null);
+    assert.equal(fs.existsSync(versionNoticeFile(dir)), false);
+    // The unthrottled session-start line still names the case.
+    assert.match(versionMismatch(dir, "0.3.151")!, /carrick init/);
+    // Older running (an old binary on PATH): today's line.
+    const older = throttledVersionMismatch(dir, "0.3.149", monday);
+    assert.match(older!, /This carrick is 0\.3\.149; 0\.3\.150 set this workspace up/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the hooks that fire on every edit say it once a day", () => {
   const dir = workspace();
   try {
@@ -290,14 +329,8 @@ test("a hook that is not the build that set the workspace up says so where the a
     // hook goes back to saying only what it found in the file.
     const second = run("hook", "post-edit");
     assert.doesNotMatch(second.stdout, /set this workspace up/, second.stdout);
-    // The "not re-checked here" line is said once per session, so the first
-    // edit's was the only one; a re-checked edit still speaks.
-    if (second.stdout !== "") {
-      assert.match(
-        JSON.parse(second.stdout).hookSpecificOutput.additionalContext,
-        /^Carrick re-checked /,
-      );
-    }
+    // A gap is not a finding: the edit itself prints nothing.
+    assert.equal(second.stdout, "");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });
@@ -314,6 +347,21 @@ test("a folder carrick was never set up in has no install to speak for", () => {
     } finally {
       fs.rmSync(inside, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a workspace init set up but has not indexed yet still has an install to speak for", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "carrick-set-up-"));
+  try {
+    fs.mkdirSync(path.join(dir, ".carrick"), { recursive: true });
+    assert.equal(initialisedRoot(dir), null);
+    // `carrick init` has written the version and no index exists yet.
+    assert.equal(recordCliVersion(dir, "0.3.84"), true);
+    assert.equal(initialisedRoot(dir), path.resolve(dir));
+    assert.equal(initialisedRoot(path.join(dir, "service")), path.resolve(dir));
+    assert.match(versionMismatch(dir, "0.3.81")!, /0\.3\.84 set this workspace up/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

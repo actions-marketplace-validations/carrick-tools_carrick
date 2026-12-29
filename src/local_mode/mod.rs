@@ -19,16 +19,21 @@
 use std::path::Path;
 
 mod changed;
+mod checkout;
 pub mod cli;
-mod contract;
+pub(crate) mod contract;
+mod held_programs;
 pub(crate) mod hosted;
 pub(crate) mod index;
-pub(crate) mod jobs;
 mod join;
+mod kept_reads;
 pub(crate) mod query;
 mod read_model;
+mod reads_same;
 pub(crate) mod recheck;
-pub(crate) mod scan_state;
+pub(crate) mod similar;
+mod time_label;
+mod unread;
 mod uses;
 mod workspace;
 
@@ -68,8 +73,22 @@ pub const JOIN_OUT_ENV: &str = "CARRICK_LOCAL_JOIN_OUT";
 /// hosted function index and nothing a contract verdict reads. Measured on a
 /// 123-file package: 4 s of scan and 9 s of signature inference (carrick#1036).
 /// The re-check behind an edit sets this because it has ten seconds for the
-/// whole answer and reads no signature; a scan that uploads never sets it.
+/// whole answer and reads no signature. A run that uploads to the hosted index
+/// ignores it, with one warning, so main never stores `unknown` signatures.
 pub const SKIP_SIGNATURES_ENV: &str = "CARRICK_SKIP_SIGNATURES";
+
+/// Set to `1` to run with no per-file reader answer at all: no file is sent
+/// to the reader, and no previous generation's reader answer is replayed or
+/// carried onto edited lines. The state after the reader is deleted, read
+/// only by the compare of the model-built index plan (section 8): without
+/// it, a no-model scan replays the stored reader answers and the compare
+/// passes by construction.
+pub const READER_OFF_ENV: &str = "CARRICK_READER_OFF";
+
+/// Whether this process reads no per-file reader answer ([`READER_OFF_ENV`]).
+pub fn reader_off() -> bool {
+    std::env::var(READER_OFF_ENV).as_deref() == Ok("1")
+}
 
 /// Whether this process runs without its model stage. Read from the
 /// environment rather than threaded through the pipeline because the local
@@ -82,12 +101,24 @@ pub fn no_model() -> bool {
 /// Whether this process composes signatures without asking the sidecar to
 /// infer the slots the source left unannotated. See [`SKIP_SIGNATURES_ENV`].
 pub fn skip_signature_inference() -> bool {
-    // A dispatched run composes no signatures for the same reason it generates
-    // no intents: it writes no index for them to live in, and inferring the
-    // slots the source left unannotated is a sidecar pass over every function
-    // in the service (carrick#1229).
-    std::env::var(SKIP_SIGNATURES_ENV).as_deref() == Ok("1")
-        || crate::analysis_channel::has_prompts()
+    let requested = std::env::var(SKIP_SIGNATURES_ENV).as_deref() == Ok("1");
+    let uploads = crate::engine::uploads_to_hosted_index();
+    if requested && uploads {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "{SKIP_SIGNATURES_ENV} is ignored in a run that uploads: main's index must \
+                 not store unresolved signatures"
+            );
+        });
+    }
+    skip_signatures_decision(requested, uploads)
+}
+
+/// The switch is honoured only where no hosted index is written: a run that
+/// uploads would store `unknown` signatures the function index serves.
+fn skip_signatures_decision(requested: bool, uploads: bool) -> bool {
+    requested && !uploads
 }
 
 /// The guidance map a no-model run analyses with: one entry per LLM-routed
@@ -176,5 +207,18 @@ mod tests {
         // The orchestrator treats a missing HTTP entry as a hard error, so an
         // empty map would abort every no-model scan.
         assert!(offline_guidance().contains_key(&crate::operation::Protocol::Http));
+    }
+}
+
+#[cfg(test)]
+mod skip_signatures_tests {
+    use super::skip_signatures_decision;
+
+    #[test]
+    fn an_uploading_run_ignores_the_switch_and_a_non_uploading_run_honours_it() {
+        assert!(!skip_signatures_decision(true, true));
+        assert!(skip_signatures_decision(true, false));
+        assert!(!skip_signatures_decision(false, true));
+        assert!(!skip_signatures_decision(false, false));
     }
 }

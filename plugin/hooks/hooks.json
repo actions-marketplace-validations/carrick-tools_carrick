@@ -2,21 +2,41 @@
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit",
+        "matcher": "Write|Edit|MultiEdit|write|edit|apply_patch",
         "hooks": [
           {
             "type": "command",
-            "command": "carrick hook post-edit",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/carrick-hook.sh\" hook post-edit",
             "timeout": 15
           }
         ]
       },
       {
-        "matcher": "Read",
+        "matcher": "Read|read",
         "hooks": [
           {
             "type": "command",
-            "command": "carrick hook post-read",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/carrick-hook.sh\" hook post-read",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|exec",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/carrick-hook.sh\" hook post-bash",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "Grep|Glob|grep|glob|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/carrick-hook.sh\" hook post-search",
             "timeout": 5
           }
         ]
@@ -27,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "carrick hook session-start",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/carrick-hook.sh\" hook session-start",
             "timeout": 30
           }
         ]
@@ -38,7 +58,29 @@
         "hooks": [
           {
             "type": "command",
-            "command": "carrick hook stop",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/carrick-hook.sh\" hook stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/carrick-hook.sh\" hook subagent-stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/carrick-hook.sh\" hook user-prompt",
             "timeout": 5
           }
         ]

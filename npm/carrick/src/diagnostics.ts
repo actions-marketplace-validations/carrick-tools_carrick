@@ -44,12 +44,12 @@
 // there is no path to give, the site stays in the message text with no URI, and
 // no diagnostic is mirrored onto a file this machine cannot point at.
 
-import fs from "node:fs";
+import { defaultExists, inSpellingOf } from "./fs-util.ts";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   isCandidate,
-  problemItems,
+  operationLabel,
   type CheckItem,
   type CheckResult,
   type Counterpart,
@@ -58,6 +58,23 @@ import { boundaryFor, stateWord, typedMismatchClause } from "./render.ts";
 import { DEFAULT_SURFACES, type Surfaces } from "./surfaces.ts";
 
 export const SOURCE = "carrick";
+
+/**
+ * A verdict that states a result other than `compatible`, on this one row: what
+ * a diagnostic and a code lens show. They answer "what the index states about
+ * this file", not "did this edit break it", so they read the verdict and never
+ * the hook's `stated` mark (the LSP runs plain `check`, which judges no edit).
+ *
+ * The result decides, not the state. `state` is the type layer's word, and
+ * `not_checked` covers the routing findings (`method_mismatch`,
+ * `producer_removed`) as well as the rows nothing bears on, so filtering on it
+ * would drop real findings. A null result is the "nothing is claimed" case in
+ * every state.
+ */
+export function isMismatch(item: CheckItem): boolean {
+  const verdict = item.verdict;
+  return Boolean(verdict && verdict.result != null && verdict.result !== "compatible");
+}
 
 export const SEVERITY = { error: 1, warning: 2, information: 3, hint: 4 } as const;
 
@@ -87,6 +104,11 @@ export type Diagnostic = {
     location: { uri: string; range: Range };
     message: string;
   }>;
+  /**
+   * Which half of the operation a verdict row judged (`request` or `response`), when the payload says.
+   * The server reads it to let the compiler engine's break replace only a response finding (carrick#878).
+   */
+  data?: { direction?: string; cause?: true; route?: string; indexLine?: number };
 };
 
 /** A one-character range at a 1-based line and column, or at 1:1 without them. */
@@ -179,7 +201,7 @@ export function severityOf(item: CheckItem, resolvable = true): number {
 }
 
 /** `consumer in admin-ui`, and for a peer the role word is left out. */
-function counterpartPhrase(counterpart: Counterpart): string {
+export function counterpartPhrase(counterpart: Counterpart): string {
   const service = counterpart.service ?? "an unnamed service";
   return counterpart.role === "peer" ? `the same contract in ${service}` : `${counterpart.role} in ${service}`;
 }
@@ -189,7 +211,7 @@ function counterpartWhere(counterpart: Counterpart): string {
 }
 
 export function messageOf(item: CheckItem): string {
-  const operation = [item.method, item.path].filter(Boolean).join(" ");
+  const operation = operationLabel(item);
   const verdict = item.verdict;
   // The two shapes the compiler compared, when the payload holds them: a
   // reader learns what the other side declares without opening it
@@ -201,17 +223,24 @@ export function messageOf(item: CheckItem): string {
     if (verdict?.detail) parts.push(verdict.detail);
     return [...parts, ...messageTail(item)].join("\n");
   }
+  // With the compiler's detail the sentence is the detail, as in the typed
+  // branch, and the result word stays in `code` (carrick#5248). Without one,
+  // the result is shown as words, not as the raw code.
+  if (verdict?.detail) {
+    return [`${operation ? `${operation}: ` : ""}${verdict.detail}`, ...messageTail(item)].join("\n");
+  }
   // `result` is null wherever the state is the whole statement, and a result
   // whose state is not `resolved` has no compiler verdict behind it.
+  const resultWords = verdict?.result?.replaceAll("_", " ");
   const verdictWords = verdict
-    ? verdict.result == null
+    ? resultWords == null
       ? stateWord(verdict.state)
       : verdict.state === "resolved"
-        ? verdict.result
-        : `${verdict.result} (${stateWord(verdict.state)})`
+        ? resultWords
+        : `${resultWords} (${stateWord(verdict.state)})`
     : "";
   const head = [operation, verdictWords].filter(Boolean).join(" ");
-  const parts: string[] = [verdict?.detail ? `${head}: ${verdict.detail}` : head];
+  const parts: string[] = [head];
   return [...parts, ...messageTail(item)].join("\n");
 }
 
@@ -237,32 +266,31 @@ function messageTail(item: CheckItem): string[] {
   return parts;
 }
 
-function defaultExists(target: string): boolean {
-  try {
-    return fs.existsSync(target);
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Where a counterpart lands on this disk, or null when it cannot be pointed at.
  *
  * `repo` + `file`, and nothing else: the payload states the repo absolutely, so
  * a reader that also tried the workspace root or a directory named after the
- * service would be guessing at paths the producer already knows.
+ * service would be guessing at paths the producer already knows. `root`, when
+ * given, only respells a path that already resolved, in the spelling the client
+ * opened the workspace with (carrick#925); it never finds a file.
  */
 export function resolveCounterpart(
   counterpart: Counterpart,
   exists: ((target: string) => boolean) | undefined = defaultExists,
+  root?: string,
 ): string | null {
   if (!exists) exists = defaultExists;
   if (counterpart.remote) return null;
   if (!counterpart.file) return null;
-  if (path.isAbsolute(counterpart.file)) return exists(counterpart.file) ? counterpart.file : null;
-  if (!counterpart.repo) return null;
-  const target = path.resolve(counterpart.repo, counterpart.file);
-  return exists(target) ? target : null;
+  const target = path.isAbsolute(counterpart.file)
+    ? counterpart.file
+    : counterpart.repo
+      ? path.resolve(counterpart.repo, counterpart.file)
+      : null;
+  if (!target || !exists(target)) return null;
+  // The client's spelling when the file is under its workspace root (carrick#925).
+  return root ? inSpellingOf(target, root) : target;
 }
 
 export type DiagnosticOptions = {
@@ -295,11 +323,12 @@ type CounterpartGroup = {
 function groupCounterparts(
   counterparts: Counterpart[],
   exists: (target: string) => boolean,
+  root: string,
 ): CounterpartGroup[] {
   const groups: CounterpartGroup[] = [];
   const byTarget = new Map<string, CounterpartGroup>();
   for (const counterpart of counterparts) {
-    const target = resolveCounterpart(counterpart, exists);
+    const target = resolveCounterpart(counterpart, exists, root);
     if (!target) continue;
     const existing = byTarget.get(target);
     if (existing) {
@@ -463,8 +492,8 @@ export function toDiagnostics(
   };
 
   if (surfaces.diagnostics) {
-    for (const item of problemItems(result)) {
-      const groups = groupCounterparts(item.counterparts ?? [], exists);
+    for (const item of (result.items ?? []).filter(isMismatch)) {
+      const groups = groupCounterparts(item.counterparts ?? [], exists, root);
       // A routing finding whose other side is not on this disk cannot be gone
       // and looked at, so it is stated as a warning rather than asserted.
       const severity = severityOf(item, groups.length > 0);
@@ -485,6 +514,7 @@ export function toDiagnostics(
       };
       if (item.verdict?.result) diagnostic.code = item.verdict.result;
       if (related.length) diagnostic.relatedInformation = related;
+      if (item.direction) diagnostic.data = { direction: item.direction };
       put(checkedAbs, diagnostic);
 
       // 0b: a finding is mirrored onto each counterpart FILE, once, and never
@@ -505,6 +535,7 @@ export function toDiagnostics(
           message: `${counterpartPhrase(first)} of ${result.file ?? checkedFile}.${also} ${messageOf(item)}`,
         };
         if (item.verdict?.result) mirrored.code = item.verdict.result;
+        if (item.direction) mirrored.data = { direction: item.direction };
         put(group.target, mirrored);
       }
     }

@@ -15,18 +15,21 @@ so AI coding agents search existing code by intent and see every route, type,
 and consumer before writing new code.
 
 USAGE:
-    carrick [OPTIONS] [REPO_PATH]   scan one repository and upload its index
-    carrick <COMMAND> [OPTIONS]     build or read the index on this machine
+    carrick <COMMAND> [OPTIONS]     set up this folder, and read and check the
+                                    index Carrick builds for your repos
+    carrick [OPTIONS] [REPO_PATH]   the scan Carrick's own runners make
 
 SCAN:
     [REPO_PATH]    Repository to analyse (default: the working directory). This
-                   is what the GitHub Action runs: it scans the source, resolves
-                   the types, and uploads that repository's index.
+                   is what Carrick's cloud runners run: it scans the source,
+                   resolves the types, and uploads that repository's index.
+                   Carrick builds your index itself, so you do not need to run
+                   it.
 
 WORKSPACE:
-    init       Set up this folder: sign in, connect the repos, propose the
-               services, and wire up your editor and agent. The command the
-               first run starts with. Installed by the npm package.
+    init       Set up this folder: sign in, download the index Carrick builds
+               for your repos, and wire up your editor and agent. The command
+               the first run starts with. Installed by the npm package.
     doctor     Re-check the setup init wrote, and exit non-zero on anything it
                finds. Installed by the npm package.
     remove     Undo what init wrote in this folder only, and list the files the
@@ -34,18 +37,10 @@ WORKSPACE:
     uninstall  Undo what init wrote on this machine for every folder: the MCP
                server in each agent client, the install id and the sign-in.
     derive    Print the repos and services a folder resolves to, writing nothing.
-    index      Scan every repo in the workspace and build <workspace>/.carrick/.
-               Carrick Cloud classifies what the deterministic passes could
-               not, so this is the scan that builds the index, and the one a
-               first run makes. With --dispatch it builds every prompt and
-               hands them to Carrick Cloud. The analysis then runs whether or
-               not this machine is on, and `carrick resume` collects it.
-    resume     Collect a dispatched analysis and finish the index. Files that
-               changed since the hand-off are analysed now.
-    refresh    Re-scan one service, or every repo, and re-join the index.
-               What the session-start hook runs; it asks no model. With
-               --hosted-only it scans nothing: it moves this machine's copy
-               of the hosted index to a newer one that HEAD's history holds.
+    refresh    Download the index Carrick builds in the cloud, with no scan
+               on this machine. It updates the copy here when HEAD contains
+               the newer commit, or downloads the whole index when there is
+               no copy or a repo is missing from it.
     status     Every service the workspace holds, the commit each was indexed at,
                how far its repo has moved since, and its boundary.
     check      The routes and calls in one file, their counterparts in every
@@ -74,12 +69,9 @@ OPTIONS:
                    Let this machine idle-sleep during a scan. By default a scan
                    on macOS keeps it awake until the scan finishes, for at most
                    three hours, and says so; closing the lid still sleeps it.
-                   Applies to a scan of a path and to index, resume and refresh.
+                   Applies to a scan of a path.
 
 ENVIRONMENT VARIABLES:
-    ACTIONS_ID_TOKEN_REQUEST_URL    GitHub Actions OIDC token endpoint (auto-set
-                                    when the job grants `id-token: write`)
-    ACTIONS_ID_TOKEN_REQUEST_TOKEN  Bearer token for the OIDC endpoint (auto-set)
     CARRICK_TOKEN                   A Carrick API token, used in place of the
                                     credential `carrick login` saves
     CARRICK_WORKSPACE               The workspace the commands above act on,
@@ -116,11 +108,19 @@ ENVIRONMENT VARIABLES:
                                     than spelling the command
     CARRICK_NO_KEEP_AWAKE           The --no-keep-awake flag as a variable, for
                                     a machine that should never be kept awake
-    CARRICK_ALLOW_MISSING_TYPES     Scan and exit 0 even when the type sidecar
-                                    never became ready. Off by default: such a
-                                    run would index every endpoint with no
-                                    request or response types
+    CARRICK_ALLOW_MISSING_TYPES     Exit 0 even when the compiler engine
+                                    never became ready, and upload a service
+                                    whose types this run lost instead of
+                                    keeping its stored index, which has them.
+                                    Off by default. Such a run indexes
+                                    endpoints with no request or response
+                                    types
 "#;
+
+/// Parsed and kept, but not offered: Carrick's runners build the index, so a
+/// person is not told to build one from this machine or from CI. Neither
+/// `--help` nor the unknown-command answer names them.
+pub const UNLISTED_COMMANDS: [&str; 2] = ["index", "resume"];
 
 /// The commands the `carrick` npm package adds on top of this binary's own
 /// (`npm/carrick/bin/carrick.mjs`). The binary cannot run them, and it must
@@ -136,7 +136,7 @@ pub const PACKAGE_COMMANDS: [&str; 9] = [
     "logout",
     "lsp",
     "hook",
-    "templates",
+    "telemetry",
 ];
 
 #[cfg(test)]
@@ -145,8 +145,31 @@ mod tests {
     use crate::local_mode::cli::LOCAL_COMMANDS;
 
     #[test]
+    fn help_offers_no_way_to_build_an_index_here_or_in_ci() {
+        for gone in ["templates", "ACTIONS_ID_TOKEN", "GitHub Action", "workflow"] {
+            assert!(!HELP.contains(gone), "--help still names {gone}");
+        }
+        for command in UNLISTED_COMMANDS {
+            assert!(
+                !HELP
+                    .lines()
+                    .any(|line| lists_with_a_description(line, command)),
+                "--help still lists `carrick {command}`"
+            );
+            assert!(
+                LOCAL_COMMANDS.contains(&command),
+                "`{command}` must still parse"
+            );
+        }
+        assert!(!PACKAGE_COMMANDS.contains(&"templates"));
+    }
+
+    #[test]
     fn every_command_the_parser_accepts_is_named_with_a_description() {
-        for command in LOCAL_COMMANDS {
+        for command in LOCAL_COMMANDS
+            .into_iter()
+            .filter(|command| !UNLISTED_COMMANDS.contains(command))
+        {
             let line = HELP
                 .lines()
                 .find(|line| line.trim_start().starts_with(&format!("{command} ")))
